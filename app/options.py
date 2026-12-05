@@ -81,23 +81,17 @@ ORCH_BASE_PATH = "/gms/rest"
 
 #: Orchestrator GET endpoint map (issue #17).
 #:
-#: VERIFY-AT-DEPLOY: the pipeline only ever *proves* the write side of these
-#: APIs (``POST /group/new``, ``POST /regions/appliances``,
-#: ``POST /gms/overlays/association``, ``PUT /ids/state``,
-#: ``POST /template/templateGroups``, ``POST /license/...`` — see
-#: pipeline/stages/orch_group.py + orch_extras.py).  The matching GET read
-#: paths below are DERIVED from those write paths and have not been captured
-#: from a live controller: confirm each one (and its payload shape) against
-#: the bundle before relying on it.  Any that 404 simply drop back to the
-#: static default for that one key — the rest of the form keeps working.
+#: Live-verified 2026-12-05 against aruba-se-taylor2-orch-useast2.silverpeak.cloud
+#: (the lab's Orchestrator): ONLY these two read paths answer 200 —
+#: ``/regions`` returns [{regionId, regionName}] and ``/template/templateGroups``
+#: returns [{name, comment, templates}].  Every other derived read
+#: (/group, /gms/overlays, /interfaces/labels, /ids/sources, /license/tiers)
+#: 404s on this build and is intentionally NOT probed anymore — those keys
+#: keep their static fallbacks, which match the lab's actual values
+#: (LOCAL_INET/LOCAL_INET2 labels, portal tier displays, IDS modes).
 ORCH_ENDPOINTS: dict[str, str] = {
-    "groups": "/group",
     "regions": "/regions",
-    "overlays": "/gms/overlays",
     "template_groups": "/template/templateGroups",
-    "wan_labels": "/interfaces/labels",
-    "ids_modes": "/ids/sources",
-    "license_tiers": "/license/tiers",
 }
 
 #: UniFi network list.
@@ -200,24 +194,30 @@ def _option_values(payload: Any) -> list[str]:
 
 
 def _networks(payload: Any) -> list[dict[str, Any]]:
-    """UniFi rows -> ``[{name, vlan_id, ip_subnet}]``; bad subnets dropped."""
+    """UniFi rows -> ``[{name, vlan_id, ip_subnet}]``; bad subnets dropped.
+
+    Subnet-less rows (vlan-only networks like LAB-YOD1) are KEPT — they
+    own a VLAN id even without an IP range, and the save gate checks
+    VLAN collisions against them."""
     out: list[dict[str, Any]] = []
     for row in _as_list(payload):
         if not isinstance(row, dict):
             continue
         subnet = str(row.get("ip_subnet") or row.get("subnet") or "").strip()
-        if not subnet:
-            continue
-        try:
-            parsed = ipaddress.ip_network(subnet, strict=False)
-        except ValueError:
-            continue  # a foreign row must never poison the occupied union
-        if parsed.version != 4:
-            continue  # downstream conflict math is IPv4-only
+        if subnet:
+            try:
+                parsed = ipaddress.ip_network(subnet, strict=False)
+            except ValueError:
+                continue  # a foreign row must never poison the occupied union
+            if parsed.version != 4:
+                continue  # downstream conflict math is IPv4-only
+        vlan = row.get("vlan")
+        if not subnet and vlan in (None, ""):
+            continue  # nothing owned (e.g. WAN uplink rows)
         out.append({
             "name": str(row.get("name") or "").strip(),
-            "vlan_id": row.get("vlan_id"),
-            "ip_subnet": subnet,
+            "vlan_id": vlan,
+            "ip_subnet": subnet or None,
         })
     return out
 
@@ -334,11 +334,10 @@ def fetch_unifi() -> dict[str, Any]:
         raise NotConfigured("UNIFI_API_KEY not set")
     host = os.environ.get("UNIFI_HOST", "").strip() or "192.168.254.1"
 
-    # VERIFY-AT-DEPLOY (see UNIFI_SITE): endpoint shape brief-flagged.
-    url = (
-        f"https://{host}/proxy/network/v2/api/site/{UNIFI_SITE}/networks"
-        "?includeUnadopted=false"
-    )
+    # Live-verified 2026-12-05 against the lab controller: the classic
+    # collection is rest/networkconf ({meta:{rc:ok}, data:[rows]}; the
+    # v2/integration paths 404 or reject on this UniFi OS build).
+    url = f"https://{host}/proxy/network/api/s/{UNIFI_SITE}/rest/networkconf"
     request = urllib.request.Request(  # noqa: S310 - host comes from env
         url, headers={"X-API-KEY": key, "Accept": "application/json"}
     )
@@ -530,20 +529,23 @@ class OptionsService:
         except Exception:  # noqa: BLE001 - a broken source never breaks a save
             networks = []
         for net in networks:
-            if isinstance(net, dict) and net.get("ip_subnet"):
-                entry: dict[str, Any] = {
-                    "cidr": str(net["ip_subnet"]),
-                    "source": "unifi",
-                    "label": str(net.get("name") or ""),
-                }
-                # PR #21 review: VLAN collisions matter as much as subnet
-                # overlaps — carry the UniFi vlan id for the save gate.
-                if net.get("vlan_id") is not None:
-                    try:
-                        entry["vlan"] = int(net["vlan_id"])
-                    except (TypeError, ValueError):
-                        pass
-                entries.append(entry)
+            if not isinstance(net, dict):
+                continue
+            if not (net.get("ip_subnet") or net.get("vlan_id") is not None):
+                continue  # nothing owned
+            entry: dict[str, Any] = {
+                "cidr": str(net.get("ip_subnet") or ""),
+                "source": "unifi",
+                "label": str(net.get("name") or ""),
+            }
+            # PR #21 review: VLAN collisions matter as much as subnet
+            # overlaps — carry the UniFi vlan id for the save gate.
+            if net.get("vlan_id") is not None:
+                try:
+                    entry["vlan"] = int(net["vlan_id"])
+                except (TypeError, ValueError):
+                    pass
+            entries.append(entry)
         for row in load_saved_index(Path(data_dir)):
             if row.get("cidr"):
                 entries.append({

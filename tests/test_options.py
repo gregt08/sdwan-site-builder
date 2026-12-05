@@ -478,3 +478,36 @@ def test_malformed_fetcher_result_degrades_not_500s(
     resp = client.get("/api/options/orchestrator")
     assert resp.status_code == 200
     assert resp.json()["status"] in ("offline", "cached")
+
+
+def test_unifi_mapper_real_controller_shape():
+    """Live-verified 2026-12-05: rest/networkconf rows use 'vlan' (not
+    vlan_id), subnets arrive in gateway form (192.168.254.1/24), and
+    vlan-only networks own a VLAN with no subnet."""
+    from app.options import _networks
+
+    rows = [
+        {"name": "LAB-CORE", "ip_subnet": "192.168.254.1/24",
+         "vlan": 254, "purpose": "corporate"},
+        {"name": "LAB-YOD1", "ip_subnet": None, "vlan": 253,
+         "purpose": "vlan-only"},   # owns a VLAN, no subnet
+        {"name": "Xfinity", "ip_subnet": None, "vlan": None,
+         "purpose": "wan"},         # owns nothing — dropped
+        {"name": "BAD", "ip_subnet": "fd00::/64",
+         "vlan": 9, "purpose": "corporate"},  # IPv6 — dropped
+    ]
+    out = _networks(rows)
+    assert [r["name"] for r in out] == ["LAB-CORE", "LAB-YOD1"]
+    assert out[0]["vlan_id"] == 254 and out[0]["ip_subnet"] == "192.168.254.1/24"
+    assert out[1]["vlan_id"] == 253 and out[1]["ip_subnet"] is None
+
+
+def test_regions_payload_normalizes_region_name():
+    """Live-verified: GET /gms/rest/regions returns [{regionId, regionName}]."""
+    from app.options import _option_values
+
+    payload = [
+        {"regionId": 0, "regionName": "Default"},
+        {"regionId": 1, "regionName": "NorthAmerica"},
+    ]
+    assert _option_values(payload) == ["Default", "NorthAmerica"]
