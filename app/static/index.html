@@ -410,6 +410,34 @@ function refreshDerived(i){
 }
 
 /* ---------------------------------------------------------------- rendering */
+/**
+ * LAN subnet picker (issue #18): a dropdown of server-computed next-free /24s
+ * plus a manual entry box — both validated live against the same occupied
+ * union, so a hand-typed CIDR gets identical conflict feedback.
+ */
+function lanField(s){
+  const cur = String(s.lan || "").trim();
+  const free = (OPT.next_free || []).slice();
+  if (cur && free.indexOf(cur) === -1) free.unshift(cur);
+  const options = free.map(o =>
+    `<option value="${esc(o)}"${o === cur ? " selected" : ""}>${esc(o)}</option>`).join("");
+  const hint = OPT.loaded
+    ? `${free.length} free /24${free.length === 1 ? "" : "s"} from the live occupied set`
+    : "loading free-subnet list&hellip;";
+  return `
+    <div class="field span2" data-f="lan_cidr">
+      <label>LAN subnet (/24 in 192.168.0.0/16) <span class="ovr">${hint}</span></label>
+      <div class="iprow">
+        <select data-field="lan_cidr" aria-label="Next free LAN subnet">
+          <option value=""${cur ? "" : " selected"}>&mdash; pick a free /24 &mdash;</option>
+          ${options}
+        </select>
+        <input type="text" data-field="lan_manual" value="${esc(cur)}" placeholder="or type 192.168.x.0/24" autocomplete="off" aria-label="Custom LAN subnet">
+      </div>
+      <div class="msg" data-msg="lan_cidr"></div>
+    </div>`;
+}
+
 function cardHTML(s, i){
   const g = (field, inner, cls) =>
     `<div class="field${cls ? " " + cls : ""}">${inner}<div class="msg" data-msg="${field}"></div></div>`;
@@ -424,41 +452,41 @@ function cardHTML(s, i){
   <section class="site-card${s.deployment_type === "standalone" ? " ha-off" : ""}" data-idx="${i}">
     <div class="card-head"><span class="card-num">Site ${i + 1}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
     <div class="grid2">
-      ${g("name", `<label>Site name</label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
+      ${g("name", `<label>Site name <span class="ovr" data-collide="name" title="Checked against Mist org sites and saved sites"></span></label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
       ${g("code", `<label>Site code <button type="button" class="mini" data-auto="code" title="Re-suggest from the name's first letters">auto</button></label><input type="text" data-field="code" value="${esc(s.code)}" maxlength="6" placeholder="SPT1" autocomplete="off">`)}
       ${g("address", `<label>Full address</label><input type="text" data-field="address" value="${esc(s.address)}" placeholder="123 Main St, Spring City, PA" autocomplete="off">`, "span2")}
-      ${sel("country_code", COUNTRIES, s.country, "Country")}
-      ${sel("timezone", TIMEZONES, s.timezone, "Timezone")}
-      ${sel("region", REGIONS, s.region, "Region")}
+      ${sel("country_code", staticList("countries", COUNTRIES), s.country, "Country")}
+      ${sel("timezone", staticList("timezones", TIMEZONES), s.timezone, "Timezone")}
+      ${sel("region", optList("orchestrator", "regions", REGIONS), s.region, "Region")}
       ${g("lat", `<label>Latitude <button type="button" class="mini" data-geocode title="Resolve lat/lng from the address via Nominatim">Geocode</button></label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
       ${g("lng", `<label>Longitude</label><input type="text" inputmode="decimal" data-field="lng" value="${esc(s.lng)}" placeholder="optional">`)}
       <div class="field span2" data-f="geocode"><div class="msg" data-msg="geocode"></div></div>
       <div class="section">LAN / VLAN / appliance IPs</div>
-      ${g("lan_cidr", `<label>LAN subnet (/24 in 192.168.0.0/16)</label><input type="text" data-field="lan_cidr" value="${esc(s.lan)}" placeholder="192.168.248.0/24" autocomplete="off">`, "span2")}
+      ${lanField(s)}
       ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`)}
       ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway)}
       ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01)}
       ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only")}
       <div class="section">Deployment / HA / failover</div>
-      ${sel("deployment_type", DEPLOYMENT_TYPES, s.deployment_type, "Deployment type")}
+      ${sel("deployment_type", staticList("deployment_types", DEPLOYMENT_TYPES), s.deployment_type, "Deployment type")}
       <div class="ha-off-note">Standalone &mdash; single-appliance semantics: the manifest carries <code>ec01_ip</code> only; EC02, VRRP instances and failover fields are dropped.</div>
       ${vrrpRowsHTML(s)}
       ${g("ec01_priority", `<label>EC01 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec01_priority" value="${esc(s.pri1)}">`, "ha-only")}
       ${g("ec02_priority", `<label>EC02 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec02_priority" value="${esc(s.pri2)}">`, "ha-only")}
       <div class="section">Licensing, security &amp; orchestration</div>
-      ${sel("ids_mode", IDS_MODES, s.ids_mode, "IDS/IPS mode")}
-      ${sel("base_license_tier", TIERS, s.tier, "Base license tier")}
+      ${sel("ids_mode", optList("orchestrator", "ids_modes", IDS_MODES), s.ids_mode, "IDS/IPS mode")}
+      ${sel("base_license_tier", optList("orchestrator", "license_tiers", TIERS), s.tier, "Base license tier")}
       ${chk("advanced_security_license", s.adv, "Advanced Security license")}
       ${chk("hpe_sse", s.hpe_sse, "HPE SSE association")}
       ${chk("mist_onboarding", s.mist, "Mist onboarding")}
-      ${g("template_groups", `<label>Template groups (one per line)</label><textarea data-field="template_groups" rows="3">${esc(s.templates)}</textarea>`, "span2")}
+      ${g("template_groups", `<label>Template groups <span class="ovr">multi-select</span></label><select multiple data-field="template_groups" size="3">${optsMulti(optList("orchestrator", "template_groups", DEFAULT_TEMPLATES), toArray(s.templates))}</select>`, "span2")}
       <div class="field span2" data-f="wan_labels">
-        <label>WAN labels</label>
+        <label>WAN labels <span class="ovr">multi-select, 1&ndash;2 each</span></label>
         <div class="wan-pair">
-          <div class="field"><label>ec01</label><input type="text" data-field="wan_ec01" value="${esc(s.wan_ec01)}"></div>
-          <div class="field"><label>ec02</label><input type="text" data-field="wan_ec02" value="${esc(s.wan_ec02)}"></div>
+          <div class="field"><label>ec01</label><select multiple data-field="wan_ec01" size="3" aria-label="WAN labels ec01">${optsMulti(optList("orchestrator", "wan_labels", DEFAULT_WAN_LABELS), toArray(s.wan_ec01))}</select></div>
+          <div class="field"><label>ec02</label><select multiple data-field="wan_ec02" size="3" aria-label="WAN labels ec02">${optsMulti(optList("orchestrator", "wan_labels", DEFAULT_WAN_LABELS_EC02), toArray(s.wan_ec02))}</select></div>
         </div>
-        <div style="font-size:11px;color:var(--muted)">1&ndash;2 label names per appliance, comma-separated: A&ndash;Z, 0&ndash;9, <code>_</code> or <code>-</code>, 2&ndash;32 chars each. Peer order is swapped by design &mdash; ec01 <code>LOCAL_INET,LOCAL_INET2</code> / ec02 <code>LOCAL_INET2,LOCAL_INET</code>.</div>
+        <div style="font-size:11px;color:var(--muted)">Pick 1&ndash;2 label names per appliance from the Orchestrator's live list. Peer order follows selection order &mdash; ec01 <code>LOCAL_INET,LOCAL_INET2</code> / ec02 <code>LOCAL_INET2,LOCAL_INET</code>.</div>
         <div class="msg" data-msg="wan_labels"></div>
       </div>
       ${g("notes", `<label>Notes (optional)</label><textarea data-field="notes" rows="2">${esc(s.notes)}</textarea>`, "span2")}
@@ -601,12 +629,23 @@ function handleFieldEvent(el){
     return;
   }
 
+  // Multi-selects (issue #16): template groups + WAN labels carry arrays.
+  if (isMultiField(field)){
+    const values = selectedValues(el);
+    if (field === "template_groups") s.templates = values;
+    else if (field === "wan_ec01") s.wan_ec01 = values;
+    else s.wan_ec02 = values;
+    clearMsg(i, field);
+    return;
+  }
+
   switch (field){
     case "name":
       s.name = el.value;
       if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
+      checkCollisions(i);
       break;
-    case "code": s.code = el.value; s.codeTouched = true; break;
+    case "code": s.code = el.value; s.codeTouched = true; checkCollisions(i); break;
     case "address": s.address = el.value; s.geocodeNote = null; break;
     case "country_code": s.country = el.value; break;
     case "timezone": s.timezone = el.value; break;
@@ -614,7 +653,20 @@ function handleFieldEvent(el){
     case "lat": s.lat = el.value; break;
     case "lng": s.lng = el.value; break;
     case "lan_cidr":
+    case "lan_manual":           // manual entry validates exactly like the picker
       s.lan = el.value;
+      // keep the picker and the manual box in lockstep
+      (function(){
+        const other = card.querySelector(
+          field === "lan_cidr" ? '[data-field="lan_manual"]' : '[data-field="lan_cidr"]');
+        if (!other) return;
+        if (other.tagName === "SELECT"){
+          const has = Array.from(other.options).some(o => o.value === s.lan);
+          if (has) other.value = s.lan;
+        } else if (other.value !== s.lan){
+          other.value = s.lan;
+        }
+      })();
       (function(){
         const dv = defaultVlan(s.lan);
         if (!s.vlanTouched && dv !== ""){ s.vlan = dv; setField(i, "vlan", dv); }
@@ -638,6 +690,7 @@ function handleFieldEvent(el){
           });
         }
       })();
+      validateLan(i);          // real-time occupied/reserved check (#18)
       break;
     case "vlan":
       s.vlan = el.value; s.vlanTouched = true;
@@ -666,14 +719,16 @@ function handleFieldEvent(el){
     case "mist_onboarding": s.mist = el.checked; break;
     case "advanced_security_license": s.adv = el.checked; break;
     case "ids_mode": s.ids_mode = el.value; break;
-    case "template_groups": s.templates = el.value; break;
     case "base_license_tier": s.tier = el.value; break;
-    case "wan_ec01": s.wan_ec01 = el.value; break;
-    case "wan_ec02": s.wan_ec02 = el.value; break;
     case "notes": s.notes = el.value; break;
     default: return;
   }
   clearMsg(i, field);
+}
+
+/** Multi-select fields (issue #16): value is the ordered selection array. */
+function isMultiField(field){
+  return field === "template_groups" || field === "wan_ec01" || field === "wan_ec02";
 }
 
 function clearMsg(i, field){
@@ -755,10 +810,10 @@ function payload(){
     mist_onboarding: !!s.mist,
     ids_mode: s.ids_mode,
     advanced_security_license: !!s.adv,
-    template_groups: String(s.templates).split("\n").map(x => x.trim()).filter(Boolean),
+    template_groups: toArray(s.templates),
     region: s.region,
     base_license_tier: s.tier,
-    wan_labels: { ec01: s.wan_ec01, ec02: s.wan_ec02 }
+    wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) }
   }));
 }
 
@@ -789,6 +844,123 @@ function downloadBlob(blob, filename){
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
+/* -------------------------------------------------- live option plumbing */
+const LAN_OK = "Free — no conflict with the occupied set.";
+
+/** Debounced per-card LAN check against GET /api/validate/lan (issue #18). */
+const lanTimers = {};
+function validateLan(i){
+  const s = sites[i];
+  if (!s) return;
+  clearTimeout(lanTimers[i]);
+  const cidr = String(s.lan || "").trim();
+  if (!cidr){ clearMsg(i, "lan_cidr"); return; }
+  lanTimers[i] = setTimeout(async () => {
+    try {
+      const res = await fetch("/api/validate/lan?cidr=" + encodeURIComponent(cidr));
+      const data = await res.json();
+      if (!res.ok){
+        // 422: malformed / out-of-range — same wording the server uses
+        s.errors.lan_cidr = [String(data.detail || "invalid LAN subnet")];
+        renderMsgs(i);
+        return;
+      }
+      if (Array.isArray(data.occupied)) OPT.occupied = data.occupied;
+      if (Array.isArray(data.next_free)) OPT.next_free = data.next_free;
+      if (data.valid){
+        delete s.errors.lan_cidr;
+        s.warnings = s.warnings || {};
+        s.warnings.lan_cidr = [LAN_OK];
+      } else {
+        // conflict text already names the owning source (reserved/unifi/saved)
+        s.errors.lan_cidr = (data.messages && data.messages.length)
+          ? data.messages : ["LAN subnet overlaps an occupied network"];
+        if (s.warnings) delete s.warnings.lan_cidr;
+      }
+      renderMsgs(i);
+    } catch (e) {
+      // backend unreachable: the server-side save gate still protects us
+    }
+  }, 250);
+}
+
+/** Free-text name/code collision feedback vs Mist org + saved sites (#16). */
+function checkCollisions(i){
+  const s = sites[i];
+  if (!s) return;
+  const mist = OPT.options.mist || {};
+  const mistNames = (mist.names || []).map(x => String(x).toLowerCase());
+  const mistCodes = (mist.codes || []).map(x => String(x).toUpperCase());
+  const code = String(s.code || "").trim().toUpperCase();
+  const name = String(s.name || "").trim();
+  s.errors = s.errors || {}; s.warnings = s.warnings || {};
+  delete s.errors.code; delete s.warnings.name;
+
+  if (code){
+    if (mistCodes.indexOf(code) !== -1){
+      s.errors.code = [`site code '${code}' already exists in Mist`];
+    } else if (SAVED_CODES.has(code)){
+      s.errors.code = [`site code '${code}' is already saved`];
+    }
+  }
+  if (name && mistNames.indexOf(name.toLowerCase()) !== -1){
+    s.warnings.name = [`site name '${name}' already exists in Mist`];
+  } else if (name && SAVED_CODES.has("__name__" + name.toLowerCase())){
+    s.warnings.name = [`site name '${name}' is already saved`];
+  }
+  renderMsgs(i);
+}
+
+/** Fill one of the bar's multi-selects without losing the defaults (#16). */
+function fillMulti(id, list, selected){
+  const el = document.getElementById(id);
+  if (!el) return;
+  const keep = new Set((selected || []).map(String));
+  el.innerHTML = optsMulti(list, Array.from(keep));
+}
+
+/** GET /api/options on load: badges, dropdowns, free-subnet picker (#17). */
+async function loadOptions(){
+  let data = null;
+  try {
+    const res = await fetch("/api/options");
+    if (res.ok) data = await res.json();
+  } catch (e) { data = null; }
+  if (!data){
+    renderBadges({ orchestrator: "offline", mist: "offline", unifi: "offline" });
+    return;
+  }
+  OPT.sources = data.sources || {};
+  OPT.options = data.options || {};
+  OPT.static = data.static || {};
+  OPT.occupied = data.occupied || [];
+  OPT.next_free = data.next_free || [];
+  OPT.loaded = true;
+  renderBadges();
+  fillBar();          // repopulate the bar from the live lists
+  renderCards();      // cards re-render from state — nothing typed is lost
+  sites.forEach((_, i) => {
+    checkCollisions(i);   // Mist name/code data just arrived
+    validateLan(i);       // re-check picked LANs against the fresh union
+  });
+}
+
+/** Per-source live/cached/offline pills in the header (issue #17). */
+function renderBadges(forced){
+  const el = document.getElementById("srcBadges");
+  if (!el) return;
+  const labels = { orchestrator: "Orchestrator", mist: "Mist", unifi: "UniFi" };
+  const statuses = forced || OPT.sources || {};
+  el.innerHTML = Object.keys(labels).map(key => {
+    const src = statuses[key] || {};
+    const status = String(src.status || "offline");
+    const title = src.error ? String(src.error)
+      : (src.updated_utc ? "updated " + src.updated_utc : "no data yet");
+    return `<span class="badge ${esc(status)}" title="${esc(title)}">` +
+      `${esc(labels[key])}: ${esc(status)}</span>`;
+  }).join("");
+}
+
 /* --------------------------------------------------------------- actions */
 async function doValidate(){
   const { data } = await postJSON("/api/validate", { sites: payload() });
@@ -809,6 +981,8 @@ async function doSave(){
     const w = Object.keys(data.warnings || {}).length;
     setGlobal("Saved " + data.saved.length + " site(s)." + (w ? " " + w + " site(s) have warnings." : ""), "ok");
     refreshSaved();
+    // a new saved site joined the occupied union -> refresh free /24s
+    loadOptions();
   } else {
     setGlobal("Not saved — fix the validation errors below.", "bad");
   }
@@ -1001,6 +1175,14 @@ async function refreshSaved(){
     const res = await fetch("/api/sites");
     rows = (await res.json()).sites || [];
   } catch (e) { rows = []; }
+  // collision index for the two free-text fields (issue #16): codes as
+  // themselves, names under a namespaced key so the two never collide.
+  SAVED_CODES = new Set();
+  rows.forEach(r => {
+    if (r.code) SAVED_CODES.add(String(r.code).toUpperCase());
+    if (r.name) SAVED_CODES.add("__name__" + String(r.name).toLowerCase());
+  });
+  sites.forEach((_, i) => checkCollisions(i));
   if (!rows.length){
     body.innerHTML = '<tr><td colspan="7" class="empty">No saved sites yet.</td></tr>';
     return;
@@ -1069,15 +1251,41 @@ async function loadSeed(){
 }
 
 /* -------------------------------------------------------------------- init */
+/**
+ * Populate the bar's selects.  Called at first paint (static fallbacks) and
+ * again once GET /api/options answers (issue #17) — existing selections are
+ * preserved so a late options load never resets what the user already chose.
+ */
 function fillBar(){
-  const set = (id, list, val) => {
-    document.getElementById(id).innerHTML = opts(list, val);
+  const current = id => {
+    const el = document.getElementById(id);
+    return el && el.multiple ? selectedValues(el) : (el ? [el.value] : []);
   };
-  set("dCountry", COUNTRIES, BAR_DEFAULTS.country);
-  set("dTimezone", TIMEZONES, BAR_DEFAULTS.timezone);
-  set("dRegion", REGIONS, BAR_DEFAULTS.region);
-  set("dIds", IDS_MODES, BAR_DEFAULTS.ids_mode);
-  set("dTier", TIERS, BAR_DEFAULTS.tier);
+  const set = (id, list, fallback, selected) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.multiple){
+      // current selections win (a late options load must not reset the bar);
+      // BAR_DEFAULTS is only the first-paint choice.
+      const keep = current(id).length ? current(id)
+        : (selected && selected.length ? selected : fallback);
+      el.innerHTML = optsMulti(list, keep);
+    } else {
+      const keep = (selected && selected[0]) ? selected[0]
+        : (current(id)[0] || fallback);
+      el.innerHTML = opts(list, list.indexOf(keep) !== -1 ? keep : fallback);
+    }
+  };
+  set("dCountry", staticList("countries", COUNTRIES), BAR_DEFAULTS.country);
+  set("dTimezone", staticList("timezones", TIMEZONES), BAR_DEFAULTS.timezone);
+  set("dRegion", optList("orchestrator", "regions", REGIONS), BAR_DEFAULTS.region);
+  set("dIds", optList("orchestrator", "ids_modes", IDS_MODES), BAR_DEFAULTS.ids_mode);
+  set("dTier", optList("orchestrator", "license_tiers", TIERS), BAR_DEFAULTS.tier);
+  const wan = optList("orchestrator", "wan_labels", DEFAULT_WAN_LABELS);
+  set("dWanEc01", wan, BAR_DEFAULTS.wan_ec01, BAR_DEFAULTS.wan_ec01);
+  set("dWanEc02", wan, BAR_DEFAULTS.wan_ec02, BAR_DEFAULTS.wan_ec02);
+  set("dTemplates", optList("orchestrator", "template_groups", DEFAULT_TEMPLATES),
+      BAR_DEFAULTS.templates, BAR_DEFAULTS.templates);
 }
 
 document.getElementById("btnMore").addEventListener("click", () => setCount(sites.length + 1));
@@ -1108,6 +1316,9 @@ fillBar();
 setCount(1);
 refreshSaved();
 loadSeed();
+// Live option sources (issues #16-#18): fetched AFTER first paint so the
+// page never waits on an upstream; badges + dropdowns fill in when it lands.
+loadOptions();
 </script>
 </body>
 </html>

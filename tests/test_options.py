@@ -1,0 +1,430 @@
+"""Tests for the live option sources (issues #16, #17, #18).
+
+Upstreams are ALWAYS stubbed: ``_no_real_network`` (autouse) fails any DNS
+lookup or connection attempt, so a test that accidentally reaches for a real
+Orchestrator/Mist/UniFi dies loudly instead of silently hanging CI.
+
+Covered: TTL polling + last-good fallback + per-source status, the occupied
+union (reserved + UniFi + saved), save-time rejection through both
+``POST /api/validate`` and ``POST /api/sites``, 422 on a malformed cidr, and
+the template-groups multi-select round-tripping through the API.
+"""
+from __future__ import annotations
+
+import shutil
+import socket
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+SOURCES = ("orchestrator", "mist", "unifi")
+
+
+# --------------------------------------------------------------- fixtures
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No network in CI: any socket use during a test fails the test."""
+
+    def _refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError(
+            "options test attempted real network I/O — upstreams must be stubbed"
+        )
+
+    monkeypatch.setattr(socket, "create_connection", _refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", _refuse)
+    monkeypatch.setattr(socket, "gethostbyname", _refuse)
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    # credentials are never assumed present in CI
+    for key in ("ORCH_HOST", "ORCH_API_KEY", "MIST_TOKEN", "MIST_ORG_ID",
+                "UNIFI_HOST", "UNIFI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    seed_src = PROJECT_ROOT / "data" / "seed.json"
+    if seed_src.is_file():
+        shutil.copy(seed_src, tmp_path / "seed.json")
+    from app.main import app
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+class FakeClock:
+    """Deterministic monotonic clock so the TTL can be driven by hand."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def stub_service(monkeypatch: pytest.MonkeyPatch, fetchers=None, ttl: float = 300.0,
+                 clock: FakeClock | None = None):
+    """Install an OptionsService built from stub fetchers as app.main.OPTIONS."""
+    from app import main as main_module
+    from app.options import OptionsService
+
+    service = OptionsService(fetchers=fetchers or {}, ttl=ttl,
+                             clock=clock or FakeClock())
+    monkeypatch.setattr(main_module, "OPTIONS", service)
+    return service
+
+
+def site(**overrides) -> dict:
+    """A valid baseline site (unique code/lan/vlan unless overridden)."""
+    base = {
+        "name": "Riverbend",
+        "code": "RVB1",
+        "address": "42 Canal Rd, Riverbend, OH",
+        "country_code": "US",
+        "timezone": "America/New_York",
+        "lat": 39.5,
+        "lng": -84.2,
+        "notes": "",
+        "lan_cidr": "192.168.40.0/24",
+        "vlan": 40,
+        "edge_ha": True,
+        "hpe_sse": True,
+        "mist_onboarding": True,
+        "ids_mode": "ips_lookaside",
+        "advanced_security_license": True,
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "region": "NorthAmerica",
+        "base_license_tier": "Unlimited",
+        "wan_labels": {"ec01": ["LOCAL_INET", "LOCAL_INET2"],
+                       "ec02": ["LOCAL_INET2", "LOCAL_INET"]},
+        "vrrp": {"instances": [
+            {"side": "lan", "vlan": 40, "vip": "192.168.40.1"}]},
+    }
+    base.update(overrides)
+    # Keep lan-adjacent fields self-consistent when a test moves the LAN
+    # identity, unless the caller overrides them explicitly — otherwise
+    # gateway/IPs/vrrp stay pinned to the 192.168.40.x baseline and the
+    # app correctly rejects the payload for reasons the test never meant.
+    if "lan_cidr" in overrides:
+        octet = base["lan_cidr"].split(".")[2]
+        for key, host in (("gateway", 1), ("ec01_ip", 2), ("ec02_ip", 3)):
+            if key not in overrides:
+                base[key] = f"192.168.{octet}.{host}"
+        if "vrrp" not in overrides:
+            base["vrrp"] = {"instances": [
+                {"side": "lan", "vlan": base["vlan"], "vip": base["gateway"]}]}
+    elif "vlan" in overrides and "vrrp" not in overrides:
+        base["vrrp"] = {"instances": [
+            {"side": "lan", "vlan": base["vlan"], "vip": base["gateway"]}]}
+    return base
+
+
+def unifi_fetcher(rows):
+    def fetch() -> dict:
+        return {"networks": list(rows)}
+    return fetch
+
+
+# ------------------------------------------------- polling / cache / status
+def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch):
+    """First call fetches, the TTL window does not, expiry refetches, and a
+    failed refetch keeps the last-good payload with status 'cached'."""
+    clock = FakeClock()
+    calls = {"n": 0}
+
+    def flaky() -> dict:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise RuntimeError("orchestrator unreachable")
+        return {"regions": ["NorthAmerica", "EMEA"]}
+
+    service = stub_service(monkeypatch, {"orchestrator": flaky}, clock=clock)
+
+    first = service.status("orchestrator")
+    assert first["status"] == "live" and calls["n"] == 1
+    assert service.options("orchestrator")["regions"] == ["NorthAmerica", "EMEA"]
+
+    # inside the TTL: served from cache, no second upstream call
+    clock.advance(60)
+    assert service.status("orchestrator")["status"] == "live"
+    assert calls["n"] == 1
+
+    # past the TTL: refetch succeeds -> still live, now fetched twice
+    clock.advance(300)
+    assert service.status("orchestrator")["status"] == "live"
+    assert calls["n"] == 2
+
+    # past the TTL again: refetch FAILS -> cached + last-good payload intact
+    clock.advance(300)
+    cached = service.status("orchestrator")
+    assert cached["status"] == "cached"
+    assert "unreachable" in (cached["error"] or "")
+    assert service.options("orchestrator")["regions"] == ["NorthAmerica", "EMEA"]
+
+    # a later failure must not empty the dropdowns either
+    clock.advance(300)
+    assert service.status("orchestrator")["status"] == "cached"
+    assert service.options("orchestrator")["regions"] == ["NorthAmerica", "EMEA"]
+
+
+def test_offline_source_serves_static_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Never-answering source -> offline + static options, no exception."""
+
+    def dead() -> dict:
+        raise RuntimeError("no route to host")
+
+    service = stub_service(monkeypatch, {"mist": dead})
+    status = service.status("mist")
+    assert status["status"] == "offline"
+    assert "no route" in (status["error"] or "")
+    # static fallback keeps the form usable instead of free text
+    assert service.options("mist") == {"sites": [], "names": [], "codes": []}
+
+
+def test_unconfigured_source_makes_no_network_call(client: TestClient,
+                                                   monkeypatch: pytest.MonkeyPatch):
+    """Default service, no env credentials -> every source offline, 200."""
+    resp = client.get("/api/options")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body["sources"]) == set(SOURCES)
+    for name in SOURCES:
+        assert body["sources"][name]["status"] == "offline", name
+    # dropdowns are still populated (static fallback), never empty
+    assert body["options"]["orchestrator"]["regions"]
+    assert body["options"]["orchestrator"]["template_groups"]
+    assert body["static"]["countries"]
+
+
+def test_option_secrets_never_reach_a_response(client: TestClient,
+                                               monkeypatch: pytest.MonkeyPatch):
+    """A credential that leaks into an upstream error is scrubbed to ***."""
+    secret = "super-secret-token-abc123"
+    monkeypatch.setenv("ORCH_API_KEY", secret)
+
+    def leaky() -> dict:
+        raise RuntimeError(f"401 for token {secret}")
+
+    stub_service(monkeypatch, {"orchestrator": leaky})
+    for url in ("/api/options", "/api/options/orchestrator"):
+        resp = client.get(url)
+        assert resp.status_code == 200, resp.text
+        assert secret not in resp.text
+        assert "***" in resp.text
+
+
+def test_single_source_endpoint_and_unknown_source(client: TestClient,
+                                                   monkeypatch: pytest.MonkeyPatch):
+    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+        [{"name": "LAB", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
+
+    resp = client.get("/api/options/unifi")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source"] == "unifi"
+    assert body["status"] == "live"
+    assert body["options"]["networks"][0]["ip_subnet"] == "192.168.77.0/24"
+
+    assert client.get("/api/options/nonsense").status_code == 404
+    assert client.get("/api/options/orchestrator").status_code == 200
+
+
+# ------------------------------------------------------- occupied union (#18)
+def test_validate_lan_names_the_owning_source(client: TestClient,
+                                              monkeypatch: pytest.MonkeyPatch):
+    """reserved / unifi / saved are all detected, each named in the reply."""
+    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+        [{"name": "LAB-VLAN77", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
+
+    # saved source: persist one site first
+    assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
+
+    cases = {
+        "192.168.254.0/24": "reserved",   # LAB-CORE, module constant
+        "192.168.77.0/24": "unifi",       # live UniFi network
+        "192.168.40.0/24": "saved",       # RVB1 on disk
+    }
+    for cidr, source in cases.items():
+        resp = client.get("/api/validate/lan", params={"cidr": cidr})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["valid"] is False, cidr
+        assert {c["source"] for c in body["conflicts"]} == {source}, body
+        assert source.lower() in " ".join(body["messages"]).lower(), body["messages"]
+        assert body["conflicts"][0]["cidr"] == cidr
+
+    # a genuinely free /24 comes back valid with no conflicts
+    free = client.get("/api/validate/lan", params={"cidr": "192.168.200.0/24"}).json()
+    assert free["valid"] is True and free["conflicts"] == []
+
+    # next-free suggestions exclude every occupied range and stay in the
+    # supernet (the engine returns first-free /24s, not a specific slot)
+    suggestions = free["next_free"]
+    assert suggestions, "expected next-free /24 suggestions"
+    for taken in cases:
+        assert taken not in suggestions
+    import ipaddress as _ipa
+    supernet = _ipa.IPv4Network("192.168.0.0/16")
+    for cidr in suggestions:
+        net = _ipa.IPv4Network(cidr)
+        assert net.subnet_of(supernet), cidr
+        assert not any(net.overlaps(_ipa.IPv4Network(t)) for t in cases), cidr
+
+
+def test_validate_lan_422_on_malformed_cidr(client: TestClient):
+    for bad in ("banana", "10.0.0.0/24", "192.168.50.0/25", "192.168.50.0/33", ""):
+        resp = client.get("/api/validate/lan", params={"cidr": bad})
+        assert resp.status_code == 422, (bad, resp.text)
+        assert "detail" in resp.json()
+    # missing parameter entirely is a 422 too
+    assert client.get("/api/validate/lan").status_code == 422
+
+
+def test_save_rejects_lan_overlapping_unifi_network(client: TestClient,
+                                                    monkeypatch: pytest.MonkeyPatch):
+    """The live union gates BOTH validate and save; nothing is persisted."""
+    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+        [{"name": "LAB-VLAN77", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
+
+    payload = {"sites": [site(code="UFO1", lan_cidr="192.168.77.0/24", vlan=77)]}
+
+    validated = client.post("/api/validate", json=payload).json()
+    assert validated["valid"] is False
+    msgs = validated["errors"]["0"]["lan_cidr"]
+    assert any("UniFi network LAB-VLAN77" in m for m in msgs), msgs
+
+    resp = client.post("/api/sites", json=payload)
+    assert resp.status_code == 400
+    assert any("UniFi network LAB-VLAN77" in m
+               for m in resp.json()["errors"]["0"]["lan_cidr"])
+    import os
+    assert list(Path(os.environ["DATA_DIR"]).joinpath("sites").glob("*.json")) == []
+
+
+def test_save_rejects_overlap_with_saved_and_reserved(client: TestClient):
+    """Pre-existing gates still hold alongside the live union."""
+    assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
+
+    saved = client.post("/api/sites", json={"sites": [
+        site(code="OTH1", lan_cidr="192.168.40.0/24", vlan=41)]})
+    assert saved.status_code == 400
+    assert any("saved site RVB1" in m
+               for m in saved.json()["errors"]["0"]["lan_cidr"])
+
+    reserved = client.post("/api/sites", json={"sites": [
+        site(code="RSV1", lan_cidr="192.168.93.0/24", vlan=93)]})
+    assert reserved.status_code == 400
+    assert any("reserved subnet 192.168.93.0/24" in m
+               for m in reserved.json()["errors"]["0"]["lan_cidr"])
+
+
+# ------------------------------------------------------ pick-lists (#16/#17)
+def test_template_groups_round_trip_as_a_multi_select(client: TestClient,
+                                                      monkeypatch: pytest.MonkeyPatch):
+    """Array-valued template groups survive schema -> validation -> manifest."""
+    stub_service(monkeypatch, {"orchestrator": lambda: {
+        "regions": ["NorthAmerica", "EMEA"],
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "wan_labels": ["LOCAL_INET", "LOCAL_INET2"],
+        "ids_modes": ["off", "ids", "ips_lookaside", "ips_inline"],
+        "license_tiers": ["Unlimited", "1 Gbps"],
+    }})
+    groups = ["SEC", "PEER-PRIORITY"]
+    resp = client.post("/api/sites", json={"sites": [
+        site(template_groups=groups, wan_labels={
+            "ec01": ["LOCAL_INET"], "ec02": ["LOCAL_INET2"]})]})
+    assert resp.status_code == 200, resp.text
+
+    manifest = client.get("/api/sites/RVB1/manifest").json()
+    assert manifest["template_groups"] == groups
+
+    # and the live list is authoritative: an unknown group is refused
+    bad = client.post("/api/validate", json={"sites": [
+        site(code="BAD1", lan_cidr="192.168.61.0/24", vlan=61,
+             template_groups=["ROGUE"])]}).json()
+    assert bad["valid"] is False
+    assert any("not defined in the Orchestrator" in m
+               for m in bad["errors"]["0"]["template_groups"])
+
+
+def test_live_region_and_tier_lists_replace_the_static_ones(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    stub_service(monkeypatch, {"orchestrator": lambda: {
+        "regions": ["NorthAmerica"], "license_tiers": ["Unlimited"]}})
+
+    ok = client.post("/api/validate", json={"sites": [
+        site(region="NorthAmerica", base_license_tier="Unlimited")]}).json()
+    assert ok["valid"] is True, ok
+
+    # a region the live Orchestrator does not know is rejected with the live list
+    bad = client.post("/api/validate", json={"sites": [
+        site(region="EMEA", code="EUR1", lan_cidr="192.168.62.0/24", vlan=62)]}
+    ).json()
+    assert bad["valid"] is False
+    assert any("region must be one of: NorthAmerica" in m
+               for m in bad["errors"]["0"]["region"])
+
+
+def test_mist_code_collision_is_reported(client: TestClient,
+                                         monkeypatch: pytest.MonkeyPatch):
+    stub_service(monkeypatch, {"mist": lambda: {
+        "sites": [{"name": "Spring-Taylor", "code": "SPR9"}],
+        "names": ["Spring-Taylor"], "codes": ["SPR9"]}})
+
+    resp = client.post("/api/validate", json={"sites": [
+        site(code="SPR9", lan_cidr="192.168.63.0/24", vlan=63)]}).json()
+    assert resp["valid"] is False
+    assert any("already exists in Mist" in m for m in resp["errors"]["0"]["code"])
+
+    # a name collision is feedback, not a blocker
+    name_only = client.post("/api/validate", json={"sites": [
+        site(name="Spring-Taylor", code="NEW1",
+             lan_cidr="192.168.64.0/24", vlan=64)]}).json()
+    assert name_only["valid"] is True
+    assert any("already exists in Mist" in m
+               for m in name_only["warnings"]["0"]["name"])
+
+
+# ------------------------------------------------------- frontend guards (#16)
+def test_frontend_is_dropdown_only_for_sourced_fields():
+    """No free-text input is left where an authoritative source exists."""
+    src = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+
+    # every sourced field is a select, not an input/textarea. Card fields
+    # are rendered through the sel()/g() JS helpers, so assert on the
+    # helper call (post-render it becomes <select data-field=...>);
+    # lan_cidr's picker is a literal template; deployment_type is the
+    # bar-level #dDeployment select.
+    sel_fields = ("region", "ids_mode", "base_license_tier",
+                  "country_code", "timezone")
+    for field in sel_fields:
+        assert f'sel("{field}"' in src, field
+    assert 'data-field="lan_cidr"' in src  # LAN picker select (literal)
+    assert 'id="dDeployment"' in src and "<option" in src
+    for field in (*sel_fields, "lan_cidr", "deployment_type"):
+        assert f'<input type="text" data-field="{field}"' not in src, field
+        assert f"<textarea data-field=\"{field}\"" not in src, field
+    # lan_manual is the ONLY sanctioned free-text box in the LAN picker
+    assert 'data-field="lan_manual"' in src
+
+    # template groups + WAN labels are MULTI-selects
+    assert '<select multiple data-field="template_groups"' in src
+    assert '<select multiple data-field="wan_ec01"' in src
+    assert '<select multiple data-field="wan_ec02"' in src
+    assert '<textarea data-field="template_groups"' not in src
+
+    # name and code stay free text (genuinely human-entered) ...
+    assert '<input type="text" data-field="name"' in src
+    assert '<input type="text" data-field="code"' in src
+    # ... but with collision feedback wired to the live sources
+    assert "checkCollisions" in src and "loadOptions" in src
+
+    # live plumbing: badges, options fetch, real-time LAN validation
+    assert 'id="srcBadges"' in src
+    assert 'fetch("/api/options")' in src
+    assert "/api/validate/lan?cidr=" in src
