@@ -413,6 +413,50 @@ def test_save_response_leaks_no_paths(client: TestClient):
     assert "path" not in resp.text  # no absolute filesystem paths in responses
 
 
+def test_wan_labels_default_to_names_in_manifest(client: TestClient):
+    """Issue #10: absent wan_labels -> LOCAL_INET / LOCAL_INET2 name pairs,
+    peer order deliberately swapped on ec02."""
+    payload = site()
+    payload.pop("wan_labels")  # rely on schema defaults
+    assert save(client, payload).status_code == 200, "save failed"
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["wan_labels"] == {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+    }
+
+
+def test_wan_label_rules_reject_bad_names(client: TestClient):
+    """1-2 labels per appliance; each 2-32 chars of A-Z, 0-9, _ or -."""
+    bad_pairs = [
+        {"ec01": "local_inet", "ec02": "LOCAL_INET2"},          # lowercase
+        {"ec01": "WAN LAN!", "ec02": "LOCAL_INET2"},            # illegal char
+        {"ec01": "A", "ec02": "LOCAL_INET2"},                   # too short
+        {"ec01": "LOCAL_INET", "ec02": "X" * 33},               # too long
+        {"ec01": "A,B,C", "ec02": "LOCAL_INET2"},               # 3 labels
+        {"ec01": "", "ec02": "LOCAL_INET2"},                    # 0 labels
+    ]
+    for labels in bad_pairs:
+        validated = client.post(
+            "/api/validate", json={"sites": [site(wan_labels=labels)]}
+        ).json()
+        assert validated["valid"] is False, labels
+        msgs = validated["errors"]["0"]["wan_labels"]
+        assert any("WAN ec01" in m or "WAN ec02" in m for m in msgs), labels
+        resp = save(client, site(wan_labels=labels))
+        assert resp.status_code == 400, labels
+
+    # valid custom names pass both gates
+    good = {"ec01": ["MPLS_PRIMARY", "INET-BACKUP_2"], "ec02": ["INET-BACKUP_2"]}
+    validated = client.post(
+        "/api/validate", json={"sites": [site(wan_labels=good)]}
+    ).json()
+    assert validated["valid"] is True, validated
+    assert save(client, site(wan_labels=good)).status_code == 200
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["wan_labels"] == good
+
+
 # ----------------------------------------------------------------- geocoding
 def test_geocode_endpoint_success(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     """Fake geocoder: POST /api/geocode returns the geocode dict unchanged."""

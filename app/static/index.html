@@ -124,8 +124,8 @@
       <div class="field"><label for="dRegion">Region</label><select id="dRegion"></select></div>
       <div class="field"><label for="dIds">IDS/IPS mode</label><select id="dIds"></select></div>
       <div class="field"><label for="dTier">Base license</label><select id="dTier"></select></div>
-      <div class="field"><label for="dWanEc01">WAN ec01</label><input type="text" id="dWanEc01" value="18,19"></div>
-      <div class="field"><label for="dWanEc02">WAN ec02</label><input type="text" id="dWanEc02" value="19,18"></div>
+      <div class="field"><label for="dWanEc01">WAN ec01</label><input type="text" id="dWanEc01" value="LOCAL_INET,LOCAL_INET2"></div>
+      <div class="field"><label for="dWanEc02">WAN ec02</label><input type="text" id="dWanEc02" value="LOCAL_INET2,LOCAL_INET"></div>
       <div class="field"><label for="dTemplates">Template groups</label><textarea id="dTemplates" rows="3">Default Template Group
 SEC
 PEER-PRIORITY</textarea></div>
@@ -200,7 +200,7 @@ const TIERS = ["Unlimited","1 Gbps","200 Mbps","50 Mbps"];
 const BAR_DEFAULTS = {
   country: "US", timezone: "America/New_York", region: "NorthAmerica",
   ids_mode: "ips_lookaside", tier: "Unlimited",
-  wan_ec01: "18,19", wan_ec02: "19,18",
+  wan_ec01: "LOCAL_INET,LOCAL_INET2", wan_ec02: "LOCAL_INET2,LOCAL_INET",
   templates: "Default Template Group\nSEC\nPEER-PRIORITY",
   edge_ha: true, hpe_sse: true, mist: true, adv: true
 };
@@ -355,6 +355,7 @@ function cardHTML(s, i){
           <div class="field"><label>ec01</label><input type="text" data-field="wan_ec01" value="${esc(s.wan_ec01)}"></div>
           <div class="field"><label>ec02</label><input type="text" data-field="wan_ec02" value="${esc(s.wan_ec02)}"></div>
         </div>
+        <div style="font-size:11px;color:var(--muted)">1&ndash;2 label names per appliance, comma-separated: A&ndash;Z, 0&ndash;9, <code>_</code> or <code>-</code>, 2&ndash;32 chars each. Peer order is swapped by design &mdash; ec01 <code>LOCAL_INET,LOCAL_INET2</code> / ec02 <code>LOCAL_INET2,LOCAL_INET</code>.</div>
         <div class="msg" data-msg="wan_labels"></div>
       </div>
       ${g("notes", `<label>Notes (optional)</label><textarea data-field="notes" rows="2">${esc(s.notes)}</textarea>`, "span2")}

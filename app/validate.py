@@ -40,6 +40,9 @@ SUPERNET = ipaddress.ip_network("192.168.0.0/16")
 
 CODE_RE = re.compile(r"^[A-Z0-9]{3,6}$")
 COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+#: WAN label names (issue #10): uppercase A-Z, digits, underscore, hyphen;
+#: 2-32 characters each, 1-2 labels per appliance.
+WAN_LABEL_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
 
 IP_LABELS = {
     "gateway_ip": "Gateway IP",
@@ -213,6 +216,24 @@ def validate_submission(
             errs["base_license_tier"] = [
                 f"base license tier must be one of: {', '.join(TIER_DISPLAYS)}"
             ]
+
+        # ---------------------------------------------------------- WAN labels
+        # Issue #10: labels are names (LOCAL_INET, ...), 1-2 per appliance.
+        wan_msgs: list[str] = []
+        for appliance in ("ec01", "ec02"):
+            labels = list(getattr(site.wan_labels, appliance, None) or [])
+            if not 1 <= len(labels) <= 2:
+                wan_msgs.append(
+                    f"WAN {appliance}: provide 1-2 labels (got {len(labels)})"
+                )
+            for label in labels:
+                if not WAN_LABEL_RE.fullmatch(label):
+                    wan_msgs.append(
+                        f"WAN {appliance}: '{label}' is invalid — labels are "
+                        "2-32 characters of A-Z, 0-9, _ or -"
+                    )
+        if wan_msgs:
+            errs["wan_labels"] = wan_msgs
 
         if site.lat is not None and not -90.0 <= site.lat <= 90.0:
             errs["lat"] = ["latitude must be between -90 and 90"]

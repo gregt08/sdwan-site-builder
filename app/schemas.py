@@ -53,8 +53,10 @@ DEFAULT_TEMPLATE_GROUPS: list[str] = [
     "Default Template Group", "SEC", "PEER-PRIORITY",
 ]
 
-DEFAULT_WAN_ECO1: list[str] = ["18", "19"]
-DEFAULT_WAN_ECO2: list[str] = ["19", "18"]
+#: Default WAN label *names* (issue #10).  Peer order is deliberately
+#: swapped: ec01 gets LOCAL_INET then LOCAL_INET2, ec02 mirrors it.
+DEFAULT_WAN_ECO1: list[str] = ["LOCAL_INET", "LOCAL_INET2"]
+DEFAULT_WAN_ECO2: list[str] = ["LOCAL_INET2", "LOCAL_INET"]
 
 
 # ------------------------------------------------------------------- schemas
