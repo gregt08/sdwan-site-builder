@@ -1,0 +1,12 @@
+{
+  "subnets": [
+    {"cidr": "192.168.3.0/24", "label": "Pittsgrove"},
+    {"cidr": "192.168.248.0/24", "label": "Spring"},
+    {"cidr": "192.168.249.0/24", "label": "Sunnyvale"},
+    {"cidr": "192.168.253.0/24", "label": "Yoder"},
+    {"cidr": "192.168.92.0/24", "label": "lab WAN INET segment"},
+    {"cidr": "192.168.254.0/24", "label": "lab mgmt"},
+    {"cidr": "169.254.0.0/16", "label": "HA links"}
+  ],
+  "taken_codes": ["SPR1", "SUN1", "YOD1", "PITT1"]
+}

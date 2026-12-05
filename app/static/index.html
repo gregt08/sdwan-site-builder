@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SD-WAN Site Builder</title>
+<style>
+  :root{
+    --bg:#f4f6fa; --card:#ffffff; --line:#d8dee9; --ink:#1c2430; --muted:#5b6779;
+    --accent:#1f6feb; --accent-dark:#1757b8; --ok:#0f7b3f; --bad:#c02626; --warn:#a45c00;
+    --pill:#eef2f8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+  header.top{background:#101826;color:#fff;padding:14px 20px;display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
+  header.top h1{font-size:19px;margin:0;font-weight:650;letter-spacing:.2px}
+  header.top .sub{color:#9fb0c8;font-size:12px}
+  .counter{display:flex;gap:6px;align-items:center}
+  .counter label{color:#c6d2e4;font-size:13px}
+  .counter input{width:64px;padding:6px 8px;border-radius:6px;border:1px solid #33415a;background:#1a2537;color:#fff;font-size:14px;text-align:center}
+  button{font:inherit;cursor:pointer;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 12px}
+  button:hover{border-color:#b7c1d1;background:#f7f9fc}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.primary:hover{background:var(--accent-dark)}
+  button.danger{color:#a51f1f;border-color:#e6bcbc}
+  button.mini{padding:1px 6px;font-size:11px;border-radius:4px;color:var(--muted)}
+  header.top button{background:#1a2537;border-color:#33415a;color:#e7edf7}
+  header.top button:hover{background:#243247}
+  main{padding:16px 20px 60px;max-width:1500px;margin:0 auto}
+
+  .defaults{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:16px}
+  .defaults h2{margin:0 0 4px;font-size:14px}
+  .defaults .hint{color:var(--muted);font-size:12px;margin-bottom:10px}
+  .defaults .row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+  .defaults .row .field{min-width:150px;margin:0}
+  .defaults textarea{min-width:240px}
+  .defaults .row button{margin-left:auto}
+
+  .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+  #globalMsg{font-size:13px;padding:6px 10px;border-radius:6px;background:var(--pill);color:var(--muted)}
+  #globalMsg.ok{background:#e5f6ec;color:var(--ok)}
+  #globalMsg.bad{background:#fdeaea;color:var(--bad)}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px;align-items:start}
+  .site-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px 14px;box-shadow:0 1px 2px rgba(16,24,38,.05)}
+  .card-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+  .card-num{font-weight:650;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}
+  .card-status{font-size:12px;color:var(--ok);font-weight:600}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px 10px}
+  .field{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .field.span2{grid-column:1 / -1}
+  .field label{font-size:12px;color:var(--muted);display:flex;justify-content:space-between;gap:6px;align-items:center}
+  input[type=text],input[type=number],select,textarea{
+    width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;color:var(--ink)
+  }
+  input[readonly]{background:#f1f4f9;color:#48546a}
+  input:focus,select:focus,textarea:focus{outline:2px solid #bcd6ff;border-color:var(--accent)}
+  textarea{resize:vertical;min-height:64px;font-size:13px}
+  .msg{font-size:12px;min-height:0}
+  .msg.err{color:var(--bad)}
+  .msg.warn{color:var(--warn);background:#fff6e8;border-left:3px solid #f0b45a;padding:2px 6px;border-radius:3px}
+  .msg-global{grid-column:1 / -1}
+  .check{flex-direction:row;align-items:center;gap:8px}
+  .check label.chk{font-size:13px;color:var(--ink);gap:7px;align-items:center;display:flex}
+  .iprow{display:flex;gap:6px;align-items:center}
+  .iprow input{flex:1}
+  .ovr{font-size:11px;color:var(--muted);display:flex;gap:3px;align-items:center;white-space:nowrap}
+  .section{grid-column:1 / -1;border-top:1px dashed var(--line);padding-top:8px;margin-top:2px;font-size:12px;font-weight:650;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+  .ha-off .ha-only{display:none}
+  .ha-off-note{display:none;grid-column:1 / -1;font-size:12px;color:var(--muted);background:#f1f4f9;border-radius:6px;padding:6px 8px}
+  .ha-off .ha-off-note{display:block}
+  .wan-pair{display:flex;gap:8px}
+  .wan-pair .field{flex:1}
+
+  .saved{margin-top:26px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .saved h2{margin:0 0 10px;font-size:15px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);background:#f7f9fc}
+  td.empty{color:var(--muted);font-style:italic}
+  .pill{display:inline-block;background:var(--pill);border-radius:999px;padding:1px 8px;font-size:11px;margin:1px 2px 1px 0;white-space:nowrap}
+  .pill.on{background:#e5f6ec;color:var(--ok)}
+  .pill.off{background:#f1f3f6;color:#7b8698}
+  .actions{white-space:nowrap}
+  .actions button{padding:3px 8px;font-size:12px;margin-right:4px}
+
+  details.seed{margin-top:18px;font-size:13px;color:var(--muted)}
+  details.seed summary{cursor:pointer}
+  details.seed ul{margin:6px 0 0;padding-left:20px}
+  details.seed code{background:var(--pill);padding:1px 5px;border-radius:4px}
+
+  .modal{position:fixed;inset:0;background:rgba(10,16,26,.55);display:flex;align-items:center;justify-content:center;z-index:50;padding:24px}
+  .modal.hidden{display:none}
+  .modal-box{background:#fff;border-radius:10px;width:min(880px,100%);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}
+  .modal-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .modal-head h3{margin:0;font-size:14px}
+  #modalPre{margin:0;padding:14px;overflow:auto;font-size:12px;line-height:1.5;background:#fbfcfe;flex:1}
+  footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
+  @media (max-width:760px){.grid2{grid-template-columns:1fr}.defaults .row{flex-direction:column;align-items:stretch}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>SD-WAN Site Builder</h1>
+    <div class="sub">EVE-NG clone &rarr; EdgeConnect Orchestrator &rarr; Mist WAN Assurance &mdash; spec capture &amp; manifest export</div>
+  </div>
+  <div class="counter">
+    <label for="siteCount">Sites</label>
+    <button type="button" id="btnLess" title="Remove one site">&minus;</button>
+    <input type="number" id="siteCount" min="1" max="10" value="1">
+    <button type="button" id="btnMore" title="Add one site">+</button>
+  </div>
+</header>
+
+<main>
+  <section class="defaults">
+    <h2>Apply to all &mdash; global defaults</h2>
+    <div class="hint">Shared defaults pushed to every card. Site-specific fields (name, code, address, LAN, VLAN, coordinates, notes) are never touched by this bar.</div>
+    <div class="row">
+      <div class="field"><label for="dCountry">Country</label><select id="dCountry"></select></div>
+      <div class="field"><label for="dTimezone">Timezone</label><select id="dTimezone"></select></div>
+      <div class="field"><label for="dRegion">Region</label><select id="dRegion"></select></div>
+      <div class="field"><label for="dIds">IDS/IPS mode</label><select id="dIds"></select></div>
+      <div class="field"><label for="dTier">Base license</label><select id="dTier"></select></div>
+      <div class="field"><label for="dWanEc01">WAN ec01</label><input type="text" id="dWanEc01" value="18,19"></div>
+      <div class="field"><label for="dWanEc02">WAN ec02</label><input type="text" id="dWanEc02" value="19,18"></div>
+      <div class="field"><label for="dTemplates">Template groups</label><textarea id="dTemplates" rows="3">Default Template Group
+SEC
+PEER-PRIORITY</textarea></div>
+      <div class="field"><label>Toggles</label>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;padding-top:4px">
+          <label class="ovr"><input type="checkbox" id="dHa" checked> Edge HA</label>
+          <label class="ovr"><input type="checkbox" id="dSse" checked> HPE SSE</label>
+          <label class="ovr"><input type="checkbox" id="dMist" checked> Mist</label>
+          <label class="ovr"><input type="checkbox" id="dAdv" checked> AdvSec</label>
+        </div>
+      </div>
+      <button type="button" id="btnApplyAll" class="primary">Apply to all</button>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <button type="button" id="btnValidate">Validate</button>
+    <button type="button" id="btnSave" class="primary">Save</button>
+    <button type="button" id="btnExport">Download all manifests</button>
+    <span id="globalMsg">Enter 1&ndash;10 site specs below.</span>
+  </div>
+
+  <div class="cards" id="cards"></div>
+
+  <section class="saved">
+    <h2>Saved sites</h2>
+    <table>
+      <thead>
+        <tr><th>Code</th><th>Name</th><th>LAN</th><th>VLAN</th><th>HA</th><th>Toggles</th><th>Actions</th></tr>
+      </thead>
+      <tbody id="savedBody"><tr><td colspan="7" class="empty">Loading&hellip;</td></tr></tbody>
+    </table>
+  </section>
+
+  <details class="seed">
+    <summary>Reserved subnets &amp; taken site codes (collision seed)</summary>
+    <div id="seedList">Loading&hellip;</div>
+  </details>
+</main>
+
+<footer>
+  Storage: JSON manifests under <code>$DATA_DIR</code> (<code>/data/sites/&lt;CODE&gt;.json</code>).
+  This tool holds no credentials &mdash; spec capture and manifest generation only.
+</footer>
+
+<div class="modal hidden" id="modal">
+  <div class="modal-box">
+    <div class="modal-head"><h3 id="modalTitle">Manifest</h3><button type="button" id="modalClose">Close</button></div>
+    <pre id="modalPre"></pre>
+  </div>
+</div>
+
+<noscript><p style="padding:20px">This tool requires JavaScript.</p></noscript>
+
+<script>
+"use strict";
+
+/*
+ * NOTE (innerHTML): every dynamic value interpolated into an innerHTML template
+ * below passes through esc() first (HTML-entity escaping of &, <, >, "), so
+ * user-entered site data cannot inject markup. Static option lists are
+ * constants authored here, not untrusted input.
+ */
+
+/* ------------------------------------------------------------------ options */
+const COUNTRIES = ["US","CA","MX","GB","IE","FR","DE","NL","BE","LU","ES","PT","IT","CH","AT","SE","NO","DK","FI","PL","CZ","SK","HU","RO","BG","GR","TR","IL","SA","AE","IN","SG","JP","KR","AU","NZ","HK","TW","TH","VN","PH","ID","MY","BR","AR","CL","CO","PE","ZA","EG","KE","NG"];
+const TIMEZONES = ["America/New_York","America/Chicago","America/Denver","America/Los_Angeles","America/Phoenix","UTC"];
+const REGIONS = ["Default","NorthAmerica","EMEA","APAC","LatAm","SouthAmerica"];
+const IDS_MODES = ["off","ids","ips_lookaside","ips_inline"];
+const TIERS = ["Unlimited","1 Gbps","200 Mbps","50 Mbps"];
+
+const BAR_DEFAULTS = {
+  country: "US", timezone: "America/New_York", region: "NorthAmerica",
+  ids_mode: "ips_lookaside", tier: "Unlimited",
+  wan_ec01: "18,19", wan_ec02: "19,18",
+  templates: "Default Template Group\nSEC\nPEER-PRIORITY",
+  edge_ha: true, hpe_sse: true, mist: true, adv: true
+};
+
+/* ------------------------------------------------------------------- state */
+let sites = [];
+const cardsEl = document.getElementById("cards");
+const countEl = document.getElementById("siteCount");
+const globalMsg = document.getElementById("globalMsg");
+
+function esc(v){
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function opts(list, selected){
+  return list.map(o => `<option value="${esc(o)}"${o === selected ? " selected" : ""}>${esc(o)}</option>`).join("");
+}
+function numOrNull(v){
+  if (v === null || v === undefined || String(v).trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function intOrNull(v){
+  const n = numOrNull(v);
+  return n === null ? null : Math.trunc(n);
+}
+
+function barValues(){
+  const g = id => document.getElementById(id);
+  return {
+    country: g("dCountry").value || BAR_DEFAULTS.country,
+    timezone: g("dTimezone").value || BAR_DEFAULTS.timezone,
+    region: g("dRegion").value || BAR_DEFAULTS.region,
+    ids_mode: g("dIds").value || BAR_DEFAULTS.ids_mode,
+    tier: g("dTier").value || BAR_DEFAULTS.tier,
+    wan_ec01: g("dWanEc01").value || BAR_DEFAULTS.wan_ec01,
+    wan_ec02: g("dWanEc02").value || BAR_DEFAULTS.wan_ec02,
+    templates: g("dTemplates").value,
+    edge_ha: g("dHa").checked, hpe_sse: g("dSse").checked,
+    mist: g("dMist").checked, adv: g("dAdv").checked
+  };
+}
+
+function newSite(){
+  const d = barValues();
+  return {
+    name: "", code: "", codeTouched: false, address: "",
+    country: d.country, timezone: d.timezone, lat: "", lng: "",
+    lan: "", vlan: "", vlanTouched: false,
+    ipOverride: { gateway: false, ec01: false, ec02: false },
+    gw: "", ec1: "", ec2: "",
+    edge_ha: d.edge_ha, vrrp: "", vrrpTouched: false, pri1: 200, pri2: 128,
+    hpe_sse: d.hpe_sse, mist: d.mist, ids_mode: d.ids_mode, adv: d.adv,
+    templates: d.templates, region: d.region, tier: d.tier,
+    wan_ec01: d.wan_ec01, wan_ec02: d.wan_ec02, notes: "",
+    errors: {}, warnings: {}, status: ""
+  };
+}
+
+/* --------------------------------------------------------- derivation helpers */
+function parseLan(lan){
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s*\/\s*(\d{1,2})$/.exec(String(lan || "").trim());
+  if (!m) return null;
+  const oct = m.slice(1,5).map(Number);
+  const pfx = Number(m[5]);
+  if (oct.some(o => o > 255) || pfx !== 24) return null;
+  if (oct[0] !== 192 || oct[1] !== 168) return null;
+  return oct.slice(0,3).join(".");
+}
+/** default VLAN = significant octet of the /24 (192.168.248.0/24 -> 248) */
+function defaultVlan(lan){
+  const base = parseLan(lan);
+  return base ? base.split(".")[2] : "";
+}
+/** auto site code from the name's first letters, min 3 chars */
+function suggestCode(name){
+  const tokens = String(name || "").match(/[A-Za-z0-9]+/g) || [];
+  let code = tokens.map(t => t[0]).join("").toUpperCase();
+  if (code.length < 3) code = String(name || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0,3);
+  return code.slice(0,6);
+}
+
+function setField(i, field, value){
+  const card = cardsEl.querySelector(`.site-card[data-idx="${i}"]`);
+  if (!card) return;
+  const el = card.querySelector(`[data-field="${field}"]`);
+  if (el && el.value !== String(value)) el.value = value;
+}
+function refreshDerived(i){
+  const s = sites[i];
+  const card = cardsEl.querySelector(`.site-card[data-idx="${i}"]`);
+  if (!card) return;
+  if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
+  const dv = defaultVlan(s.lan);
+  if (!s.vlanTouched && dv !== ""){ s.vlan = dv; setField(i, "vlan", dv); }
+  if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
+  const base = parseLan(s.lan);
+  if (base){
+    if (!s.ipOverride.gateway){ s.gw = base + ".1"; setField(i, "gateway_ip", s.gw); }
+    if (!s.ipOverride.ec01){ s.ec1 = base + ".2"; setField(i, "ec01_ip", s.ec1); }
+    if (!s.ipOverride.ec02){ s.ec2 = base + ".3"; setField(i, "ec02_ip", s.ec2); }
+  }
+}
+
+/* ---------------------------------------------------------------- rendering */
+function cardHTML(s, i){
+  const g = (field, inner, cls) =>
+    `<div class="field${cls ? " " + cls : ""}">${inner}<div class="msg" data-msg="${field}"></div></div>`;
+  const txt = (field, val, extra) =>
+    g(field, `<input type="text" data-field="${field}" value="${esc(val)}" ${extra || ""}>`);
+  const sel = (field, list, val, label) =>
+    g(field, `<label>${label}</label><select data-field="${field}">${opts(list, val)}</select>`);
+  const chk = (field, checked, label, cls) =>
+    `<div class="field check${cls ? " " + cls : ""}" data-f="${field}"><label class="chk"><input type="checkbox" data-field="${field}"${checked ? " checked" : ""}> ${label}</label><div class="msg" data-msg="${field}"></div></div>`;
+
+  return `
+  <section class="site-card${s.edge_ha ? "" : " ha-off"}" data-idx="${i}">
+    <div class="card-head"><span class="card-num">Site ${i + 1}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
+    <div class="grid2">
+      ${g("name", `<label>Site name</label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
+      ${g("code", `<label>Site code <button type="button" class="mini" data-auto="code" title="Re-suggest from the name's first letters">auto</button></label><input type="text" data-field="code" value="${esc(s.code)}" maxlength="6" placeholder="SPT1" autocomplete="off">`)}
+      ${g("address", `<label>Full address</label><input type="text" data-field="address" value="${esc(s.address)}" placeholder="123 Main St, Spring City, PA" autocomplete="off">`, "span2")}
+      ${sel("country_code", COUNTRIES, s.country, "Country")}
+      ${sel("timezone", TIMEZONES, s.timezone, "Timezone")}
+      ${sel("region", REGIONS, s.region, "Region")}
+      ${g("lat", `<label>Latitude</label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
+      ${g("lng", `<label>Longitude</label><input type="text" inputmode="decimal" data-field="lng" value="${esc(s.lng)}" placeholder="optional">`)}
+      <div class="section">LAN / VLAN / appliance IPs</div>
+      ${g("lan_cidr", `<label>LAN subnet (/24 in 192.168.0.0/16)</label><input type="text" data-field="lan_cidr" value="${esc(s.lan)}" placeholder="192.168.248.0/24" autocomplete="off">`, "span2")}
+      ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`)}
+      ${g("vrrp_group", `<label>VRRP group (defaults to VLAN)</label><input type="text" inputmode="numeric" data-field="vrrp_group" value="${esc(s.vrrp)}">`)}
+      ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway)}
+      ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01)}
+      ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only")}
+      <div class="section">Edge HA / failover</div>
+      ${chk("edge_ha", s.edge_ha, "Edge HA (VRRP failover)")}
+      <div class="ha-off-note">Edge HA off &mdash; single-appliance semantics: the manifest carries <code>ec01_ip</code> only; EC02, VRRP and failover fields are dropped.</div>
+      ${g("ec01_priority", `<label>EC01 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec01_priority" value="${esc(s.pri1)}">`, "ha-only")}
+      ${g("ec02_priority", `<label>EC02 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec02_priority" value="${esc(s.pri2)}">`, "ha-only")}
+      <div class="section">Licensing, security &amp; orchestration</div>
+      ${sel("ids_mode", IDS_MODES, s.ids_mode, "IDS/IPS mode")}
+      ${sel("base_license_tier", TIERS, s.tier, "Base license tier")}
+      ${chk("advanced_security_license", s.adv, "Advanced Security license")}
+      ${chk("hpe_sse", s.hpe_sse, "HPE SSE association")}
+      ${chk("mist_onboarding", s.mist, "Mist onboarding")}
+      ${g("template_groups", `<label>Template groups (one per line)</label><textarea data-field="template_groups" rows="3">${esc(s.templates)}</textarea>`, "span2")}
+      <div class="field span2" data-f="wan_labels">
+        <label>WAN labels</label>
+        <div class="wan-pair">
+          <div class="field"><label>ec01</label><input type="text" data-field="wan_ec01" value="${esc(s.wan_ec01)}"></div>
+          <div class="field"><label>ec02</label><input type="text" data-field="wan_ec02" value="${esc(s.wan_ec02)}"></div>
+        </div>
+        <div class="msg" data-msg="wan_labels"></div>
+      </div>
+      ${g("notes", `<label>Notes (optional)</label><textarea data-field="notes" rows="2">${esc(s.notes)}</textarea>`, "span2")}
+      <div class="msg msg-global" data-msg="__global__"></div>
+    </div>
+  </section>`;
+}
+
+function ipField(field, label, value, override, cls){
+  return `
+    <div class="field${cls ? " " + cls : ""}" data-f="${field}">
+      <label>${label} <span class="ovr"><input type="checkbox" data-ovr="${field.replace("_ip","")}"${override ? " checked" : ""}> override</span></label>
+      <div class="iprow"><input type="text" data-field="${field}" value="${esc(value)}"${override ? "" : " readonly"}></div>
+      <div class="msg" data-msg="${field}"></div>
+    </div>`;
+}
+
+function renderCards(){
+  cardsEl.innerHTML = sites.map((s, i) => cardHTML(s, i)).join("");
+  sites.forEach((_, i) => renderMsgs(i));
+}
+
+function renderMsgs(i){
+  const s = sites[i];
+  const card = cardsEl.querySelector(`.site-card[data-idx="${i}"]`);
+  if (!card) return;
+  card.querySelectorAll(".msg").forEach(m => { m.textContent = ""; m.className = "msg"; });
+  const put = (cls, map) => {
+    Object.entries(map || {}).forEach(([field, msgs]) => {
+      const text = (msgs || []).join(" · ");
+      let el = card.querySelector(`.msg[data-msg="${field}"]`);
+      if (!el) el = card.querySelector('.msg[data-msg="__global__"]');
+      if (el){ el.classList.add(cls); el.textContent = (el.textContent ? el.textContent + " " : "") + text; }
+    });
+  };
+  put("err", s.errors);
+  put("warn", s.warnings);
+}
+
+function renderStatuses(){
+  sites.forEach((s, i) => {
+    const card = cardsEl.querySelector(`.site-card[data-idx="${i}"]`);
+    if (card) card.querySelector("[data-status]").textContent = s.status || "";
+  });
+}
+
+function setCount(n){
+  n = Math.max(1, Math.min(10, Number(n) || 1));
+  while (sites.length < n) sites.push(newSite());
+  while (sites.length > n) sites.pop();
+  countEl.value = sites.length;
+  renderCards();
+}
+
+function setGlobal(text, kind){
+  globalMsg.textContent = text;
+  globalMsg.className = kind || "";
+}
+
+/* -------------------------------------------------------------- card events */
+function handleFieldEvent(el){
+  const card = el.closest(".site-card");
+  if (!card) return;
+  const i = Number(card.dataset.idx);
+  const s = sites[i];
+  const field = el.dataset.field;
+  const ovr = el.dataset.ovr;
+  if (!field && !ovr) return;
+
+  if (ovr){
+    const key = ovr === "gateway" ? "gateway" : (ovr === "ec01" ? "ec01" : "ec02");
+    s.ipOverride[key] = el.checked;
+    const input = card.querySelector(`[data-field="${key === "gateway" ? "gateway_ip" : key + "_ip"}"]`);
+    if (input){
+      input.readOnly = !el.checked;
+      if (!el.checked){
+        const base = parseLan(s.lan);
+        if (base){
+          const idx = key === "gateway" ? 1 : (key === "ec01" ? 2 : 3);
+          const derived = base + "." + idx;
+          if (key === "gateway") s.gw = derived;
+          else if (key === "ec01") s.ec1 = derived;
+          else s.ec2 = derived;
+          input.value = derived;
+        }
+      }
+    }
+    clearMsg(i, key === "gateway" ? "gateway_ip" : key + "_ip");
+    return;
+  }
+
+  switch (field){
+    case "name":
+      s.name = el.value;
+      if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
+      break;
+    case "code": s.code = el.value; s.codeTouched = true; break;
+    case "address": s.address = el.value; break;
+    case "country_code": s.country = el.value; break;
+    case "timezone": s.timezone = el.value; break;
+    case "region": s.region = el.value; break;
+    case "lat": s.lat = el.value; break;
+    case "lng": s.lng = el.value; break;
+    case "lan_cidr":
+      s.lan = el.value;
+      (function(){
+        const dv = defaultVlan(s.lan);
+        if (!s.vlanTouched && dv !== ""){ s.vlan = dv; setField(i, "vlan", dv); }
+        if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
+        const base = parseLan(s.lan);
+        if (base){
+          [["gateway","gateway_ip",1],["ec01","ec01_ip",2],["ec02","ec02_ip",3]].forEach(([key, fname, idx]) => {
+            if (!s.ipOverride[key]){
+              const derived = base + "." + idx;
+              if (key === "gateway") s.gw = derived;
+              else if (key === "ec01") s.ec1 = derived;
+              else s.ec2 = derived;
+              setField(i, fname, derived);
+            }
+          });
+        }
+      })();
+      break;
+    case "vlan":
+      s.vlan = el.value; s.vlanTouched = true;
+      if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
+      break;
+    case "vrrp_group": s.vrrp = el.value; s.vrrpTouched = true; break;
+    case "gateway_ip": s.gw = el.value; break;
+    case "ec01_ip": s.ec1 = el.value; break;
+    case "ec02_ip": s.ec2 = el.value; break;
+    case "edge_ha":
+      s.edge_ha = el.checked;
+      card.classList.toggle("ha-off", !el.checked);
+      break;
+    case "ec01_priority": s.pri1 = el.value; break;
+    case "ec02_priority": s.pri2 = el.value; break;
+    case "hpe_sse": s.hpe_sse = el.checked; break;
+    case "mist_onboarding": s.mist = el.checked; break;
+    case "advanced_security_license": s.adv = el.checked; break;
+    case "ids_mode": s.ids_mode = el.value; break;
+    case "template_groups": s.templates = el.value; break;
+    case "base_license_tier": s.tier = el.value; break;
+    case "wan_ec01": s.wan_ec01 = el.value; break;
+    case "wan_ec02": s.wan_ec02 = el.value; break;
+    case "notes": s.notes = el.value; break;
+    default: return;
+  }
+  clearMsg(i, field);
+}
+
+function clearMsg(i, field){
+  const s = sites[i];
+  if (s.errors && s.errors[field]){ delete s.errors[field]; }
+  if (s.warnings && s.warnings[field]){ delete s.warnings[field]; }
+  renderMsgs(i);
+}
+
+cardsEl.addEventListener("input", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
+cardsEl.addEventListener("change", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
+cardsEl.addEventListener("click", e => {
+  const auto = e.target.closest("[data-auto]");
+  if (!auto) return;
+  const card = auto.closest(".site-card");
+  const i = Number(card.dataset.idx);
+  sites[i].codeTouched = false;
+  sites[i].code = suggestCode(sites[i].name);
+  setField(i, "code", sites[i].code);
+  clearMsg(i, "code");
+});
+
+/* ------------------------------------------------------------------ payload */
+function payload(){
+  return sites.map(s => ({
+    name: String(s.name).trim(),
+    code: String(s.code).trim(),
+    address: String(s.address).trim(),
+    country_code: s.country,
+    timezone: s.timezone,
+    lat: numOrNull(s.lat),
+    lng: numOrNull(s.lng),
+    notes: s.notes,
+    lan_cidr: String(s.lan).trim(),
+    vlan: intOrNull(s.vlan),
+    gateway_ip: s.ipOverride.gateway ? String(s.gw).trim() : null,
+    ec01_ip: s.ipOverride.ec01 ? String(s.ec1).trim() : null,
+    ec02_ip: (s.edge_ha && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
+    edge_ha: !!s.edge_ha,
+    vrrp_group: s.edge_ha ? intOrNull(s.vrrp) : null,
+    ec01_priority: intOrNull(s.pri1),
+    ec02_priority: intOrNull(s.pri2),
+    hpe_sse: !!s.hpe_sse,
+    mist_onboarding: !!s.mist,
+    ids_mode: s.ids_mode,
+    advanced_security_license: !!s.adv,
+    template_groups: String(s.templates).split("\n").map(x => x.trim()).filter(Boolean),
+    region: s.region,
+    base_license_tier: s.tier,
+    wan_labels: { ec01: s.wan_ec01, ec02: s.wan_ec02 }
+  }));
+}
+
+function applyResult(data){
+  sites.forEach((s, i) => {
+    s.errors = (data.errors && data.errors[i]) || {};
+    s.warnings = (data.warnings && data.warnings[i]) || {};
+    renderMsgs(i);
+  });
+}
+
+async function postJSON(url, body){
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  return { ok: res.ok, status: res.status, data };
+}
+
+function downloadBlob(blob, filename){
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+/* --------------------------------------------------------------- actions */
+async function doValidate(){
+  const { data } = await postJSON("/api/validate", { sites: payload() });
+  applyResult(data);
+  if (data.valid) setGlobal("✓ All " + sites.length + " site(s) valid — ready to save.", "ok");
+  else {
+    const n = Object.keys(data.errors || {}).length;
+    setGlobal("✗ Validation failed for " + n + " site(s) — see the highlighted fields.", "bad");
+  }
+}
+
+async function doSave(){
+  const { ok, data } = await postJSON("/api/sites", { sites: payload() });
+  applyResult(data);
+  sites.forEach(s => { s.status = ""; });
+  if (ok && data.saved){
+    data.saved.forEach(x => { if (sites[x.index]) sites[x.index].status = "Saved ✓"; });
+    const w = Object.keys(data.warnings || {}).length;
+    setGlobal("Saved " + data.saved.length + " site(s)." + (w ? " " + w + " site(s) have warnings." : ""), "ok");
+    refreshSaved();
+  } else {
+    setGlobal("Not saved — fix the validation errors below.", "bad");
+  }
+  renderStatuses();
+}
+
+async function doExport(){
+  const res = await fetch("/api/export");
+  if (!res.ok){
+    let detail = "Export failed (" + res.status + ")";
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    setGlobal(detail, "bad");
+    return;
+  }
+  downloadBlob(await res.blob(), "sdwan-site-manifests.zip");
+  setGlobal("Downloaded sdwan-site-manifests.zip", "ok");
+}
+
+/* ----------------------------------------------------------- saved-sites UI */
+function pill(text, on){
+  return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
+}
+async function refreshSaved(){
+  const body = document.getElementById("savedBody");
+  let rows = [];
+  try {
+    const res = await fetch("/api/sites");
+    rows = (await res.json()).sites || [];
+  } catch (e) { rows = []; }
+  if (!rows.length){
+    body.innerHTML = '<tr><td colspan="7" class="empty">No saved sites yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map(r => `
+    <tr>
+      <td><code>${esc(r.code)}</code></td>
+      <td>${esc(r.name)}</td>
+      <td>${esc(r.lan)}</td>
+      <td>${esc(r.vlan)}</td>
+      <td>${r.edge_ha ? pill("HA", true) : pill("single", false)}</td>
+      <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
+      <td class="actions">
+        <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
+        <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
+        <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
+      </td>
+    </tr>`).join("");
+}
+
+document.getElementById("savedBody").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const code = btn.dataset.code;
+  const act = btn.dataset.act;
+  if (act === "view"){
+    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
+    if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
+    const manifest = await res.json();
+    document.getElementById("modalTitle").textContent = code + " — build manifest";
+    document.getElementById("modalPre").textContent = JSON.stringify(manifest, null, 2);
+    document.getElementById("modal").classList.remove("hidden");
+  } else if (act === "dl"){
+    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
+    if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
+    downloadBlob(await res.blob(), code + "_manifest.json");
+  } else if (act === "del"){
+    if (!window.confirm("Delete saved site " + code + "?")) return;
+    const res = await fetch("/api/sites/" + encodeURIComponent(code), { method: "DELETE" });
+    if (res.ok){ setGlobal("Deleted " + code, "ok"); refreshSaved(); }
+    else setGlobal("Delete failed for " + code, "bad");
+  }
+});
+document.getElementById("modalClose").addEventListener("click", () =>
+  document.getElementById("modal").classList.add("hidden"));
+document.getElementById("modal").addEventListener("click", e => {
+  if (e.target.id === "modal") document.getElementById("modal").classList.add("hidden");
+});
+
+async function loadSeed(){
+  const el = document.getElementById("seedList");
+  try {
+    const res = await fetch("/api/seed");
+    const seed = await res.json();
+    el.innerHTML =
+      "<ul>" + (seed.subnets || []).map(s =>
+        `<li><code>${esc(s.cidr)}</code>${s.label ? " — " + esc(s.label) : ""}</li>`).join("") +
+      "</ul><p>Taken codes: " + (seed.taken_codes || []).map(c => `<code>${esc(c)}</code>`).join(" ") + "</p>";
+  } catch (e) { el.textContent = "Seed list unavailable."; }
+}
+
+/* -------------------------------------------------------------------- init */
+function fillBar(){
+  const set = (id, list, val) => {
+    document.getElementById(id).innerHTML = opts(list, val);
+  };
+  set("dCountry", COUNTRIES, BAR_DEFAULTS.country);
+  set("dTimezone", TIMEZONES, BAR_DEFAULTS.timezone);
+  set("dRegion", REGIONS, BAR_DEFAULTS.region);
+  set("dIds", IDS_MODES, BAR_DEFAULTS.ids_mode);
+  set("dTier", TIERS, BAR_DEFAULTS.tier);
+}
+
+document.getElementById("btnMore").addEventListener("click", () => setCount(sites.length + 1));
+document.getElementById("btnLess").addEventListener("click", () => setCount(sites.length - 1));
+countEl.addEventListener("change", () => setCount(countEl.value));
+document.getElementById("btnApplyAll").addEventListener("click", () => {
+  const d = barValues();
+  sites.forEach(s => {
+    s.country = d.country; s.timezone = d.timezone; s.region = d.region;
+    s.ids_mode = d.ids_mode; s.tier = d.tier;
+    s.wan_ec01 = d.wan_ec01; s.wan_ec02 = d.wan_ec02;
+    s.templates = d.templates;
+    s.edge_ha = d.edge_ha; s.hpe_sse = d.hpe_sse; s.mist = d.mist; s.adv = d.adv;
+  });
+  renderCards();
+  setGlobal("Defaults applied to all " + sites.length + " site(s).", "ok");
+});
+document.getElementById("btnValidate").addEventListener("click", doValidate);
+document.getElementById("btnSave").addEventListener("click", doSave);
+document.getElementById("btnExport").addEventListener("click", doExport);
+
+fillBar();
+setCount(1);
+refreshSaved();
+loadSeed();
+</script>
+</body>
+</html>

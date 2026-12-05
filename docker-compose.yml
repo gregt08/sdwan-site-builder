@@ -1,0 +1,9 @@
+services:
+  site-builder:
+    build: .
+    container_name: sdwan-site-builder
+    ports:
+      - "8100:8100"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
