@@ -1,0 +1,446 @@
+"""Golden + variant + dry-run tests for the manifest-driven build pipeline.
+
+Reference payloads are read from the REAL proven builds in scratch
+(``/root/.hermes/cache/scratch/spr1``) through fixtures and the tests skip
+cleanly when they are absent.  No network, no credentials: dry-run only.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pipeline import build_site  # noqa: E402
+from pipeline.ctx import BuildContext  # noqa: E402
+from pipeline.manifest import (  # noqa: E402
+    ManifestError,
+    load_manifest,
+    validate_manifest,
+)
+from pipeline.stages import StageIO, console_plan, mist_site, orch_deploy  # noqa: E402
+
+SPR1 = Path("/root/.hermes/cache/scratch/spr1")
+REF_EC01 = SPR1 / "payload-ec01.json"
+REF_EC02 = SPR1 / "payload-ec02.json"
+SRC_EC01 = SPR1 / "src-deployment-yoder-ec01.json"
+SRC_EC02 = SPR1 / "src-deployment-yoder-ec02.json"
+SOURCE_LAB = SPR1 / "Yoder-Taylor.unl"
+
+needs_payloads = pytest.mark.skipif(
+    not (REF_EC01.is_file() and REF_EC02.is_file()
+         and SRC_EC01.is_file() and SRC_EC02.is_file()),
+    reason="scratch reference payloads missing",
+)
+needs_source_lab = pytest.mark.skipif(
+    not SOURCE_LAB.is_file(), reason="scratch source lab missing"
+)
+
+
+def spring_manifest(deployment_type: str = "edge_ha", **overrides: Any) -> dict[str, Any]:
+    """Spring-Taylor shaped manifest (the proven SPR1 build spec)."""
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": deployment_type == "edge_ha",
+        "deployment_type": deployment_type,
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1", "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited", "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+    }
+    if deployment_type == "traditional_ha":
+        # PITT1-shaped: VRRP on the shared WAN VLANs, not the LAN.
+        manifest["vrrp"] = {
+            "instances": [
+                {"side": "wan", "vlan": 10, "vip": "10.254.0.1", "group": 10},
+                {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        }
+    elif deployment_type == "standalone":
+        manifest["vrrp"] = None
+        manifest["lan"]["ec02_ip"] = None
+    manifest.update(overrides)
+    return manifest
+
+
+def make_ctx(manifest: dict[str, Any], **kwargs: Any) -> BuildContext:
+    return BuildContext.from_manifest(
+        manifest, source_lab=SOURCE_LAB, **kwargs
+    )
+
+
+def load_spring(tmp_path: Path, deployment_type: str = "edge_ha") -> dict[str, Any]:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(spring_manifest(deployment_type)), encoding="utf-8")
+    return load_manifest(path)
+
+
+# ------------------------------------------------------------------ manifest
+def test_app_export_accepted(tmp_path: Path) -> None:
+    """The app's own build_manifest() export must load unchanged."""
+    from app.schemas import SiteInput, build_manifest
+
+    site = SiteInput(
+        name="Spring-Taylor",
+        code="SPR1",
+        address="1701 E Mossy Oaks Rd, Spring, TX 77389",
+        lan_cidr="192.168.248.0/24",
+        vlan=248,
+        gateway_ip="192.168.248.1",
+        ec01_ip="192.168.248.2",
+        ec02_ip="192.168.248.3",
+        deployment_type="edge_ha",
+        vrrp={"instances": [
+            {"side": "lan", "vlan": 248, "vip": "192.168.248.1", "group": 248},
+        ]},
+    )
+    exported = build_manifest(site, generated_utc="2026-12-05T20:00:00Z")
+    path = tmp_path / "app-export.json"
+    path.write_text(json.dumps(exported), encoding="utf-8")
+    loaded = load_manifest(path)
+    assert loaded["deployment_type"] == "edge_ha"
+    assert loaded["edge_ha"] is True
+    assert loaded["wan_labels"]["ec01"] == ["LOCAL_INET", "LOCAL_INET2"]
+
+
+@pytest.mark.parametrize(
+    "mutate,field",
+    [
+        (lambda m: m.pop("schema_version"), "schema_version"),
+        (lambda m: m.update(deployment_type="hybrid"), "deployment_type"),
+        (lambda m: m.update(edge_ha=False), "edge_ha"),
+        (lambda m: m.update(vrrp={"instances": []}), "vrrp.instances"),
+        (lambda m: m["lan"].update(cidr="10.0.0.0/25"), "lan.cidr"),
+        (lambda m: m["wan_labels"].update(ec01=["bad label!"]), "wan_labels.ec01"),
+        (
+            lambda m: m["vrrp"]["instances"][0].update(vip="10.9.9.9"),
+            "vrrp.instances[0].vip",
+        ),
+        (lambda m: m.update(ids_mode="turbo"), "ids_mode"),
+        (lambda m: m.update(region="Mars"), "region"),
+        (lambda m: m.update(template_groups=[]), "template_groups"),
+    ],
+)
+def test_bad_manifests_rejected(
+    tmp_path: Path, mutate: Any, field: str
+) -> None:
+    manifest = spring_manifest()
+    mutate(manifest)
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ManifestError) as excinfo:
+        load_manifest(path)
+    assert field in excinfo.value.errors
+
+
+def test_standalone_rejects_ec02_ip(tmp_path: Path) -> None:
+    manifest = spring_manifest("standalone")
+    manifest["lan"]["ec02_ip"] = "192.168.248.3"  # must be null when standalone
+    errors, _ = validate_manifest(manifest)
+    assert "lan.ec02_ip" in errors
+
+
+# ------------------------------------------------------- golden payload parity
+@needs_payloads
+def test_edge_ha_ec01_matches_reference_payload(tmp_path: Path) -> None:
+    """Deep-equal structural parity with spr1/payload-ec01.json."""
+    ctx = make_ctx(load_spring(tmp_path))
+    generated = orch_deploy.build_deployment(ctx, "ec01")
+    reference = json.loads(REF_EC01.read_text(encoding="utf-8"))
+    assert generated == reference
+
+
+@needs_payloads
+def test_edge_ha_ec02_matches_reference_payload(tmp_path: Path) -> None:
+    """Deep-equal structural parity with spr1/payload-ec02.json."""
+    ctx = make_ctx(load_spring(tmp_path))
+    generated = orch_deploy.build_deployment(ctx, "ec02")
+    reference = json.loads(REF_EC02.read_text(encoding="utf-8"))
+    assert generated == reference
+
+
+def test_edge_ha_structure(tmp_path: Path) -> None:
+    ctx = make_ctx(load_spring(tmp_path))
+    payload = orch_deploy.build_deployment(ctx, "ec01")
+    assert payload is not None
+    assert [m["devNum"] for m in payload["modeIfs"]] == [
+        "rtr1", "rtr2", "rtr3", "rtr4",
+    ]
+    lan = payload["modeIfs"][0]["applianceIPs"][0]
+    assert (lan["ip"], lan["vlan"], lan["mask"]) == ("192.168.248.2", 248, 24)
+    wan = payload["modeIfs"][1]["applianceIPs"][0]
+    assert wan["label"] == "18"          # LOCAL_INET
+    assert wan["vlan"] == 92 and wan["ip"] == "192.168.92.30"
+    ha_wan = payload["modeIfs"][2]["applianceIPs"][0]
+    ha_lan = payload["modeIfs"][3]["applianceIPs"][0]
+    assert (ha_wan["ip"], ha_wan["vlan"], ha_wan["label"]) == (
+        "169.254.1.1", 100, "19",
+    )  # second WAN label name -> ID
+    assert (ha_lan["ip"], ha_lan["vlan"], ha_lan["label"]) == (
+        "169.254.1.6", 101, "",
+    )
+    assert payload["dhcpFailover"]["lan0"]["role"] == "primary"
+    # VRRP lan-side instance lands on lan0.<vlan>
+    rows = orch_deploy.build_vrrp(ctx, "ec01", payload)
+    assert rows and rows[0]["interface"] == "lan0.248"
+    assert rows[0]["priority"] == 200 and rows[0]["vipaddr"] == "192.168.248.1"
+
+
+def test_traditional_ha_variant(tmp_path: Path) -> None:
+    """No HA-link rtrs, each box its own WAN, wan-side VRRP."""
+    ctx = make_ctx(load_spring(tmp_path, "traditional_ha"))
+    payload = orch_deploy.build_deployment(ctx, "ec01")
+    assert payload is not None
+    devnums = [m["devNum"] for m in payload["modeIfs"]]
+    assert devnums == ["rtr1", "rtr2"], "traditional_ha must not carry HA-link rtrs"
+    addresses = payload["modeIfs"][1]["applianceIPs"]
+    assert [a["ip"] for a in addresses][:1] == ["192.168.92.30"]
+    assert [a["vlan"] for a in addresses] == [92, 93]  # one address per label
+
+    other = orch_deploy.build_deployment(ctx, "ec02")
+    assert other is not None
+    assert other["modeIfs"][1]["applianceIPs"][0]["ip"] == "192.168.92.31"
+    assert other["dhcpFailover"]["lan0"]["role"] == "secondary"
+
+    rows = orch_deploy.build_vrrp(ctx, "ec01", payload)
+    assert rows is not None
+    assert [r["interface"] for r in rows] == ["wan0.10", "wan0.11"]
+    assert [r["vipaddr"] for r in rows] == ["10.254.0.1", "10.254.0.10"]
+    assert rows[0]["priority"] == 200
+    backup = orch_deploy.build_vrrp(ctx, "ec02", other)
+    assert backup is not None and backup[0]["priority"] == 128
+    # no cluster init for traditional HA
+    assert orch_deploy.build_cluster_init(ctx) is None
+
+
+def test_standalone_drops_ec02(tmp_path: Path) -> None:
+    ctx = make_ctx(load_spring(tmp_path, "standalone"))
+    assert ctx.appliances == ["ec01"]
+    assert orch_deploy.build_deployment(ctx, "ec02") is None
+    payload = orch_deploy.build_deployment(ctx, "ec01")
+    assert payload is not None
+    assert [m["devNum"] for m in payload["modeIfs"]] == ["rtr1", "rtr2"]
+    assert payload["dhcpFailover"] == {}
+    assert payload["modeIfs"][0]["applianceIPs"][0]["dhcpd"]["server"]["failover"] is False
+    assert orch_deploy.build_vrrp(ctx, "ec01", payload) is None
+    assert orch_deploy.build_cluster_init(ctx) is None
+
+
+# ------------------------------------------------------------- vEX adoption
+def test_vex_adoption_artifacts(tmp_path: Path) -> None:
+    """Fresh blob, purge-first order, disable_auto_config assign (Greg's recipe)."""
+    ctx = make_ctx(spring_manifest())
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = mist_site.run(ctx, io)
+    assert result.ok, result.summary
+
+    adoption = json.loads((io.out_dir / "vex-console-apply.json").read_text())
+    steps = adoption["steps"]
+    assert steps[0]["kind"] == "fetch_fresh_blob"
+    assert "outbound_ssh_cmd" in steps[0]["path"]
+    purge = steps[1]
+    assert purge["kind"] == "console_purge_first"
+    assert purge["commands"] == [
+        "delete system services outbound-ssh client mist",
+        "delete system login user mist",
+        "delete system authentication-order password",
+    ]
+    assert steps[1]["order"] < steps[2]["order"], "purge must precede the blob"
+    assert steps[2]["kind"] == "console_apply_fresh_blob"
+
+    fetch = json.loads((io.out_dir / "vex-outbound-fetch.json").read_text())
+    assert fetch["per_generation"] is True
+    assert "fresh" in fetch["note"].lower()
+    assert fetch["headers"]["Authorization"] == "Token <MIST_TOKEN>"
+
+    assign = json.loads((io.out_dir / "vex-inventory-assign.json").read_text())
+    body = assign["body"]
+    assert body["op"] == "assign"
+    assert body["disable_auto_config"] is True
+    assert body["site_id"] and body["macs"]
+
+    rename = json.loads((io.out_dir / "vex-device-rename.json").read_text())
+    assert rename["body"]["name"] == "Spring-Taylor-vEX"
+    assert "1000-<mac12>" in rename["device_id_pattern"]
+
+
+def test_console_runbook_long_lines_separate_sessions(tmp_path: Path) -> None:
+    """19-command vEX base + long key lines staged last, each own session."""
+    ctx = make_ctx(spring_manifest())
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = console_plan.run(ctx, io)
+    assert result.ok, result.summary
+    runbook = json.loads((io.out_dir / "console-runbook.json").read_text())
+
+    base = next(s for s in runbook["sessions"] if s["session"] == "vex-base")
+    assert base["command_count"] == 19
+    assert base["commands"][0]["command"] == "configure"
+    assert base["commands"][-1]["command"] == "commit"
+    joined = " ".join(c["command"] for c in base["commands"])
+    assert "set vlans LAB-CORE vlan-id 254" in joined
+    assert "set vlans SPR1 vlan-id 248" in joined
+    assert "native-vlan-id 254" in joined
+
+    long_sessions = [s for s in runbook["sessions"] if s.get("separate_session")]
+    assert len(long_sessions) == 3  # encrypted-password, ssh-rsa, secret
+    assert all(s["staged_last"] for s in long_sessions)
+    assert all(len(s["commands"]) == 1 for s in long_sessions)
+    order = [s["session"] for s in runbook["sessions"]]
+    assert order.index("blob-short") < order.index(long_sessions[0]["session"])
+    assert "vex-mist-commit" in order
+
+    assert runbook["rate_model"]["short_line_cps"] == 25
+    assert any("device-id" in p for p in runbook["quoting_pitfalls"])
+    assert "60s peer-close redial loop" in runbook["fresh_blob_rule"]
+    # no secrets materialized in the runbook
+    text = json.dumps(runbook)
+    assert "<MIST_TOKEN>" in text
+    assert "outbound-ssh client mist secret <OUTBOUND_SSH_SECRET>" in text
+
+
+def test_http_shim_refuses_network_in_dry_run() -> None:
+    """The stage HTTP shim must raise before any socket is opened."""
+    from pipeline.stages import HttpShim, NetworkDisabled
+
+    shim = HttpShim(dry_run=True)
+    with pytest.raises(NetworkDisabled):
+        shim.request("GET", "https://example.invalid/")
+
+
+# ------------------------------------------------------------------ dry run
+@needs_payloads
+@needs_source_lab
+def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    out = tmp_path / "out"
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--source-lab", str(SOURCE_LAB),
+        "--out", str(out),
+        "--dry-run",
+    ])
+    assert exit_code == 0
+
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["dry_run"] is True
+    assert report["stages_run"] == [
+        "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+        "mist_site", "console_plan", "verify",
+    ]
+    expected = {
+        "plan.json",
+        "report.json",
+        "SPR1.unl",
+        "identity-map.json",
+        "group-create.json",
+        "appliance-approve.json",
+        "site-code.json",
+        "region-assign.json",
+        "deploy-ec01.json",
+        "deploy-ec02.json",
+        "wizard-ec01.json",
+        "wizard-ec02.json",
+        "vrrp-ec01.json",
+        "vrrp-ec02.json",
+        "cluster-init.json",
+        "overlay-association.json",
+        "ids-state.json",
+        "hpe-sse-association.json",
+        "appexpress-association.json",
+        "template-groups.json",
+        "license-grant-ec01.json",
+        "license-grant-ec02.json",
+        "mist-site-create.json",
+        "ecv-mist-enable.json",
+        "ecv-registration-fetch.json",
+        "ecv-registration-apply.json",
+        "inventory-assign.json",
+        "vex-outbound-fetch.json",
+        "vex-console-apply.json",
+        "vex-inventory-assign.json",
+        "vex-device-rename.json",
+        "vex-blob-lines.json",
+        "console-runbook.json",
+        "verify-checklist.json",
+    }
+    produced = {p.name for p in out.iterdir()}
+    assert expected <= produced, f"missing: {sorted(expected - produced)}"
+
+    plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+    assert plan["site"]["code"] == "SPR1"
+    assert plan["deployment_type"] == "edge_ha"
+    assert plan["identity"]["available"] is True
+    assert plan["ne_pks"] == {"ec01": "19.NE", "ec02": "20.NE"}
+
+    lab_text = (out / "SPR1.unl").read_text(encoding="utf-8")
+    assert "Yoder" not in lab_text and "yoder" not in lab_text
+    assert lab_text.count("<network ") == 8  # no bridge adds
+
+
+def test_dry_run_stage_filter(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    out = tmp_path / "out"
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(out),
+        "--stages", "orch_deploy,verify",
+    ])
+    assert exit_code == 0
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["stages_run"] == ["orch_deploy", "verify"]
+    assert (out / "deploy-ec01.json").is_file()
+    assert not (out / "SPR1.unl").exists()
+
+
+def test_bad_manifest_cli_rejected(tmp_path: Path) -> None:
+    bad = spring_manifest()
+    bad["deployment_type"] = "hybrid"
+    manifest_path = tmp_path / "bad.json"
+    manifest_path.write_text(json.dumps(bad), encoding="utf-8")
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(tmp_path / "out"),
+    ])
+    assert exit_code == 2
