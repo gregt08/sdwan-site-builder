@@ -20,7 +20,9 @@ from .schemas import (
     REGIONS,
     TIMEZONES,
     TIER_DISPLAYS,
+    VrrpInstance,
     SiteInput,
+    derived_vrrp_instance,
 )
 
 # ------------------------------------------------------------- seed (config)
@@ -320,9 +322,18 @@ def validate_submission(
             instances = list(vrrp_in.instances) if vrrp_in is not None else []
             vrrp_errs: list[str] = []
             if not instances:
-                vrrp_errs.append(
-                    f"{site.deployment_type} requires at least one VRRP instance"
-                )
+                # v1-style HA payload without vrrp.instances: derive the
+                # default LAN instance (UI parity) instead of rejecting —
+                # bare {"edge_ha": true, "vrrp_group": N} keeps saving.
+                try:
+                    instances = [VrrpInstance(**derived_vrrp_instance(site))]
+                except ValueError:
+                    # unusable LAN CIDR (reported in its own field) — no
+                    # default instance can be derived.
+                    vrrp_errs.append(
+                        f"{site.deployment_type} requires at least one "
+                        "VRRP instance"
+                    )
             for n, inst in enumerate(instances, start=1):
                 where = f"VRRP instance {n} ({inst.side})"
                 if inst.vlan is None:
@@ -343,6 +354,22 @@ def validate_submission(
                         vrrp_errs.append(
                             f"{where}: '{vip}' is not a valid IPv4 address"
                         )
+                    elif inst.side == "lan":
+                        # A LAN-side VIP must live inside the site's LAN
+                        # subnet, exactly like gateway/ec01/ec02 (a VIP on
+                        # another subnet would build a broken VRRP config).
+                        # An unusable CIDR is reported in its own field.
+                        try:
+                            lan_net = ipaddress.ip_network(
+                                str(site.lan_cidr).strip(), strict=False
+                            )
+                        except ValueError:
+                            lan_net = None
+                        if lan_net is not None and addr not in lan_net:
+                            vrrp_errs.append(
+                                f"{where}: lan-side VIP '{vip}' must be inside "
+                                f"the LAN subnet {lan_net}"
+                            )
                 # group defaults to the instance VLAN
                 group = inst.group if inst.group is not None else inst.vlan
                 if group is not None and not 1 <= group <= 65535:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -17,8 +18,11 @@ from urllib.request import Request, urlopen
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 #: Nominatim's usage policy requires an identifying User-Agent.
 USER_AGENT = "sdwan-site-builder/1.1 (lab tool)"
-TIMEOUT_S = 10
+TIMEOUT_S = 5
 PROVENANCE = "Nominatim street-level centroid - confirm if precision matters"
+
+#: Monotonic timestamp of the last outbound fetch (see _fetch: <= 1 req/s).
+_LAST_FETCH_MONO = 0.0
 
 
 def data_dir() -> Path:
@@ -58,7 +62,17 @@ def _write_cache(cache: dict[str, Any]) -> None:
 
 
 def _fetch(address: str) -> dict[str, Any] | None:
-    """One HTTP GET against Nominatim; None means 'no result'."""
+    """One HTTP GET against Nominatim; None means 'no result'.
+
+    Rate-limited to one outbound request per second (Nominatim usage
+    policy); concurrent callers sleep the remainder — bounded by the
+    caller's semaphore, so at most two threads ever wait here.
+    """
+    global _LAST_FETCH_MONO
+    wait = 1.0 - (time.monotonic() - _LAST_FETCH_MONO)
+    if wait > 0:
+        time.sleep(wait)
+    _LAST_FETCH_MONO = time.monotonic()
     query = urlencode({"q": address, "format": "json", "limit": 1})
     request = Request(
         f"{NOMINATIM_URL}?{query}", headers={"User-Agent": USER_AGENT}
@@ -96,12 +110,17 @@ def geocode(address: str) -> dict[str, Any] | None:
         return None
     cached = _read_cache().get(key)
     if isinstance(cached, dict) and {"lat", "lng"} <= set(cached):
-        return {
-            "lat": float(cached["lat"]),
-            "lng": float(cached["lng"]),
-            "display_name": str(cached.get("display_name") or ""),
-            "provenance": str(cached.get("provenance") or PROVENANCE),
-        }
+        try:
+            return {
+                "lat": float(cached["lat"]),
+                "lng": float(cached["lng"]),
+                "display_name": str(cached.get("display_name") or ""),
+                "provenance": str(cached.get("provenance") or PROVENANCE),
+            }
+        except (TypeError, ValueError, OverflowError):
+            # Type-corrupt entry ("lat": "not-a-number") — treat as a miss,
+            # re-fetch, and let the write below repair the cache entry.
+            pass
     result = _fetch(address)
     if result is None:
         return None

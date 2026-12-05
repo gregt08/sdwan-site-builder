@@ -418,12 +418,10 @@ def test_vrrp_multi_instance_validation(client: TestClient):
     assert m["vrrp"]["ec01_priority"] == 150
     assert m["vrrp"]["ec02_priority"] == 100
 
-    # missing / invalid vrrp payloads are rejected per instance
+    # missing / invalid vrrp payloads are rejected per instance.
+    # (Empty instances / vrrp=None now DERIVE a default lan instance —
+    # see test_v1_ha_payload_derives_default_vrrp_instance.)
     bad_cases = [
-        # no instances at all
-        dict(vrrp={"instances": []}),
-        # vrrp absent entirely
-        dict(vrrp=None),
         # blank vip
         dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": ""}]}),
         # not an IPv4
@@ -932,3 +930,94 @@ def test_testruns_tolerant_reads_and_newest_first(client: TestClient,
     older = client.get(f"/api/testruns/{older_id}")
     assert older.status_code == 200
     assert older.json()["status"] == "failed"
+
+
+# -------------------------------------------- review-gate regression (2026-12)
+def test_geocode_address_over_300_is_422(client: TestClient):
+    """Review finding 1: oversized addresses are rejected before any I/O."""
+    resp = client.post("/api/geocode", json={"address": "x" * 301})
+    assert resp.status_code == 422
+
+
+def test_geocache_type_corrupt_entry_refetches(client: TestClient, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch):
+    """Review finding 2: a type-corrupt cache entry (lat not a number) is
+    treated as a miss — the address is re-fetched and the cache repaired."""
+    from app import geocode as geocode_module
+
+    address = "42 Canal Rd, Riverbend, OH"
+    key = geocode_module.normalize(address)
+    cache = tmp_path / "geocache.json"
+    cache.write_text(json.dumps({key: {"lat": "not-a-number", "lng": -84.2}}),
+                     encoding="utf-8")
+    fetched: list[str] = []
+
+    def fake_fetch(addr: str):
+        fetched.append(addr)
+        return {"lat": 39.5, "lng": -84.2,
+                "display_name": "42 Canal Rd, Riverbend, OH",
+                "provenance": geocode_module.PROVENANCE}
+
+    monkeypatch.setattr(geocode_module, "_fetch", fake_fetch)
+    resp = client.post("/api/geocode", json={"address": address})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["lat"] == 39.5
+    assert fetched == [address]  # cache miss triggered a real (fake) fetch
+    repaired = json.loads(cache.read_text(encoding="utf-8"))
+    assert repaired[key]["lat"] == 39.5  # bad entry overwritten
+
+
+def test_lan_vip_outside_lan_subnet_rejected(client: TestClient):
+    """Review finding 3: a lan-side VIP must live inside the LAN subnet."""
+    payload = {"sites": [site(lan_cidr="192.168.41.0/24", vlan=41,
+                              vrrp={"instances": [
+                                  {"side": "lan", "vlan": 41, "vip": "10.9.9.9"}
+                              ]})]}
+    resp = client.post("/api/sites", json=payload)
+    assert resp.status_code == 400
+    assert any("inside the LAN subnet" in e for e in resp.json()["errors"]["0"]["vrrp"])
+
+
+def test_v1_ha_payload_derives_default_vrrp_instance(client: TestClient):
+    """Review finding 5: bare v1 HA payloads (no vrrp.instances) keep saving
+    with a derived default lan instance (group from legacy vrrp_group)."""
+    v1_site = site(code="V1TST", lan_cidr="192.168.42.0/24", vlan=42,
+                   vrrp_group=42, vrrp=None)
+    resp = client.post("/api/sites", json={"sites": [v1_site]})
+    assert resp.status_code == 200, resp.text
+    manifest = client.get("/api/sites/V1TST/manifest").json()
+    assert manifest["deployment_type"] == "edge_ha"
+    assert manifest["vrrp"]["instances"] == [
+        {"side": "lan", "vlan": 42, "vip": "192.168.42.1", "group": 42}
+    ]
+    client.delete("/api/sites/V1TST")
+
+
+def test_testrun_list_skips_unfetchable_ids(client: TestClient, tmp_path: Path):
+    """Review finding 6: a foreign dispatch file whose stem is not a valid
+    run id is never listed (listed ids must stay fetchable)."""
+    dispatch = tmp_path / "dispatch"
+    dispatch.mkdir(parents=True, exist_ok=True)
+    (dispatch / "foo.bar.json").write_text(
+        json.dumps({"code": "RVB1", "manifest": {}}), encoding="utf-8")
+    resp = client.get("/api/testruns")
+    assert resp.status_code == 200
+    assert all(r["run_id"] != "foo.bar" for r in resp.json()["testruns"])
+
+
+def test_checks_panel_escapes_all_dynamic_values():
+    """Review finding 7: static guard — every template interpolation inside
+    checksPanelHTML must go through esc()/checkStatusClass(), and the only
+    bare interpolations are pre-escaped local variables."""
+    src = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+    match = re.search(r"function checksPanelHTML\(run\)\{(.*?)\n\}", src, re.S)
+    assert match, "checksPanelHTML not found in index.html"
+    body = match.group(1)
+    # the pre-escaped locals (see their esc() definitions in the same body)
+    for expr in re.findall(r"\$\{([^}]+)\}", body):
+        assert expr in ("name", "cls", "status", "detailHTML") or (
+            "esc(" in expr or "checkStatusClass(" in expr
+        ), f"unescaped interpolation in checksPanelHTML: ${{{expr}}}"
+    assert "const name = esc(" in body
+    assert "const status = esc(" in body

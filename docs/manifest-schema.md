@@ -57,7 +57,7 @@ Key order (contract): `schema_version, generated_utc, site, lan, edge_ha, deploy
 | `standalone` | ec01 only | `false` | `null` | `null` |
 
 - `edge_ha` is now **derived**: `true` only when `deployment_type == "edge_ha"`. It stays in the manifest for pipeline compatibility — new pipelines should read `deployment_type`.
-- Legacy input (v1 API clients): a bare `edge_ha: true` maps to `edge_ha`, `edge_ha: false` maps to `standalone`; an explicit `deployment_type` always wins.
+- Legacy input (v1 API clients): a bare `edge_ha: true` maps to `edge_ha`, `edge_ha: false` maps to `standalone`; an explicit `deployment_type` always wins. An HA payload with **no** `vrrp.instances` is not rejected — a default lan-side instance is derived (VIP = LAN gateway `.1`, `group` = legacy `vrrp_group` else the LAN VLAN), exactly as the UI prefills.
 
 ### `vrrp` instance list
 

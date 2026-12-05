@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
@@ -18,7 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import geocode
 from .schemas import SiteSubmission, build_manifest, summarize
@@ -137,7 +139,15 @@ def api_validate(submission: SiteSubmission) -> dict[str, Any]:
 class GeocodeRequest(BaseModel):
     """Body for ``POST /api/geocode``: ``{"address": "..."}``."""
 
-    address: str = ""
+    #: 300 caps the urlencoded outbound request (Nominatim rejects absurd
+    #: queries anyway) and keeps oversized bodies from being echoed in 404s.
+    address: str = Field(default="", max_length=300)
+
+
+#: Outbound geocoding is bounded: at most two concurrent fetches, everything
+#: else fails fast instead of pinning the shared anyio threadpool (the whole
+#: service runs sync handlers, so the pool IS the service).
+_GEOCODE_SLOTS = threading.Semaphore(2)
 
 
 @app.post("/api/geocode")
@@ -150,13 +160,21 @@ def api_geocode(payload: GeocodeRequest) -> Any:
     address = (payload.address or "").strip()
     if not address:
         raise HTTPException(status_code=404, detail="address is required")
-    try:
-        result = geocode.geocode(address)  # tests monkeypatch app.geocode.geocode
-    except Exception:  # noqa: BLE001 - any transport/parse error -> clean 404
+    if not _GEOCODE_SLOTS.acquire(blocking=False):
+        # Fail fast rather than queue: keeps geocode load off the worker pool.
         raise HTTPException(
-            status_code=404,
-            detail="geocoding failed — check the address or try again later",
-        ) from None
+            status_code=503, detail="geocoder busy — try again shortly"
+        )
+    try:
+        try:
+            result = geocode.geocode(address)  # tests monkeypatch app.geocode.geocode
+        except Exception:  # noqa: BLE001 - any transport/parse error -> clean 404
+            raise HTTPException(
+                status_code=404,
+                detail="geocoding failed — check the address or try again later",
+            ) from None
+    finally:
+        _GEOCODE_SLOTS.release()
     if result is None:
         raise HTTPException(
             status_code=404, detail=f"no geocode result for '{address}'"
@@ -292,12 +310,16 @@ def api_list_testruns() -> dict[str, Any]:
         if run is None:
             continue
         run_id = str(run.get("run_id") or path.stem)
+        if not RUN_ID_RE.fullmatch(run_id):
+            continue  # foreign file: listed ids must stay fetchable
         merged[run_id] = {**_run_row(run, "queued"), "run_id": run_id}
     for path in sorted(testruns_dir().glob("*.json")):
         run = _read_run(path)
         if run is None:
             continue
         run_id = str(run.get("run_id") or path.stem)
+        if not RUN_ID_RE.fullmatch(run_id):
+            continue  # foreign file: listed ids must stay fetchable
         row = {**_run_row(run, _run_status(run)), "run_id": run_id}
         if run_id in merged:
             # completed result supersedes the still-queued job for that run

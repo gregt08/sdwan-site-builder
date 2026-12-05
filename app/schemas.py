@@ -235,6 +235,23 @@ class SiteSubmission(BaseModel):
 
 
 # ------------------------------------------------------------- manifest build
+def derived_vrrp_instance(site: SiteInput) -> dict[str, Any]:
+    """Default LAN VRRP instance for an HA site that supplies none.
+
+    Mirrors the UI prefill: VRRP on the site VLAN with the LAN gateway
+    (``.1``) as VIP; group follows the legacy ``vrrp_group`` when present,
+    else the VLAN. Used by both validate_submission and build_manifest so
+    v1-style HA payloads (bare ``edge_ha: true``) keep saving.
+    """
+    net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
+    return {
+        "side": "lan",
+        "vlan": site.vlan,
+        "vip": str(net.network_address + 1),
+        "group": site.vrrp_group if site.vrrp_group is not None else site.vlan,
+    }
+
+
 def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
     """Override value if supplied, else the derived host (``.1``/``.2``/``.3``)."""
     if raw is None or not str(raw).strip():
@@ -265,6 +282,9 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
                     "group": inst.group if inst.group is not None else inst.vlan,
                 }
             )
+        if not instances:
+            # v1-style HA payload: same default instance validate derives.
+            instances = [derived_vrrp_instance(site)]
         ec01_pri = vrrp_in.ec01_priority
         if ec01_pri is None:
             ec01_pri = site.ec01_priority

@@ -525,7 +525,18 @@ function handleFieldEvent(el){
   if (vrrpM){
     const it = s.vrrpInstances[Number(vrrpM[2])];
     if (it){
-      if (vrrpM[1] === "side") it.side = el.value;
+      if (vrrpM[1] === "side"){
+        it.side = el.value;
+        if (el.value === "wan"){
+          // A wan-side row must never inherit the auto-prefilled LAN
+          // gateway VIP — clear it and mark touched so the user types one.
+          it.vip = ""; it.vipTouched = true;
+        } else {
+          // Back to lan: release the touched flag so refreshDerived's
+          // LAN-gateway prefill applies again on the next render.
+          it.vipTouched = false;
+        }
+      }
       else if (vrrpM[1] === "vlan"){ it.vlan = el.value; it.vlanTouched = true; }
       else { it.vip = el.value; it.vipTouched = true; }
     }
