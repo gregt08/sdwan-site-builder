@@ -1,0 +1,253 @@
+"""Pydantic v2 schemas and manifest construction for SD-WAN Site Builder.
+
+The app holds no credentials: it is a spec-capture and manifest-generation
+tool only.  Input is loosely typed here (semantic rules live in
+``app.validate``) so every client mistake comes back as
+``{site_index: {field: [msgs]}}`` instead of a raw FastAPI 422.
+"""
+from __future__ import annotations
+
+import ipaddress
+from datetime import datetime, timezone
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
+
+# ------------------------------------------------------------------ constants
+COUNTRIES: list[str] = [
+    "US", "CA", "MX", "GB", "IE", "FR", "DE", "NL", "BE", "LU", "ES", "PT",
+    "IT", "CH", "AT", "SE", "NO", "DK", "FI", "PL", "CZ", "SK", "HU", "RO",
+    "BG", "GR", "TR", "IL", "SA", "AE", "IN", "SG", "JP", "KR", "AU", "NZ",
+    "HK", "TW", "TH", "VN", "PH", "ID", "MY", "BR", "AR", "CL", "CO", "PE",
+    "ZA", "EG", "KE", "NG",
+]
+
+TIMEZONES: list[str] = [
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "America/Phoenix",
+    "UTC",
+]
+
+REGIONS: list[str] = [
+    "Default", "NorthAmerica", "EMEA", "APAC", "LatAm", "SouthAmerica",
+]
+
+IDS_MODES: list[str] = ["off", "ids", "ips_lookaside", "ips_inline"]
+
+#: display name -> licensed bandwidth in bps (Unlimited keeps the reference
+#: manifest's 1000000000 value; "1 Gbps" is the same cap with a distinct
+#: display label).
+TIER_BANDWIDTH: dict[str, int] = {
+    "Unlimited": 1000000000,
+    "1 Gbps": 1000000000,
+    "200 Mbps": 200000000,
+    "50 Mbps": 50000000,
+}
+
+TIER_DISPLAYS: list[str] = list(TIER_BANDWIDTH)
+
+DEFAULT_TEMPLATE_GROUPS: list[str] = [
+    "Default Template Group", "SEC", "PEER-PRIORITY",
+]
+
+DEFAULT_WAN_ECO1: list[str] = ["18", "19"]
+DEFAULT_WAN_ECO2: list[str] = ["19", "18"]
+
+
+# ------------------------------------------------------------------- schemas
+class WanLabels(BaseModel):
+    """WAN label pair; accepts ``["18","19"]`` or the text form ``"18,19"``."""
+
+    ec01: list[str] = Field(default_factory=lambda: list(DEFAULT_WAN_ECO1))
+    ec02: list[str] = Field(default_factory=lambda: list(DEFAULT_WAN_ECO2))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            data = {"ec01": data}
+        if not isinstance(data, dict):
+            return data
+        out: dict[str, Any] = {}
+        for key in ("ec01", "ec02"):
+            if key not in data or data[key] is None:
+                continue
+            val = data[key]
+            if isinstance(val, str):
+                out[key] = [p.strip() for p in val.split(",") if p.strip()]
+            elif isinstance(val, (list, tuple)):
+                out[key] = [str(p).strip() for p in val if str(p).strip()]
+            else:
+                out[key] = [str(val)]
+        return out
+
+
+class SiteInput(BaseModel):
+    """One client-site spec as posted by the form / API client."""
+
+    name: str = ""
+    code: str = ""
+    address: str = ""
+    country_code: str = "US"
+    timezone: str = "America/New_York"
+    lat: float | None = None
+    lng: float | None = None
+    notes: str = ""
+
+    lan_cidr: str = ""
+    vlan: int | None = None
+    gateway_ip: str | None = None
+    ec01_ip: str | None = None
+    ec02_ip: str | None = None
+
+    edge_ha: bool = True
+    vrrp_group: int | None = None
+    ec01_priority: int | None = None
+    ec02_priority: int | None = None
+
+    hpe_sse: bool = True
+    mist_onboarding: bool = True
+    ids_mode: str = "ips_lookaside"
+    advanced_security_license: bool = True
+
+    template_groups: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_TEMPLATE_GROUPS)
+    )
+    region: str = "NorthAmerica"
+    base_license_tier: str = "Unlimited"
+    wan_labels: WanLabels = Field(default_factory=WanLabels)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _templates_from_text(cls, data: Any) -> Any:
+        """Allow ``template_groups`` as a multi-line string (curl friendly)."""
+        if isinstance(data, dict) and isinstance(data.get("template_groups"), str):
+            data = dict(data)
+            data["template_groups"] = [
+                line for line in data["template_groups"].splitlines() if line.strip()
+            ]
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, data: Any) -> Any:
+        """Reject ``true``/``false`` for integer fields instead of letting
+        pydantic coerce them (``vlan: true`` must not silently become VLAN 1)."""
+        if isinstance(data, dict):
+            data = dict(data)
+            for key in ("vlan", "vrrp_group", "ec01_priority", "ec02_priority"):
+                if isinstance(data.get(key), bool):
+                    data[key] = "not-an-integer"  # forces a clean validation error
+        return data
+
+
+class SiteSubmission(BaseModel):
+    """Batch body: ``{"sites": [...]}`` (a bare list is accepted too)."""
+
+    sites: list[SiteInput] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_bare_list(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            return {"sites": data}
+        return data
+
+
+# ------------------------------------------------------------- manifest build
+def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
+    """Override value if supplied, else the derived host (``.1``/``.2``/``.3``)."""
+    if raw is None or not str(raw).strip():
+        return str(net.network_address + index)
+    return str(ipaddress.ip_address(str(raw).strip()))
+
+
+def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[str, Any]:
+    """Build the exported manifest with keys in the contract's exact order."""
+    net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
+    vlan = site.vlan
+    edge_ha = bool(site.edge_ha)
+
+    if generated_utc is None:
+        generated_utc = datetime.now(timezone.utc).isoformat()
+
+    if edge_ha:
+        group = site.vrrp_group if site.vrrp_group is not None else vlan
+        vrrp: dict[str, Any] | None = {
+            "group": group,
+            "ec01_priority": (
+                site.ec01_priority if site.ec01_priority is not None else 200
+            ),
+            "ec02_priority": (
+                site.ec02_priority if site.ec02_priority is not None else 128
+            ),
+        }
+        ec02_ip: str | None = _host(site.ec02_ip, net, 3)
+    else:
+        # edge_ha false -> single-appliance semantics: VRRP + EC02 dropped.
+        vrrp = None
+        ec02_ip = None
+
+    return {
+        "schema_version": 1,
+        "generated_utc": generated_utc,
+        "site": {
+            "name": site.name,
+            "code": site.code,
+            "address": site.address,
+            "country_code": site.country_code,
+            "timezone": site.timezone,
+            "lat": site.lat,
+            "lng": site.lng,
+            "geocode_needed": (site.lat is None or site.lng is None),
+            "notes": site.notes,
+        },
+        "lan": {
+            "cidr": str(net),
+            "vlan": vlan,
+            "gateway": _host(site.gateway_ip, net, 1),
+            "ec01_ip": _host(site.ec01_ip, net, 2),
+            "ec02_ip": ec02_ip,
+        },
+        "edge_ha": edge_ha,
+        "vrrp": vrrp,
+        "wan_labels": {
+            "ec01": list(site.wan_labels.ec01),
+            "ec02": list(site.wan_labels.ec02),
+        },
+        "region": site.region,
+        "template_groups": [
+            g.strip() for g in site.template_groups if str(g).strip()
+        ],
+        "base_license_tier": {
+            "display": site.base_license_tier,
+            "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),
+        },
+        "advanced_security_license": bool(site.advanced_security_license),
+        "ids_mode": site.ids_mode,
+        "hpe_sse": bool(site.hpe_sse),
+        "mist_onboarding": bool(site.mist_onboarding),
+    }
+
+
+def summarize(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Row shape for the saved-sites table (GET /api/sites)."""
+    site = manifest.get("site") or {}
+    lan = manifest.get("lan") or {}
+    tier = manifest.get("base_license_tier") or {}
+    return {
+        "code": site.get("code"),
+        "name": site.get("name"),
+        "lan": lan.get("cidr"),
+        "vlan": lan.get("vlan"),
+        "edge_ha": manifest.get("edge_ha"),
+        "hpe_sse": manifest.get("hpe_sse"),
+        "mist_onboarding": manifest.get("mist_onboarding"),
+        "advanced_security_license": manifest.get("advanced_security_license"),
+        "ids_mode": manifest.get("ids_mode"),
+        "region": manifest.get("region"),
+        "base_license_tier": tier.get("display"),
+    }
