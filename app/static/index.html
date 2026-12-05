@@ -58,6 +58,7 @@
   textarea{resize:vertical;min-height:64px;font-size:13px}
   .msg{font-size:12px;min-height:0}
   .msg.err{color:var(--bad)}
+  .msg.note{color:var(--accent);background:#eef5ff;border-left:3px solid #7fb0ff;padding:2px 6px;border-radius:3px}
   .msg.warn{color:var(--warn);background:#fff6e8;border-left:3px solid #f0b45a;padding:2px 6px;border-radius:3px}
   .msg-global{grid-column:1 / -1}
   .check{flex-direction:row;align-items:center;gap:8px}
@@ -255,6 +256,7 @@ function newSite(){
     hpe_sse: d.hpe_sse, mist: d.mist, ids_mode: d.ids_mode, adv: d.adv,
     templates: d.templates, region: d.region, tier: d.tier,
     wan_ec01: d.wan_ec01, wan_ec02: d.wan_ec02, notes: "",
+    geocodeNote: null,
     errors: {}, warnings: {}, status: ""
   };
 }
@@ -325,8 +327,9 @@ function cardHTML(s, i){
       ${sel("country_code", COUNTRIES, s.country, "Country")}
       ${sel("timezone", TIMEZONES, s.timezone, "Timezone")}
       ${sel("region", REGIONS, s.region, "Region")}
-      ${g("lat", `<label>Latitude</label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
+      ${g("lat", `<label>Latitude <button type="button" class="mini" data-geocode title="Resolve lat/lng from the address via Nominatim">Geocode</button></label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
       ${g("lng", `<label>Longitude</label><input type="text" inputmode="decimal" data-field="lng" value="${esc(s.lng)}" placeholder="optional">`)}
+      <div class="field span2" data-f="geocode"><div class="msg" data-msg="geocode"></div></div>
       <div class="section">LAN / VLAN / appliance IPs</div>
       ${g("lan_cidr", `<label>LAN subnet (/24 in 192.168.0.0/16)</label><input type="text" data-field="lan_cidr" value="${esc(s.lan)}" placeholder="192.168.248.0/24" autocomplete="off">`, "span2")}
       ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`)}
@@ -389,6 +392,13 @@ function renderMsgs(i){
   };
   put("err", s.errors);
   put("warn", s.warnings);
+  if (s.geocodeNote){
+    const el = card.querySelector('.msg[data-msg="geocode"]');
+    if (el){
+      el.classList.add(s.geocodeNote.kind === "err" ? "err" : "note");
+      el.textContent = s.geocodeNote.text;
+    }
+  }
 }
 
 function renderStatuses(){
@@ -449,7 +459,7 @@ function handleFieldEvent(el){
       if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
       break;
     case "code": s.code = el.value; s.codeTouched = true; break;
-    case "address": s.address = el.value; break;
+    case "address": s.address = el.value; s.geocodeNote = null; break;
     case "country_code": s.country = el.value; break;
     case "timezone": s.timezone = el.value; break;
     case "region": s.region = el.value; break;
@@ -513,6 +523,12 @@ function clearMsg(i, field){
 cardsEl.addEventListener("input", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
 cardsEl.addEventListener("change", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
 cardsEl.addEventListener("click", e => {
+  const geo = e.target.closest("[data-geocode]");
+  if (geo){
+    const geoCard = geo.closest(".site-card");
+    if (geoCard) doGeocode(Number(geoCard.dataset.idx), geo);
+    return;
+  }
   const auto = e.target.closest("[data-auto]");
   if (!auto) return;
   const card = auto.closest(".site-card");
@@ -617,6 +633,43 @@ async function doExport(){
   }
   downloadBlob(await res.blob(), "sdwan-site-manifests.zip");
   setGlobal("Downloaded sdwan-site-manifests.zip", "ok");
+}
+
+/* -------------------------------------------------------------- geocoding */
+async function doGeocode(i, btn){
+  const s = sites[i];
+  const addr = String(s.address || "").trim();
+  const note = (kind, text) => { s.geocodeNote = { kind: kind, text: text }; renderMsgs(i); };
+  if (!addr){ note("err", "Enter an address before geocoding."); return; }
+  btn.disabled = true;
+  btn.textContent = "…";
+  note("ok", "Geocoding…");
+  try {
+    const res = await fetch("/api/geocode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address: addr })
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (res.ok && data && typeof data.lat === "number" && typeof data.lng === "number"){
+      s.lat = String(data.lat);
+      s.lng = String(data.lng);
+      setField(i, "lat", s.lat);
+      setField(i, "lng", s.lng);
+      const prov = data.provenance ? String(data.provenance) : "";
+      const where = data.display_name ? String(data.display_name) + " — " : "";
+      note("ok", where + prov);
+    } else {
+      const detail = data && data.detail ? String(data.detail) : "Geocode failed (" + res.status + ").";
+      note("err", detail);
+    }
+  } catch (e) {
+    note("err", "Geocode request failed — try again.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Geocode";
+  }
 }
 
 /* ----------------------------------------------------------- saved-sites UI */

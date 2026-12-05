@@ -411,3 +411,121 @@ def test_save_response_leaks_no_paths(client: TestClient):
     resp = save(client, site())
     assert resp.status_code == 200
     assert "path" not in resp.text  # no absolute filesystem paths in responses
+
+
+# ----------------------------------------------------------------- geocoding
+def test_geocode_endpoint_success(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Fake geocoder: POST /api/geocode returns the geocode dict unchanged."""
+    from app import geocode as geocode_module
+
+    calls: list[str] = []
+
+    def fake(address: str):
+        calls.append(address)
+        return {
+            "lat": 39.5, "lng": -84.2,
+            "display_name": "42 Canal Rd, Riverbend, OH",
+            "provenance": "Nominatim street-level centroid - confirm if precision matters",
+        }
+
+    monkeypatch.setattr(geocode_module, "geocode", fake)
+    resp = client.post("/api/geocode", json={"address": "  42 Canal Rd, Riverbend, OH "})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["lat"] == 39.5 and data["lng"] == -84.2
+    assert data["display_name"] == "42 Canal Rd, Riverbend, OH"
+    assert data["provenance"] == (
+        "Nominatim street-level centroid - confirm if precision matters"
+    )
+    assert calls == ["42 Canal Rd, Riverbend, OH"]  # trimmed before lookup
+
+
+def test_geocode_endpoint_no_result_is_404(client: TestClient,
+                                           monkeypatch: pytest.MonkeyPatch):
+    from app import geocode as geocode_module
+
+    monkeypatch.setattr(geocode_module, "geocode", lambda address: None)
+    resp = client.post("/api/geocode", json={"address": "nowhere kansas"})
+    assert resp.status_code == 404
+    detail = resp.json()["detail"]
+    assert "no geocode result" in detail and "nowhere kansas" in detail
+
+
+def test_geocode_endpoint_blank_address_is_404(client: TestClient):
+    resp = client.post("/api/geocode", json={"address": "   "})
+    assert resp.status_code == 404
+    assert "address is required" in resp.json()["detail"]
+    assert client.post("/api/geocode", json={}).status_code == 404
+
+
+def test_geocode_endpoint_errors_never_leak_stack_traces(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    """A broken geocoder must surface as a clean 404 detail, not a 500."""
+    from app import geocode as geocode_module
+
+    def boom(address: str):
+        raise RuntimeError("connect timeout: secret internal host:8443")
+
+    monkeypatch.setattr(geocode_module, "geocode", boom)
+    resp = client.post("/api/geocode", json={"address": "1 Main St"})
+    assert resp.status_code == 404
+    body = resp.text
+    assert "Traceback" not in body and "secret internal host" not in body
+    assert "geocoding failed" in resp.json()["detail"]
+
+
+def test_geocode_cache_hit_skips_http(client: TestClient,
+                                      monkeypatch: pytest.MonkeyPatch):
+    """Second lookup of the same normalized address is served from
+    $DATA_DIR/geocache.json — the HTTP fetcher runs exactly once."""
+    from app import geocode as geocode_module
+
+    hits: list[str] = []
+
+    def fake_fetch(address: str):
+        hits.append(address)
+        return {
+            "lat": 30.09, "lng": -95.45,
+            "display_name": "Spring, TX",
+            "provenance": geocode_module.PROVENANCE,
+        }
+
+    monkeypatch.setattr(geocode_module, "_fetch", fake_fetch)
+
+    first = geocode_module.geocode("1701 E Mossy Oaks Rd,   Spring, TX")
+    second = geocode_module.geocode("1701 E mossy oaks rd, spring, tx")
+    assert first is not None and second is not None
+    assert first["lat"] == 30.09 and second["lat"] == 30.09
+    assert first["provenance"] == geocode_module.PROVENANCE
+    assert len(hits) == 1  # normalized-address cache hit, no second HTTP call
+
+    cache_file = tmp_cache_path(client)
+    assert cache_file.is_file()
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "1701 e mossy oaks rd, spring, tx" in cached
+
+
+def test_geocode_corrupt_cache_is_tolerated(client: TestClient,
+                                            monkeypatch: pytest.MonkeyPatch):
+    """A corrupt geocache.json must neither break the read nor the write."""
+    from app import geocode as geocode_module
+
+    cache_file = tmp_cache_path(client)
+    cache_file.write_text("{ not json at all", encoding="utf-8")
+    monkeypatch.setattr(
+        geocode_module, "_fetch",
+        lambda address: {"lat": 1.0, "lng": 2.0, "display_name": "x",
+                         "provenance": geocode_module.PROVENANCE},
+    )
+    result = geocode_module.geocode("1 Test Lane")
+    assert result is not None and result["lat"] == 1.0
+    reloaded = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "1 test lane" in reloaded
+
+
+def tmp_cache_path(client: TestClient) -> Path:
+    """$DATA_DIR/geocache.json for the fixture's tmp DATA_DIR."""
+    import os
+
+    return Path(os.environ["DATA_DIR"]) / "geocache.json"

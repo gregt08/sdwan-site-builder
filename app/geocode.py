@@ -1,0 +1,111 @@
+"""Nominatim (OpenStreetMap) forward geocoding for SD-WAN Site Builder.
+
+Issue #5: resolve a site address to lat/lng before Orchestrator approval.
+No credentials are involved — Nominatim is a free, unauthenticated OSM
+service — and results are cached per normalized address in
+``$DATA_DIR/geocache.json`` so repeated lookups never hit the network.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+#: Nominatim's usage policy requires an identifying User-Agent.
+USER_AGENT = "sdwan-site-builder/1.1 (lab tool)"
+TIMEOUT_S = 10
+PROVENANCE = "Nominatim street-level centroid - confirm if precision matters"
+
+
+def data_dir() -> Path:
+    """JSON storage root: ``/data`` in Docker, ``$DATA_DIR`` elsewhere."""
+    return Path(os.environ.get("DATA_DIR", "/data"))
+
+
+def _cache_path() -> Path:
+    return data_dir() / "geocache.json"
+
+
+def normalize(address: str) -> str:
+    """Cache key: whitespace collapsed, case-folded."""
+    return " ".join(str(address or "").split()).lower()
+
+
+def _read_cache() -> dict[str, Any]:
+    """Tolerant read: missing/corrupt/non-object cache is just a miss."""
+    try:
+        raw = json.loads(_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # incl. JSONDecodeError, UnicodeDecodeError
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_cache(cache: dict[str, Any]) -> None:
+    """Tolerant write: a cache problem must never fail the request."""
+    try:
+        path = _cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _fetch(address: str) -> dict[str, Any] | None:
+    """One HTTP GET against Nominatim; None means 'no result'."""
+    query = urlencode({"q": address, "format": "json", "limit": 1})
+    request = Request(
+        f"{NOMINATIM_URL}?{query}", headers={"User-Agent": USER_AGENT}
+    )
+    with urlopen(request, timeout=TIMEOUT_S) as response:  # noqa: S310 - fixed host
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, list) or not payload:
+        return None
+    first = payload[0]
+    if not isinstance(first, dict):
+        return None
+    try:
+        lat = float(first["lat"])
+        lng = float(first["lon"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "lat": lat,
+        "lng": lng,
+        "display_name": str(first.get("display_name") or ""),
+        "provenance": PROVENANCE,
+    }
+
+
+def geocode(address: str) -> dict[str, Any] | None:
+    """Geocode an address via Nominatim.
+
+    Returns ``{lat, lng, display_name, provenance}`` on success and ``None``
+    when the service has no result.  Cached by normalized address; network
+    errors propagate to the caller (the API layer turns them into a clean
+    404 with a detail, never a stack trace).
+    """
+    key = normalize(address)
+    if not key:
+        return None
+    cached = _read_cache().get(key)
+    if isinstance(cached, dict) and {"lat", "lng"} <= set(cached):
+        return {
+            "lat": float(cached["lat"]),
+            "lng": float(cached["lng"]),
+            "display_name": str(cached.get("display_name") or ""),
+            "provenance": str(cached.get("provenance") or PROVENANCE),
+        }
+    result = _fetch(address)
+    if result is None:
+        return None
+    cache = _read_cache()
+    cache[key] = result
+    _write_cache(cache)
+    return result

@@ -16,7 +16,9 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel
 
+from . import geocode
 from .schemas import SiteSubmission, build_manifest, summarize
 from .validate import CODE_RE, load_seed, validate_submission
 
@@ -109,6 +111,36 @@ def api_validate(submission: SiteSubmission) -> dict[str, Any]:
     """Server-side validation -> {valid, errors, warnings} (per-site, per-field)."""
     errors, warnings = validate_submission(submission.sites, data_dir())
     return {"valid": not errors, "errors": errors, "warnings": warnings}
+
+
+class GeocodeRequest(BaseModel):
+    """Body for ``POST /api/geocode``: ``{"address": "..."}``."""
+
+    address: str = ""
+
+
+@app.post("/api/geocode")
+def api_geocode(payload: GeocodeRequest) -> Any:
+    """Forward-geocode an address (Nominatim) -> {lat, lng, display_name, provenance}.
+
+    Every failure is a 404 with a human-readable detail — network errors,
+    empty addresses and no-result lookups never surface a stack trace.
+    """
+    address = (payload.address or "").strip()
+    if not address:
+        raise HTTPException(status_code=404, detail="address is required")
+    try:
+        result = geocode.geocode(address)  # tests monkeypatch app.geocode.geocode
+    except Exception:  # noqa: BLE001 - any transport/parse error -> clean 404
+        raise HTTPException(
+            status_code=404,
+            detail="geocoding failed — check the address or try again later",
+        ) from None
+    if result is None:
+        raise HTTPException(
+            status_code=404, detail=f"no geocode result for '{address}'"
+        )
+    return result
 
 
 @app.post("/api/sites")
