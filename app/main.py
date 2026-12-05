@@ -23,12 +23,17 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import geocode
+from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import SiteSubmission, build_manifest, summarize
-from .validate import CODE_RE, load_seed, validate_submission
+from .validate import CODE_RE, conflict_message, load_seed, parse_lan, validate_submission
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 2 * 1024 * 1024  # reject requests over 2 MB
+
+#: Live option service (issues #16-#18).  Tests swap this module global for
+#: a service built from stub fetchers — the real adapters never run in CI.
+OPTIONS: OptionsService = SERVICE
 
 
 def data_dir() -> Path:
@@ -129,11 +134,98 @@ def api_seed() -> dict[str, Any]:
     return load_seed(data_dir())
 
 
+# ------------------------------------------------------- live options (#17)
+@app.get("/api/options")
+def api_options() -> dict[str, Any]:
+    """All three sources + per-source status, occupied union, free /24s.
+
+    Never raises: a dead or unconfigured upstream just shows up as
+    ``offline``/``cached`` with the static fallback lists, so the page (which
+    fetches this after render) always gets a usable answer.
+    """
+    try:
+        return OPTIONS.snapshot(data_dir())
+    except Exception:  # noqa: BLE001 - options must never 500 the form
+        return {
+            "generated_utc": None,
+            "ttl_seconds": OPTIONS.ttl,
+            "sources": {name: {"source": name, "status": "offline",
+                               "updated_utc": None,
+                               "error": "options unavailable", "detail": None}
+                        for name in SOURCES},
+            "options": {name: {} for name in SOURCES},
+            "static": {},
+            "occupied": [],
+            "next_free": [],
+        }
+
+
+@app.get("/api/options/{source}")
+def api_option_source(source: str) -> Any:
+    """One source: ``{source, status, updated_utc, error, options}``."""
+    if source not in SOURCES:
+        raise HTTPException(status_code=404, detail=f"unknown option source '{source}'")
+    try:
+        return OPTIONS.source_payload(source)
+    except KeyError as exc:  # defensive: source list and SOURCES stay in step
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+# ------------------------------------------------- live LAN validation (#18)
+@app.get("/api/validate/lan")
+def api_validate_lan(cidr: str = "") -> Any:
+    """Real-time occupied/reserved check for one candidate LAN subnet.
+
+    Returns ``{cidr, valid, conflicts, messages, occupied, next_free}``.
+    A malformed/out-of-range cidr is a 422 (FastAPI's own shape) so the
+    picker can never send anything the manifest gate would reject later.
+    """
+    net, err = parse_lan(cidr)
+    if err:
+        raise HTTPException(status_code=422, detail=err)
+    assert net is not None
+    occupied = OPTIONS.occupied(data_dir())
+    conflicts = find_conflicts(net, occupied)
+    return {
+        "cidr": str(net),
+        "valid": not conflicts,
+        "conflicts": conflicts,
+        # ready-made messages, same wording the save gate uses
+        "messages": [conflict_message(c, str(net)) for c in conflicts],
+        "occupied": occupied,
+        "next_free": free_subnets(occupied),
+    }
+
+
 @app.post("/api/validate")
 def api_validate(submission: SiteSubmission) -> dict[str, Any]:
-    """Server-side validation -> {valid, errors, warnings} (per-site, per-field)."""
-    errors, warnings = validate_submission(submission.sites, data_dir())
+    """Server-side validation -> {valid, errors, warnings} (per-site, per-field).
+
+    Runs against the LIVE option lists (Orchestrator/Mist) and the live
+    occupied union; both degrade to the static/reserved sets when a source is
+    down, so validation is never blocked by an unreachable upstream.
+    """
+    errors, warnings = validate_submission(
+        submission.sites, data_dir(),
+        options=_live_options(), occupied=_occupied(),
+    )
     return {"valid": not errors, "errors": errors, "warnings": warnings}
+
+
+def _live_options() -> dict[str, Any]:
+    """Live option lists only (static fallbacks live inside validate)."""
+    try:
+        return OPTIONS.live_lists()
+    except Exception:  # noqa: BLE001 - a dead source must not block validation
+        return {}
+
+
+def _occupied() -> list[dict[str, Any]]:
+    """Reserved + UniFi + saved-site union (issue #18), never raises."""
+    try:
+        return OPTIONS.occupied(data_dir())
+    except Exception:  # noqa: BLE001 - worst case: static reserved set only
+        return []
 
 
 class GeocodeRequest(BaseModel):
@@ -184,8 +276,17 @@ def api_geocode(payload: GeocodeRequest) -> Any:
 
 @app.post("/api/sites")
 def api_save(submission: SiteSubmission) -> Any:
-    """Validate the batch, then persist each site to $DATA_DIR/sites/<code>.json."""
-    errors, warnings = validate_submission(submission.sites, data_dir())
+    """Validate the batch, then persist each site to $DATA_DIR/sites/<code>.json.
+
+    The gate includes the live occupied union (issue #18): a LAN overlapping
+    a UniFi network, a saved site or a reserved range is rejected here with
+    the owning source named — the client-side picker check is convenience
+    only, this is the enforcement point.
+    """
+    errors, warnings = validate_submission(
+        submission.sites, data_dir(),
+        options=_live_options(), occupied=_occupied(),
+    )
     if errors:
         return JSONResponse(
             status_code=400,
