@@ -58,6 +58,7 @@
   textarea{resize:vertical;min-height:64px;font-size:13px}
   .msg{font-size:12px;min-height:0}
   .msg.err{color:var(--bad)}
+  .msg.note{color:var(--accent);background:#eef5ff;border-left:3px solid #7fb0ff;padding:2px 6px;border-radius:3px}
   .msg.warn{color:var(--warn);background:#fff6e8;border-left:3px solid #f0b45a;padding:2px 6px;border-radius:3px}
   .msg-global{grid-column:1 / -1}
   .check{flex-direction:row;align-items:center;gap:8px}
@@ -71,6 +72,12 @@
   .ha-off .ha-off-note{display:block}
   .wan-pair{display:flex;gap:8px}
   .wan-pair .field{flex:1}
+  .vrrp-rows{display:flex;flex-direction:column;gap:6px}
+  .vrrp-row{display:flex;gap:6px;align-items:center}
+  .vrrp-row select{width:92px;flex:0 0 auto}
+  .vrrp-row input{flex:1;min-width:0}
+  .vrrp-row button{flex:0 0 auto}
+  .vrrp-empty{font-size:12px;color:var(--muted);font-style:italic}
 
   .saved{margin-top:26px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
   .saved h2{margin:0 0 10px;font-size:15px}
@@ -95,6 +102,18 @@
   .modal-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
   .modal-head h3{margin:0;font-size:14px}
   #modalPre{margin:0;padding:14px;overflow:auto;font-size:12px;line-height:1.5;background:#fbfcfe;flex:1}
+  #modalPre[hidden],#modalBody[hidden]{display:none}
+  .modal-body{padding:14px;overflow:auto;flex:1;font-size:13px}
+  .checks-table{width:100%;border-collapse:collapse;font-size:13px}
+  .checks-table td{border-bottom:1px solid var(--line);padding:6px 8px;vertical-align:top}
+  .check-name{font-weight:600;white-space:nowrap}
+  .st-pass{color:var(--ok);font-weight:650}
+  .st-fail{color:var(--bad);font-weight:650}
+  .st-warn{color:var(--warn);font-weight:650}
+  .check-details{color:var(--muted);font-size:12px}
+  .check-details div{padding:1px 0}
+  .run-summary{margin-top:10px;padding:8px 10px;border-radius:6px;background:var(--pill);font-weight:600}
+  .run-pending{color:var(--muted)}
   footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
   @media (max-width:760px){.grid2{grid-template-columns:1fr}.defaults .row{flex-direction:column;align-items:stretch}}
 </style>
@@ -123,14 +142,14 @@
       <div class="field"><label for="dRegion">Region</label><select id="dRegion"></select></div>
       <div class="field"><label for="dIds">IDS/IPS mode</label><select id="dIds"></select></div>
       <div class="field"><label for="dTier">Base license</label><select id="dTier"></select></div>
-      <div class="field"><label for="dWanEc01">WAN ec01</label><input type="text" id="dWanEc01" value="18,19"></div>
-      <div class="field"><label for="dWanEc02">WAN ec02</label><input type="text" id="dWanEc02" value="19,18"></div>
+      <div class="field"><label for="dWanEc01">WAN ec01</label><input type="text" id="dWanEc01" value="LOCAL_INET,LOCAL_INET2"></div>
+      <div class="field"><label for="dWanEc02">WAN ec02</label><input type="text" id="dWanEc02" value="LOCAL_INET2,LOCAL_INET"></div>
       <div class="field"><label for="dTemplates">Template groups</label><textarea id="dTemplates" rows="3">Default Template Group
 SEC
 PEER-PRIORITY</textarea></div>
+      <div class="field"><label for="dDeployment">Deployment</label><select id="dDeployment"><option value="edge_ha" selected>edge_ha</option><option value="traditional_ha">traditional_ha</option><option value="standalone">standalone</option></select></div>
       <div class="field"><label>Toggles</label>
         <div style="display:flex;flex-wrap:wrap;gap:8px;padding-top:4px">
-          <label class="ovr"><input type="checkbox" id="dHa" checked> Edge HA</label>
           <label class="ovr"><input type="checkbox" id="dSse" checked> HPE SSE</label>
           <label class="ovr"><input type="checkbox" id="dMist" checked> Mist</label>
           <label class="ovr"><input type="checkbox" id="dAdv" checked> AdvSec</label>
@@ -174,6 +193,7 @@ PEER-PRIORITY</textarea></div>
   <div class="modal-box">
     <div class="modal-head"><h3 id="modalTitle">Manifest</h3><button type="button" id="modalClose">Close</button></div>
     <pre id="modalPre"></pre>
+    <div id="modalBody" class="modal-body" hidden></div>
   </div>
 </div>
 
@@ -195,13 +215,15 @@ const TIMEZONES = ["America/New_York","America/Chicago","America/Denver","Americ
 const REGIONS = ["Default","NorthAmerica","EMEA","APAC","LatAm","SouthAmerica"];
 const IDS_MODES = ["off","ids","ips_lookaside","ips_inline"];
 const TIERS = ["Unlimited","1 Gbps","200 Mbps","50 Mbps"];
+const DEPLOYMENT_TYPES = ["edge_ha","traditional_ha","standalone"];
+const VRRP_SIDES = ["lan","wan"];
 
 const BAR_DEFAULTS = {
   country: "US", timezone: "America/New_York", region: "NorthAmerica",
   ids_mode: "ips_lookaside", tier: "Unlimited",
-  wan_ec01: "18,19", wan_ec02: "19,18",
+  wan_ec01: "LOCAL_INET,LOCAL_INET2", wan_ec02: "LOCAL_INET2,LOCAL_INET",
   templates: "Default Template Group\nSEC\nPEER-PRIORITY",
-  edge_ha: true, hpe_sse: true, mist: true, adv: true
+  deployment: "edge_ha", hpe_sse: true, mist: true, adv: true
 };
 
 /* ------------------------------------------------------------------- state */
@@ -238,25 +260,45 @@ function barValues(){
     wan_ec01: g("dWanEc01").value || BAR_DEFAULTS.wan_ec01,
     wan_ec02: g("dWanEc02").value || BAR_DEFAULTS.wan_ec02,
     templates: g("dTemplates").value,
-    edge_ha: g("dHa").checked, hpe_sse: g("dSse").checked,
+    deployment: g("dDeployment").value || BAR_DEFAULTS.deployment,
+    hpe_sse: g("dSse").checked,
     mist: g("dMist").checked, adv: g("dAdv").checked
   };
 }
 
+/** Derived LAN gateway (VIP default for a new lan-side VRRP instance). */
+function derivedGw(s){
+  const base = parseLan(s.lan);
+  return base ? base + ".1" : "";
+}
+/** One default VRRP instance for the given deployment type (issue #9). */
+function newInstanceFor(dep, vlan, gw){
+  if (dep === "traditional_ha") return { side: "wan", vlan: "10", vip: "" };
+  return { side: "lan", vlan: String(vlan || ""), vip: gw || "" };
+}
+function defaultInstances(dep, vlan, gw){
+  return dep === "standalone" ? [] : [newInstanceFor(dep, vlan, gw)];
+}
+
 function newSite(){
   const d = barValues();
-  return {
+  const s = {
     name: "", code: "", codeTouched: false, address: "",
     country: d.country, timezone: d.timezone, lat: "", lng: "",
     lan: "", vlan: "", vlanTouched: false,
     ipOverride: { gateway: false, ec01: false, ec02: false },
     gw: "", ec1: "", ec2: "",
-    edge_ha: d.edge_ha, vrrp: "", vrrpTouched: false, pri1: 200, pri2: 128,
+    deployment_type: d.deployment, vrrpInstances: [], pri1: 200, pri2: 128,
     hpe_sse: d.hpe_sse, mist: d.mist, ids_mode: d.ids_mode, adv: d.adv,
     templates: d.templates, region: d.region, tier: d.tier,
     wan_ec01: d.wan_ec01, wan_ec02: d.wan_ec02, notes: "",
+    geocodeNote: null,
     errors: {}, warnings: {}, status: ""
   };
+  // Default instance: edge_ha -> one lan instance (vlan = LAN vlan),
+  // traditional_ha -> one wan instance on vlan 10 with a blank VIP.
+  s.vrrpInstances = defaultInstances(s.deployment_type, s.vlan, "");
+  return s;
 }
 
 /* --------------------------------------------------------- derivation helpers */
@@ -295,12 +337,18 @@ function refreshDerived(i){
   if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
   const dv = defaultVlan(s.lan);
   if (!s.vlanTouched && dv !== ""){ s.vlan = dv; setField(i, "vlan", dv); }
-  if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
   const base = parseLan(s.lan);
   if (base){
     if (!s.ipOverride.gateway){ s.gw = base + ".1"; setField(i, "gateway_ip", s.gw); }
     if (!s.ipOverride.ec01){ s.ec1 = base + ".2"; setField(i, "ec01_ip", s.ec1); }
     if (!s.ipOverride.ec02){ s.ec2 = base + ".3"; setField(i, "ec02_ip", s.ec2); }
+    // lan-side VRRP instances follow the LAN unless the user edited them
+    const gw = base + ".1";
+    s.vrrpInstances.forEach((it, n) => {
+      if (it.side !== "lan") return;
+      if (!it.vlanTouched){ it.vlan = String(s.vlan); setField(i, "vrrp_vlan_" + n, it.vlan); }
+      if (!it.vipTouched && gw){ it.vip = gw; setField(i, "vrrp_vip_" + n, gw); }
+    });
   }
 }
 
@@ -316,7 +364,7 @@ function cardHTML(s, i){
     `<div class="field check${cls ? " " + cls : ""}" data-f="${field}"><label class="chk"><input type="checkbox" data-field="${field}"${checked ? " checked" : ""}> ${label}</label><div class="msg" data-msg="${field}"></div></div>`;
 
   return `
-  <section class="site-card${s.edge_ha ? "" : " ha-off"}" data-idx="${i}">
+  <section class="site-card${s.deployment_type === "standalone" ? " ha-off" : ""}" data-idx="${i}">
     <div class="card-head"><span class="card-num">Site ${i + 1}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
     <div class="grid2">
       ${g("name", `<label>Site name</label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
@@ -325,18 +373,19 @@ function cardHTML(s, i){
       ${sel("country_code", COUNTRIES, s.country, "Country")}
       ${sel("timezone", TIMEZONES, s.timezone, "Timezone")}
       ${sel("region", REGIONS, s.region, "Region")}
-      ${g("lat", `<label>Latitude</label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
+      ${g("lat", `<label>Latitude <button type="button" class="mini" data-geocode title="Resolve lat/lng from the address via Nominatim">Geocode</button></label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
       ${g("lng", `<label>Longitude</label><input type="text" inputmode="decimal" data-field="lng" value="${esc(s.lng)}" placeholder="optional">`)}
+      <div class="field span2" data-f="geocode"><div class="msg" data-msg="geocode"></div></div>
       <div class="section">LAN / VLAN / appliance IPs</div>
       ${g("lan_cidr", `<label>LAN subnet (/24 in 192.168.0.0/16)</label><input type="text" data-field="lan_cidr" value="${esc(s.lan)}" placeholder="192.168.248.0/24" autocomplete="off">`, "span2")}
       ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`)}
-      ${g("vrrp_group", `<label>VRRP group (defaults to VLAN)</label><input type="text" inputmode="numeric" data-field="vrrp_group" value="${esc(s.vrrp)}">`)}
       ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway)}
       ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01)}
       ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only")}
-      <div class="section">Edge HA / failover</div>
-      ${chk("edge_ha", s.edge_ha, "Edge HA (VRRP failover)")}
-      <div class="ha-off-note">Edge HA off &mdash; single-appliance semantics: the manifest carries <code>ec01_ip</code> only; EC02, VRRP and failover fields are dropped.</div>
+      <div class="section">Deployment / HA / failover</div>
+      ${sel("deployment_type", DEPLOYMENT_TYPES, s.deployment_type, "Deployment type")}
+      <div class="ha-off-note">Standalone &mdash; single-appliance semantics: the manifest carries <code>ec01_ip</code> only; EC02, VRRP instances and failover fields are dropped.</div>
+      ${vrrpRowsHTML(s)}
       ${g("ec01_priority", `<label>EC01 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec01_priority" value="${esc(s.pri1)}">`, "ha-only")}
       ${g("ec02_priority", `<label>EC02 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec02_priority" value="${esc(s.pri2)}">`, "ha-only")}
       <div class="section">Licensing, security &amp; orchestration</div>
@@ -352,12 +401,33 @@ function cardHTML(s, i){
           <div class="field"><label>ec01</label><input type="text" data-field="wan_ec01" value="${esc(s.wan_ec01)}"></div>
           <div class="field"><label>ec02</label><input type="text" data-field="wan_ec02" value="${esc(s.wan_ec02)}"></div>
         </div>
+        <div style="font-size:11px;color:var(--muted)">1&ndash;2 label names per appliance, comma-separated: A&ndash;Z, 0&ndash;9, <code>_</code> or <code>-</code>, 2&ndash;32 chars each. Peer order is swapped by design &mdash; ec01 <code>LOCAL_INET,LOCAL_INET2</code> / ec02 <code>LOCAL_INET2,LOCAL_INET</code>.</div>
         <div class="msg" data-msg="wan_labels"></div>
       </div>
       ${g("notes", `<label>Notes (optional)</label><textarea data-field="notes" rows="2">${esc(s.notes)}</textarea>`, "span2")}
       <div class="msg msg-global" data-msg="__global__"></div>
     </div>
   </section>`;
+}
+
+/** Repeatable VRRP instance rows (issue #9): side, vlan, vip, remove. */
+function vrrpRowsHTML(s){
+  const rows = s.vrrpInstances.map((it, n) => `
+        <div class="vrrp-row">
+          <select data-field="vrrp_side_${n}" title="VRRP side">${opts(VRRP_SIDES, it.side)}</select>
+          <input type="text" inputmode="numeric" data-field="vrrp_vlan_${n}" value="${esc(it.vlan)}" placeholder="VLAN (1-4094)" aria-label="VLAN">
+          <input type="text" data-field="vrrp_vip_${n}" value="${esc(it.vip)}" placeholder="VIP (IPv4)" aria-label="VIP">
+          <button type="button" class="mini" data-vrrp-del="${n}" title="Remove this VRRP instance">remove</button>
+        </div>`).join("");
+  return `
+      <div class="field span2 ha-only" data-f="vrrp">
+        <label>VRRP instances
+          <button type="button" class="mini" data-vrrp-add title="Add a VRRP instance">+ add instance</button>
+        </label>
+        <div class="vrrp-rows">${rows || `<div class="vrrp-empty">No instances yet &mdash; HA needs at least one.</div>`}</div>
+        <div style="font-size:11px;color:var(--muted)">Side <code>lan</code> or <code>wan</code> (either HA type may use both); the VRRP group defaults to the VLAN. Hidden for standalone.</div>
+        <div class="msg" data-msg="vrrp"></div>
+      </div>`;
 }
 
 function ipField(field, label, value, override, cls){
@@ -389,6 +459,13 @@ function renderMsgs(i){
   };
   put("err", s.errors);
   put("warn", s.warnings);
+  if (s.geocodeNote){
+    const el = card.querySelector('.msg[data-msg="geocode"]');
+    if (el){
+      el.classList.add(s.geocodeNote.kind === "err" ? "err" : "note");
+      el.textContent = s.geocodeNote.text;
+    }
+  }
 }
 
 function renderStatuses(){
@@ -443,13 +520,37 @@ function handleFieldEvent(el){
     return;
   }
 
+  // VRRP instance row fields: vrrp_side_<n> / vrrp_vlan_<n> / vrrp_vip_<n>
+  const vrrpM = /^vrrp_(side|vlan|vip)_(\d+)$/.exec(field);
+  if (vrrpM){
+    const it = s.vrrpInstances[Number(vrrpM[2])];
+    if (it){
+      if (vrrpM[1] === "side"){
+        it.side = el.value;
+        if (el.value === "wan"){
+          // A wan-side row must never inherit the auto-prefilled LAN
+          // gateway VIP — clear it and mark touched so the user types one.
+          it.vip = ""; it.vipTouched = true;
+        } else {
+          // Back to lan: release the touched flag so refreshDerived's
+          // LAN-gateway prefill applies again on the next render.
+          it.vipTouched = false;
+        }
+      }
+      else if (vrrpM[1] === "vlan"){ it.vlan = el.value; it.vlanTouched = true; }
+      else { it.vip = el.value; it.vipTouched = true; }
+    }
+    clearMsg(i, "vrrp");
+    return;
+  }
+
   switch (field){
     case "name":
       s.name = el.value;
       if (!s.codeTouched){ s.code = suggestCode(s.name); setField(i, "code", s.code); }
       break;
     case "code": s.code = el.value; s.codeTouched = true; break;
-    case "address": s.address = el.value; break;
+    case "address": s.address = el.value; s.geocodeNote = null; break;
     case "country_code": s.country = el.value; break;
     case "timezone": s.timezone = el.value; break;
     case "region": s.region = el.value; break;
@@ -460,7 +561,6 @@ function handleFieldEvent(el){
       (function(){
         const dv = defaultVlan(s.lan);
         if (!s.vlanTouched && dv !== ""){ s.vlan = dv; setField(i, "vlan", dv); }
-        if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
         const base = parseLan(s.lan);
         if (base){
           [["gateway","gateway_ip",1],["ec01","ec01_ip",2],["ec02","ec02_ip",3]].forEach(([key, fname, idx]) => {
@@ -472,20 +572,36 @@ function handleFieldEvent(el){
               setField(i, fname, derived);
             }
           });
+          // lan-side VRRP instances follow the LAN unless the user edited them
+          const gw = base + ".1";
+          s.vrrpInstances.forEach((it, n) => {
+            if (it.side !== "lan") return;
+            if (!it.vlanTouched){ it.vlan = String(s.vlan); setField(i, "vrrp_vlan_" + n, it.vlan); }
+            if (!it.vipTouched){ it.vip = gw; setField(i, "vrrp_vip_" + n, gw); }
+          });
         }
       })();
       break;
     case "vlan":
       s.vlan = el.value; s.vlanTouched = true;
-      if (!s.vrrpTouched){ s.vrrp = s.vlan; setField(i, "vrrp_group", s.vrrp); }
+      s.vrrpInstances.forEach((it, n) => {
+        if (it.side === "lan" && !it.vlanTouched){
+          it.vlan = s.vlan; setField(i, "vrrp_vlan_" + n, it.vlan);
+        }
+      });
       break;
-    case "vrrp_group": s.vrrp = el.value; s.vrrpTouched = true; break;
     case "gateway_ip": s.gw = el.value; break;
     case "ec01_ip": s.ec1 = el.value; break;
     case "ec02_ip": s.ec2 = el.value; break;
-    case "edge_ha":
-      s.edge_ha = el.checked;
-      card.classList.toggle("ha-off", !el.checked);
+    case "deployment_type":
+      s.deployment_type = el.value;
+      card.classList.toggle("ha-off", el.value === "standalone");
+      if (el.value !== "standalone" && s.vrrpInstances.length === 0){
+        // coming back from standalone (or a bar-applied default): restore
+        // the type's default instance so HA always has at least one row
+        s.vrrpInstances = defaultInstances(el.value, s.vlan, derivedGw(s));
+        renderCards();
+      }
       break;
     case "ec01_priority": s.pri1 = el.value; break;
     case "ec02_priority": s.pri2 = el.value; break;
@@ -513,6 +629,35 @@ function clearMsg(i, field){
 cardsEl.addEventListener("input", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
 cardsEl.addEventListener("change", e => { if (e.target.dataset.field || e.target.dataset.ovr) handleFieldEvent(e.target); });
 cardsEl.addEventListener("click", e => {
+  const geo = e.target.closest("[data-geocode]");
+  if (geo){
+    const geoCard = geo.closest(".site-card");
+    if (geoCard) doGeocode(Number(geoCard.dataset.idx), geo);
+    return;
+  }
+  const add = e.target.closest("[data-vrrp-add]");
+  if (add){
+    const addCard = add.closest(".site-card");
+    if (addCard){
+      const ai = Number(addCard.dataset.idx);
+      const as = sites[ai];
+      as.vrrpInstances.push(newInstanceFor(as.deployment_type, as.vlan, derivedGw(as)));
+      renderCards();
+      clearMsg(ai, "vrrp");
+    }
+    return;
+  }
+  const del = e.target.closest("[data-vrrp-del]");
+  if (del){
+    const delCard = del.closest(".site-card");
+    if (delCard){
+      const di = Number(delCard.dataset.idx);
+      sites[di].vrrpInstances.splice(Number(del.dataset.vrrpDel), 1);
+      renderCards();
+      clearMsg(di, "vrrp");
+    }
+    return;
+  }
   const auto = e.target.closest("[data-auto]");
   if (!auto) return;
   const card = auto.closest(".site-card");
@@ -538,11 +683,17 @@ function payload(){
     vlan: intOrNull(s.vlan),
     gateway_ip: s.ipOverride.gateway ? String(s.gw).trim() : null,
     ec01_ip: s.ipOverride.ec01 ? String(s.ec1).trim() : null,
-    ec02_ip: (s.edge_ha && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
-    edge_ha: !!s.edge_ha,
-    vrrp_group: s.edge_ha ? intOrNull(s.vrrp) : null,
-    ec01_priority: intOrNull(s.pri1),
-    ec02_priority: intOrNull(s.pri2),
+    ec02_ip: (s.deployment_type !== "standalone" && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
+    deployment_type: s.deployment_type,
+    vrrp: s.deployment_type === "standalone" ? null : {
+      instances: s.vrrpInstances.map(it => ({
+        side: it.side,
+        vlan: intOrNull(it.vlan),
+        vip: String(it.vip || "").trim()
+      })),
+      ec01_priority: intOrNull(s.pri1),
+      ec02_priority: intOrNull(s.pri2)
+    },
     hpe_sse: !!s.hpe_sse,
     mist_onboarding: !!s.mist,
     ids_mode: s.ids_mode,
@@ -619,9 +770,172 @@ async function doExport(){
   setGlobal("Downloaded sdwan-site-manifests.zip", "ok");
 }
 
+/* -------------------------------------------------------------- geocoding */
+async function doGeocode(i, btn){
+  const s = sites[i];
+  const addr = String(s.address || "").trim();
+  const note = (kind, text) => { s.geocodeNote = { kind: kind, text: text }; renderMsgs(i); };
+  if (!addr){ note("err", "Enter an address before geocoding."); return; }
+  btn.disabled = true;
+  btn.textContent = "…";
+  note("ok", "Geocoding…");
+  try {
+    const res = await fetch("/api/geocode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address: addr })
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (res.ok && data && typeof data.lat === "number" && typeof data.lng === "number"){
+      s.lat = String(data.lat);
+      s.lng = String(data.lng);
+      setField(i, "lat", s.lat);
+      setField(i, "lng", s.lng);
+      const prov = data.provenance ? String(data.provenance) : "";
+      const where = data.display_name ? String(data.display_name) + " — " : "";
+      note("ok", where + prov);
+    } else {
+      const detail = data && data.detail ? String(data.detail) : "Geocode failed (" + res.status + ").";
+      note("err", detail);
+    }
+  } catch (e) {
+    note("err", "Geocode request failed — try again.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Geocode";
+  }
+}
+
+/* ------------------------------------------------------------- test runs */
+let testRunTimer = null;
+
+function stopTestRunPolling(){
+  if (testRunTimer){ clearTimeout(testRunTimer); testRunTimer = null; }
+}
+
+function showPre(title, text){
+  document.getElementById("modalTitle").textContent = title;
+  const pre = document.getElementById("modalPre");
+  pre.textContent = text;
+  pre.hidden = false;
+  document.getElementById("modalBody").hidden = true;
+  document.getElementById("modal").classList.remove("hidden");
+}
+
+/* showBody(html): callers pass ONLY static template strings whose every
+ * dynamic value went through esc() (see checksPanelHTML) — same rule as
+ * the card renderer above, so no untrusted markup reaches innerHTML. */
+function showBody(title, html){
+  document.getElementById("modalTitle").textContent = title;
+  const body = document.getElementById("modalBody");
+  body.innerHTML = html;
+  body.hidden = false;
+  document.getElementById("modalPre").hidden = true;
+  document.getElementById("modal").classList.remove("hidden");
+}
+
+function checkStatusClass(status){
+  const st = String(status || "").toLowerCase();
+  if (st === "pass" || st === "passed" || st === "ok" || st === "success") return "st-pass";
+  if (st === "warn" || st === "warning" || st === "skipped") return "st-warn";
+  return "st-fail";
+}
+
+/** Checks panel: check name, status, colored detail rows, summary line. */
+function checksPanelHTML(run){
+  const checks = Array.isArray(run.checks) ? run.checks : [];
+  let rows;
+  if (checks.length){
+    rows = '<table class="checks-table"><tbody>' + checks.map(c => {
+      const item = (c && typeof c === "object") ? c : {};
+      const name = esc(item.name !== undefined && item.name !== null ? item.name : "(unnamed check)");
+      const status = esc(item.status !== undefined && item.status !== null ? item.status : "");
+      const cls = checkStatusClass(item.status);
+      let details = [];
+      if (Array.isArray(item.details)) details = item.details;
+      else if (item.detail !== undefined && item.detail !== null) details = [item.detail];
+      const detailHTML = details.length
+        ? '<div class="check-details">' + details.map(d => `<div>${esc(d)}</div>`).join("") + "</div>"
+        : "";
+      return `<tr><td class="check-name">${name}</td><td class="${cls}">${status}</td><td>${detailHTML}</td></tr>`;
+    }).join("") + "</tbody></table>";
+  } else {
+    rows = '<div class="run-pending">No check rows in this result.</div>';
+  }
+  let summary = "";
+  const s = run.summary;
+  if (s !== undefined && s !== null && s !== ""){
+    const text = typeof s === "string" ? s : JSON.stringify(s);
+    const outcome = (s && typeof s === "object" && s.outcome) ? s.outcome : run.status;
+    summary = `<div class="run-summary ${checkStatusClass(outcome)}">${esc(text)}</div>`;
+  }
+  const head = `<div class="run-pending">Status: <strong>${esc(run.status || "")}</strong>`
+    + (run.created_utc ? ` &middot; queued ${esc(run.created_utc)}` : "")
+    + (run.finished_utc ? ` &middot; finished ${esc(run.finished_utc)}` : "") + "</div>";
+  return head + rows + summary;
+}
+
+async function pollTestRun(code, runId, tries){
+  let run = null;
+  try {
+    const res = await fetch("/api/testruns/" + encodeURIComponent(runId));
+    if (res.ok) run = await res.json();
+    else if (res.status === 404){
+      stopTestRunPolling();
+      showBody(code + " — test run", '<div class="run-pending">Test run result not found (404).</div>');
+      return;
+    }
+  } catch (e) { run = null; }
+  if (run && run.status && run.status !== "queued"){
+    stopTestRunPolling();
+    showBody(code + " — test run", checksPanelHTML(run));
+    const bad = ["fail", "failed", "error"].includes(String(run.status).toLowerCase());
+    setGlobal("Test run " + runId.slice(0, 8) + " finished: " + run.status, bad ? "bad" : "ok");
+    return;
+  }
+  if (tries >= 10){
+    stopTestRunPolling();
+    showBody(code + " — test run",
+      `<div class="run-pending">Still queued after 10 tries &mdash; the pipeline has not reported yet. Run <code>${esc(runId)}</code>.</div>`);
+    setGlobal("Test run queued for " + code + " — no result yet.", "");
+    return;
+  }
+  showBody(code + " — test run",
+    `<div class="run-pending">Queued &mdash; polling ${tries}/10 &mdash; run <code>${esc(runId)}</code></div>`);
+  testRunTimer = setTimeout(() => pollTestRun(code, runId, tries + 1), 4000);
+}
+
+async function doTestRun(code){
+  stopTestRunPolling();
+  showBody(code + " — test run", '<div class="run-pending">Queueing test run&hellip;</div>');
+  try {
+    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/testrun", { method: "POST" });
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok || !data.run_id){
+      const detail = data.detail ? String(data.detail) : "could not queue a test run (" + res.status + ")";
+      showBody(code + " — test run", `<div class="run-pending">${esc(detail)}</div>`);
+      setGlobal("Test run failed for " + code, "bad");
+      return;
+    }
+    setGlobal("Test run queued for " + code, "ok");
+    pollTestRun(code, String(data.run_id), 1);
+  } catch (e) {
+    showBody(code + " — test run", '<div class="run-pending">Could not reach the server &mdash; try again.</div>');
+    setGlobal("Test run request failed", "bad");
+  }
+}
+
 /* ----------------------------------------------------------- saved-sites UI */
 function pill(text, on){
   return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
+}
+function depPill(r){
+  const dep = r.deployment_type || (r.edge_ha ? "edge_ha" : "standalone");
+  if (dep === "standalone") return pill("single", false);
+  if (dep === "traditional_ha") return pill("trad HA", true);
+  return pill("HA", true);
 }
 async function refreshSaved(){
   const body = document.getElementById("savedBody");
@@ -640,9 +954,10 @@ async function refreshSaved(){
       <td>${esc(r.name)}</td>
       <td>${esc(r.lan)}</td>
       <td>${esc(r.vlan)}</td>
-      <td>${r.edge_ha ? pill("HA", true) : pill("single", false)}</td>
+      <td>${depPill(r)}</td>
       <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
       <td class="actions">
+        <button type="button" data-act="testrun" data-code="${esc(r.code)}">Test run</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
         <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
@@ -659,9 +974,9 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
     const manifest = await res.json();
-    document.getElementById("modalTitle").textContent = code + " — build manifest";
-    document.getElementById("modalPre").textContent = JSON.stringify(manifest, null, 2);
-    document.getElementById("modal").classList.remove("hidden");
+    showPre(code + " — build manifest", JSON.stringify(manifest, null, 2));
+  } else if (act === "testrun"){
+    doTestRun(code);
   } else if (act === "dl"){
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
@@ -673,10 +988,15 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     else setGlobal("Delete failed for " + code, "bad");
   }
 });
-document.getElementById("modalClose").addEventListener("click", () =>
-  document.getElementById("modal").classList.add("hidden"));
+document.getElementById("modalClose").addEventListener("click", () => {
+  stopTestRunPolling();
+  document.getElementById("modal").classList.add("hidden");
+});
 document.getElementById("modal").addEventListener("click", e => {
-  if (e.target.id === "modal") document.getElementById("modal").classList.add("hidden");
+  if (e.target.id === "modal"){
+    stopTestRunPolling();
+    document.getElementById("modal").classList.add("hidden");
+  }
 });
 
 async function loadSeed(){
@@ -713,7 +1033,12 @@ document.getElementById("btnApplyAll").addEventListener("click", () => {
     s.ids_mode = d.ids_mode; s.tier = d.tier;
     s.wan_ec01 = d.wan_ec01; s.wan_ec02 = d.wan_ec02;
     s.templates = d.templates;
-    s.edge_ha = d.edge_ha; s.hpe_sse = d.hpe_sse; s.mist = d.mist; s.adv = d.adv;
+    s.deployment_type = d.deployment;
+    s.hpe_sse = d.hpe_sse; s.mist = d.mist; s.adv = d.adv;
+    if (s.deployment_type !== "standalone" && s.vrrpInstances.length === 0){
+      // HA needs at least one instance — restore the type's default row
+      s.vrrpInstances = defaultInstances(s.deployment_type, s.vlan, derivedGw(s));
+    }
   });
   renderCards();
   setGlobal("Defaults applied to all " + sites.length + " site(s).", "ok");

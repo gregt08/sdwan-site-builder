@@ -20,7 +20,9 @@ from .schemas import (
     REGIONS,
     TIMEZONES,
     TIER_DISPLAYS,
+    VrrpInstance,
     SiteInput,
+    derived_vrrp_instance,
 )
 
 # ------------------------------------------------------------- seed (config)
@@ -40,6 +42,9 @@ SUPERNET = ipaddress.ip_network("192.168.0.0/16")
 
 CODE_RE = re.compile(r"^[A-Z0-9]{3,6}$")
 COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+#: WAN label names (issue #10): uppercase A-Z, digits, underscore, hyphen;
+#: 2-32 characters each, 1-2 labels per appliance.
+WAN_LABEL_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
 
 IP_LABELS = {
     "gateway_ip": "Gateway IP",
@@ -214,6 +219,24 @@ def validate_submission(
                 f"base license tier must be one of: {', '.join(TIER_DISPLAYS)}"
             ]
 
+        # ---------------------------------------------------------- WAN labels
+        # Issue #10: labels are names (LOCAL_INET, ...), 1-2 per appliance.
+        wan_msgs: list[str] = []
+        for appliance in ("ec01", "ec02"):
+            labels = list(getattr(site.wan_labels, appliance, None) or [])
+            if not 1 <= len(labels) <= 2:
+                wan_msgs.append(
+                    f"WAN {appliance}: provide 1-2 labels (got {len(labels)})"
+                )
+            for label in labels:
+                if not WAN_LABEL_RE.fullmatch(label):
+                    wan_msgs.append(
+                        f"WAN {appliance}: '{label}' is invalid — labels are "
+                        "2-32 characters of A-Z, 0-9, _ or -"
+                    )
+        if wan_msgs:
+            errs["wan_labels"] = wan_msgs
+
         if site.lat is not None and not -90.0 <= site.lat <= 90.0:
             errs["lat"] = ["latitude must be between -90 and 90"]
         if site.lng is not None and not -180.0 <= site.lng <= 180.0:
@@ -273,7 +296,7 @@ def validate_submission(
                 ("gateway_ip", "Gateway IP", site.gateway_ip, 1),
                 ("ec01_ip", "EC01 IP", site.ec01_ip, 2),
             ]
-            if site.edge_ha:
+            if site.deployment_type != "standalone":
                 wanted.append(("ec02_ip", "EC02 IP", site.ec02_ip, 3))
             resolved: dict[str, str] = {}
             for field, label, raw, index in wanted:
@@ -291,22 +314,93 @@ def validate_submission(
                         f"{IP_LABELS[fb]} conflicts with {IP_LABELS[fa]} ({ia})"
                     )
 
-        # ------------------------------------------------------- Edge HA / VRRP
-        if site.edge_ha:
-            group = site.vrrp_group if site.vrrp_group is not None else vlan
-            if group is not None and not 1 <= group <= 65535:
-                errs["vrrp_group"] = ["VRRP group id must be between 1 and 65535"]
+        # ------------------------------------------ deployment type / VRRP
+        # Issue #9: edge_ha and traditional_ha both need >= 1 VRRP instance
+        # with a valid IPv4 VIP; standalone drops vrrp + ec02 entirely.
+        if site.deployment_type in ("edge_ha", "traditional_ha"):
+            vrrp_in = site.vrrp
+            instances = list(vrrp_in.instances) if vrrp_in is not None else []
+            vrrp_errs: list[str] = []
+            if not instances:
+                # v1-style HA payload without vrrp.instances: derive the
+                # default LAN instance (UI parity) instead of rejecting —
+                # bare {"edge_ha": true, "vrrp_group": N} keeps saving.
+                try:
+                    instances = [VrrpInstance(**derived_vrrp_instance(site))]
+                except ValueError:
+                    # unusable LAN CIDR (reported in its own field) — no
+                    # default instance can be derived.
+                    vrrp_errs.append(
+                        f"{site.deployment_type} requires at least one "
+                        "VRRP instance"
+                    )
+            for n, inst in enumerate(instances, start=1):
+                where = f"VRRP instance {n} ({inst.side})"
+                if inst.vlan is None:
+                    vrrp_errs.append(f"{where}: VLAN is required")
+                elif not 1 <= inst.vlan <= 4094:
+                    vrrp_errs.append(f"{where}: VLAN must be between 1 and 4094")
+                vip = str(inst.vip or "").strip()
+                if not vip:
+                    vrrp_errs.append(f"{where}: VIP is required (IPv4 address)")
+                else:
+                    try:
+                        addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None = (
+                            ipaddress.ip_address(vip)
+                        )
+                    except ValueError:
+                        addr = None
+                    if addr is None or addr.version != 4:
+                        vrrp_errs.append(
+                            f"{where}: '{vip}' is not a valid IPv4 address"
+                        )
+                    elif inst.side == "lan":
+                        # A LAN-side VIP must live inside the site's LAN
+                        # subnet, exactly like gateway/ec01/ec02 (a VIP on
+                        # another subnet would build a broken VRRP config).
+                        # An unusable CIDR is reported in its own field.
+                        try:
+                            lan_net = ipaddress.ip_network(
+                                str(site.lan_cidr).strip(), strict=False
+                            )
+                        except ValueError:
+                            lan_net = None
+                        if lan_net is not None and addr not in lan_net:
+                            vrrp_errs.append(
+                                f"{where}: lan-side VIP '{vip}' must be inside "
+                                f"the LAN subnet {lan_net}"
+                            )
+                # group defaults to the instance VLAN
+                group = inst.group if inst.group is not None else inst.vlan
+                if group is not None and not 1 <= group <= 65535:
+                    vrrp_errs.append(
+                        f"{where}: VRRP group id must be between 1 and 65535"
+                    )
+            if vrrp_errs:
+                errs["vrrp"] = vrrp_errs
+
+            # priorities: vrrp block wins, legacy fields still accepted
+            legacy = {
+                "ec01_priority": site.ec01_priority,
+                "ec02_priority": site.ec02_priority,
+            }
             for field, default in (
                 ("ec01_priority", 200),
                 ("ec02_priority", 128),
             ):
-                value = getattr(site, field)
+                value = legacy[field]
+                if vrrp_in is not None:
+                    block_value = getattr(vrrp_in, field)
+                    if block_value is not None:
+                        value = block_value
                 if value is None:
                     value = default
                 if not 1 <= value <= 255:
                     errs[field] = [
                         f"{field.replace('_', ' ')} must be between 1 and 255"
                     ]
+        # standalone: vrrp instances and legacy vrrp_group/priority junk are
+        # dropped without validation (single-appliance semantics).
 
         # ----------------------------------------------------------- IDS / IPS
         if site.ids_mode not in IDS_MODES:

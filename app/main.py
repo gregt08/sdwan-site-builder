@@ -8,15 +8,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
 
+from . import geocode
 from .schemas import SiteSubmission, build_manifest, summarize
 from .validate import CODE_RE, load_seed, validate_submission
 
@@ -34,6 +40,25 @@ def sites_dir() -> Path:
     path = data_dir() / "sites"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def dispatch_dir() -> Path:
+    """Queued test-run jobs: ``$DATA_DIR/dispatch/<RUNID>.json``."""
+    path = data_dir() / "dispatch"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def testruns_dir() -> Path:
+    """Completed test-run results: ``$DATA_DIR/testruns/<RUNID>.json``."""
+    path = data_dir() / "testruns"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+#: Run ids are uuid4 hex, but any safe token is accepted for lookups —
+#: anything else can never resolve to a path (no traversal).
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _manifest_path(code: str) -> Path | None:
@@ -111,6 +136,52 @@ def api_validate(submission: SiteSubmission) -> dict[str, Any]:
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
+class GeocodeRequest(BaseModel):
+    """Body for ``POST /api/geocode``: ``{"address": "..."}``."""
+
+    #: 300 caps the urlencoded outbound request (Nominatim rejects absurd
+    #: queries anyway) and keeps oversized bodies from being echoed in 404s.
+    address: str = Field(default="", max_length=300)
+
+
+#: Outbound geocoding is bounded: at most two concurrent fetches, everything
+#: else fails fast instead of pinning the shared anyio threadpool (the whole
+#: service runs sync handlers, so the pool IS the service).
+_GEOCODE_SLOTS = threading.Semaphore(2)
+
+
+@app.post("/api/geocode")
+def api_geocode(payload: GeocodeRequest) -> Any:
+    """Forward-geocode an address (Nominatim) -> {lat, lng, display_name, provenance}.
+
+    Every failure is a 404 with a human-readable detail — network errors,
+    empty addresses and no-result lookups never surface a stack trace.
+    """
+    address = (payload.address or "").strip()
+    if not address:
+        raise HTTPException(status_code=404, detail="address is required")
+    if not _GEOCODE_SLOTS.acquire(blocking=False):
+        # Fail fast rather than queue: keeps geocode load off the worker pool.
+        raise HTTPException(
+            status_code=503, detail="geocoder busy — try again shortly"
+        )
+    try:
+        try:
+            result = geocode.geocode(address)  # tests monkeypatch app.geocode.geocode
+        except Exception:  # noqa: BLE001 - any transport/parse error -> clean 404
+            raise HTTPException(
+                status_code=404,
+                detail="geocoding failed — check the address or try again later",
+            ) from None
+    finally:
+        _GEOCODE_SLOTS.release()
+    if result is None:
+        raise HTTPException(
+            status_code=404, detail=f"no geocode result for '{address}'"
+        )
+    return result
+
+
 @app.post("/api/sites")
 def api_save(submission: SiteSubmission) -> Any:
     """Validate the batch, then persist each site to $DATA_DIR/sites/<code>.json."""
@@ -164,6 +235,121 @@ def api_delete_site(code: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
     path.unlink()
     return {"deleted": code, "status": "removed"}
+
+
+# ------------------------------------------------------------- test runs (D)
+def _read_run(path: Path) -> dict[str, Any] | None:
+    """Tolerant read of a run/job file (same rules as ``_read_manifest``)."""
+    return _read_manifest(path)
+
+
+def _run_status(run: dict[str, Any]) -> str:
+    """Completed status = the run summary outcome, with safe fallbacks."""
+    summary = run.get("summary")
+    if isinstance(summary, dict):
+        outcome = summary.get("outcome")
+        if outcome:
+            return str(outcome)
+    elif isinstance(summary, str) and summary.strip():
+        return summary.strip()
+    status = run.get("status")
+    if status:
+        return str(status)
+    return "completed"
+
+
+def _run_row(run: dict[str, Any], status: str) -> dict[str, Any]:
+    """List-row shape for GET /api/testruns (manifest payload excluded)."""
+    row: dict[str, Any] = {
+        "run_id": run.get("run_id"),
+        "code": run.get("code"),
+        "status": status,
+        "created_utc": run.get("created_utc"),
+    }
+    if run.get("finished_utc"):
+        row["finished_utc"] = run["finished_utc"]
+    if run.get("summary") is not None:
+        row["summary"] = run["summary"]
+    return row
+
+
+@app.post("/api/sites/{code}/testrun")
+def api_queue_testrun(code: str) -> Any:
+    """Queue a test run: copy the saved manifest into a dispatch job file."""
+    path = _manifest_path(code)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    manifest = _read_manifest(path)
+    if manifest is None:
+        raise HTTPException(status_code=500, detail="stored manifest is unreadable")
+    run_id = uuid.uuid4().hex
+    run: dict[str, Any] = {
+        "run_id": run_id,
+        "code": code,
+        "manifest": manifest,
+        "test_run": True,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    out = dispatch_dir() / f"{run_id}.json"
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out)  # atomic-ish: readers never see a half-written job
+    return {"run_id": run_id, "code": code, "status": "queued"}
+
+
+@app.get("/api/testruns")
+def api_list_testruns() -> dict[str, Any]:
+    """Queued dispatch jobs merged with completed results, newest first.
+
+    Tolerant by design: corrupt or foreign files are skipped and can never
+    turn this listing into a 500.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    for path in sorted(dispatch_dir().glob("*.json")):
+        run = _read_run(path)
+        if run is None:
+            continue
+        run_id = str(run.get("run_id") or path.stem)
+        if not RUN_ID_RE.fullmatch(run_id):
+            continue  # foreign file: listed ids must stay fetchable
+        merged[run_id] = {**_run_row(run, "queued"), "run_id": run_id}
+    for path in sorted(testruns_dir().glob("*.json")):
+        run = _read_run(path)
+        if run is None:
+            continue
+        run_id = str(run.get("run_id") or path.stem)
+        if not RUN_ID_RE.fullmatch(run_id):
+            continue  # foreign file: listed ids must stay fetchable
+        row = {**_run_row(run, _run_status(run)), "run_id": run_id}
+        if run_id in merged:
+            # completed result supersedes the still-queued job for that run
+            for key, value in row.items():
+                if value is not None:
+                    merged[run_id][key] = value
+        else:
+            merged[run_id] = row
+    rows = list(merged.values())
+    rows.sort(key=lambda r: str(r.get("created_utc") or ""), reverse=True)
+    return {"testruns": rows}
+
+
+@app.get("/api/testruns/{run_id}")
+def api_get_testrun(run_id: str) -> Any:
+    """One run — queued job or completed result; 404 when neither exists."""
+    if not RUN_ID_RE.fullmatch(run_id or ""):
+        raise HTTPException(status_code=404, detail=f"test run '{run_id}' not found")
+    for base, queued in ((testruns_dir(), False), (dispatch_dir(), True)):
+        path = base / f"{run_id}.json"
+        if not path.is_file():
+            continue
+        run = _read_run(path)
+        if run is None:
+            continue  # corrupt file -> keep looking, then 404 (never a 500)
+        out = dict(run)
+        out.setdefault("run_id", run_id)
+        out["status"] = "queued" if queued else _run_status(run)
+        return out
+    raise HTTPException(status_code=404, detail=f"test run '{run_id}' not found")
 
 
 @app.get("/api/export")

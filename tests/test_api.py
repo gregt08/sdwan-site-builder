@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -18,9 +19,10 @@ from fastapi.testclient import TestClient
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 MANIFEST_KEYS = [
-    "schema_version", "generated_utc", "site", "lan", "edge_ha", "vrrp",
-    "wan_labels", "region", "template_groups", "base_license_tier",
-    "advanced_security_license", "ids_mode", "hpe_sse", "mist_onboarding",
+    "schema_version", "generated_utc", "site", "lan", "edge_ha",
+    "deployment_type", "vrrp", "wan_labels", "region", "template_groups",
+    "base_license_tier", "advanced_security_license", "ids_mode", "hpe_sse",
+    "mist_onboarding",
 ]
 
 
@@ -60,6 +62,20 @@ def site(**overrides) -> dict:
         "wan_labels": {"ec01": "18,19", "ec02": "19,18"},
     }
     base.update(overrides)
+    if "vrrp" not in overrides:
+        # schema v2 (issue #9): HA deployments need >= 1 VRRP instance —
+        # default to one lan-side instance whose VIP is the LAN gateway.
+        deployment = base.get("deployment_type")
+        if deployment is None:
+            deployment = "edge_ha" if base.get("edge_ha", True) else "standalone"
+        if deployment != "standalone":
+            parts = str(base.get("lan_cidr") or "").split("/")[0].split(".")
+            vip = ".".join(parts[:3] + ["1"]) if len(parts) == 4 else "192.168.1.1"
+            base["vrrp"] = {
+                "instances": [
+                    {"side": "lan", "vlan": base.get("vlan") or 1, "vip": vip}
+                ]
+            }
     return base
 
 
@@ -110,7 +126,7 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
 
     # key order must match the contract exactly
     assert list(m.keys()) == MANIFEST_KEYS
-    assert m["schema_version"] == 1
+    assert m["schema_version"] == 2
     assert m["site"]["geocode_needed"] is False
     assert m["site"]["lat"] == 39.5 and m["site"]["lng"] == -84.2
     assert m["lan"] == {
@@ -118,7 +134,14 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
         "ec01_ip": "192.168.40.2", "ec02_ip": "192.168.40.3",
     }
     assert m["edge_ha"] is True
-    assert m["vrrp"] == {"group": 40, "ec01_priority": 200, "ec02_priority": 128}
+    assert m["deployment_type"] == "edge_ha"
+    assert m["vrrp"] == {
+        "instances": [
+            {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 40}
+        ],
+        "ec01_priority": 200,
+        "ec02_priority": 128,
+    }
     assert m["wan_labels"] == {"ec01": ["18", "19"], "ec02": ["19", "18"]}
     assert m["base_license_tier"] == {"display": "Unlimited", "bandwidth": 1000000000}
     assert m["template_groups"] == ["Default Template Group", "SEC", "PEER-PRIORITY"]
@@ -250,6 +273,7 @@ def test_vlan_conflict_with_saved_site_and_range(client: TestClient):
 
 # --------------------------------------------------------------- Edge HA off
 def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
+    """Legacy ``edge_ha: false`` input -> standalone (issue #9 mapping)."""
     resp = save(client, site(
         code="SG1", name="Single Gateway", edge_ha=False,
         lan_cidr="192.168.100.0/24", vlan=100,
@@ -260,6 +284,8 @@ def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
     m = client.get("/api/sites/SG1/manifest").json()
 
     assert list(m.keys()) == MANIFEST_KEYS
+    assert m["schema_version"] == 2
+    assert m["deployment_type"] == "standalone"
     assert m["edge_ha"] is False
     assert m["lan"]["ec02_ip"] is None
     assert m["lan"]["gateway"] == "192.168.100.1"
@@ -271,6 +297,198 @@ def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
 
     stored = json.loads((tmp_path / "sites" / "SG1.json").read_text())
     assert stored["vrrp"] is None and stored["lan"]["ec02_ip"] is None
+    assert stored["deployment_type"] == "standalone"
+
+
+# --------------------------------------------- deployment_type (issue #9)
+def test_manifest_shape_all_three_deployment_types(client: TestClient,
+                                                   tmp_path: Path):
+    # 1) edge_ha (default): both appliances, lan-side VRRP instance
+    assert save(client, site()).status_code == 200
+    edge = client.get("/api/sites/RVB1/manifest").json()
+    assert list(edge.keys()) == MANIFEST_KEYS
+    assert edge["deployment_type"] == "edge_ha" and edge["edge_ha"] is True
+    assert edge["lan"]["ec02_ip"] == "192.168.40.3"
+    assert edge["vrrp"]["instances"][0]["side"] == "lan"
+
+    # 2) traditional_ha: ec02 kept, derived edge_ha is False, wan instances
+    trad = site(
+        code="PIT2", name="Pittsgrove Yard", lan_cidr="192.168.50.0/24",
+        vlan=50, deployment_type="traditional_ha",
+        vrrp={"instances": [
+            {"side": "wan", "vlan": 10, "vip": "10.254.0.1"},   # group -> vlan
+            {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+        ]},
+    )
+    assert save(client, trad).status_code == 200, trad
+    m = client.get("/api/sites/PIT2/manifest").json()
+    assert list(m.keys()) == MANIFEST_KEYS
+    assert m["schema_version"] == 2
+    assert m["deployment_type"] == "traditional_ha"
+    assert m["edge_ha"] is False  # derived: true only for edge_ha
+    assert m["lan"]["ec02_ip"] == "192.168.50.3"
+    assert m["vrrp"] == {
+        "instances": [
+            {"side": "wan", "vlan": 10, "vip": "10.254.0.1", "group": 10},
+            {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+        ],
+        "ec01_priority": 200,
+        "ec02_priority": 128,
+    }
+
+    # 3) standalone: vrrp + ec02 dropped entirely (even if provided)
+    single = site(
+        code="SGL2", name="Single Appliance", lan_cidr="192.168.60.0/24",
+        vlan=60, deployment_type="standalone", ec02_ip="not-an-ip",
+        vrrp={"instances": [{"side": "lan", "vlan": 999, "vip": "9.9.9.9"}]},
+    )
+    assert save(client, single).status_code == 200, single
+    s = client.get("/api/sites/SGL2/manifest").json()
+    assert list(s.keys()) == MANIFEST_KEYS
+    assert s["deployment_type"] == "standalone" and s["edge_ha"] is False
+    assert s["vrrp"] is None
+    assert s["lan"]["ec02_ip"] is None
+    stored = json.loads((tmp_path / "sites" / "SGL2.json").read_text())
+    assert stored["vrrp"] is None and stored["lan"]["ec02_ip"] is None
+
+    # the saved-sites feed carries the deployment type too
+    rows = {r["code"]: r for r in client.get("/api/sites").json()["sites"]}
+    assert rows["RVB1"]["deployment_type"] == "edge_ha"
+    assert rows["PIT2"]["deployment_type"] == "traditional_ha"
+    assert rows["SGL2"]["deployment_type"] == "standalone"
+
+
+def test_legacy_edge_ha_boolean_maps_to_deployment_type(client: TestClient):
+    """``edge_ha`` bool is legacy input: true -> edge_ha, false -> standalone,
+    and an explicit deployment_type always wins over it."""
+    assert save(client, site(
+        code="LEG1", edge_ha=False, lan_cidr="192.168.70.0/24", vlan=70,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG1/manifest").json()
+    assert m["deployment_type"] == "standalone" and m["edge_ha"] is False
+
+    assert save(client, site(
+        code="LEG2", edge_ha=True, lan_cidr="192.168.71.0/24", vlan=71,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG2/manifest").json()
+    assert m["deployment_type"] == "edge_ha" and m["edge_ha"] is True
+
+    # explicit deployment_type beats a contradicting legacy boolean
+    assert save(client, site(
+        code="LEG3", deployment_type="traditional_ha", edge_ha=True,
+        lan_cidr="192.168.72.0/24", vlan=72,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG3/manifest").json()
+    assert m["deployment_type"] == "traditional_ha" and m["edge_ha"] is False
+
+    assert save(client, site(
+        code="LEG4", deployment_type="edge_ha", edge_ha=False,
+        lan_cidr="192.168.73.0/24", vlan=73,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG4/manifest").json()
+    assert m["deployment_type"] == "edge_ha" and m["edge_ha"] is True
+
+    # unknown deployment_type is a hard 422, not a silent coercion
+    bad = site(deployment_type="active_active",
+               lan_cidr="192.168.74.0/24", vlan=74, code="LEG5")
+    assert save(client, bad).status_code == 422
+
+
+def test_vrrp_multi_instance_validation(client: TestClient):
+    """>= 1 instance with a valid IPv4 VIP for HA types; group defaults to
+    vlan; priorities come from the vrrp block."""
+    pitt1_style = site(
+        code="TRD1", deployment_type="traditional_ha",
+        lan_cidr="192.168.80.0/24", vlan=80,
+        vrrp={
+            "instances": [
+                {"side": "wan", "vlan": 10, "vip": "10.254.0.1"},
+                {"side": "wan", "vlan": 11, "vip": "10.254.0.10"},
+                {"side": "lan", "vlan": 80, "vip": "192.168.80.1", "group": 80},
+            ],
+            "ec01_priority": 150,
+            "ec02_priority": 100,
+        },
+    )
+    validated = client.post("/api/validate", json={"sites": [pitt1_style]}).json()
+    assert validated["valid"] is True, validated
+    assert save(client, pitt1_style).status_code == 200
+    m = client.get("/api/sites/TRD1/manifest").json()
+    assert [i["group"] for i in m["vrrp"]["instances"]] == [10, 11, 80]
+    assert m["vrrp"]["ec01_priority"] == 150
+    assert m["vrrp"]["ec02_priority"] == 100
+
+    # missing / invalid vrrp payloads are rejected per instance.
+    # (Empty instances / vrrp=None now DERIVE a default lan instance —
+    # see test_v1_ha_payload_derives_default_vrrp_instance.)
+    bad_cases = [
+        # blank vip
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": ""}]}),
+        # not an IPv4
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": "999.1.1.1"}]}),
+        # IPv6 is not accepted either
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": "::1"}]}),
+        # blank / out-of-range vlan
+        dict(vrrp={"instances": [{"side": "lan", "vlan": None, "vip": "10.0.0.1"}]}),
+        dict(vrrp={"instances": [{"side": "lan", "vlan": 5000, "vip": "10.0.0.1"}]}),
+        # explicit group out of range
+        dict(vrrp={"instances": [
+            {"side": "lan", "vlan": 80, "vip": "10.0.0.1", "group": 70000}]}),
+        # priority out of range inside the vrrp block
+        dict(vrrp={"instances": [{"side": "lan", "vlan": 80, "vip": "10.0.0.1"}],
+                  "ec01_priority": 300}),
+    ]
+    for i, bad in enumerate(bad_cases):
+        payload = site(
+            code=f"BAD{i}", lan_cidr=f"192.168.{180 + i}.0/24", vlan=180 + i,
+            **bad,
+        )
+        validated = client.post("/api/validate", json={"sites": [payload]}).json()
+        assert validated["valid"] is False, bad
+        fields = set(validated["errors"]["0"])
+        assert {"vrrp", "ec01_priority"} & fields, (bad, fields)
+        assert save(client, payload).status_code == 400, bad
+
+    # unknown side is rejected by the schema (422)
+    wrong_side = site(
+        code="SIDE", lan_cidr="192.168.199.0/24", vlan=199,
+        vrrp={"instances": [{"side": "dmz", "vlan": 10, "vip": "10.0.0.1"}]},
+    )
+    assert save(client, wrong_side).status_code == 422
+
+    # a half-filled HA card reports a field error, not a 422
+    blank_vlan = site(
+        code="BLNK", lan_cidr="192.168.198.0/24", vlan=198,
+        vrrp={"instances": [{"side": "lan", "vlan": None, "vip": "10.0.0.1"}]},
+    )
+    resp = client.post("/api/validate", json={"sites": [blank_vlan]}).json()
+    assert resp["valid"] is False
+    assert any("VLAN is required" in m for m in resp["errors"]["0"]["vrrp"])
+
+
+def test_standalone_drops_vrrp_and_ec02(client: TestClient, tmp_path: Path):
+    """Standalone never validates or emits vrrp/ec02 — any junk is dropped."""
+    resp = save(client, site(
+        code="ALN1", deployment_type="standalone",
+        lan_cidr="192.168.90.0/24", vlan=90,
+        ec02_ip="junk", vrrp_group=99999, ec01_priority=999, ec02_priority=999,
+        vrrp={"instances": [{"side": "wan", "vlan": None, "vip": ""}]},
+    ))
+    assert resp.status_code == 200, resp.text
+    m = client.get("/api/sites/ALN1/manifest").json()
+    assert m["deployment_type"] == "standalone"
+    assert m["edge_ha"] is False
+    assert m["vrrp"] is None
+    assert m["lan"]["ec02_ip"] is None
+    assert m["lan"]["ec01_ip"] == "192.168.90.2"
+    # ids/license warning logic is unchanged for every deployment type
+    warned = client.post("/api/validate", json={"sites": [site(
+        code="ALN2", deployment_type="standalone",
+        lan_cidr="192.168.91.0/24", vlan=91,
+        ids_mode="ips_inline", advanced_security_license=False,
+    )]}).json()
+    assert warned["valid"] is True
+    assert "ids_mode" in warned["warnings"]["0"]
 
 
 # ------------------------------------------------------------ IDS/AdvSec rule
@@ -411,3 +629,395 @@ def test_save_response_leaks_no_paths(client: TestClient):
     resp = save(client, site())
     assert resp.status_code == 200
     assert "path" not in resp.text  # no absolute filesystem paths in responses
+
+
+def test_wan_labels_default_to_names_in_manifest(client: TestClient):
+    """Issue #10: absent wan_labels -> LOCAL_INET / LOCAL_INET2 name pairs,
+    peer order deliberately swapped on ec02."""
+    payload = site()
+    payload.pop("wan_labels")  # rely on schema defaults
+    assert save(client, payload).status_code == 200, "save failed"
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["wan_labels"] == {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+    }
+
+
+def test_wan_label_rules_reject_bad_names(client: TestClient):
+    """1-2 labels per appliance; each 2-32 chars of A-Z, 0-9, _ or -."""
+    bad_pairs = [
+        {"ec01": "local_inet", "ec02": "LOCAL_INET2"},          # lowercase
+        {"ec01": "WAN LAN!", "ec02": "LOCAL_INET2"},            # illegal char
+        {"ec01": "A", "ec02": "LOCAL_INET2"},                   # too short
+        {"ec01": "LOCAL_INET", "ec02": "X" * 33},               # too long
+        {"ec01": "A,B,C", "ec02": "LOCAL_INET2"},               # 3 labels
+        {"ec01": "", "ec02": "LOCAL_INET2"},                    # 0 labels
+    ]
+    for labels in bad_pairs:
+        validated = client.post(
+            "/api/validate", json={"sites": [site(wan_labels=labels)]}
+        ).json()
+        assert validated["valid"] is False, labels
+        msgs = validated["errors"]["0"]["wan_labels"]
+        assert any("WAN ec01" in m or "WAN ec02" in m for m in msgs), labels
+        resp = save(client, site(wan_labels=labels))
+        assert resp.status_code == 400, labels
+
+    # valid custom names pass both gates
+    good = {"ec01": ["MPLS_PRIMARY", "INET-BACKUP_2"], "ec02": ["INET-BACKUP_2"]}
+    validated = client.post(
+        "/api/validate", json={"sites": [site(wan_labels=good)]}
+    ).json()
+    assert validated["valid"] is True, validated
+    assert save(client, site(wan_labels=good)).status_code == 200
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["wan_labels"] == good
+
+
+# ----------------------------------------------------------------- geocoding
+def test_geocode_endpoint_success(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Fake geocoder: POST /api/geocode returns the geocode dict unchanged."""
+    from app import geocode as geocode_module
+
+    calls: list[str] = []
+
+    def fake(address: str):
+        calls.append(address)
+        return {
+            "lat": 39.5, "lng": -84.2,
+            "display_name": "42 Canal Rd, Riverbend, OH",
+            "provenance": "Nominatim street-level centroid - confirm if precision matters",
+        }
+
+    monkeypatch.setattr(geocode_module, "geocode", fake)
+    resp = client.post("/api/geocode", json={"address": "  42 Canal Rd, Riverbend, OH "})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["lat"] == 39.5 and data["lng"] == -84.2
+    assert data["display_name"] == "42 Canal Rd, Riverbend, OH"
+    assert data["provenance"] == (
+        "Nominatim street-level centroid - confirm if precision matters"
+    )
+    assert calls == ["42 Canal Rd, Riverbend, OH"]  # trimmed before lookup
+
+
+def test_geocode_endpoint_no_result_is_404(client: TestClient,
+                                           monkeypatch: pytest.MonkeyPatch):
+    from app import geocode as geocode_module
+
+    monkeypatch.setattr(geocode_module, "geocode", lambda address: None)
+    resp = client.post("/api/geocode", json={"address": "nowhere kansas"})
+    assert resp.status_code == 404
+    detail = resp.json()["detail"]
+    assert "no geocode result" in detail and "nowhere kansas" in detail
+
+
+def test_geocode_endpoint_blank_address_is_404(client: TestClient):
+    resp = client.post("/api/geocode", json={"address": "   "})
+    assert resp.status_code == 404
+    assert "address is required" in resp.json()["detail"]
+    assert client.post("/api/geocode", json={}).status_code == 404
+
+
+def test_geocode_endpoint_errors_never_leak_stack_traces(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    """A broken geocoder must surface as a clean 404 detail, not a 500."""
+    from app import geocode as geocode_module
+
+    def boom(address: str):
+        raise RuntimeError("connect timeout: secret internal host:8443")
+
+    monkeypatch.setattr(geocode_module, "geocode", boom)
+    resp = client.post("/api/geocode", json={"address": "1 Main St"})
+    assert resp.status_code == 404
+    body = resp.text
+    assert "Traceback" not in body and "secret internal host" not in body
+    assert "geocoding failed" in resp.json()["detail"]
+
+
+def test_geocode_cache_hit_skips_http(client: TestClient,
+                                      monkeypatch: pytest.MonkeyPatch):
+    """Second lookup of the same normalized address is served from
+    $DATA_DIR/geocache.json — the HTTP fetcher runs exactly once."""
+    from app import geocode as geocode_module
+
+    hits: list[str] = []
+
+    def fake_fetch(address: str):
+        hits.append(address)
+        return {
+            "lat": 30.09, "lng": -95.45,
+            "display_name": "Spring, TX",
+            "provenance": geocode_module.PROVENANCE,
+        }
+
+    monkeypatch.setattr(geocode_module, "_fetch", fake_fetch)
+
+    first = geocode_module.geocode("1701 E Mossy Oaks Rd,   Spring, TX")
+    second = geocode_module.geocode("1701 E mossy oaks rd, spring, tx")
+    assert first is not None and second is not None
+    assert first["lat"] == 30.09 and second["lat"] == 30.09
+    assert first["provenance"] == geocode_module.PROVENANCE
+    assert len(hits) == 1  # normalized-address cache hit, no second HTTP call
+
+    cache_file = tmp_cache_path(client)
+    assert cache_file.is_file()
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "1701 e mossy oaks rd, spring, tx" in cached
+
+
+def test_geocode_corrupt_cache_is_tolerated(client: TestClient,
+                                            monkeypatch: pytest.MonkeyPatch):
+    """A corrupt geocache.json must neither break the read nor the write."""
+    from app import geocode as geocode_module
+
+    cache_file = tmp_cache_path(client)
+    cache_file.write_text("{ not json at all", encoding="utf-8")
+    monkeypatch.setattr(
+        geocode_module, "_fetch",
+        lambda address: {"lat": 1.0, "lng": 2.0, "display_name": "x",
+                         "provenance": geocode_module.PROVENANCE},
+    )
+    result = geocode_module.geocode("1 Test Lane")
+    assert result is not None and result["lat"] == 1.0
+    reloaded = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "1 test lane" in reloaded
+
+
+def tmp_cache_path(client: TestClient) -> Path:
+    """$DATA_DIR/geocache.json for the fixture's tmp DATA_DIR."""
+    import os
+
+    return Path(os.environ["DATA_DIR"]) / "geocache.json"
+
+
+# ------------------------------------------------------------ test runs (D)
+def test_testrun_queue_list_and_404(client: TestClient, tmp_path: Path):
+    """POST queue -> dispatch job file -> list shows it queued -> 404 unknown."""
+    assert save(client, site()).status_code == 200
+    resp = client.post("/api/sites/RVB1/testrun")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert set(data) == {"run_id", "code", "status"}
+    assert data["code"] == "RVB1" and data["status"] == "queued"
+    run_id = data["run_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", run_id)  # uuid4().hex
+
+    # the job file lands in $DATA_DIR/dispatch/RUNID.json (mkdir as needed)
+    job_path = tmp_path / "dispatch" / f"{run_id}.json"
+    assert job_path.is_file()
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    assert job["run_id"] == run_id
+    assert job["code"] == "RVB1"
+    assert job["test_run"] is True
+    assert job["created_utc"]
+    assert job["manifest"]["site"]["code"] == "RVB1"
+    assert job["manifest"]["schema_version"] == 2
+
+    # list: one queued row, newest first
+    listing = client.get("/api/testruns")
+    assert listing.status_code == 200
+    rows = listing.json()["testruns"]
+    assert len(rows) == 1
+    assert rows[0]["run_id"] == run_id
+    assert rows[0]["code"] == "RVB1"
+    assert rows[0]["status"] == "queued"
+    assert rows[0]["created_utc"]
+    assert "finished_utc" not in rows[0] and "summary" not in rows[0]
+
+    # single run: queued
+    single = client.get(f"/api/testruns/{run_id}")
+    assert single.status_code == 200
+    body = single.json()
+    assert body["run_id"] == run_id and body["status"] == "queued"
+    assert body["manifest"]["site"]["code"] == "RVB1"
+
+    # 404s: unknown run, malformed run id, unknown / invalid site code
+    assert client.get(
+        "/api/testruns/0123456789abcdef0123456789abcdef"
+    ).status_code == 404
+    assert client.get("/api/testruns/bad id").status_code == 404
+    assert client.get("/api/testruns/..").status_code == 404
+    assert client.post("/api/sites/NOPE/testrun").status_code == 404
+    assert client.post("/api/sites/badcode/testrun").status_code == 404
+
+
+def test_testrun_completed_result_visible(client: TestClient, tmp_path: Path):
+    """A fake result file in testruns/ supersedes the queued job and shows
+    its summary + checks through list and single-run endpoints."""
+    assert save(client, site()).status_code == 200
+    run_id = client.post("/api/sites/RVB1/testrun").json()["run_id"]
+
+    runs_dir = tmp_path / "testruns"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / f"{run_id}.json").write_text(json.dumps({
+        "run_id": run_id,
+        "code": "RVB1",
+        "created_utc": "2030-01-01T00:00:00+00:00",
+        "finished_utc": "2030-01-01T00:00:08+00:00",
+        "summary": {"outcome": "passed", "checks_total": 3, "checks_passed": 3},
+        "checks": [
+            {"name": "lab clone", "status": "pass", "details": ["SPR1 cloned"]},
+            {"name": "orchestrator", "status": "fail", "detail": "approval timeout"},
+            {"name": "mist registration", "status": "warn", "detail": "retrying"},
+        ],
+    }), encoding="utf-8")
+
+    rows = client.get("/api/testruns").json()["testruns"]
+    assert len(rows) == 1  # completed result supersedes the queued dispatch job
+    row = rows[0]
+    assert row["run_id"] == run_id
+    assert row["status"] == "passed"  # the summary outcome
+    assert row["finished_utc"] == "2030-01-01T00:00:08+00:00"
+    assert row["summary"]["outcome"] == "passed"
+
+    single = client.get(f"/api/testruns/{run_id}").json()
+    assert single["status"] == "passed"
+    assert single["finished_utc"] == "2030-01-01T00:00:08+00:00"
+    assert single["summary"]["checks_passed"] == 3
+    assert [c["name"] for c in single["checks"]] == [
+        "lab clone", "orchestrator", "mist registration",
+    ]
+
+
+def test_testruns_tolerant_reads_and_newest_first(client: TestClient,
+                                                  tmp_path: Path):
+    """Corrupt dispatch/testrun files are skipped without a 500; valid rows
+    come back newest-first by created_utc."""
+    dispatch = tmp_path / "dispatch"
+    dispatch.mkdir(parents=True, exist_ok=True)
+    (dispatch / "junkdispatch.json").write_text("{ not json", encoding="utf-8")
+    runs_dir = tmp_path / "testruns"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "junkresult.json").write_bytes(b"\xff\xfe\x00bad utf8")
+    (runs_dir / "notadict.json").write_text("[1, 2, 3]", encoding="utf-8")
+
+    # one real queued run (created_utc = now, 2026)
+    assert save(client, site()).status_code == 200
+    queued_id = client.post("/api/sites/RVB1/testrun").json()["run_id"]
+
+    # two completed results, deliberately far-future so ordering is fixed
+    newer_id = "f" * 32
+    older_id = "e" * 32
+    (runs_dir / f"{newer_id}.json").write_text(json.dumps({
+        "run_id": newer_id, "code": "AAA1",
+        "created_utc": "2030-01-01T00:00:00+00:00",
+        "finished_utc": "2030-01-01T00:00:05+00:00",
+        "summary": {"outcome": "passed"},
+    }), encoding="utf-8")
+    (runs_dir / f"{older_id}.json").write_text(json.dumps({
+        "run_id": older_id, "code": "BBB1",
+        "created_utc": "2029-01-01T00:00:00+00:00",
+        "finished_utc": "2029-01-01T00:00:05+00:00",
+        "summary": {"outcome": "failed"},
+        "status": "failed",
+    }), encoding="utf-8")
+
+    resp = client.get("/api/testruns")
+    assert resp.status_code == 200  # corrupt files skipped, never a 500
+    rows = resp.json()["testruns"]
+    assert [r["run_id"] for r in rows] == [newer_id, older_id, queued_id]
+    assert [r["status"] for r in rows] == ["passed", "failed", "queued"]
+    assert rows[0]["summary"] == {"outcome": "passed"}
+    assert rows[1]["finished_utc"] == "2029-01-01T00:00:05+00:00"
+
+    # single-run reads: corrupt files 404 (no 500), results resolve status
+    assert client.get("/api/testruns/junkdispatch").status_code == 404
+    assert client.get("/api/testruns/junkresult").status_code == 404
+    assert client.get("/api/testruns/notadict").status_code == 404
+    older = client.get(f"/api/testruns/{older_id}")
+    assert older.status_code == 200
+    assert older.json()["status"] == "failed"
+
+
+# -------------------------------------------- review-gate regression (2026-12)
+def test_geocode_address_over_300_is_422(client: TestClient):
+    """Review finding 1: oversized addresses are rejected before any I/O."""
+    resp = client.post("/api/geocode", json={"address": "x" * 301})
+    assert resp.status_code == 422
+
+
+def test_geocache_type_corrupt_entry_refetches(client: TestClient, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch):
+    """Review finding 2: a type-corrupt cache entry (lat not a number) is
+    treated as a miss — the address is re-fetched and the cache repaired."""
+    from app import geocode as geocode_module
+
+    address = "42 Canal Rd, Riverbend, OH"
+    key = geocode_module.normalize(address)
+    cache = tmp_path / "geocache.json"
+    cache.write_text(json.dumps({key: {"lat": "not-a-number", "lng": -84.2}}),
+                     encoding="utf-8")
+    fetched: list[str] = []
+
+    def fake_fetch(addr: str):
+        fetched.append(addr)
+        return {"lat": 39.5, "lng": -84.2,
+                "display_name": "42 Canal Rd, Riverbend, OH",
+                "provenance": geocode_module.PROVENANCE}
+
+    monkeypatch.setattr(geocode_module, "_fetch", fake_fetch)
+    resp = client.post("/api/geocode", json={"address": address})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["lat"] == 39.5
+    assert fetched == [address]  # cache miss triggered a real (fake) fetch
+    repaired = json.loads(cache.read_text(encoding="utf-8"))
+    assert repaired[key]["lat"] == 39.5  # bad entry overwritten
+
+
+def test_lan_vip_outside_lan_subnet_rejected(client: TestClient):
+    """Review finding 3: a lan-side VIP must live inside the LAN subnet."""
+    payload = {"sites": [site(lan_cidr="192.168.41.0/24", vlan=41,
+                              vrrp={"instances": [
+                                  {"side": "lan", "vlan": 41, "vip": "10.9.9.9"}
+                              ]})]}
+    resp = client.post("/api/sites", json=payload)
+    assert resp.status_code == 400
+    assert any("inside the LAN subnet" in e for e in resp.json()["errors"]["0"]["vrrp"])
+
+
+def test_v1_ha_payload_derives_default_vrrp_instance(client: TestClient):
+    """Review finding 5: bare v1 HA payloads (no vrrp.instances) keep saving
+    with a derived default lan instance (group from legacy vrrp_group)."""
+    v1_site = site(code="V1TST", lan_cidr="192.168.42.0/24", vlan=42,
+                   vrrp_group=42, vrrp=None)
+    resp = client.post("/api/sites", json={"sites": [v1_site]})
+    assert resp.status_code == 200, resp.text
+    manifest = client.get("/api/sites/V1TST/manifest").json()
+    assert manifest["deployment_type"] == "edge_ha"
+    assert manifest["vrrp"]["instances"] == [
+        {"side": "lan", "vlan": 42, "vip": "192.168.42.1", "group": 42}
+    ]
+    client.delete("/api/sites/V1TST")
+
+
+def test_testrun_list_skips_unfetchable_ids(client: TestClient, tmp_path: Path):
+    """Review finding 6: a foreign dispatch file whose stem is not a valid
+    run id is never listed (listed ids must stay fetchable)."""
+    dispatch = tmp_path / "dispatch"
+    dispatch.mkdir(parents=True, exist_ok=True)
+    (dispatch / "foo.bar.json").write_text(
+        json.dumps({"code": "RVB1", "manifest": {}}), encoding="utf-8")
+    resp = client.get("/api/testruns")
+    assert resp.status_code == 200
+    assert all(r["run_id"] != "foo.bar" for r in resp.json()["testruns"])
+
+
+def test_checks_panel_escapes_all_dynamic_values():
+    """Review finding 7: static guard — every template interpolation inside
+    checksPanelHTML must go through esc()/checkStatusClass(), and the only
+    bare interpolations are pre-escaped local variables."""
+    src = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+    match = re.search(r"function checksPanelHTML\(run\)\{(.*?)\n\}", src, re.S)
+    assert match, "checksPanelHTML not found in index.html"
+    body = match.group(1)
+    # the pre-escaped locals (see their esc() definitions in the same body)
+    for expr in re.findall(r"\$\{([^}]+)\}", body):
+        assert expr in ("name", "cls", "status", "detailHTML") or (
+            "esc(" in expr or "checkStatusClass(" in expr
+        ), f"unescaped interpolation in checksPanelHTML: ${{{expr}}}"
+    assert "const name = esc(" in body
+    assert "const status = esc(" in body
