@@ -24,18 +24,39 @@ from pipeline.manifest import (  # noqa: E402
 )
 from pipeline.stages import StageIO, console_plan, mist_site, orch_deploy  # noqa: E402
 
-SPR1 = Path("/root/.hermes/cache/scratch/spr1")
-REF_EC01 = SPR1 / "payload-ec01.json"
-REF_EC02 = SPR1 / "payload-ec02.json"
-SRC_EC01 = SPR1 / "src-deployment-yoder-ec01.json"
-SRC_EC02 = SPR1 / "src-deployment-yoder-ec02.json"
-SOURCE_LAB = SPR1 / "Yoder-Taylor.unl"
+# Reference payloads from the REAL Spring-Taylor build, committed as
+# fixtures (they are non-secret deployment JSON/XML) so CI — and any
+# machine without the volatile scratch dir — runs the golden tests.
+# Scratch takes precedence when present, so locally-verified fresher
+# references win over the frozen copies.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = REPO_ROOT / "tests" / "fixtures" / "spr1"
+SCRATCH = Path("/root/.hermes/cache/scratch/spr1")
+
+
+def _ref(name: str) -> Path:
+    """Freshest available reference: scratch (proven build output) if
+    readable, else the committed fixture copy."""
+    scratch = SCRATCH / name
+    try:
+        if scratch.is_file():
+            return scratch
+    except OSError:
+        pass
+    return FIXTURES / name
+
+
+REF_EC01 = _ref("payload-ec01.json")
+REF_EC02 = _ref("payload-ec02.json")
+SRC_EC01 = _ref("src-deployment-yoder-ec01.json")
+SRC_EC02 = _ref("src-deployment-yoder-ec02.json")
+SOURCE_LAB = _ref("Yoder-Taylor.unl")
 
 
 def _readable(path: Path) -> bool:
-    """is_file() that never raises — Python 3.13 pathlib propagates
-    EACCES (e.g. a CI runner probing another user's /root), which would
-    otherwise abort test collection instead of skipping."""
+    """is_file() that never raises — pathlib can propagate EACCES (e.g.
+    a CI runner probing another user's /root), which would otherwise
+    abort test collection instead of skipping."""
     try:
         return path.is_file()
     except OSError:
@@ -45,10 +66,10 @@ def _readable(path: Path) -> bool:
 needs_payloads = pytest.mark.skipif(
     not (_readable(REF_EC01) and _readable(REF_EC02)
          and _readable(SRC_EC01) and _readable(SRC_EC02)),
-    reason="scratch reference payloads missing",
+    reason="reference payloads missing (neither scratch nor fixtures)",
 )
 needs_source_lab = pytest.mark.skipif(
-    not _readable(SOURCE_LAB), reason="scratch source lab missing"
+    not _readable(SOURCE_LAB), reason="source lab missing"
 )
 
 

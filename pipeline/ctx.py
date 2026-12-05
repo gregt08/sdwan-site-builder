@@ -36,13 +36,29 @@ from typing import Any, Literal, cast
 
 Appliance = Literal["ec01", "ec02"]
 
-#: Reference material shipped with the proven builds (scratch, read-only).
+#: Reference material shipped with the proven builds. Scratch (the live
+#: build output, read-only) takes precedence when readable; otherwise the
+#: committed fixture copies under tests/fixtures/spr1 keep the pipeline —
+#: and CI — working on machines without the volatile scratch dir.
 SCRATCH_SPR1 = Path("/root/.hermes/cache/scratch/spr1")
-DEFAULT_SOURCE_LAB = SCRATCH_SPR1 / "Yoder-Taylor.unl"
-DEFAULT_SRC_DEPLOYMENT_EC01 = SCRATCH_SPR1 / "src-deployment-yoder-ec01.json"
-DEFAULT_SRC_DEPLOYMENT_EC02 = SCRATCH_SPR1 / "src-deployment-yoder-ec02.json"
-DEFAULT_IDS_BASELINE = SCRATCH_SPR1 / "ids-state-body.json"
-DEFAULT_APPEXPRESS_BASELINE = SCRATCH_SPR1 / "appexpress-body.json"
+FIXTURE_SPR1 = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "spr1"
+
+
+def _ref(name: str) -> Path:
+    """Freshest readable reference: scratch if present, else fixture."""
+    try:
+        if (SCRATCH_SPR1 / name).is_file():
+            return SCRATCH_SPR1 / name
+    except OSError:  # EACCES etc. on foreign-user paths (CI runners)
+        pass
+    return FIXTURE_SPR1 / name
+
+
+DEFAULT_SOURCE_LAB = _ref("Yoder-Taylor.unl")
+DEFAULT_SRC_DEPLOYMENT_EC01 = _ref("src-deployment-yoder-ec01.json")
+DEFAULT_SRC_DEPLOYMENT_EC02 = _ref("src-deployment-yoder-ec02.json")
+DEFAULT_IDS_BASELINE = _ref("ids-state-body.json")
+DEFAULT_APPEXPRESS_BASELINE = _ref("appexpress-body.json")
 
 #: Interface label IDs from ``payload-ec01.json::sysConfig.ifLabels``.
 WAN_LABEL_IDS: dict[str, str] = {

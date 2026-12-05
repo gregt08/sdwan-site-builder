@@ -1,0 +1,380 @@
+{
+ "sysConfig": {
+  "mode": "router",
+  "useMgmt0": false,
+  "tenG": false,
+  "bonding": true,
+  "maxBW": 200000,
+  "propagateLinkDown": false,
+  "singleBridge": false,
+  "inline": true,
+  "vrfEnable": true,
+  "serverPerSegment": true,
+  "ifLabels": {
+   "lan": [
+    {
+     "id": "4",
+     "name": "Voice"
+    },
+    {
+     "id": "5",
+     "name": "Data"
+    },
+    {
+     "id": "8",
+     "name": "Cluster"
+    },
+    {
+     "id": "9",
+     "name": "LOOPBACK"
+    },
+    {
+     "id": "11",
+     "name": "CONNECTOR"
+    },
+    {
+     "id": "13",
+     "name": "Datacenter"
+    }
+   ],
+   "wan": [
+    {
+     "id": "1",
+     "name": "VPLS1"
+    },
+    {
+     "id": "3",
+     "name": "LTE"
+    },
+    {
+     "id": "7",
+     "name": "VPLS2"
+    },
+    {
+     "id": "14",
+     "name": "INET1"
+    },
+    {
+     "id": "15",
+     "name": "INET2"
+    },
+    {
+     "id": "18",
+     "name": "LOCAL_INET"
+    },
+    {
+     "id": "19",
+     "name": "LOCAL_INET2"
+    }
+   ]
+  },
+  "haIf": "wan1",
+  "zones": [
+   {
+    "id": "1",
+    "name": "Trusted"
+   },
+   {
+    "id": "2",
+    "name": "Untrusted"
+   },
+   {
+    "id": "3",
+    "name": "Connectors"
+   },
+   {
+    "id": "4",
+    "name": "Datacenter"
+   },
+   {
+    "id": "5",
+    "name": "Default"
+   },
+   {
+    "id": "6",
+    "name": "Trusted"
+   },
+   {
+    "id": "7",
+    "name": "Untrusted"
+   },
+   {
+    "id": "8",
+    "name": "Connectors"
+   },
+   {
+    "id": "9",
+    "name": "Datacenter"
+   },
+   {
+    "id": "10",
+    "name": "Unknown"
+   },
+   {
+    "id": "11",
+    "name": "Guest"
+   },
+   {
+    "id": "12",
+    "name": "Guest"
+   }
+  ],
+  "vrfs": [
+   {
+    "id": "0",
+    "name": "Default"
+   },
+   {
+    "id": "1",
+    "name": "Guest"
+   }
+  ],
+  "roles": [
+   {
+    "id": "0",
+    "name": "default"
+   },
+   {
+    "id": "1",
+    "name": "unknown"
+   },
+   {
+    "id": "2",
+    "name": "employee"
+   },
+   {
+    "id": "3",
+    "name": "contractor"
+   },
+   {
+    "id": "4",
+    "name": "iot"
+   }
+  ],
+  "vrfZonesMap": {
+   "0": {
+    "0": {
+     "id": 0,
+     "name": "Default"
+    },
+    "1": {
+     "id": 1,
+     "name": "Trusted"
+    },
+    "2": {
+     "id": 2,
+     "name": "Untrusted"
+    },
+    "3": {
+     "id": 3,
+     "name": "Connectors"
+    },
+    "4": {
+     "id": 4,
+     "name": "Datacenter"
+    },
+    "5": {
+     "id": 11,
+     "name": "Guest"
+    }
+   },
+   "1": {
+    "0": {
+     "id": 5,
+     "name": "Default"
+    },
+    "1": {
+     "id": 6,
+     "name": "Trusted"
+    },
+    "2": {
+     "id": 7,
+     "name": "Untrusted"
+    },
+    "3": {
+     "id": 8,
+     "name": "Connectors"
+    },
+    "4": {
+     "id": 9,
+     "name": "Datacenter"
+    },
+    "5": {
+     "id": 12,
+     "name": "Guest"
+    }
+   }
+  },
+  "maxInBW": 1000000,
+  "maxInSysBW": "1000000",
+  "maxObSysBW": "200000",
+  "license": {
+   "ecMini": false,
+   "ecPlus": false,
+   "ecTier": "Unlimited",
+   "ecTierBW": 1000000000,
+   "ecBoost": false,
+   "ecBoostBW": 0,
+   "accountType": "fx",
+   "fx": {}
+  }
+ },
+ "modeIfs": [
+  {
+   "devNum": "rtr1",
+   "ifName": "lan0",
+   "applianceIPs": [
+    {
+     "ip": "192.168.248.3",
+     "mask": 24,
+     "wanNexthop": "0.0.0.0",
+     "dhcp": false,
+     "lanSide": true,
+     "wanSide": false,
+     "label": "8",
+     "harden": 0,
+     "behindNAT": "none",
+     "maxBW": {},
+     "zone": 1,
+     "comment": "",
+     "vrf": 0,
+     "role": 0,
+     "proxy_arp": false,
+     "vlan": 248,
+     "dhcpd": {
+      "type": "server",
+      "server": {
+       "prefix": "192.168.248.0/24",
+       "ipStart": "192.168.248.10",
+       "ipEnd": "192.168.248.254",
+       "gw": [
+        "192.168.248.1"
+       ],
+       "dns": [
+        "192.168.254.2",
+        "192.168.254.1"
+       ],
+       "ntpd": [],
+       "netbios": [],
+       "netbiosNodeType": "B",
+       "maxLease": 7200,
+       "defaultLease": 600,
+       "ip_range": {},
+       "options": {},
+       "host": {},
+       "failover": true
+      },
+      "relay": {
+       "dhcpserver": [],
+       "option82": false,
+       "option82_policy": "append",
+       "opt82SubOpt1": false,
+       "opt82SubOpt5": false,
+       "opt82SubOpt10": false,
+       "opt82SubOpt11": false,
+       "opt82SubOpt150": false,
+       "opt82SubOpt151": false,
+       "opt82SubOpt152": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "devNum": "rtr2",
+   "ifName": "wan0",
+   "applianceIPs": [
+    {
+     "ip": "192.168.92.31",
+     "mask": 24,
+     "wanNexthop": "192.168.92.1",
+     "dhcp": false,
+     "lanSide": false,
+     "wanSide": true,
+     "label": "19",
+     "harden": 3,
+     "behindNAT": "none",
+     "maxBW": {
+      "inbound": 500000,
+      "outbound": 100000
+     },
+     "zone": 2,
+     "comment": "",
+     "vrf": 0,
+     "role": 0,
+     "proxy_arp": false,
+     "vlan": 92,
+     "intf_mode": "static"
+    }
+   ]
+  },
+  {
+   "devNum": "rtr3",
+   "ifName": "wan1",
+   "applianceIPs": [
+    {
+     "ip": "169.254.1.5",
+     "mask": 30,
+     "wanNexthop": "169.254.1.6",
+     "dhcp": false,
+     "lanSide": false,
+     "wanSide": true,
+     "label": "18",
+     "harden": 0,
+     "behindNAT": "none",
+     "maxBW": {
+      "inbound": 500000,
+      "outbound": 100000
+     },
+     "zone": 2,
+     "comment": "",
+     "vrf": 0,
+     "role": 0,
+     "proxy_arp": false,
+     "vlan": 101,
+     "intf_mode": "static"
+    }
+   ]
+  },
+  {
+   "devNum": "rtr4",
+   "ifName": "wan1",
+   "applianceIPs": [
+    {
+     "ip": "169.254.1.2",
+     "mask": 30,
+     "wanNexthop": "0.0.0.0",
+     "dhcp": false,
+     "lanSide": true,
+     "wanSide": false,
+     "label": "",
+     "harden": 0,
+     "behindNAT": "none",
+     "maxBW": {},
+     "zone": 2,
+     "comment": "",
+     "vrf": 0,
+     "role": 0,
+     "proxy_arp": false,
+     "vlan": 100
+    }
+   ]
+  }
+ ],
+ "dpRoutes": [],
+ "dhcpFailover": {
+  "lan0": {
+   "dhcp_fo_rel_name": "dhcp-failover-lan0",
+   "load_bal_max": 5,
+   "max_resp_delay": 10,
+   "max_unack_updates": 10,
+   "mclt": 3600,
+   "my_ip": "192.168.248.3",
+   "my_port": 647,
+   "peer_ip": "192.168.248.2",
+   "peer_port": 647,
+   "role": "secondary",
+   "split": 128
+  }
+ }
+}
