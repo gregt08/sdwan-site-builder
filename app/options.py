@@ -209,9 +209,11 @@ def _networks(payload: Any) -> list[dict[str, Any]]:
         if not subnet:
             continue
         try:
-            ipaddress.ip_network(subnet, strict=False)
+            parsed = ipaddress.ip_network(subnet, strict=False)
         except ValueError:
             continue  # a foreign row must never poison the occupied union
+        if parsed.version != 4:
+            continue  # downstream conflict math is IPv4-only
         out.append({
             "name": str(row.get("name") or "").strip(),
             "vlan_id": row.get("vlan_id"),
@@ -284,9 +286,10 @@ def fetch_orchestrator() -> dict[str, Any]:
             )
         except Exception:  # noqa: BLE001 - transport error -> this key only
             failed.append(name)
-            # First failure on an unreachable host: stop burning the budget
-            # on the remaining six endpoints.
-            connection_dead = not out
+            # PR #21 review: ANY transport failure aborts the remaining
+            # endpoints — a host-level problem costs one timeout, not
+            # six more (previously only the no-success-yet case aborted).
+            connection_dead = True
             continue
         values = _option_values(payload)
         if values:
@@ -382,7 +385,9 @@ class OptionsService:
         self.fetchers = dict(DEFAULT_FETCHERS if fetchers is None else fetchers)
         self.ttl = float(ttl)
         self._clock = clock or time.monotonic
-        self._lock = threading.Lock()
+        # PR #21 review: per-source locks — one slow upstream refresh must
+        # never block reads of the other sources or concurrent saves.
+        self._locks = {name: threading.Lock() for name in SOURCES}
         self._state: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------- refresh
@@ -417,6 +422,20 @@ class OptionsService:
             )
             return state
 
+        if not isinstance(result, dict):
+            # PR #21 review: a malformed fetcher result degrades to
+            # offline/cached like every other failure — never a 500.
+            now = self._clock()
+            state.update(
+                status="cached" if state["data"] is not None else "offline",
+                error=_scrub(
+                    f"{type(result).__name__}: fetcher result is not an object",
+                    _secret_values(),
+                ),
+                fetched_at=now,
+                detail=None,
+            )
+            return state
         now = self._clock()
         data = {k: v for k, v in result.items() if not str(k).startswith("_")}
         state.update(
@@ -433,7 +452,7 @@ class OptionsService:
         """Current state, refreshing first when the TTL has expired."""
         if source not in SOURCES:
             raise KeyError(f"unknown option source: {source!r}")
-        with self._lock:
+        with self._locks[source]:
             state = self._state.get(source)
             stale = (
                 state is None
@@ -512,11 +531,19 @@ class OptionsService:
             networks = []
         for net in networks:
             if isinstance(net, dict) and net.get("ip_subnet"):
-                entries.append({
+                entry: dict[str, Any] = {
                     "cidr": str(net["ip_subnet"]),
                     "source": "unifi",
                     "label": str(net.get("name") or ""),
-                })
+                }
+                # PR #21 review: VLAN collisions matter as much as subnet
+                # overlaps — carry the UniFi vlan id for the save gate.
+                if net.get("vlan_id") is not None:
+                    try:
+                        entry["vlan"] = int(net["vlan_id"])
+                    except (TypeError, ValueError):
+                        pass
+                entries.append(entry)
         for row in load_saved_index(Path(data_dir)):
             if row.get("cidr"):
                 entries.append({

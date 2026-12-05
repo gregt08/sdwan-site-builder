@@ -635,7 +635,10 @@ function handleFieldEvent(el){
     if (field === "template_groups") s.templates = values;
     else if (field === "wan_ec01") s.wan_ec01 = values;
     else s.wan_ec02 = values;
+    // PR #21 review: the validator keys WAN errors under wan_labels —
+    // clear that too so a corrected pair drops the stale message.
     clearMsg(i, field);
+    if (field !== "template_groups") clearMsg(i, "wan_labels");
     return;
   }
 
@@ -894,7 +897,14 @@ function checkCollisions(i){
   const code = String(s.code || "").trim().toUpperCase();
   const name = String(s.name || "").trim();
   s.errors = s.errors || {}; s.warnings = s.warnings || {};
+  // PR #21 review: keep server-reported code errors (format/length) that
+  // this client check cannot re-derive — only the collision feedback we
+  // own is cleared and re-set below.
+  const serverCodeMsgs = (s.errors.code || []).filter(
+    m => !String(m).includes("already exists in Mist")
+      && !String(m).includes("is already saved"));
   delete s.errors.code; delete s.warnings.name;
+  if (serverCodeMsgs.length) s.errors.code = serverCodeMsgs;
 
   if (code){
     if (mistCodes.indexOf(code) !== -1){
@@ -939,6 +949,26 @@ async function loadOptions(){
   renderBadges();
   fillBar();          // repopulate the bar from the live lists
   renderCards();      // cards re-render from state — nothing typed is lost
+  // PR #21 review: a late live list can drop the option a card's state
+  // still holds (the select then shows its first value while state keeps
+  // the stale one). Re-sync state from what the selects actually show
+  // so a save never submits an invisible stale value.
+  sites.forEach((s, i) => {
+    const card = cardsEl.querySelector(`.site-card[data-idx="${i}"]`);
+    if (!card) return;
+    const single = f => { const el = card.querySelector(`select[data-field="${f}"]`); return el && el.value ? el.value : null; };
+    const multi = f => { const el = card.querySelector(`select[data-field="${f}"]`); return el ? selectedValues(el) : null; };
+    const region = single("region"), ids = single("ids_mode"),
+          tier = single("base_license_tier");
+    if (region) s.region = region;
+    if (ids) s.ids_mode = ids;
+    if (tier) s.tier = tier;
+    const templates = multi("template_groups");
+    if (templates) s.templates = templates;
+    const w1 = multi("wan_ec01"), w2 = multi("wan_ec02");
+    if (w1) s.wan_ec01 = w1;
+    if (w2) s.wan_ec02 = w2;
+  });
   sites.forEach((_, i) => {
     checkCollisions(i);   // Mist name/code data just arrived
     validateLan(i);       // re-check picked LANs against the fresh union

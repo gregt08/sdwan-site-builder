@@ -428,3 +428,53 @@ def test_frontend_is_dropdown_only_for_sourced_fields():
     assert 'id="srcBadges"' in src
     assert 'fetch("/api/options")' in src
     assert "/api/validate/lan?cidr=" in src
+
+
+# --------------------------------------------------- PR #21 review regressions
+def test_ids_mode_gated_by_the_live_list(client: TestClient,
+                                         monkeypatch: pytest.MonkeyPatch):
+    """Review MAJOR: ids_mode must validate against the LIVE list (the
+    card dropdown feeds from the same list; static-only gating made the
+    field unsavable when the lists diverged)."""
+    stub_service(monkeypatch, {"orchestrator": lambda: {
+        "ids_modes": ["off", "ips_lookaside"]}})
+
+    ok = client.post("/api/validate", json={"sites": [
+        site(ids_mode="ips_lookaside")]}).json()
+    assert ok["valid"] is True, ok
+
+    bad = client.post("/api/validate", json={"sites": [
+        site(ids_mode="ids")]}).json()
+    assert bad["valid"] is False, bad
+    assert any("must be one of: off, ips_lookaside" in m
+               for m in bad["errors"]["0"]["ids_mode"])
+
+
+def test_unifi_vlan_collision_rejected(client: TestClient,
+                                       monkeypatch: pytest.MonkeyPatch):
+    """Review MINOR: UniFi networks own VLAN ids too — a site reusing a
+    live UniFi VLAN is rejected naming the network, even with a free
+    LAN subnet."""
+    stub_service(monkeypatch, {"unifi": lambda: {"networks": [
+        {"name": "LAB-VLAN77", "vlan_id": 77,
+         "ip_subnet": "192.168.77.0/24"}]}})
+
+    bad = client.post("/api/validate", json={"sites": [
+        site(lan_cidr="192.168.79.0/24", vlan=77)]}).json()
+    assert bad["valid"] is False, bad
+    assert any("already used by UniFi network LAB-VLAN77" in m
+               for m in bad["errors"]["0"]["vlan"])
+
+    ok = client.post("/api/validate", json={"sites": [
+        site(lan_cidr="192.168.79.0/24", vlan=79)]}).json()
+    assert ok["valid"] is True, ok
+
+
+def test_malformed_fetcher_result_degrades_not_500s(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Review MINOR: a fetcher returning a non-dict degrades to
+    offline/cached — /api/options/{source} never answers 500."""
+    stub_service(monkeypatch, {"orchestrator": lambda: ["not", "a", "dict"]})
+    resp = client.get("/api/options/orchestrator")
+    assert resp.status_code == 200
+    assert resp.json()["status"] in ("offline", "cached")

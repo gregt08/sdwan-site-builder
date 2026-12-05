@@ -436,6 +436,24 @@ def validate_submission(
                     errs["vlan"] = [
                         f"VLAN {vlan} already used by saved site {entry['code']}"
                     ]
+                    break
+            else:
+                # PR #21 review: UniFi networks own VLAN ids too — the
+                # occupied union carries vlan on unifi entries.
+                unifi_owner = next(
+                    (
+                        entry
+                        for entry in (occupied or [])
+                        if entry.get("source") == "unifi"
+                        and entry.get("vlan") == vlan
+                    ),
+                    None,
+                )
+                if unifi_owner is not None:
+                    label = unifi_owner.get("label") or "unnamed"
+                    errs["vlan"] = [
+                        f"VLAN {vlan} already used by UniFi network {label}"
+                    ]
 
         # --------------------------------------------------------- appliance IPs
         if net is not None:
@@ -550,9 +568,14 @@ def validate_submission(
         # dropped without validation (single-appliance semantics).
 
         # ----------------------------------------------------------- IDS / IPS
-        if site.ids_mode not in IDS_MODES:
+        # PR #21 review: validate against the LIVE ids_modes list when the
+        # Orchestrator supplied one — the card dropdown feeds from the same
+        # list, so validating against the static constant made the field
+        # unsavable whenever the two diverged.
+        ids_modes = live_list(options, "ids_modes", IDS_MODES)
+        if site.ids_mode not in ids_modes:
             errs["ids_mode"] = [
-                f"IDS/IPS mode must be one of: {', '.join(IDS_MODES)}"
+                f"IDS/IPS mode must be one of: {', '.join(ids_modes)}"
             ]
         elif site.ids_mode != "off" and not site.advanced_security_license:
             warns["ids_mode"] = ["IPS/IDS modes require the Advanced Security license"]
