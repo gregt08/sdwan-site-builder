@@ -102,6 +102,18 @@
   .modal-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
   .modal-head h3{margin:0;font-size:14px}
   #modalPre{margin:0;padding:14px;overflow:auto;font-size:12px;line-height:1.5;background:#fbfcfe;flex:1}
+  #modalPre[hidden],#modalBody[hidden]{display:none}
+  .modal-body{padding:14px;overflow:auto;flex:1;font-size:13px}
+  .checks-table{width:100%;border-collapse:collapse;font-size:13px}
+  .checks-table td{border-bottom:1px solid var(--line);padding:6px 8px;vertical-align:top}
+  .check-name{font-weight:600;white-space:nowrap}
+  .st-pass{color:var(--ok);font-weight:650}
+  .st-fail{color:var(--bad);font-weight:650}
+  .st-warn{color:var(--warn);font-weight:650}
+  .check-details{color:var(--muted);font-size:12px}
+  .check-details div{padding:1px 0}
+  .run-summary{margin-top:10px;padding:8px 10px;border-radius:6px;background:var(--pill);font-weight:600}
+  .run-pending{color:var(--muted)}
   footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
   @media (max-width:760px){.grid2{grid-template-columns:1fr}.defaults .row{flex-direction:column;align-items:stretch}}
 </style>
@@ -181,6 +193,7 @@ PEER-PRIORITY</textarea></div>
   <div class="modal-box">
     <div class="modal-head"><h3 id="modalTitle">Manifest</h3><button type="button" id="modalClose">Close</button></div>
     <pre id="modalPre"></pre>
+    <div id="modalBody" class="modal-body" hidden></div>
   </div>
 </div>
 
@@ -783,6 +796,126 @@ async function doGeocode(i, btn){
   }
 }
 
+/* ------------------------------------------------------------- test runs */
+let testRunTimer = null;
+
+function stopTestRunPolling(){
+  if (testRunTimer){ clearTimeout(testRunTimer); testRunTimer = null; }
+}
+
+function showPre(title, text){
+  document.getElementById("modalTitle").textContent = title;
+  const pre = document.getElementById("modalPre");
+  pre.textContent = text;
+  pre.hidden = false;
+  document.getElementById("modalBody").hidden = true;
+  document.getElementById("modal").classList.remove("hidden");
+}
+
+/* showBody(html): callers pass ONLY static template strings whose every
+ * dynamic value went through esc() (see checksPanelHTML) — same rule as
+ * the card renderer above, so no untrusted markup reaches innerHTML. */
+function showBody(title, html){
+  document.getElementById("modalTitle").textContent = title;
+  const body = document.getElementById("modalBody");
+  body.innerHTML = html;
+  body.hidden = false;
+  document.getElementById("modalPre").hidden = true;
+  document.getElementById("modal").classList.remove("hidden");
+}
+
+function checkStatusClass(status){
+  const st = String(status || "").toLowerCase();
+  if (st === "pass" || st === "passed" || st === "ok" || st === "success") return "st-pass";
+  if (st === "warn" || st === "warning" || st === "skipped") return "st-warn";
+  return "st-fail";
+}
+
+/** Checks panel: check name, status, colored detail rows, summary line. */
+function checksPanelHTML(run){
+  const checks = Array.isArray(run.checks) ? run.checks : [];
+  let rows;
+  if (checks.length){
+    rows = '<table class="checks-table"><tbody>' + checks.map(c => {
+      const item = (c && typeof c === "object") ? c : {};
+      const name = esc(item.name !== undefined && item.name !== null ? item.name : "(unnamed check)");
+      const status = esc(item.status !== undefined && item.status !== null ? item.status : "");
+      const cls = checkStatusClass(item.status);
+      let details = [];
+      if (Array.isArray(item.details)) details = item.details;
+      else if (item.detail !== undefined && item.detail !== null) details = [item.detail];
+      const detailHTML = details.length
+        ? '<div class="check-details">' + details.map(d => `<div>${esc(d)}</div>`).join("") + "</div>"
+        : "";
+      return `<tr><td class="check-name">${name}</td><td class="${cls}">${status}</td><td>${detailHTML}</td></tr>`;
+    }).join("") + "</tbody></table>";
+  } else {
+    rows = '<div class="run-pending">No check rows in this result.</div>';
+  }
+  let summary = "";
+  const s = run.summary;
+  if (s !== undefined && s !== null && s !== ""){
+    const text = typeof s === "string" ? s : JSON.stringify(s);
+    const outcome = (s && typeof s === "object" && s.outcome) ? s.outcome : run.status;
+    summary = `<div class="run-summary ${checkStatusClass(outcome)}">${esc(text)}</div>`;
+  }
+  const head = `<div class="run-pending">Status: <strong>${esc(run.status || "")}</strong>`
+    + (run.created_utc ? ` &middot; queued ${esc(run.created_utc)}` : "")
+    + (run.finished_utc ? ` &middot; finished ${esc(run.finished_utc)}` : "") + "</div>";
+  return head + rows + summary;
+}
+
+async function pollTestRun(code, runId, tries){
+  let run = null;
+  try {
+    const res = await fetch("/api/testruns/" + encodeURIComponent(runId));
+    if (res.ok) run = await res.json();
+    else if (res.status === 404){
+      stopTestRunPolling();
+      showBody(code + " — test run", '<div class="run-pending">Test run result not found (404).</div>');
+      return;
+    }
+  } catch (e) { run = null; }
+  if (run && run.status && run.status !== "queued"){
+    stopTestRunPolling();
+    showBody(code + " — test run", checksPanelHTML(run));
+    const bad = ["fail", "failed", "error"].includes(String(run.status).toLowerCase());
+    setGlobal("Test run " + runId.slice(0, 8) + " finished: " + run.status, bad ? "bad" : "ok");
+    return;
+  }
+  if (tries >= 10){
+    stopTestRunPolling();
+    showBody(code + " — test run",
+      `<div class="run-pending">Still queued after 10 tries &mdash; the pipeline has not reported yet. Run <code>${esc(runId)}</code>.</div>`);
+    setGlobal("Test run queued for " + code + " — no result yet.", "");
+    return;
+  }
+  showBody(code + " — test run",
+    `<div class="run-pending">Queued &mdash; polling ${tries}/10 &mdash; run <code>${esc(runId)}</code></div>`);
+  testRunTimer = setTimeout(() => pollTestRun(code, runId, tries + 1), 4000);
+}
+
+async function doTestRun(code){
+  stopTestRunPolling();
+  showBody(code + " — test run", '<div class="run-pending">Queueing test run&hellip;</div>');
+  try {
+    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/testrun", { method: "POST" });
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok || !data.run_id){
+      const detail = data.detail ? String(data.detail) : "could not queue a test run (" + res.status + ")";
+      showBody(code + " — test run", `<div class="run-pending">${esc(detail)}</div>`);
+      setGlobal("Test run failed for " + code, "bad");
+      return;
+    }
+    setGlobal("Test run queued for " + code, "ok");
+    pollTestRun(code, String(data.run_id), 1);
+  } catch (e) {
+    showBody(code + " — test run", '<div class="run-pending">Could not reach the server &mdash; try again.</div>');
+    setGlobal("Test run request failed", "bad");
+  }
+}
+
 /* ----------------------------------------------------------- saved-sites UI */
 function pill(text, on){
   return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
@@ -813,6 +946,7 @@ async function refreshSaved(){
       <td>${depPill(r)}</td>
       <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
       <td class="actions">
+        <button type="button" data-act="testrun" data-code="${esc(r.code)}">Test run</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
         <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
@@ -829,9 +963,9 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
     const manifest = await res.json();
-    document.getElementById("modalTitle").textContent = code + " — build manifest";
-    document.getElementById("modalPre").textContent = JSON.stringify(manifest, null, 2);
-    document.getElementById("modal").classList.remove("hidden");
+    showPre(code + " — build manifest", JSON.stringify(manifest, null, 2));
+  } else if (act === "testrun"){
+    doTestRun(code);
   } else if (act === "dl"){
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
@@ -843,10 +977,15 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     else setGlobal("Delete failed for " + code, "bad");
   }
 });
-document.getElementById("modalClose").addEventListener("click", () =>
-  document.getElementById("modal").classList.add("hidden"));
+document.getElementById("modalClose").addEventListener("click", () => {
+  stopTestRunPolling();
+  document.getElementById("modal").classList.add("hidden");
+});
 document.getElementById("modal").addEventListener("click", e => {
-  if (e.target.id === "modal") document.getElementById("modal").classList.add("hidden");
+  if (e.target.id === "modal"){
+    stopTestRunPolling();
+    document.getElementById("modal").classList.add("hidden");
+  }
 });
 
 async function loadSeed(){
