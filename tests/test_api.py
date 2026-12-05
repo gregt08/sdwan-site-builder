@@ -100,8 +100,7 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
     data = resp.json()
     assert data["valid"] is True
     assert data["saved"] == [
-        {"index": 0, "code": "RVB1", "status": "saved",
-         "path": str(tmp_path / "sites" / "RVB1.json")}
+        {"index": 0, "code": "RVB1", "status": "saved"}
     ]
     assert (tmp_path / "sites" / "RVB1.json").is_file()
 
@@ -361,3 +360,54 @@ def test_delete_and_404(client: TestClient):
     # traversal / malformed codes never resolve to a path
     assert client.get("/api/sites/badcode/manifest").status_code == 404
     assert client.delete("/api/sites/badcode").status_code == 404
+
+
+# ------------------------------------------------- review-gate regressions
+def test_submission_over_ten_sites_rejected(client: TestClient):
+    """Server-side cap on the batch: 11 sites -> 422, nothing written."""
+    batch = {
+        "sites": [
+            site(code=f"CR{i:02d}", lan_cidr=f"192.168.{100 + i}.0/24", vlan=100 + i)
+            for i in range(11)
+        ]
+    }
+    resp = client.post("/api/sites", json=batch)
+    assert resp.status_code == 422
+
+
+def test_corrupt_manifest_files_never_break_endpoints(client: TestClient, tmp_path: Path):
+    """A wrong-shape or non-UTF-8 file in sites/ must not 500 list/validate/export."""
+    sites_dir = tmp_path / "sites"
+    sites_dir.mkdir(parents=True, exist_ok=True)
+    (sites_dir / "JUNK1.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (sites_dir / "JUNK2.json").write_bytes(b"\xff\xfe\x00bad utf8")
+    save(client, site())  # one real site
+    assert client.get("/api/sites").status_code == 200
+    assert client.post("/api/validate", json={"sites": [site(code="ZZZ9",
+            lan_cidr="192.168.90.0/24", vlan=90)]}).status_code == 200
+    resp = client.get("/api/export")
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        assert zf.namelist() == ["RVB1_manifest.json"]  # junk files skipped
+
+
+def test_oversized_body_rejected(client: TestClient):
+    """Content-Length over the 2 MB middleware cap -> 413."""
+    big = site()
+    big["notes"] = "x" * (3 * 1024 * 1024)
+    resp = client.post("/api/sites", json={"sites": [big]})
+    assert resp.status_code == 413
+
+
+def test_bool_vlan_is_rejected_not_coerced(client: TestClient):
+    """``vlan: true`` must not silently become VLAN 1."""
+    bad = site()
+    bad["vlan"] = True
+    resp = client.post("/api/sites", json={"sites": [bad]})
+    assert resp.status_code == 422
+
+
+def test_save_response_leaks_no_paths(client: TestClient):
+    resp = save(client, site())
+    assert resp.status_code == 200
+    assert "path" not in resp.text  # no absolute filesystem paths in responses

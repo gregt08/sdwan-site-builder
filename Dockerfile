@@ -6,9 +6,11 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-COPY data ./data
 
+RUN useradd -r -u 10001 appuser
 ENV DATA_DIR=/data
+RUN mkdir -p /data && chown -R appuser /data
+USER appuser
 EXPOSE 8100
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \

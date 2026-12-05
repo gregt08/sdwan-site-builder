@@ -131,11 +131,23 @@ class SiteInput(BaseModel):
             ]
         return data
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, data: Any) -> Any:
+        """Reject ``true``/``false`` for integer fields instead of letting
+        pydantic coerce them (``vlan: true`` must not silently become VLAN 1)."""
+        if isinstance(data, dict):
+            data = dict(data)
+            for key in ("vlan", "vrrp_group", "ec01_priority", "ec02_priority"):
+                if isinstance(data.get(key), bool):
+                    data[key] = "not-an-integer"  # forces a clean validation error
+        return data
+
 
 class SiteSubmission(BaseModel):
     """Batch body: ``{"sites": [...]}`` (a bare list is accepted too)."""
 
-    sites: list[SiteInput] = Field(default_factory=list)
+    sites: list[SiteInput] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="before")
     @classmethod

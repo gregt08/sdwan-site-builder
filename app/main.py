@@ -18,11 +18,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .schemas import SiteSubmission, build_manifest, summarize
-from .validate import load_seed, validate_submission
+from .validate import CODE_RE, load_seed, validate_submission
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CODE_PATH_RE = re.compile(r"^[A-Z0-9]{3,6}$")
+MAX_BODY_BYTES = 2 * 1024 * 1024  # reject requests over 2 MB
 
 
 def data_dir() -> Path:
@@ -38,9 +38,22 @@ def sites_dir() -> Path:
 
 def _manifest_path(code: str) -> Path | None:
     """Resolve ``<code>.json`` safely (rejects traversal / bad codes)."""
-    if not CODE_PATH_RE.fullmatch(code or ""):
+    if not CODE_RE.fullmatch(code or ""):
         return None
     return sites_dir() / f"{code}.json"
+
+
+def _read_manifest(path: Path) -> dict[str, Any] | None:
+    """Read a stored manifest, tolerating corrupt/foreign files.
+
+    Returns None for anything unreadable or not a JSON object — one bad
+    file in the data dir must never take down listing or validation.
+    """
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # incl. JSONDecodeError, UnicodeDecodeError
+        return None
+    return manifest if isinstance(manifest, dict) else None
 
 
 @asynccontextmanager
@@ -56,6 +69,22 @@ app = FastAPI(
     description="Spec-capture and build-manifest generation for EVE-NG/EdgeConnect site builds.",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def harden(request: Any, call_next: Any) -> Any:
+    """Cheap defence-in-depth: reject oversized bodies, set a strict CSP."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_BODY_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "request body too large"})
+    response = await call_next(request)
+    # Inline script/style are part of the single-file frontend, so allow them
+    # explicitly rather than breaking the page with a bare default-src.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'"
+    )
+    return response
 
 
 # ------------------------------------------------------------------ pages/API
@@ -94,11 +123,13 @@ def api_save(submission: SiteSubmission) -> Any:
     saved: list[dict[str, Any]] = []
     for index, site in enumerate(submission.sites):
         manifest = build_manifest(site)
-        path = sites_dir() / f"{site.code}.json"
-        path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        saved.append(
-            {"index": index, "code": site.code, "status": "saved", "path": str(path)}
-        )
+        path = _manifest_path(site.code)
+        if path is None:  # single choke point — validation should never let this happen
+            raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)  # atomic-ish: readers never see a half-written file
+        saved.append({"index": index, "code": site.code, "status": "saved"})
     return {"valid": True, "saved": saved, "warnings": warnings}
 
 
@@ -106,9 +137,8 @@ def api_save(submission: SiteSubmission) -> Any:
 def api_list_sites() -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for path in sorted(sites_dir().glob("*.json")):
-        try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        manifest = _read_manifest(path)
+        if manifest is None:
             continue
         rows.append(summarize(manifest))
     rows.sort(key=lambda r: str(r.get("code") or ""))
@@ -120,10 +150,9 @@ def api_site_manifest(code: str) -> Any:
     path = _manifest_path(code)
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=500, detail="stored manifest is unreadable") from exc
+    manifest = _read_manifest(path)
+    if manifest is None:
+        raise HTTPException(status_code=500, detail="stored manifest is unreadable")
     response = JSONResponse(content=manifest)
     return response
 
@@ -146,7 +175,15 @@ def api_export() -> Any:
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
-            archive.writestr(f"{path.stem}_manifest.json", path.read_text(encoding="utf-8"))
+            # entry names come from re-validated codes, never raw filenames
+            if not CODE_RE.fullmatch(path.stem):
+                continue
+            content = _read_manifest(path)
+            if content is None:
+                continue
+            archive.writestr(
+                f"{path.stem}_manifest.json", json.dumps(content, indent=2) + "\n"
+            )
     return Response(
         content=buffer.getvalue(),
         media_type="application/zip",

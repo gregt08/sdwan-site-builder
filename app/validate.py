@@ -87,10 +87,14 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
     for path in sorted(sites_dir.glob("*.json")):
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # incl. JSONDecodeError, UnicodeDecodeError
             continue
+        if not isinstance(manifest, dict):
+            continue  # corrupt/foreign file must never break validation
         site = manifest.get("site") or {}
         lan = manifest.get("lan") or {}
+        if not isinstance(site, dict) or not isinstance(lan, dict):
+            continue
         code = site.get("code")
         if not code:
             continue

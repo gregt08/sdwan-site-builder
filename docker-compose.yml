@@ -3,6 +3,9 @@ services:
     build: .
     container_name: sdwan-site-builder
     ports:
+      # Full bind is required: traefik runs on a different LXC (CT 106) and
+      # must reach this port. Lab-LAN exposure is accepted until authentik
+      # SSO lands (issue #7).
       - "8100:8100"
     volumes:
       - ./data:/data
