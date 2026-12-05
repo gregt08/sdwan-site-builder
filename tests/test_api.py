@@ -18,9 +18,10 @@ from fastapi.testclient import TestClient
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 MANIFEST_KEYS = [
-    "schema_version", "generated_utc", "site", "lan", "edge_ha", "vrrp",
-    "wan_labels", "region", "template_groups", "base_license_tier",
-    "advanced_security_license", "ids_mode", "hpe_sse", "mist_onboarding",
+    "schema_version", "generated_utc", "site", "lan", "edge_ha",
+    "deployment_type", "vrrp", "wan_labels", "region", "template_groups",
+    "base_license_tier", "advanced_security_license", "ids_mode", "hpe_sse",
+    "mist_onboarding",
 ]
 
 
@@ -60,6 +61,20 @@ def site(**overrides) -> dict:
         "wan_labels": {"ec01": "18,19", "ec02": "19,18"},
     }
     base.update(overrides)
+    if "vrrp" not in overrides:
+        # schema v2 (issue #9): HA deployments need >= 1 VRRP instance —
+        # default to one lan-side instance whose VIP is the LAN gateway.
+        deployment = base.get("deployment_type")
+        if deployment is None:
+            deployment = "edge_ha" if base.get("edge_ha", True) else "standalone"
+        if deployment != "standalone":
+            parts = str(base.get("lan_cidr") or "").split("/")[0].split(".")
+            vip = ".".join(parts[:3] + ["1"]) if len(parts) == 4 else "192.168.1.1"
+            base["vrrp"] = {
+                "instances": [
+                    {"side": "lan", "vlan": base.get("vlan") or 1, "vip": vip}
+                ]
+            }
     return base
 
 
@@ -110,7 +125,7 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
 
     # key order must match the contract exactly
     assert list(m.keys()) == MANIFEST_KEYS
-    assert m["schema_version"] == 1
+    assert m["schema_version"] == 2
     assert m["site"]["geocode_needed"] is False
     assert m["site"]["lat"] == 39.5 and m["site"]["lng"] == -84.2
     assert m["lan"] == {
@@ -118,7 +133,14 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
         "ec01_ip": "192.168.40.2", "ec02_ip": "192.168.40.3",
     }
     assert m["edge_ha"] is True
-    assert m["vrrp"] == {"group": 40, "ec01_priority": 200, "ec02_priority": 128}
+    assert m["deployment_type"] == "edge_ha"
+    assert m["vrrp"] == {
+        "instances": [
+            {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 40}
+        ],
+        "ec01_priority": 200,
+        "ec02_priority": 128,
+    }
     assert m["wan_labels"] == {"ec01": ["18", "19"], "ec02": ["19", "18"]}
     assert m["base_license_tier"] == {"display": "Unlimited", "bandwidth": 1000000000}
     assert m["template_groups"] == ["Default Template Group", "SEC", "PEER-PRIORITY"]
@@ -250,6 +272,7 @@ def test_vlan_conflict_with_saved_site_and_range(client: TestClient):
 
 # --------------------------------------------------------------- Edge HA off
 def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
+    """Legacy ``edge_ha: false`` input -> standalone (issue #9 mapping)."""
     resp = save(client, site(
         code="SG1", name="Single Gateway", edge_ha=False,
         lan_cidr="192.168.100.0/24", vlan=100,
@@ -260,6 +283,8 @@ def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
     m = client.get("/api/sites/SG1/manifest").json()
 
     assert list(m.keys()) == MANIFEST_KEYS
+    assert m["schema_version"] == 2
+    assert m["deployment_type"] == "standalone"
     assert m["edge_ha"] is False
     assert m["lan"]["ec02_ip"] is None
     assert m["lan"]["gateway"] == "192.168.100.1"
@@ -271,6 +296,200 @@ def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
 
     stored = json.loads((tmp_path / "sites" / "SG1.json").read_text())
     assert stored["vrrp"] is None and stored["lan"]["ec02_ip"] is None
+    assert stored["deployment_type"] == "standalone"
+
+
+# --------------------------------------------- deployment_type (issue #9)
+def test_manifest_shape_all_three_deployment_types(client: TestClient,
+                                                   tmp_path: Path):
+    # 1) edge_ha (default): both appliances, lan-side VRRP instance
+    assert save(client, site()).status_code == 200
+    edge = client.get("/api/sites/RVB1/manifest").json()
+    assert list(edge.keys()) == MANIFEST_KEYS
+    assert edge["deployment_type"] == "edge_ha" and edge["edge_ha"] is True
+    assert edge["lan"]["ec02_ip"] == "192.168.40.3"
+    assert edge["vrrp"]["instances"][0]["side"] == "lan"
+
+    # 2) traditional_ha: ec02 kept, derived edge_ha is False, wan instances
+    trad = site(
+        code="PIT2", name="Pittsgrove Yard", lan_cidr="192.168.50.0/24",
+        vlan=50, deployment_type="traditional_ha",
+        vrrp={"instances": [
+            {"side": "wan", "vlan": 10, "vip": "10.254.0.1"},   # group -> vlan
+            {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+        ]},
+    )
+    assert save(client, trad).status_code == 200, trad
+    m = client.get("/api/sites/PIT2/manifest").json()
+    assert list(m.keys()) == MANIFEST_KEYS
+    assert m["schema_version"] == 2
+    assert m["deployment_type"] == "traditional_ha"
+    assert m["edge_ha"] is False  # derived: true only for edge_ha
+    assert m["lan"]["ec02_ip"] == "192.168.50.3"
+    assert m["vrrp"] == {
+        "instances": [
+            {"side": "wan", "vlan": 10, "vip": "10.254.0.1", "group": 10},
+            {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+        ],
+        "ec01_priority": 200,
+        "ec02_priority": 128,
+    }
+
+    # 3) standalone: vrrp + ec02 dropped entirely (even if provided)
+    single = site(
+        code="SGL2", name="Single Appliance", lan_cidr="192.168.60.0/24",
+        vlan=60, deployment_type="standalone", ec02_ip="not-an-ip",
+        vrrp={"instances": [{"side": "lan", "vlan": 999, "vip": "9.9.9.9"}]},
+    )
+    assert save(client, single).status_code == 200, single
+    s = client.get("/api/sites/SGL2/manifest").json()
+    assert list(s.keys()) == MANIFEST_KEYS
+    assert s["deployment_type"] == "standalone" and s["edge_ha"] is False
+    assert s["vrrp"] is None
+    assert s["lan"]["ec02_ip"] is None
+    stored = json.loads((tmp_path / "sites" / "SGL2.json").read_text())
+    assert stored["vrrp"] is None and stored["lan"]["ec02_ip"] is None
+
+    # the saved-sites feed carries the deployment type too
+    rows = {r["code"]: r for r in client.get("/api/sites").json()["sites"]}
+    assert rows["RVB1"]["deployment_type"] == "edge_ha"
+    assert rows["PIT2"]["deployment_type"] == "traditional_ha"
+    assert rows["SGL2"]["deployment_type"] == "standalone"
+
+
+def test_legacy_edge_ha_boolean_maps_to_deployment_type(client: TestClient):
+    """``edge_ha`` bool is legacy input: true -> edge_ha, false -> standalone,
+    and an explicit deployment_type always wins over it."""
+    assert save(client, site(
+        code="LEG1", edge_ha=False, lan_cidr="192.168.70.0/24", vlan=70,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG1/manifest").json()
+    assert m["deployment_type"] == "standalone" and m["edge_ha"] is False
+
+    assert save(client, site(
+        code="LEG2", edge_ha=True, lan_cidr="192.168.71.0/24", vlan=71,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG2/manifest").json()
+    assert m["deployment_type"] == "edge_ha" and m["edge_ha"] is True
+
+    # explicit deployment_type beats a contradicting legacy boolean
+    assert save(client, site(
+        code="LEG3", deployment_type="traditional_ha", edge_ha=True,
+        lan_cidr="192.168.72.0/24", vlan=72,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG3/manifest").json()
+    assert m["deployment_type"] == "traditional_ha" and m["edge_ha"] is False
+
+    assert save(client, site(
+        code="LEG4", deployment_type="edge_ha", edge_ha=False,
+        lan_cidr="192.168.73.0/24", vlan=73,
+    )).status_code == 200
+    m = client.get("/api/sites/LEG4/manifest").json()
+    assert m["deployment_type"] == "edge_ha" and m["edge_ha"] is True
+
+    # unknown deployment_type is a hard 422, not a silent coercion
+    bad = site(deployment_type="active_active",
+               lan_cidr="192.168.74.0/24", vlan=74, code="LEG5")
+    assert save(client, bad).status_code == 422
+
+
+def test_vrrp_multi_instance_validation(client: TestClient):
+    """>= 1 instance with a valid IPv4 VIP for HA types; group defaults to
+    vlan; priorities come from the vrrp block."""
+    pitt1_style = site(
+        code="TRD1", deployment_type="traditional_ha",
+        lan_cidr="192.168.80.0/24", vlan=80,
+        vrrp={
+            "instances": [
+                {"side": "wan", "vlan": 10, "vip": "10.254.0.1"},
+                {"side": "wan", "vlan": 11, "vip": "10.254.0.10"},
+                {"side": "lan", "vlan": 80, "vip": "192.168.80.1", "group": 80},
+            ],
+            "ec01_priority": 150,
+            "ec02_priority": 100,
+        },
+    )
+    validated = client.post("/api/validate", json={"sites": [pitt1_style]}).json()
+    assert validated["valid"] is True, validated
+    assert save(client, pitt1_style).status_code == 200
+    m = client.get("/api/sites/TRD1/manifest").json()
+    assert [i["group"] for i in m["vrrp"]["instances"]] == [10, 11, 80]
+    assert m["vrrp"]["ec01_priority"] == 150
+    assert m["vrrp"]["ec02_priority"] == 100
+
+    # missing / invalid vrrp payloads are rejected per instance
+    bad_cases = [
+        # no instances at all
+        dict(vrrp={"instances": []}),
+        # vrrp absent entirely
+        dict(vrrp=None),
+        # blank vip
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": ""}]}),
+        # not an IPv4
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": "999.1.1.1"}]}),
+        # IPv6 is not accepted either
+        dict(vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": "::1"}]}),
+        # blank / out-of-range vlan
+        dict(vrrp={"instances": [{"side": "lan", "vlan": None, "vip": "10.0.0.1"}]}),
+        dict(vrrp={"instances": [{"side": "lan", "vlan": 5000, "vip": "10.0.0.1"}]}),
+        # explicit group out of range
+        dict(vrrp={"instances": [
+            {"side": "lan", "vlan": 80, "vip": "10.0.0.1", "group": 70000}]}),
+        # priority out of range inside the vrrp block
+        dict(vrrp={"instances": [{"side": "lan", "vlan": 80, "vip": "10.0.0.1"}],
+                  "ec01_priority": 300}),
+    ]
+    for i, bad in enumerate(bad_cases):
+        payload = site(
+            code=f"BAD{i}", lan_cidr=f"192.168.{180 + i}.0/24", vlan=180 + i,
+            **bad,
+        )
+        validated = client.post("/api/validate", json={"sites": [payload]}).json()
+        assert validated["valid"] is False, bad
+        fields = set(validated["errors"]["0"])
+        assert {"vrrp", "ec01_priority"} & fields, (bad, fields)
+        assert save(client, payload).status_code == 400, bad
+
+    # unknown side is rejected by the schema (422)
+    wrong_side = site(
+        code="SIDE", lan_cidr="192.168.199.0/24", vlan=199,
+        vrrp={"instances": [{"side": "dmz", "vlan": 10, "vip": "10.0.0.1"}]},
+    )
+    assert save(client, wrong_side).status_code == 422
+
+    # a half-filled HA card reports a field error, not a 422
+    blank_vlan = site(
+        code="BLNK", lan_cidr="192.168.198.0/24", vlan=198,
+        vrrp={"instances": [{"side": "lan", "vlan": None, "vip": "10.0.0.1"}]},
+    )
+    resp = client.post("/api/validate", json={"sites": [blank_vlan]}).json()
+    assert resp["valid"] is False
+    assert any("VLAN is required" in m for m in resp["errors"]["0"]["vrrp"])
+
+
+def test_standalone_drops_vrrp_and_ec02(client: TestClient, tmp_path: Path):
+    """Standalone never validates or emits vrrp/ec02 — any junk is dropped."""
+    resp = save(client, site(
+        code="ALN1", deployment_type="standalone",
+        lan_cidr="192.168.90.0/24", vlan=90,
+        ec02_ip="junk", vrrp_group=99999, ec01_priority=999, ec02_priority=999,
+        vrrp={"instances": [{"side": "wan", "vlan": None, "vip": ""}]},
+    ))
+    assert resp.status_code == 200, resp.text
+    m = client.get("/api/sites/ALN1/manifest").json()
+    assert m["deployment_type"] == "standalone"
+    assert m["edge_ha"] is False
+    assert m["vrrp"] is None
+    assert m["lan"]["ec02_ip"] is None
+    assert m["lan"]["ec01_ip"] == "192.168.90.2"
+    # ids/license warning logic is unchanged for every deployment type
+    warned = client.post("/api/validate", json={"sites": [site(
+        code="ALN2", deployment_type="standalone",
+        lan_cidr="192.168.91.0/24", vlan=91,
+        ids_mode="ips_inline", advanced_security_license=False,
+    )]}).json()
+    assert warned["valid"] is True
+    assert "ids_mode" in warned["warnings"]["0"]
 
 
 # ------------------------------------------------------------ IDS/AdvSec rule

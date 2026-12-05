@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -58,6 +58,10 @@ DEFAULT_TEMPLATE_GROUPS: list[str] = [
 DEFAULT_WAN_ECO1: list[str] = ["LOCAL_INET", "LOCAL_INET2"]
 DEFAULT_WAN_ECO2: list[str] = ["LOCAL_INET2", "LOCAL_INET"]
 
+#: Deployment modes (issue #9) — ``edge_ha`` replaces the old boolean.
+DEPLOYMENT_TYPES: list[str] = ["edge_ha", "traditional_ha", "standalone"]
+VRRP_SIDES: list[str] = ["lan", "wan"]
+
 
 # ------------------------------------------------------------------- schemas
 class WanLabels(BaseModel):
@@ -87,6 +91,28 @@ class WanLabels(BaseModel):
         return out
 
 
+class VrrpInstance(BaseModel):
+    """One VRRP instance (issue #9): runs on ``lan`` or ``wan`` side.
+
+    ``group`` defaults to the instance VLAN when omitted.  ``vlan`` may be
+    blank on input (reported as a field error by ``app.validate``) so a
+    half-filled form never becomes a raw 422.
+    """
+
+    side: Literal["lan", "wan"] = "lan"
+    vlan: int | None = None
+    vip: str = ""
+    group: int | None = None
+
+
+class VrrpInput(BaseModel):
+    """VRRP block: repeatable instances plus appliance priorities."""
+
+    instances: list[VrrpInstance] = Field(default_factory=list, max_length=16)
+    ec01_priority: int | None = None
+    ec02_priority: int | None = None
+
+
 class SiteInput(BaseModel):
     """One client-site spec as posted by the form / API client."""
 
@@ -105,7 +131,15 @@ class SiteInput(BaseModel):
     ec01_ip: str | None = None
     ec02_ip: str | None = None
 
+    deployment_type: Literal["edge_ha", "traditional_ha", "standalone"] = "edge_ha"
+    #: Legacy input only (issue #9): consulted when ``deployment_type`` is
+    #: absent — ``true`` -> edge_ha, ``false`` -> standalone.  Never read
+    #: during manifest build; ``edge_ha`` there is derived from
+    #: ``deployment_type``.
     edge_ha: bool = True
+    vrrp: VrrpInput | None = None
+    #: Legacy single-group field: accepted for backward compat, ignored in
+    #: manifest v2 (use ``vrrp.instances[].group``).
     vrrp_group: int | None = None
     ec01_priority: int | None = None
     ec02_priority: int | None = None
@@ -135,6 +169,29 @@ class SiteInput(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _map_legacy_edge_ha(cls, data: Any) -> Any:
+        """Legacy ``{edge_ha: bool}`` input (issue #9): ``true`` ->
+        ``edge_ha``, ``false`` -> ``standalone``.
+
+        Only consulted when ``deployment_type`` is absent — an explicit
+        deployment_type always wins.
+        """
+        if (
+            isinstance(data, dict)
+            and "deployment_type" not in data
+            and "edge_ha" in data
+        ):
+            raw = data["edge_ha"]
+            if isinstance(raw, str):
+                truthy = raw.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                truthy = bool(raw)
+            data = dict(data)
+            data["deployment_type"] = "edge_ha" if truthy else "standalone"
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _reject_bool_ints(cls, data: Any) -> Any:
         """Reject ``true``/``false`` for integer fields instead of letting
         pydantic coerce them (``vlan: true`` must not silently become VLAN 1)."""
@@ -143,6 +200,24 @@ class SiteInput(BaseModel):
             for key in ("vlan", "vrrp_group", "ec01_priority", "ec02_priority"):
                 if isinstance(data.get(key), bool):
                     data[key] = "not-an-integer"  # forces a clean validation error
+            vrrp = data.get("vrrp")
+            if isinstance(vrrp, dict):
+                instances = vrrp.get("instances")
+                if isinstance(instances, list):
+                    fixed: list[Any] = []
+                    for inst in instances:
+                        if isinstance(inst, dict):
+                            inst = dict(inst)
+                            for key in ("vlan", "group"):
+                                if isinstance(inst.get(key), bool):
+                                    inst[key] = "not-an-integer"
+                        fixed.append(inst)
+                    vrrp = dict(vrrp)
+                    vrrp["instances"] = fixed
+                    data["vrrp"] = vrrp
+                for key in ("ec01_priority", "ec02_priority"):
+                    if isinstance(vrrp.get(key), bool):
+                        vrrp[key] = "not-an-integer"
         return data
 
 
@@ -168,33 +243,47 @@ def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
 
 
 def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[str, Any]:
-    """Build the exported manifest with keys in the contract's exact order."""
+    """Build the exported manifest (schema v2) with keys in contract order."""
     net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
     vlan = site.vlan
-    edge_ha = bool(site.edge_ha)
+    deployment = site.deployment_type
 
     if generated_utc is None:
         generated_utc = datetime.now(timezone.utc).isoformat()
 
-    if edge_ha:
-        group = site.vrrp_group if site.vrrp_group is not None else vlan
+    if deployment != "standalone":
+        # HA (edge or traditional): VRRP instance list + both appliances.
+        vrrp_in = site.vrrp if site.vrrp is not None else VrrpInput()
+        instances: list[dict[str, Any]] = []
+        for inst in vrrp_in.instances:
+            instances.append(
+                {
+                    "side": inst.side,
+                    "vlan": inst.vlan,
+                    "vip": str(inst.vip or "").strip(),
+                    # group defaults to the instance VLAN
+                    "group": inst.group if inst.group is not None else inst.vlan,
+                }
+            )
+        ec01_pri = vrrp_in.ec01_priority
+        if ec01_pri is None:
+            ec01_pri = site.ec01_priority
+        ec02_pri = vrrp_in.ec02_priority
+        if ec02_pri is None:
+            ec02_pri = site.ec02_priority
         vrrp: dict[str, Any] | None = {
-            "group": group,
-            "ec01_priority": (
-                site.ec01_priority if site.ec01_priority is not None else 200
-            ),
-            "ec02_priority": (
-                site.ec02_priority if site.ec02_priority is not None else 128
-            ),
+            "instances": instances,
+            "ec01_priority": ec01_pri if ec01_pri is not None else 200,
+            "ec02_priority": ec02_pri if ec02_pri is not None else 128,
         }
         ec02_ip: str | None = _host(site.ec02_ip, net, 3)
     else:
-        # edge_ha false -> single-appliance semantics: VRRP + EC02 dropped.
+        # Standalone: single-appliance semantics — VRRP + EC02 dropped.
         vrrp = None
         ec02_ip = None
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_utc": generated_utc,
         "site": {
             "name": site.name,
@@ -214,7 +303,9 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
             "ec01_ip": _host(site.ec01_ip, net, 2),
             "ec02_ip": ec02_ip,
         },
-        "edge_ha": edge_ha,
+        # Derived: true only for edge_ha — kept for pipeline compat.
+        "edge_ha": deployment == "edge_ha",
+        "deployment_type": deployment,
         "vrrp": vrrp,
         "wan_labels": {
             "ec01": list(site.wan_labels.ec01),
@@ -240,12 +331,18 @@ def summarize(manifest: dict[str, Any]) -> dict[str, Any]:
     site = manifest.get("site") or {}
     lan = manifest.get("lan") or {}
     tier = manifest.get("base_license_tier") or {}
+    edge_ha = manifest.get("edge_ha")
+    deployment = manifest.get("deployment_type")
+    if deployment not in DEPLOYMENT_TYPES:
+        # v1 manifests predate deployment_type: fall back to the boolean.
+        deployment = "edge_ha" if edge_ha else "standalone"
     return {
         "code": site.get("code"),
         "name": site.get("name"),
         "lan": lan.get("cidr"),
         "vlan": lan.get("vlan"),
-        "edge_ha": manifest.get("edge_ha"),
+        "edge_ha": edge_ha,
+        "deployment_type": deployment,
         "hpe_sse": manifest.get("hpe_sse"),
         "mist_onboarding": manifest.get("mist_onboarding"),
         "advanced_security_license": manifest.get("advanced_security_license"),

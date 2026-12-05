@@ -294,7 +294,7 @@ def validate_submission(
                 ("gateway_ip", "Gateway IP", site.gateway_ip, 1),
                 ("ec01_ip", "EC01 IP", site.ec01_ip, 2),
             ]
-            if site.edge_ha:
+            if site.deployment_type != "standalone":
                 wanted.append(("ec02_ip", "EC02 IP", site.ec02_ip, 3))
             resolved: dict[str, str] = {}
             for field, label, raw, index in wanted:
@@ -312,22 +312,68 @@ def validate_submission(
                         f"{IP_LABELS[fb]} conflicts with {IP_LABELS[fa]} ({ia})"
                     )
 
-        # ------------------------------------------------------- Edge HA / VRRP
-        if site.edge_ha:
-            group = site.vrrp_group if site.vrrp_group is not None else vlan
-            if group is not None and not 1 <= group <= 65535:
-                errs["vrrp_group"] = ["VRRP group id must be between 1 and 65535"]
+        # ------------------------------------------ deployment type / VRRP
+        # Issue #9: edge_ha and traditional_ha both need >= 1 VRRP instance
+        # with a valid IPv4 VIP; standalone drops vrrp + ec02 entirely.
+        if site.deployment_type in ("edge_ha", "traditional_ha"):
+            vrrp_in = site.vrrp
+            instances = list(vrrp_in.instances) if vrrp_in is not None else []
+            vrrp_errs: list[str] = []
+            if not instances:
+                vrrp_errs.append(
+                    f"{site.deployment_type} requires at least one VRRP instance"
+                )
+            for n, inst in enumerate(instances, start=1):
+                where = f"VRRP instance {n} ({inst.side})"
+                if inst.vlan is None:
+                    vrrp_errs.append(f"{where}: VLAN is required")
+                elif not 1 <= inst.vlan <= 4094:
+                    vrrp_errs.append(f"{where}: VLAN must be between 1 and 4094")
+                vip = str(inst.vip or "").strip()
+                if not vip:
+                    vrrp_errs.append(f"{where}: VIP is required (IPv4 address)")
+                else:
+                    try:
+                        addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None = (
+                            ipaddress.ip_address(vip)
+                        )
+                    except ValueError:
+                        addr = None
+                    if addr is None or addr.version != 4:
+                        vrrp_errs.append(
+                            f"{where}: '{vip}' is not a valid IPv4 address"
+                        )
+                # group defaults to the instance VLAN
+                group = inst.group if inst.group is not None else inst.vlan
+                if group is not None and not 1 <= group <= 65535:
+                    vrrp_errs.append(
+                        f"{where}: VRRP group id must be between 1 and 65535"
+                    )
+            if vrrp_errs:
+                errs["vrrp"] = vrrp_errs
+
+            # priorities: vrrp block wins, legacy fields still accepted
+            legacy = {
+                "ec01_priority": site.ec01_priority,
+                "ec02_priority": site.ec02_priority,
+            }
             for field, default in (
                 ("ec01_priority", 200),
                 ("ec02_priority", 128),
             ):
-                value = getattr(site, field)
+                value = legacy[field]
+                if vrrp_in is not None:
+                    block_value = getattr(vrrp_in, field)
+                    if block_value is not None:
+                        value = block_value
                 if value is None:
                     value = default
                 if not 1 <= value <= 255:
                     errs[field] = [
                         f"{field.replace('_', ' ')} must be between 1 and 255"
                     ]
+        # standalone: vrrp instances and legacy vrrp_group/priority junk are
+        # dropped without validation (single-appliance semantics).
 
         # ----------------------------------------------------------- IDS / IPS
         if site.ids_mode not in IDS_MODES:
