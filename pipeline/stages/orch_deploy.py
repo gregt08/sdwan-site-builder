@@ -95,6 +95,11 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
     payload: dict[str, Any] = {
         key: copy.deepcopy(source[key]) for key in _SOURCE_KEYS if key in source
     }
+    if not ctx.is_edge_ha and isinstance(payload.get("sysConfig"), dict):
+        # edge_ha's haIf points at wan1; standalone/traditional_ha carry
+        # no wan1 HA interface, so shipping it would configure a dead
+        # reference (review finding on PR #13).
+        payload["sysConfig"].pop("haIf", None)
     modeifs = {entry.get("devNum"): entry for entry in payload.get("modeIfs", [])}
     for required in ("rtr1", "rtr2"):
         if required not in modeifs:

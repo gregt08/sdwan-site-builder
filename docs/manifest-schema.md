@@ -74,7 +74,7 @@ Key order (contract): `schema_version, generated_utc, site, lan, edge_ha, deploy
 
 ## Traditional-HA example (modeled on PITT1)
 
-PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and VRRP runs on the WAN VLANs of a shared L2 segment (ec01 on wan0.10/wan0.11, ec02 mirrors on wan1.10/wan1.11), priorities 200/128:
+PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and VRRP runs on the WAN VLANs of a shared L2 segment (both peers resolve to their wan0 sub-interfaces — wan0.10/wan0.11 — priorities 200/128; per-peer wan1 mapping is not modeled, see `orch_deploy._vrrp_interface`):
 
 ```json
 {

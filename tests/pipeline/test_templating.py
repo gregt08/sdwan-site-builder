@@ -390,6 +390,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
         "--source-lab", str(SOURCE_LAB),
         "--out", str(out),
         "--dry-run",
+        "--seed", "none",  # golden replay: SPR1/248 is in the live seed
     ])
     assert exit_code == 0
 
@@ -458,6 +459,7 @@ def test_dry_run_stage_filter(tmp_path: Path) -> None:
         "--manifest", str(manifest_path),
         "--out", str(out),
         "--stages", "orch_deploy,verify",
+        "--seed", "none",  # golden replay: SPR1/248 is in the live seed
     ])
     assert exit_code == 0
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
@@ -476,3 +478,66 @@ def test_bad_manifest_cli_rejected(tmp_path: Path) -> None:
         "--out", str(tmp_path / "out"),
     ])
     assert exit_code == 2
+
+
+# ------------------------------------------------------- review-fix regressions
+@pytest.mark.parametrize(
+    "field_a,field_b",
+    [("gateway", "ec01_ip"), ("gateway", "ec02_ip"), ("ec01_ip", "ec02_ip")],
+)
+def test_duplicate_lan_ips_rejected(field_a: str, field_b: str,
+                                     tmp_path: Path) -> None:
+    """PR #13 review MAJOR: gw==ec01 / gw==ec02 / ec01==ec02 must fail.
+
+    Guards the seen-dict fix (the original stored the field NAME, so the
+    duplicate check could never fire).
+    """
+    clash = spring_manifest()
+    clash["lan"][field_b] = clash["lan"][field_a]
+    path = tmp_path / "dup.json"
+    path.write_text(json.dumps(clash), encoding="utf-8")
+    with pytest.raises(ManifestError) as excinfo:
+        load_manifest(path)
+    assert "conflicts with" in str(excinfo.value)
+
+
+def test_seed_guard_blocks_taken_code_and_occupied_subnet(
+        tmp_path: Path,) -> None:
+    """CLI guard mirrors the app's save-time business rules (PR #13 review)."""
+    manifest_path = tmp_path / "spr.json"
+    manifest_path.write_text(json.dumps(spring_manifest()),
+                             encoding="utf-8")  # SPR1 + 192.168.248.0/24
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(tmp_path / "out"),
+        "--seed", "none",  # prove the replay path still works
+    ])
+    assert exit_code == 0
+
+    with_default_seed = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(tmp_path / "out2"),
+    ])  # default seed = repo data/seed.json (SPR1 taken, 248 occupied)
+    assert with_default_seed == 2
+
+
+def test_seed_guard_passes_free_code_and_subnet(tmp_path: Path) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["code"] = "GLD1"
+    manifest["lan"] = {
+        "cidr": "192.168.247.0/24", "vlan": 247,
+        "gateway": "192.168.247.1",
+        "ec01_ip": "192.168.247.2", "ec02_ip": "192.168.247.3",
+    }
+    # keep the VRRP instance consistent with the swapped LAN identity
+    manifest["vrrp"]["instances"] = [
+        {"side": "lan", "vlan": 247, "vip": "192.168.247.1", "group": 247},
+    ]
+    manifest_path = tmp_path / "free.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(tmp_path / "out"),
+        "--stages", "orch_group,verify",
+    ])
+    assert exit_code == 0

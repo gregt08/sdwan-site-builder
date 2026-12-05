@@ -99,8 +99,10 @@ def build_hpe_sse(ctx: BuildContext) -> dict[str, Any]:
         "mode": "merge",
         "keep_fields": ["lastUpdateTime"],
         "body": {"applianceAssociation": rows},
-        "note": "GET the current list first; keep every existing row and "
-                "lastUpdateTime untouched; the body is the merged result",
+        "note": "body carries ONLY this site's rows — no baseline SSE file "
+                "exists, so merge happens at execution: GET the current "
+                "list first, keep every existing row and lastUpdateTime "
+                "untouched, add these rows",
     }
 
 

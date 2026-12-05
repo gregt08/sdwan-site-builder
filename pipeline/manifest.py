@@ -3,10 +3,15 @@
 The app (``GET /api/sites/{code}/manifest``) already exports a well-formed
 document; this module accepts that export directly and enforces the contract
 documented in ``docs/manifest-schema.md`` (key order, derived ``edge_ha``,
-per-instance ``vrrp`` sides, name-based ``wan_labels``).  Validation rules
-mirror ``app/validate.py`` semantics so a manifest the app accepted is never
-rejected here for a different reason, and vice versa: bad input fails loudly
-with ``{field: [messages]}`` instead of a downstream KeyError.
+per-instance ``vrrp`` sides, name-based ``wan_labels``).  Validation here
+covers the STRUCTURAL schema; a manifest the app accepted structurally is
+never rejected for a different reason, and vice versa.  Business
+constraints (taken site codes, occupied seed subnets) live at the app
+boundary (``app/validate.py`` + ``data/seed.json``) and are enforced for
+CLI builds by ``build_site.py --seed`` — the library deliberately stays
+permissive so historical manifests (e.g. the golden Spring replay) can
+be re-rendered.  Bad input fails loudly with ``{field: [messages]}``
+instead of a downstream KeyError.
 
 Provenance: schema and field semantics ported from
 ``docs/manifest-schema.md`` + ``app/schemas.py::build_manifest`` +
@@ -200,7 +205,7 @@ def validate_manifest(data: Any) -> tuple[dict[str, list[str]], dict[str, list[s
                 _err(errors, f"lan.{field}", f"{addr} is not a usable host in {net}")
             else:
                 resolved[field] = str(addr)
-        seen: dict[str, str] = {}
+        seen: dict[str, str] = {}  # value -> owning field
         for field, value in resolved.items():
             if value in seen:
                 _err(
@@ -208,7 +213,7 @@ def validate_manifest(data: Any) -> tuple[dict[str, list[str]], dict[str, list[s
                     f"lan.{field}",
                     f"conflicts with lan.{seen[value]} ({value})",
                 )
-            seen[field] = field
+            seen[value] = field
     if deployment == "standalone" and lan.get("ec02_ip") not in (None, ""):
         _err(errors, "lan.ec02_ip", "must be null for deployment_type 'standalone'")
 
