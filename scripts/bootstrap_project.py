@@ -5,7 +5,7 @@ Run once when a Contents+Issues-write token is available:
     GH_TOKEN=<token> python3 scripts/bootstrap_project.py
 Idempotent: existing labels/milestones are skipped.
 """
-import json, os, sys, urllib.request
+import json, os, sys, urllib.request, urllib.error
 
 TOKEN = os.environ.get("GH_TOKEN")
 REPO = "gregt08/sdwan-site-builder"
