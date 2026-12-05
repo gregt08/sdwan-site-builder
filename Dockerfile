@@ -6,6 +6,11 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# pipeline/ + its committed golden fixtures: app.options imports
+# pipeline.ctx (Mist base, WAN label ids) and ctx falls back to
+# tests/fixtures/spr1 for reference defaults when scratch is absent.
+COPY pipeline ./pipeline
+COPY tests/fixtures ./tests/fixtures
 
 RUN useradd -r -u 10001 appuser
 ENV DATA_DIR=/data
