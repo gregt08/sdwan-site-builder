@@ -2,6 +2,16 @@ services:
   site-builder:
     build: .
     container_name: sdwan-site-builder
+    # Live option polling (#17): credentials come from the CT-side .env
+    # (root-only, never committed). Missing vars degrade to 'offline'
+    # badges with static fallbacks — the app runs fine without them.
+    environment:
+      - ORCH_HOST=${ORCH_HOST:-}
+      - ORCH_API_KEY=${ORCH_API_KEY:-}
+      - MIST_TOKEN=${MIST_TOKEN:-}
+      - MIST_ORG_ID=${MIST_ORG_ID:-}
+      - UNIFI_HOST=${UNIFI_HOST:-}
+      - UNIFI_API_KEY=${UNIFI_API_KEY:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik
