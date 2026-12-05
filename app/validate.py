@@ -37,6 +37,21 @@ SEED_SUBNETS: list[dict[str, str]] = [
 ]
 SEED_TAKEN_CODES: list[str] = ["SPR1", "SUN1", "YOD1", "PITT1"]
 
+#: Built-in reserved ranges (issue #18) — the lab segments no site LAN may
+#: ever overlap.  Defined ONCE here (``$DATA_DIR/seed.json`` extends it at
+#: runtime) and merged by :func:`reserved_entries`, which both the submission
+#: validator and the live occupied-union (``app.options``) read, so the two
+#: can never disagree about what "reserved" means.
+#: - LAB-CORE 192.168.254.0/24 (mgmt + DNS + nexthop .1)
+#: - WAN uplinks 192.168.92.0/24 (LOCAL_INET) and .93.0/24 (LOCAL_INET2)
+#: - HA cross-connects 169.254.0.0/16 (proven /30s at .1.0 and .1.4)
+RESERVED_SUBNETS: list[dict[str, str]] = [
+    {"cidr": "192.168.254.0/24", "label": "LAB-CORE mgmt"},
+    {"cidr": "192.168.92.0/24", "label": "lab WAN uplink INET"},
+    {"cidr": "192.168.93.0/24", "label": "lab WAN uplink INET2"},
+    {"cidr": "169.254.0.0/16", "label": "HA links"},
+]
+
 #: Every accepted LAN must sit inside this supernet.
 SUPERNET = ipaddress.ip_network("192.168.0.0/16")
 
@@ -107,6 +122,74 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def reserved_entries(data_dir: Path) -> list[dict[str, Any]]:
+    """Every reserved/seeded subnet as an occupied entry.
+
+    ``$DATA_DIR/seed.json`` labels win over the built-in
+    :data:`RESERVED_SUBNETS` constants; both are merged here (one source of
+    truth) so the submission validator and the live occupied union used by
+    ``GET /api/validate/lan`` can never disagree.  Entries are shaped
+    ``{"cidr", "label", "source": "reserved"}`` with a normalized CIDR.
+    """
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for group in (load_seed(Path(data_dir))["subnets"], RESERVED_SUBNETS):
+        for item in group:
+            raw = str((item or {}).get("cidr") or "").strip()
+            if not raw:
+                continue
+            try:
+                net = ipaddress.ip_network(raw, strict=False)
+            except ValueError:
+                continue  # a foreign/bad seed.json entry must never break validation
+            if net.version != 4:
+                continue
+            key = str(net)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append(
+                {"cidr": key, "label": str(item.get("label") or ""), "source": "reserved"}
+            )
+    return entries
+
+
+def conflict_message(entry: dict[str, Any], cidr: str) -> str:
+    """Human-readable overlap message that names the owning source."""
+    source = str(entry.get("source") or "reserved")
+    label = str(entry.get("label") or "")
+    where = str(entry.get("cidr") or "")
+    if source == "saved":
+        return f"LAN {cidr} overlaps saved site {label}"
+    if source == "unifi":
+        return f"LAN {cidr} overlaps UniFi network {label} ({where})"
+    if source == "orchestrator":
+        return f"LAN {cidr} overlaps Orchestrator LAN {label} ({where})"
+    suffix = f" ({label})" if label else ""
+    return f"LAN {cidr} overlaps reserved subnet {where}{suffix}"
+
+
+def _valid_cidr(value: Any) -> bool:
+    """True when *value* parses as an IPv4 network (strict=False)."""
+    try:
+        return ipaddress.ip_network(str(value), strict=False).version == 4
+    except (ValueError, TypeError):
+        return False
+
+
+def live_list(options: dict[str, Any] | None, key: str, fallback: list[str]) -> list[str]:
+    """Live option list for *key* when the source is up, else the static list.
+
+    ``app.options`` only passes a key once its authoritative source answered,
+    so an offline/unconfigured Orchestrator keeps the historic static lists
+    (issues #16/#17: statics are the fallback, never the first choice).
+    """
+    values = (options or {}).get(key)
+    if isinstance(values, (list, tuple)) and values:
+        return [str(v) for v in values]
+    return list(fallback)
+
+
 def parse_lan(value: Any) -> tuple[ipaddress.IPv4Network | None, str | None]:
     """Return ``(network, None)`` or ``(None, error message)`` for a LAN spec."""
     text = "" if value is None else str(value).strip()
@@ -146,20 +229,42 @@ def _resolve_ip(
 
 
 def validate_submission(
-    sites: list[SiteInput], data_dir: Path
+    sites: list[SiteInput],
+    data_dir: Path,
+    *,
+    options: dict[str, Any] | None = None,
+    occupied: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
     """Validate a whole batch.
 
     Returns ``(errors, warnings)`` both shaped ``{site_index: {field: [msgs]}}``.
+
+    ``options`` carries the live option lists from ``app.options`` (regions,
+    license tiers, IDS modes, template groups, WAN labels, Mist codes/names);
+    each key falls back to the static list when the source is not answering,
+    so an offline Orchestrator never blocks a save.  ``occupied`` is the live
+    occupied union (UniFi networks + saved-site LANs + reserved ranges) —
+    entries already covered by the reserved/saved loops below are skipped so
+    no conflict is ever reported twice.
     """
     seed = load_seed(data_dir)
     saved = load_saved_index(data_dir)
     seed_codes = set(seed["taken_codes"])
     saved_codes = {entry["code"] for entry in saved}
-    seed_nets = [
+    reserved_nets = [
         (ipaddress.ip_network(entry["cidr"], strict=False), entry)
-        for entry in seed["subnets"]
+        for entry in reserved_entries(data_dir)
     ]
+    #: live extras (UniFi / Orchestrator) — never reserved or saved, those
+    #: are already reported by their own loops with their historic wording.
+    extra_nets = [
+        (ipaddress.ip_network(entry["cidr"], strict=False), entry)
+        for entry in (occupied or [])
+        if str(entry.get("source") or "") not in ("reserved", "saved")
+        and _valid_cidr(entry.get("cidr"))
+    ]
+    mist_codes = set(live_list(options, "mist_codes", []))
+    mist_names = set(live_list(options, "mist_names", []))
 
     errors: dict[str, dict[str, list[str]]] = {}
     warnings: dict[str, dict[str, list[str]]] = {}
@@ -205,6 +310,16 @@ def validate_submission(
                 )
             if code_msgs:
                 errs["code"] = code_msgs
+            # Issue #16: live Mist org inventory (collision feedback) — only
+            # enforced when the Mist source actually answered.
+            if code in mist_codes:
+                errs.setdefault("code", []).append(
+                    f"site code '{code}' already exists in Mist"
+                )
+        if site.name.strip() and site.name.strip() in mist_names:
+            warns.setdefault("name", []).append(
+                f"site name '{site.name.strip()}' already exists in Mist"
+            )
 
         if not COUNTRY_RE.fullmatch(site.country_code or ""):
             errs["country_code"] = ["Country code must be 2 uppercase letters (ISO-3166)"]
@@ -212,16 +327,36 @@ def validate_submission(
             errs["timezone"] = [
                 f"timezone must be one of: {', '.join(TIMEZONES)}"
             ]
-        if site.region not in REGIONS:
-            errs["region"] = [f"region must be one of: {', '.join(REGIONS)}"]
-        if site.base_license_tier not in TIER_DISPLAYS:
+        regions = live_list(options, "regions", REGIONS)
+        if site.region not in regions:
+            errs["region"] = [f"region must be one of: {', '.join(regions)}"]
+        tiers = live_list(options, "license_tiers", TIER_DISPLAYS)
+        if site.base_license_tier not in tiers:
             errs["base_license_tier"] = [
-                f"base license tier must be one of: {', '.join(TIER_DISPLAYS)}"
+                f"base license tier must be one of: {', '.join(tiers)}"
             ]
+
+        # ------------------------------------------- live pick-lists (#16/#17)
+        # Template groups and WAN labels are only gated when their live
+        # source supplied a list — offline keeps the historic free-form
+        # rules (format check below) instead of inventing an authority.
+        templates = live_list(options, "template_groups", [])
+        if templates:
+            unknown = [
+                str(g).strip()
+                for g in site.template_groups
+                if str(g).strip() and str(g).strip() not in templates
+            ]
+            if unknown:
+                errs["template_groups"] = [
+                    "template group(s) not defined in the Orchestrator: "
+                    + ", ".join(unknown)
+                ]
 
         # ---------------------------------------------------------- WAN labels
         # Issue #10: labels are names (LOCAL_INET, ...), 1-2 per appliance.
         wan_msgs: list[str] = []
+        label_authority = live_list(options, "wan_labels", [])
         for appliance in ("ec01", "ec02"):
             labels = list(getattr(site.wan_labels, appliance, None) or [])
             if not 1 <= len(labels) <= 2:
@@ -233,6 +368,12 @@ def validate_submission(
                     wan_msgs.append(
                         f"WAN {appliance}: '{label}' is invalid — labels are "
                         "2-32 characters of A-Z, 0-9, _ or -"
+                    )
+                elif label_authority and label not in label_authority:
+                    # issue #17: the live label list replaces free text
+                    wan_msgs.append(
+                        f"WAN {appliance}: label '{label}' is not defined in "
+                        "the Orchestrator"
                     )
         if wan_msgs:
             errs["wan_labels"] = wan_msgs
@@ -249,12 +390,9 @@ def validate_submission(
         else:
             lan_msgs_out: list[str] = []
             cidr = str(net)
-            for seed_net, meta in seed_nets:
-                if net.overlaps(seed_net):
-                    label = f" ({meta['label']})" if meta.get("label") else ""
-                    lan_msgs_out.append(
-                        f"LAN {cidr} overlaps reserved subnet {meta['cidr']}{label}"
-                    )
+            for reserved_net, meta in reserved_nets:
+                if net.overlaps(reserved_net):
+                    lan_msgs_out.append(conflict_message(meta, cidr))
             if lan_counts[cidr] > 1:
                 lan_msgs_out.append(
                     f"LAN {cidr} is used by more than one site in this submission"
@@ -268,8 +406,17 @@ def validate_submission(
                     continue
                 if net.overlaps(saved_net):
                     lan_msgs_out.append(
-                        f"LAN {cidr} overlaps saved site {entry['code']}"
+                        conflict_message(
+                            {"source": "saved", "label": entry["code"],
+                             "cidr": str(saved_net)},
+                            cidr,
+                        )
                     )
+            # live occupied union (issue #18): UniFi networks and any other
+            # source that is not already reported above.
+            for extra_net, meta in extra_nets:
+                if net.overlaps(extra_net):
+                    lan_msgs_out.append(conflict_message(meta, cidr))
             if lan_msgs_out:
                 errs["lan_cidr"] = lan_msgs_out
 
@@ -288,6 +435,24 @@ def validate_submission(
                 if entry.get("vlan") == vlan:
                     errs["vlan"] = [
                         f"VLAN {vlan} already used by saved site {entry['code']}"
+                    ]
+                    break
+            else:
+                # PR #21 review: UniFi networks own VLAN ids too — the
+                # occupied union carries vlan on unifi entries.
+                unifi_owner = next(
+                    (
+                        entry
+                        for entry in (occupied or [])
+                        if entry.get("source") == "unifi"
+                        and entry.get("vlan") == vlan
+                    ),
+                    None,
+                )
+                if unifi_owner is not None:
+                    label = unifi_owner.get("label") or "unnamed"
+                    errs["vlan"] = [
+                        f"VLAN {vlan} already used by UniFi network {label}"
                     ]
 
         # --------------------------------------------------------- appliance IPs
@@ -403,9 +568,14 @@ def validate_submission(
         # dropped without validation (single-appliance semantics).
 
         # ----------------------------------------------------------- IDS / IPS
-        if site.ids_mode not in IDS_MODES:
+        # PR #21 review: validate against the LIVE ids_modes list when the
+        # Orchestrator supplied one — the card dropdown feeds from the same
+        # list, so validating against the static constant made the field
+        # unsavable whenever the two diverged.
+        ids_modes = live_list(options, "ids_modes", IDS_MODES)
+        if site.ids_mode not in ids_modes:
             errs["ids_mode"] = [
-                f"IDS/IPS mode must be one of: {', '.join(IDS_MODES)}"
+                f"IDS/IPS mode must be one of: {', '.join(ids_modes)}"
             ]
         elif site.ids_mode != "off" and not site.advanced_security_license:
             warns["ids_mode"] = ["IPS/IDS modes require the Advanced Security license"]
