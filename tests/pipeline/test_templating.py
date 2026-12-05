@@ -31,13 +31,24 @@ SRC_EC01 = SPR1 / "src-deployment-yoder-ec01.json"
 SRC_EC02 = SPR1 / "src-deployment-yoder-ec02.json"
 SOURCE_LAB = SPR1 / "Yoder-Taylor.unl"
 
+
+def _readable(path: Path) -> bool:
+    """is_file() that never raises — Python 3.13 pathlib propagates
+    EACCES (e.g. a CI runner probing another user's /root), which would
+    otherwise abort test collection instead of skipping."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 needs_payloads = pytest.mark.skipif(
-    not (REF_EC01.is_file() and REF_EC02.is_file()
-         and SRC_EC01.is_file() and SRC_EC02.is_file()),
+    not (_readable(REF_EC01) and _readable(REF_EC02)
+         and _readable(SRC_EC01) and _readable(SRC_EC02)),
     reason="scratch reference payloads missing",
 )
 needs_source_lab = pytest.mark.skipif(
-    not SOURCE_LAB.is_file(), reason="scratch source lab missing"
+    not _readable(SOURCE_LAB), reason="scratch source lab missing"
 )
 
 
