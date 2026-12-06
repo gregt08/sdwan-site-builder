@@ -1,0 +1,316 @@
+"""Stage 4 — preconfiguration YAML + validate/create API artifacts (issue #19).
+
+The ZTP route: configuration is staged on the Orchestrator BEFORE appliance
+approval; a discovered appliance picks the preconfig up at approval.
+``generate_preconfig`` upstream is a docs-side Jinja render (not an API
+call), so this stage renders one YAML per appliance and stages the two
+form-data POSTs that ``pyedgeconnect`` 0.16.0a1 issues:
+
+- ``POST /gms/appliance/preconfiguration/validate`` (``validate_preconfig``)
+- ``POST /gms/appliance/preconfiguration`` (``create_preconfig``)
+
+both with FORM data ``{name, serialNum, tag, comment, autoApply,
+configData}`` where ``configData`` is base64 of the YAML text.
+
+Decisions (issue #19 plan):
+- one preconfig per appliance — ec01/ec02 differ in LAN/WAN addresses;
+- ``autoApply=false``: staging only, approval stays manual;
+- zones Trusted/Untrusted (``spr1/payload-ec0N.json::sysConfig.zones`` 1/2),
+  WAN shaping in 500000 / out 100000 (``modeIfs maxBW``), licensing level
+  from ``manifest.base_license_tier.bandwidth`` (ecTierBW 1000000000 for the
+  Spring-shaped manifest);
+- interface NAMES follow ``orch_deploy._vrrp_interface``:
+  ``lan0.<vlan>`` / ``wan0.<vlan>`` / ``wan1.<vlan>``;
+- businessIntentOverlays omitted (overlay names are not manifest-derivable —
+  association stays post-approval in ``orch_extras``), and VRRP / DHCP
+  failover / cluster init are documented in the YAML header as post-approval
+  steps instead of being emitted here.
+
+No network: the artifacts are the request bodies a live run would POST.
+"""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
+
+from ..ctx import Appliance, BuildContext
+from . import StageIO, StageResult
+
+STAGE = "preconfig_ztp"
+
+#: Template shipped with the pipeline (docs-side render, like upstream).
+TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates"
+TEMPLATE_NAME = "ec_preconfig.jinja2"
+
+#: WAN shaping copied from the proven payloads
+#: (``spr1/payload-ec0N.json::modeIfs[*].applianceIPs[*].maxBW``).
+WAN_MAX_BW: dict[str, int] = {"inbound": 500000, "outbound": 100000}
+
+#: ``spr1/payload-ec0N.json::sysConfig.zones`` — id 1 Trusted, id 2 Untrusted.
+LAN_ZONE = "Trusted"
+WAN_ZONE = "Untrusted"
+
+#: ``spr1/payload-ec0N.json::sysConfig.mode`` (``router``).
+DEPLOYMENT_MODE = "router"
+#: Segment named on the LAN interface; the local-routes entry uses the same
+#: name (upstream ``segmentLocalRoutes[].segment``).
+LAN_SEGMENT = "LAN"
+#: ``spr1/payload-ec0N.json::sysConfig.license``: useDefaultAccount/boost.
+USE_DEFAULT_ACCOUNT = True
+BOOST = 0
+#: Never auto-apply: staging only, approval stays manual (issue #19).
+AUTO_APPLY = False
+
+FORM_FIELDS: tuple[str, ...] = (
+    "name", "serialNum", "tag", "comment", "autoApply", "configData",
+)
+
+
+class PreconfigRenderError(RuntimeError):
+    """Raised when the Jinja template cannot render for a manifest."""
+
+
+def _environment() -> Environment:
+    """Upstream render settings: trim_blocks + lstrip_blocks + strict vars."""
+    env = Environment(
+        loader=FileSystemLoader(str(TEMPLATE_DIR)),
+        trim_blocks=True,
+        lstrip_blocks=True,
+        undefined=StrictUndefined,
+    )
+    # ``quote`` = YAML/JSON double-quoted scalar (JSON is a YAML subset), so
+    # free text (addresses, names) can never break the document.
+    env.filters["quote"] = lambda value: json.dumps(
+        "" if value is None else str(value), ensure_ascii=False
+    )
+    return env
+
+
+def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
+                   next_hop: str = "", zone: str = WAN_ZONE,
+                   firewall_mode: str = "all", behind_nat: str = "none",
+                   bandwidth: bool = True,
+                   comment: str = "") -> dict[str, Any]:
+    """One WAN entry of ``deploymentInfo.deploymentInterfaces``."""
+    return {
+        "name": name,
+        "type": "wan",
+        "comment": comment,
+        "label": label,
+        "ip_address_mask": ip_address_mask,
+        "next_hop": next_hop,
+        "segment": "",
+        "zone": zone,
+        "firewall_mode": firewall_mode,
+        "behind_nat": behind_nat,
+        "inbound_bandwidth": WAN_MAX_BW["inbound"] if bandwidth else None,
+        "outbound_bandwidth": WAN_MAX_BW["outbound"] if bandwidth else None,
+    }
+
+
+def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, Any]]:
+    """The preconfig interfaces for one appliance.
+
+    Mirrors what ``orch_deploy.build_deployment`` configures, with interface
+    NAMES in the ``orch_deploy._vrrp_interface`` convention:
+
+    - ``lan0.<lan_vlan>`` — Trusted, LAN segment, this appliance's LAN IP;
+    - ``wan0.<vlan>`` — Untrusted, primary WAN segment (both peers share it,
+      the label NAME differs per appliance — the 18/19 rule);
+    - ``traditional_ha``: one extra ``wan0.<vlan>`` per additional WAN label;
+    - ``edge_ha``: both cross-connects as ``wan1.<vlan>`` — the wan-side one
+      carries the second WAN label and the WAN bandwidth (proven rtr3
+      ``maxBW``), the lan-side one has neither (proven rtr4 ``maxBW {}``).
+    """
+    lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
+    labels = ctx.wan_labels(appliance)
+    interfaces: list[dict[str, Any]] = [{
+        "name": f"lan0.{ctx.lan_vlan}",
+        "type": "lan",
+        "comment": f"{ctx.code} lab LAN",
+        "label": "",
+        "ip_address_mask": f"{lan_ip}/{ctx.lan_mask}",
+        "next_hop": "",
+        "segment": LAN_SEGMENT,
+        "zone": LAN_ZONE,
+        "firewall_mode": "",
+        "behind_nat": "none",
+        "inbound_bandwidth": None,
+        "outbound_bandwidth": None,
+    }]
+
+    primary = ctx.wan_links[0]
+    interfaces.append(_wan_interface(
+        name=f"wan0.{primary.vlan}",
+        ip_address_mask=f"{primary.ip(appliance)}/{primary.network.prefixlen}",
+        label=labels[0] if labels else "",
+        next_hop=primary.nexthop,
+        comment=f"WAN {labels[0]}" if labels else "WAN",
+    ))
+
+    if ctx.is_traditional_ha:
+        # Each box has its OWN WAN: one address per WAN label (PITT1 pattern).
+        for position, label in enumerate(labels[1:], start=1):
+            link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
+            interfaces.append(_wan_interface(
+                name=f"wan0.{link.vlan}",
+                ip_address_mask=f"{link.ip(appliance)}/{link.network.prefixlen}",
+                label=label,
+                next_hop=link.nexthop,
+                comment=f"WAN {label}",
+            ))
+
+    if ctx.is_edge_ha:
+        peer: Appliance = "ec02" if appliance == "ec01" else "ec01"
+        wan_link = ctx.ha_link(appliance, "wan")
+        interfaces.append(_wan_interface(
+            name=f"wan1.{wan_link.vlan}",
+            ip_address_mask=f"{wan_link.ip(appliance)}/{wan_link.network.prefixlen}",
+            label=labels[1] if len(labels) > 1 else "",
+            next_hop=wan_link.ip(peer),
+            comment="EdgeHA wan-side cross-connect",
+        ))
+        lan_link = ctx.ha_link(appliance, "lan")
+        interfaces.append(_wan_interface(
+            name=f"wan1.{lan_link.vlan}",
+            ip_address_mask=f"{lan_link.ip(appliance)}/{lan_link.network.prefixlen}",
+            bandwidth=False,  # proven rtr4 carries maxBW {}
+            comment="EdgeHA lan-side cross-connect",
+        ))
+    return interfaces
+
+
+def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
+    """Template variables for one appliance (pure, manifest-derived)."""
+    site = ctx.manifest.get("site") or {}
+    tier = ctx.manifest.get("base_license_tier") or {}
+    interfaces = interface_plan(ctx, appliance)
+    shaped = [entry for entry in interfaces if entry["inbound_bandwidth"]]
+    return {
+        "hostname": ctx.hostnames[appliance],
+        "group": ctx.title,              # group-create.json body name
+        "site": ctx.name,                # Mist site name
+        "network_role": "non-hub",       # upstream default (lab ECs are spokes)
+        "region": str(ctx.manifest.get("region") or "Default"),
+        "address": str(site.get("address") or ""),
+        "city": "",
+        "state": "",
+        "zip_code": "",
+        "country": str(site.get("country_code") or ""),
+        "latitude": site.get("lat") if site.get("lat") is not None else "",
+        "longitude": site.get("lng") if site.get("lng") is not None else "",
+        "template_groups": [
+            str(name) for name in (ctx.manifest.get("template_groups") or [])
+        ],
+        "deployment_mode": DEPLOYMENT_MODE,
+        # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN).
+        "total_inbound": sum(entry["inbound_bandwidth"] for entry in shaped),
+        "total_outbound": sum(entry["outbound_bandwidth"] for entry in shaped),
+        "shape_inbound": True,
+        "interfaces": interfaces,
+        "lan_segment": LAN_SEGMENT,
+        "use_default_account": USE_DEFAULT_ACCOUNT,
+        "bandwidth_level": int(tier.get("bandwidth") or 0),
+        "boost": BOOST,
+    }
+
+
+def render_preconfig(ctx: BuildContext, appliance: Appliance) -> str:
+    """Render ``preconfig-<appliance>.yaml`` text (docs-side Jinja render)."""
+    try:
+        template = _environment().get_template(TEMPLATE_NAME)
+        return template.render(**render_context(ctx, appliance))
+    except TemplateError as exc:
+        raise PreconfigRenderError(
+            f"preconfig template render failed for {appliance}: {exc}"
+        ) from exc
+
+
+def build_form_data(ctx: BuildContext, appliance: Appliance,
+                    yaml_text: str) -> dict[str, Any]:
+    """The FORM body both pyedgeconnect preconfig calls POST.
+
+    ``name`` is the hostname (the pyedgeconnect examples name preconfigs
+    after the hostname column); ``configData`` is base64 of the YAML text
+    (asserted to round-trip by the tests).
+    """
+    return {
+        "name": ctx.hostnames[appliance],
+        "serialNum": "",
+        "tag": "",
+        "comment": (
+            f"{ctx.code} {appliance} preconfig "
+            f"(sdwan-site-builder lane={ctx.lane})"
+        ),
+        "autoApply": AUTO_APPLY,
+        "configData": base64.b64encode(yaml_text.encode("utf-8")).decode("ascii"),
+    }
+
+
+def build_api_artifact(ctx: BuildContext, appliance: Appliance, *,
+                       path: str, form: dict[str, Any],
+                       note: str) -> dict[str, Any]:
+    return {
+        "method": "POST",
+        "path": path,
+        "content_type": "application/x-www-form-urlencoded",
+        "data": form,
+        "yaml_artifact": f"preconfig-{appliance}.yaml",
+        "note": note,
+    }
+
+
+def build_validate_artifact(ctx: BuildContext, appliance: Appliance,
+                            yaml_text: str) -> dict[str, Any]:
+    """``POST /gms/appliance/preconfiguration/validate`` request body."""
+    return build_api_artifact(
+        ctx, appliance,
+        path="/gms/appliance/preconfiguration/validate",
+        form=build_form_data(ctx, appliance, yaml_text),
+        note=("pyedgeconnect validate_preconfig(): HTTP 200 OK required "
+              "before create — an error names the invalid content "
+              "(e.g. a Template Group that does not exist on Orchestrator)"),
+    )
+
+
+def build_create_artifact(ctx: BuildContext, appliance: Appliance,
+                          yaml_text: str) -> dict[str, Any]:
+    """``POST /gms/appliance/preconfiguration`` request body."""
+    return build_api_artifact(
+        ctx, appliance,
+        path="/gms/appliance/preconfiguration",
+        form=build_form_data(ctx, appliance, yaml_text),
+        note=("pyedgeconnect create_preconfig(): saves the staged YAML; "
+              f"autoApply={str(AUTO_APPLY).lower()} so approval stays manual; "
+              "configData is base64 of the yaml_artifact "
+              "(decode round-trip asserted by the tests)"),
+    )
+
+
+def run(ctx: BuildContext, io: StageIO) -> StageResult:
+    """Write per-appliance YAML + validate/create form-data artifacts."""
+    artifacts: list[str] = []
+    try:
+        for appliance in ctx.appliances:
+            yaml_text = render_preconfig(ctx, appliance)
+            artifacts.append(io.write_text(f"preconfig-{appliance}.yaml", yaml_text))
+            artifacts.append(io.write_json(
+                f"preconfig-validate-{appliance}.json",
+                build_validate_artifact(ctx, appliance, yaml_text),
+            ))
+            artifacts.append(io.write_json(
+                f"preconfig-create-{appliance}.json",
+                build_create_artifact(ctx, appliance, yaml_text),
+            ))
+    except PreconfigRenderError as exc:
+        return StageResult(STAGE, False, artifacts, str(exc))
+
+    return StageResult(
+        STAGE, True, artifacts,
+        f"{ctx.lane}: {len(ctx.appliances)} preconfig YAML(s) + "
+        f"validate/create form-data (autoApply={str(AUTO_APPLY).lower()})",
+    )

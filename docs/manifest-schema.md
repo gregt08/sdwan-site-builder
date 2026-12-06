@@ -127,6 +127,7 @@ PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and
 - `wan_labels` pairs are swapped between HA peers by design — never "fix" the asymmetry. Labels are names: 1-2 per appliance, each 2-32 chars of `A-Z 0-9 _ -`.
 - `geocode_needed: true` → the pipeline must resolve lat/lng (Nominatim) before Orchestrator approval.
 - `template_groups` must match the reference site set exactly.
+- `deployment_lane`: `wizard` (default) | `preconfig_ztp`. Selects how EdgeConnect config is delivered. `wizard` emits the appliance-approval wizard payloads (`wizard-ec0N.json`). `preconfig_ztp` stages the same config on the Orchestrator as preconfig YAML **before** appliance approval (ZTP): `POST /gms/appliance/preconfiguration/validate` + `POST /gms/appliance/preconfiguration` (form data, `configData` = base64 of the YAML, `autoApply: false`). VRRP, DHCP failover, and cluster-init remain post-approval steps in both lanes (documented in the YAML header). The CLI can override the manifest with `--lane`.
 
 ## v1 (deprecated)
 
@@ -143,3 +144,5 @@ v1 manifests had `schema_version: 1`, a boolean `edge_ha` as input, and `vrrp: {
 7. IDS/IPS — ids_mode
 8. HPE SSE — hpe_sse
 9. Mist (WAN Assurance, registration, site assignment) — mist_onboarding
+10. Mist switch template (`preconfig_ztp` lane) — renders a Juniper Mist org-level switch template (`POST /orgs/{org}/networktemplates`, name `<CODE>-vEX-Baseline`) with LAB-CORE 254 as a literal, the site VLAN as the site-scoped `site_vlan` var, and port usages mirroring the console sequence (trunk ge-0/0/0-1, access ge-0/0/2-4 `stp_edge`, trunk-native-labcore ge-0/0/9). Artifacts: `mist-switch-template.json`, `mist-site-vars.json` (GET-then-PUT `vars` merge on the site), `mist-switch-template-assign.json`. The 19-command `vex-base` console runbook stays as an explicitly-labeled fallback artifact.
+11. Preconfig ZTP (`preconfig_ztp` lane, runs right after deployment) — per-appliance `preconfig-ec0N.yaml`, `preconfig-validate-ec0N.json`, `preconfig-create-ec0N.json`. In this lane the wizard payloads (`wizard-ec0N.json`) are omitted; `deploy-ec0N.json`, `vrrp-*`, and `cluster-init.json` remain as data artifacts in both lanes.

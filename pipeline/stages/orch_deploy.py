@@ -335,7 +335,13 @@ def build_cluster_init(ctx: BuildContext) -> dict[str, Any] | None:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write deploy/wizard/vrrp (+ cluster-init) artifacts."""
+    """Write deploy/wizard/vrrp (+ cluster-init) artifacts.
+
+    ``deploy-<appliance>.json``, ``vrrp-<appliance>.json`` and
+    ``cluster-init.json`` are written in BOTH lanes; the
+    ``wizard-<appliance>.json`` envelopes belong to the ``wizard`` lane
+    only — the ``preconfig_ztp`` lane stages YAML instead (issue #19).
+    """
     artifacts: list[str] = []
     try:
         for appliance in ctx.appliances:
@@ -343,9 +349,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
             if payload is None:  # pragma: no cover - guarded by appliances
                 continue
             artifacts.append(io.write_json(f"deploy-{appliance}.json", payload))
-            artifacts.append(io.write_json(
-                f"wizard-{appliance}.json", build_wizard(ctx, appliance, payload)
-            ))
+            if ctx.lane != "preconfig_ztp":
+                artifacts.append(io.write_json(
+                    f"wizard-{appliance}.json", build_wizard(ctx, appliance, payload)
+                ))
             vrrp_rows = build_vrrp(ctx, appliance, payload)
             if vrrp_rows:
                 artifacts.append(io.write_json(f"vrrp-{appliance}.json", vrrp_rows))
@@ -359,4 +366,6 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         f"{ctx.deployment_type}: {len(ctx.appliances)} appliance payload(s), "
         f"{sum(1 for a in artifacts if a.startswith('vrrp-'))} vrrp body(ies)"
     )
+    if ctx.lane == "preconfig_ztp":
+        summary += "; wizard-*.json omitted (preconfig_ztp lane)"
     return StageResult(STAGE, True, artifacts, summary)

@@ -35,6 +35,12 @@ REGIONS: tuple[str, ...] = (
 TIER_DISPLAYS: tuple[str, ...] = ("Unlimited", "1 Gbps", "200 Mbps", "50 Mbps")
 VRRP_SIDES: tuple[str, ...] = ("lan", "wan")
 
+#: Deployment lanes (issue #19): how the site gets configured.
+#: ``wizard`` = the proven wizard-payload path (default, unchanged);
+#: ``preconfig_ztp`` = the declarative path (EC preconfig YAML staged before
+#: approval + Mist switch template instead of the hand-driven console).
+LANES: tuple[str, ...] = ("wizard", "preconfig_ztp")
+
 CODE_RE = re.compile(r"^[A-Z0-9]{3,6}$")
 COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 #: WAN label names (issue #10): 2-32 chars of A-Z 0-9 _ -.
@@ -314,6 +320,13 @@ def validate_manifest(data: Any) -> tuple[dict[str, list[str]], dict[str, list[s
     ids_mode = data.get("ids_mode")
     if ids_mode is not None and ids_mode not in IDS_MODES:
         _err(errors, "ids_mode", f"must be one of: {', '.join(IDS_MODES)}")
+    lane = data.get("deployment_lane")
+    if lane is not None and lane not in LANES:
+        _err(
+            errors,
+            "deployment_lane",
+            f"must be one of: {', '.join(LANES)}",
+        )
     if (
         isinstance(ids_mode, str)
         and ids_mode not in ("off",)
@@ -328,8 +341,15 @@ def validate_manifest(data: Any) -> tuple[dict[str, list[str]], dict[str, list[s
 
 
 def normalize(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy with derived fields filled exactly as the app exports."""
+    """Return a copy with derived fields filled exactly as the app exports.
+
+    ``deployment_lane`` (issue #19) is optional on input and defaults to
+    ``wizard`` — the proven path — so historical manifests (and the app's own
+    export, which never emits the field) build exactly as before.  It is not
+    part of ``REQUIRED_KEYS``: validation only rejects an INVALID value.
+    """
     out = json.loads(json.dumps(data))  # deep copy, JSON-safe
+    out.setdefault("deployment_lane", "wizard")
     deployment = out.get("deployment_type")
     if deployment not in DEPLOYMENT_TYPES:
         deployment = "edge_ha" if out.get("edge_ha") else "standalone"
