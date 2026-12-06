@@ -1,0 +1,274 @@
+# Issue #33 — Real execution (`--execute`) implementation plan
+
+Repo: `sdwan-site-builder` @ acd90ea. READ-ONLY research; nothing in the repo was modified.
+All live probing was GET/OPTIONS only (Orchestrator + Mist). No secrets are recorded in this
+document; probes printed status codes and paths only.
+
+Legend: **[V]** verified live (GET/OPTIONS, 2026-12-06) · **[U]** UNVERIFIED (payload/provenance-derived
+best guess) · **[X]** provenance says the stage's current shape is wrong or the route is absent.
+
+---
+
+## 0. What exists today (facts from source)
+
+- `pipeline/build_site.py::run_build(manifest, out, lane, stages, dry_run, on_stage, stop_on_failure, echo)`
+  → writes `plan.json`, runs stages in `STAGE_ORDER`, writes `report.json` with
+  `stages_run / stages / stages_skipped / artifacts / ok / dry_run`. Stage exceptions are caught into
+  `StageResult(name, False, [], err)`; with `stop_on_failure=True` later stages go to `stages_skipped`.
+- `pipeline/stages/__init__.py`:
+  - `STAGE_ORDER = (eve_lab, orch_group, orch_deploy, preconfig_ztp, orch_extras, mist_site,
+    mist_switch_template, console_plan, verify)`; `wizard` lane drops `preconfig_ztp` + `mist_switch_template`.
+  - `HttpShim.request(method, url, headers, body, timeout=30)` — dry-run raises `NetworkDisabled`;
+    live path is `urllib` with JSON body only (no query params, no form-urlencoded). **Error mapping gap:**
+    `urllib.error.HTTPError` is a subclass of `URLError`, so today a 4xx/5xx collapses into
+    `RuntimeError("... failed: <reason>")` — no status code, no response body. Needs typed mapping.
+  - `StageIO(dry_run, out_dir)` owns `io.http` — this is the `io.http` contract stages already receive.
+  - `StageResult(name, ok, artifacts, summary)` — **no per-call field yet**; `as_dict()` feeds report.json.
+- `app/builds.py`: `start_build(code, lane)` → `_run_build` hard-codes `dry_run=True`, `stop_on_failure=True`,
+  `on_stage` per-stage status, `scrub()` on every summary/error, `public_view()` whitelist.
+- `app/main.py`: `POST /api/build {code|index, lane}` + `GET /api/build/{id}`; separately
+  `POST /api/sites/{code}/testrun` queues a dispatch-job file (legacy lane-D mechanism, `dispatch_dir()`).
+- UI (`app/static/index.html` ~L1665): row buttons **Build (dry run)** (`data-act=build`) and
+  **Test run** (`data-act=testrun`) — Greg's note: the two effectively duplicate.
+- `tests/conftest.py` autouse fixture blocks ALL AF_INET/AF_INET6 sockets + DNS for the whole suite
+  (network fence). Any execute-path test must stub at the HttpShim layer.
+- `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` only —
+  `EVE_HOST/EVE_USER/EVE_PASS` are named in `builds.SECRET_ENV` but **not** passed by compose (gap for eve execute).
+
+## 1. Target endpoints — per stage
+
+Base notes (verified live):
+- **Orchestrator** `https://aruba-se-taylor2-orch-useast2.silverpeak.cloud/gms/rest` + header `X-Auth-Token`.
+  Discriminators used: `OPTIONS` → 403 = route exists (auth layer), 404 = route absent; `GET` 405 = POST-only route.
+- **Mist** `https://api.mistsys.com/api/v1` + header `Authorization: Token …`, org
+  `4ae173e5-0d90-4022-92d6-39a5e3e79c1e`. Rate limit observed: `GET /self/usage` → 5000/5000 window.
+- **EVE** bare metal `192.168.1.151` (ssh root, hermes ed25519 key); labs live in `/opt/unetlab/labs/Lab/`
+  (Orlando-Taylor.unl, Yoder-Taylor.unl present). No documented EVE file-upload REST contract
+  (`eve-ng` skill: "lacks a complete contract for file upload/download").
+
+### Stage 1 — `eve_lab` (file operation, not HTTP)
+- **Real op:** upload the transformed `out/<CODE>.unl` to EVE `/opt/unetlab/labs/Lab/<CODE>.unl`,
+  ownership `www-data:www-data`, mode `644`, keep a pre-existing backup (`.bak-<ts>`), then read back
+  (sha256 round-trip + node/uuid count). Historical procedure = **Phase 4 step 5** of the
+  `eve-edgeconnect-lab-build` skill ("Install as www-data:www-data mode 644, keeping the pre-identity
+  backup; read back via MCP: node count, fresh QEMU UUIDs, unique MAC bases, stopped state. Do not start nodes").
+  Transport **[U]**: no ssh lib in `requirements.txt` (fastapi/uvicorn/pydantic/jinja2/pyyaml only) →
+  recommended: add `paramiko` and use `EVE_HOST/EVE_USER/EVE_PASS` (already in SECRET_ENV; compose passthrough
+  to be added). Alternative: EVE REST `POST /api/auth/login` + undocumented upload — not recommended for v1.
+- **Idempotency:** output is deterministic (uuid5/firstmac per code) → re-run is a byte-identical overwrite.
+  Semantics: refuse if the target lab is currently running (EVE start/stop are GET-mutating — never auto-call);
+  overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).
+- **report.json:** one call record `{op: "eve.upload", dest: "/opt/unetlab/labs/Lab/<CODE>.unl", sha256,
+  bytes, status: uploaded|skipped-running|failed, error}`.
+
+### Stage 2 — `orch_group`
+| artifact | real endpoint | status |
+|---|---|---|
+| group-create | `POST {base}/gms/group/new` body `{"name": <title>, "parentId": 6}` |  **[X]** stage writes path `/group/new` → live `GET /group/new` = nginx 404, `OPTIONS /group/new` = 404, but `GET /gms/group/new` = **405 → route exists**. Proven recipe (`eve-edgeconnect-lab-build` pipeline.md Phase 8.4) also says `POST /gms/group/new`. **Correct the path in the execute wiring.**
+  Idempotency gate **[V]**: `GET {base}/gms/group` → 200 tree of `{"id":"13.Network","name":"Orlando","parentId":"6.Network",…}` — skip create when a node with `name == <title>` exists (parent 6 = `6.Network`). |
+| appliance-approve | `POST {base}/appliance/discovered/approve?id=<discoveryId>` body `{"id":"<group>.Network","latitude":…,"longitude":…,"networkRole":0}` | **[X]** stage writes `/discovered/approve` + body `{"nePks":[…]}` → live `GET /appliance/discovered/approve` = 405 (route exists at `/appliance/discovered/…`); stage body has no provenance capture ("confirm at execution"). Proven per-appliance recipe exists in pipeline.md. First-execute caution: discover `id` from `GET /appliance/discovered` (verified 200, currently `[]`), match by serial, approve one at a time, re-read. |
+| site-code | *(no method/path — wizard identity input)* | **[U]** applied in wizard lane by stage-3 `POST /gms/applianceWizard/apply?nePk=`; also `/appliance/networkRoleAndSite?nePk=` exists (route **[V]**, 500 without valid nePk) for site/role. |
+| region-assign | `POST {base}/regions/appliances` body **`[{"nePk":…,"regionId":1}]`** (array, one entry per appliance) | **[X]** stage emits object `{"regionId","regionName","nePks"}` — proven recipe (skill + pipeline.md Phase 9.7) is the array shape. Route **[V]** (`OPTIONS` 403; `GET` returns map `{nePk:{regionId,regionName}}`). Region ids **[V]**: `GET /regions` → `[{0,Default},{1,NorthAmerica},…]` (stage's REGION_IDS matches). |
+- **Idempotency:** group create → **re-run creates a duplicate or 400** [U]: gate with a group-tree read first
+  (tree path `GET /gms/group` **[U]** — `GET /group` is 404; pipeline.md says "GET /gms/group (tree + roles)",
+  probe pending) and skip when `<title>` already exists under parent 6. Approve → appliance leaves
+  `/discovered` after approval → re-run naturally skips (read `/appliance/discovered`, match serials).
+  Region assign → association write, re-POST of same mapping is idempotent [U] (verify by GET readback).
+- **report.json:** `groupId` returned by create (or `existing:true`), per-appliance approve results
+  (discovery id, nePk assigned), region readback `{nePk → regionName}`, plus error text per call.
+
+### Stage 3 — `orch_deploy`
+| artifact | real endpoint | status |
+|---|---|---|
+| wizard envelope | `POST {base}/gms/applianceWizard/apply?nePk=<pk>` body `{"wizardData":{…}}` | **[V]** route: `GET …/gms/applianceWizard/apply?nePk=1.NE` → 200 `{"actionGroupId":""}` (GET tolerated; POST is the write). Stage path correct. |
+| deployment (proven apply path) | `POST {base}/deployment/validate?nePk=` until `err` null, then `POST {base}/appliance/rest?nePk=&url=deployment` | **[V]** both routes (`deployment/validate` OPTIONS 403; `appliance/rest?…url=deployment` → 500 "Unable to find NE" for a fake pk). `GET /deployment?nePk=` → 400 "Invalid nePk" (route live). |
+| vrrp | `POST {base}/appliance/rest?nePk=<pk>&url=vrrp` body = **one-element array** (stage's `vrrp-<appliance>.json` rows) | **[V]** route; body shape matches `17.NE.vrrp.apply.json` provenance + skill's one-element contract. |
+| cluster-init | `POST {base}/cluster/initForEdgeHA` | **[V]** route (OPTIONS 403). **[X] caution:** stage body = list of nePks; proven recipe says pass **management IP addresses** — nePk body returns `true` but leaves the pair Stand-alone. Verify with `GET /cluster?clusterName=<site>` (verified live, SPR1 exists, `inSync:true`). |
+| (missing) saveChanges | `POST {base}/appliance/saveChanges` `{"nePks":[…]}` | **[V]** route (OPTIONS 403) — proven Phase 9.5 step, not emitted by the stage; add at execute time. |
+- **Idempotency:** wizard/deployment apply are full replaces → re-run converges (validate-first makes it safe);
+  VRRP POST one-element list — re-run [U] likely replaces/creates duplicate instance → **read `GET /appliance/rest?nePk=&url=vrrp` first** and skip when identical; cluster init is NOT idempotent → `GET /cluster?clusterName=` gate (verified), skip when members present.
+- **report.json:** per call: path+query (nePk), status, response id (`actionGroupId`, validate `err`,
+  cluster readback `inSync`), error body (scrubbed).
+
+### Stage 4 — `preconfig_ztp`
+- **Real ops:** per appliance, FORM-urlencoded `POST {base}/gms/appliance/preconfiguration/validate`
+  then `POST {base}/gms/appliance/preconfiguration` with fields `name, serialNum, tag, comment, autoApply,
+  configData` (base64 YAML) — pyedgeconnect 0.16.0a1 contract.
+- **Status:** both routes **[V]** (`GET …/preconfiguration` → 200 `[]` list route; `GET …/validate` → 405
+  POST-only). **HttpShim gap:** must support `Content-Type: application/x-www-form-urlencoded` bodies.
+- **Idempotency:** create with the same `name` on re-run → **[U]** likely duplicate error or upsert; gate with
+  `GET /gms/appliance/preconfiguration` (verified, returns list) → skip when `<hostname>` present.
+  Validate is pure/read-only-ish → always safe to re-run.
+- **report.json:** per appliance: validate status + error message (a validate failure names the bad content,
+  e.g. missing template group), create status + preconfig id if returned.
+
+### Stage 5 — `orch_extras`
+| artifact | endpoint | status |
+|---|---|---|
+| overlay-association | `POST {base}/gms/overlays/association` body `[{nePk,overlayId}]` ×5 | **[V]** route + GET readback shape `{"1":[nePks…],…}`. Idempotent association [U] → readback-gated. |
+| ids-state | `PUT {base}/ids/state` body `{nePks, ids, disabled, ips_lookaside, ips_inline}` | **[V]** route + GET shape matches (union-of-4-arrays). **Idempotent by full replace**, BUT re-run must re-read current state (baseline file can be stale) → read-merge-write. |
+| hpe-sse | `POST {base}/thirdPartyServices/axis/applianceAssociation` — **merge**: GET current, keep rows + `lastUpdateTime`, append site rows | **[V]** GET returns `{"enabled":[{nePk,priority,lastUpdateTime}]}` — note the envelope key `enabled`, which the stage's `mode:"merge"` note doesn't name; execute must GET `.enabled`, merge, POST. |
+| appexpress | `POST {base}/applicationDefinition/appExpressGroup/association` — full replacement (baseline + 4 groups × site) | **[V]** GET returns the exact list shape the POST body uses → GET-then-POST is idempotent. |
+| license-grant | `POST {base}/license/portal/ec/account/license?nePk=` | **[X] confirmed absent on this instance**: `GET /license/portal/ec/account/license`, `/license/portal/ec/account`, `/license/ec/account/license`, `/license` all → 404, `OPTIONS` 404. The appliance-lifecycle reference says "the grant itself is UI-only". **Plan: keep artifact, do NOT execute in v1** (recorded `skipped: no-API-route`) until a real route is found in the UI bundle. |
+| template-groups | `POST {base}/template/templateGroups` body `{"templates":[…]}` | **[V]** GET route verified (returns full group list). Re-run on existing group name → **[U]** duplicate error → gate with GET and skip. |
+- **report.json:** per call: path, mode (merge/full-replacement), rows-before/rows-after counts, status,
+  error; license recorded as `skipped (route unverified)`.
+
+### Stage 6 — `mist_site`
+| artifact | endpoint | status |
+|---|---|---|
+| site create | `POST {base}/orgs/{org}/sites` body `{name,address,country_code,timezone,latlng,notes}` | **[V]** `Allow: POST, OPTIONS, GET`; GET list verified. **Guarded create:** GET list first, skip when same name exists (proven Phase 5). Readback-compare every field. |
+| ecv enable | `POST {base}/broadcastCli` `{"nePks":[…],"cmdList":["hpe-integration mist enable"]}` | **[V]** route (GET 405 / OPTIONS 403). Idempotent-ish (managed CLI) [U]. |
+| registration code | `POST {base}/mist/registration-code` | **[V]** route; `GET` on it returns a `registrationCode` JWT (live) — **never log the value**; fresh code per appliance, never reused. |
+| registration apply | `POST {base}/appliance/rest?nePk=&url=mist/registration` `{"code": "<JWT>"}` | **[V]** route family (appliance/rest verified); per-appliance fresh code. |
+| inventory assign | `PUT {base}/orgs/{org}/inventory` `{"op":"assign","site_id":…,"macs":[…]}` | **[V]** `Allow: POST, GET, PUT` (no DELETE). **Idempotent** (op=assign) — safe re-run; gate on GET inventory for MACs already assigned. |
+| vex outbound fetch | `GET {base}/orgs/{org}/ocdevices/outbound_ssh_cmd` | **[V]** `Allow: GET` (deliberately NOT called during probing — each call mints a fresh per-generation secret). |
+| vex console apply / rename | console sessions + `GET-MERGE-PUT /orgs/{org}/sites/{id}/devices/{id}` | **NOT HTTP-automatable for the console part** — keep as runbook artifact in v1; device rename is a GET-merge-PUT (execute later, needs device id from inventory pattern `00000000-0000-0000-1000-<mac12>` **[V]** per skill). |
+- **report.json:** site_id from create/readback, per-call status, registration code **recorded as
+  `code_received: true/false` only — never the value**, inventory assign result per MAC.
+
+### Stage 7 — `mist_switch_template`
+| artifact | endpoint | status |
+|---|---|---|
+| template create | `POST {base}/orgs/{org}/networktemplates` body `{"network_template":{name,networks,port_usages}}` | **[V]** `Allow: POST, OPTIONS, GET`; live list shows the `{{site_vlan}}`/`{{site_code}}` variable pattern already in use. Re-run duplicate name → **gate with GET, skip when `<CODE>-vEX-Baseline` exists**. |
+| site vars | `GET` site → merge `vars` → `PUT {base}/orgs/{org}/sites/{site_id}` | **[V]** PUT-on-site pattern verified in mist-api skill (GET-merge-PUT is the only safe shape); site_id comes from stage-6 readback → **dependency: mist_site must have run in the same build (or site looked up by name)**. |
+- **report.json:** template id (from POST response or GET readback), vars merge result.
+
+### Stage 8 — `console_plan`
+- **No execute path** — pure runbook artifact (console sessions incl. the vEX adoption sequence).
+  Execute mode: still runs, records `calls: []`, summary notes "runbook only".
+
+### Stage 9 — `verify`
+- Today: checklist artifact, "live probes out of scope". **Recommended v1:** keep artifact-only;
+  **v1.1 optional:** execute the read-only GETs only (all probes listed above are GETs — safe):
+  `GET /appliance/approved`, `/regions/appliances`, `/gms/overlays/association`, `/ids/state`,
+  `/cluster?clusterName=`, `/vrrp`, Mist `GET /orgs/{org}/sites` + `/inventory`, each recorded in the
+  ledger as `check: pass|fail` with observed vs expected. Never POST from verify.
+  All candidate reads are **[V]** live: `GET /deployment?nePk=19.NE` → 200 (real readback works),
+  `GET /regions/appliances` → 200 map, Mist `GET /orgs/{org}/sites` → 200 with 6 sites
+  (Yoder-Taylor, Spring-Taylor, Sunnyvale-Taylor, Pittsgrove-Taylor (Hub), Orlando-Taylor, Towson-Sanford)
+  — site lookup by name for id plumbing is viable.
+
+### Cross-cutting dependency notes
+- **Lane-order conflict to resolve:** in the `preconfig_ztp` lane, preconfiguration must be **staged before
+  appliance approval** (ZTP premise), but `STAGE_ORDER` puts `preconfig_ztp` after `orch_group`/`orch_deploy`.
+  Execute mode must therefore (a) split `orch_group` into group+region (before) and approve (after), or
+  (b) reorder execute-only: group-create → preconfig stage → approve → deploy. Recommend (a) with an
+  explicit `execute_order` used only when `dry_run=False`; dry-run artifact order stays untouched.
+- nePk: pipeline pre-allocates `19.NE/20.NE` from `ne_pk_start=19`; live Orchestrator already has
+  10–20.NE in use. Approve assigns the real nePk → **execute must reconcile nePk from
+  `GET /appliance/approved` after approval** before wizard/deployment/VRRP calls (payload nePks are
+  build-time guesses). This is the single biggest first-execute risk; mark every downstream call
+  `nePk_source: allocated|reconciled`.
+
+## 2. Design
+
+### (1) HttpShim wiring
+New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
+- **Provider registry** — `providers = {"orch": Provider(base=os.environ["ORCH_HOST"].rstrip("/") + "/gms/rest", headers={"X-Auth-Token": key}), "mist": Provider(base=ctx.mist_base, headers={"Authorization": f"Token {mist_token}"}), "eve": …}`.
+  Built lazily from env (`ORCH_HOST`, `ORCH_API_KEY`, `MIST_TOKEN`, `MIST_ORG_ID`, `EVE_*`); missing env in
+  execute mode → stage fails with a named `config-missing` error (dry-run never touches env).
+- **Request features to add:** `params` (query string), `form=` (urlencoded body for preconfig),
+  `json=` (existing), per-call `timeout` (default 30 s, upload timeout 120 s).
+- **Error mapping:** catch `HTTPError` separately → typed `HttpError(status, method, url, body_snippet)`;
+  map 401/403 → `AuthError`, 404 → `NotFound`, 409 → `Conflict`, 5xx → `ServerError`, `URLError`/timeout →
+  `TransportError`. Body snippet scrubbed with the same rules as `app.builds.scrub` (token-shaped fragments,
+  env values) — **secrets never logged** (hard rule already in the module docstring).
+- **Ledger hook:** every call, before dispatch, appends an intent record; on completion it is updated
+  (status/response-id/error) — so a crash mid-call still leaves an accurate report.
+
+### (2) Per-stage execute gate (`io.http` contract)
+- Stages keep writing every artifact unconditionally (dry-run parity preserved).
+- Execution block guarded by `if not io.dry_run:` and structured as:
+  `result = io.http.call(provider, method, path, params=…, json=…/form=…, intent={…})` →
+  `io.calls.append(record)` (StageIO-level list) → raise `StageAbort(summary)` on mapped error when the
+  stage says `required=True`.
+- Contract additions to `StageIO`: `.calls: list[dict]`, `.call(...)`, `.dry_run`, plus provider config
+  injected once by `run_build` (stages never read env themselves).
+
+### (3) Ordering / dependencies
+- Dry-run order: unchanged (`STAGE_ORDER`) — golden tests must stay byte-identical.
+- Execute order: `eve_lab → orch_group(create,region) → [preconfig_ztp if lane] → orch_group(approve)
+  → orch_deploy → orch_extras → mist_site → mist_switch_template → console_plan → verify`.
+  Dependencies: group before approve; approve (real nePk) before deploy; deploy before extras;
+  mist_site (site_id) before mist_switch_template vars; mist chain independent of the orch chain
+  except ECV registration needs nePks → run mist_site after orch approve.
+
+### (4) Failure semantics + landed-calls ledger
+- Execute runs always use `stop_on_failure=True` (app already does; CLI `--execute` implies it).
+- `StageResult` gains `calls: list[dict]`; `as_dict()` exports them; `run_build` additionally flattens
+  `report["calls"]` (all calls, in order) and `report["landed_calls"]` / `report["failed_calls"]` counts.
+- **Incremental report write:** re-write `report.json` after every stage (not only at the end) so a hard
+  crash mid-site still leaves a precise record of exactly which calls landed.
+- Record shape: `{seq, stage, provider, method, path, params(non-secret), status, ok, response_id,
+  error, ts}`. `response_id` examples: groupId, discoveryId→nePk, actionGroupId, mist site_id,
+  networktemplate id, eve sha256. Values of tokens/JWTs/registration codes are never stored — booleans only.
+
+### (5) App button: Build (real) vs dry run; Test run consolidation
+- `BuildRequest` gains `execute: bool = False`; `builds.start_build(code, lane, execute=…)`;
+  record keeps `dry_run: not execute`; `run_build(dry_run=not execute)`.
+- UI: replace the single "Build (dry run)" with a mode-aware confirm:
+  **"Build (dry run)"** (default) and **"Build & execute — makes live Orchestrator/Mist/EVE changes"**
+  (second confirm listing the provider targets; button disabled + 422 if required env missing).
+  Relabel panel headers ("build (dry run)" → "build (execute)") once chunk 10 lands.
+- **Test run: recommend removal (consolidation).** It queues a `dispatch_dir()` job file for a legacy
+  lane-D consumer and produces no stage-level output — with a real Build it is pure duplication.
+  Before deleting the button + `POST /api/sites/{code}/testrun` + `GET /api/testruns*`, confirm no
+  external consumer still reads `dispatch/` (grep the CT host; if one exists, keep the endpoints one
+  release behind a deprecation flag and remove only the button). If no consumer: delete button,
+  endpoints, `testruns_dir`/`dispatch_dir` helpers and their tests in the same PR.
+
+### (6) Test strategy — mocked transport, no live calls in CI
+- Keep the autouse socket fence untouched (it already fails any real INET attempt).
+- New fixture `fake_transport` (in `tests/conftest.py`): a `HttpShim` subclass whose `request()`
+  records `(method, url, headers-names, body)` and replays scripted responses/errors from a dict —
+  injected via `StageIO(dry_run=False, http=FakeHttp(...))` (StageIO gains an http override param).
+- Per-stage execute tests (each stage gets one):
+  1. happy path → assert exact call sequence (method/path/params/body), artifacts still written,
+     `report["calls"]` all `ok`, `response_id` captured;
+  2. dry-run parity → same stage with `dry_run=True` writes byte-identical artifacts (golden);
+  3. failure at call N → `StageResult.ok False`, calls 1..N-1 landed, call N `status:"failed"` with
+     mapped error, later stages in `stages_skipped`, `report["landed_calls"]` exact;
+  4. idempotency gates → pre-seeded GET responses (group exists / site exists / preconfig exists /
+     cluster inSync) → zero POSTs issued.
+- App tests: `POST /api/build {execute:true}` with the transport faked at `run_build`'s shim factory;
+  assert `dry_run:false` in the record, confirm/422-on-missing-env paths, scrub still applied.
+- CI rule: no test may construct a real socket (fence) — live smoke tests (if any) are manual,
+  script-gated, and never part of pytest.
+
+### (7) PR-sized chunks (ordered, with estimates)
+| # | Chunk | Files (est. LOC) |
+|---|---|---|
+| 1 | HttpShim 2.0: provider registry, params/form bodies, typed error mapping, ledger hook, env-based provider config | `pipeline/stages/__init__.py` (+180), new `pipeline/http.py` (~150), `tests/test_http_shim.py` (~200) |
+| 2 | Ledger plumbing: `StageIO.calls`, `StageResult.calls`, incremental `report.json`, `report["calls"]`/`landed_calls` | `pipeline/stages/__init__.py`, `pipeline/build_site.py` (+90), `tests/test_build.py` (+120) |
+| 3 | `orch_group` execute + path/body corrections (`/gms/group/new`, approve `?id=`, region array) + group-tree readback gate | `pipeline/stages/orch_group.py` (+130), `tests/pipeline/test_orch_group_execute.py` (~150) |
+| 4 | `orch_deploy` execute: validate→apply, wizard apply, VRRP (read-gated), cluster init (IP-body + `GET /cluster` gate), saveChanges, nePk reconciliation from `GET /appliance/approved` | `pipeline/stages/orch_deploy.py` (+160), `tests/pipeline/test_orch_deploy_execute.py` (~220) |
+| 5 | `preconfig_ztp` execute: form-urlencoded support, validate→create with list-gate | `pipeline/stages/preconfig_ztp.py` (+90), `tests/pipeline/test_preconfig_execute.py` (~130) |
+| 6 | `orch_extras` execute: GET-merge patterns (SSE `.enabled`, appexpress), ids read-merge-write, templateGroups gate, license = `skipped (no route)` | `pipeline/stages/orch_extras.py` (+130), `tests/pipeline/test_orch_extras_execute.py` (~160) |
+| 7 | `mist_site` execute: guarded site create + readback, broadcastCli, registration-code (value never logged), registration apply, inventory assign; console steps stay runbook | `pipeline/stages/mist_site.py` (+130), `tests/pipeline/test_mist_site_execute.py` (~160) |
+| 8 | `mist_switch_template` execute: template create gate + GET-merge-PUT site vars (needs site_id plumbing) | `pipeline/stages/mist_switch_template.py` (+80), `tests/pipeline/test_mist_switch_execute.py` (~110) |
+| 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<CODE>.unl`, www-data:www-data 644, backup, sha256 readback, refuse-when-running; compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
+| 10 | App + UI: `execute` flag end-to-end, mode-aware confirm, relabel, Test run removal (after consumer check), docs | `app/builds.py`, `app/main.py`, `app/static/index.html`, `docs/build-api.md` (+200), `tests/test_build.py`/`test_api.py` (+220) |
+| 11 | (follow-up) `verify` execute of read-only GET checks + `stages_skipped` semantics for preconfig_ztp ordering | `pipeline/stages/verify.py` (+120), tests (~150) |
+
+Chunks 1–2 are prerequisites; 3–6 (orch chain) and 7–8 (mist) are independently reviewable;
+9 needs the compose/env decision; 10 ships last so the UI only ever offers what works.
+
+## 2b. Probe log (read-only, 2026-12-06) — condensed
+Orch (`GET`, base `…/gms/rest`): 200 — `/regions`, `/template/templateGroups`, `/appliance/discovered`,
+`/appliance/approved`, `/appliance`, `/regions/appliances`, `/gms/overlays/association`,
+`/gms/overlays/config`, `/ids/state`, `/thirdPartyServices/axis/applianceAssociation`,
+`/applicationDefinition/appExpressGroup/association`, `/cluster?clusterName=SPR1`, `/edge-ha/groups`,
+`/template/applianceAssociation`, `/gms/appliance/preconfiguration`, `/gms/applianceWizard/apply?nePk=`,
+`/mist/registration-code`, `/action/status` · 405 (route, POST-only) — `/gms/appliance/preconfiguration/validate`,
+`/appliance/discovered/approve`, `/broadcastCli`, `/gms/group/new` · 400/500/404-with-reason (route live, bad pk) —
+`/deployment`, `/appliance/rest?…url=deployment`, `/vrrp`, `/interfaceState`, `/appliance/networkRoleAndSite` ·
+`OPTIONS 403 = route exists` — `/regions/appliances`, `/ids/state`, overlays, SSE, appexpress, `/template/templateGroups`,
+`/broadcastCli`, `/mist/registration-code`, `/cluster/initForEdgeHA`, `/appliance/saveChanges`,
+`/gms/appliance/preconfiguration(+validate)`, `/deployment/validate`, `/appliance/rest?url=deployment|vrrp` ·
+**404 route absent** — `/group`, `/group/new`, `/license/portal/ec/account/license` (+ `/license/portal/ec/account`,
+`/license/ec/account/license`, `/license`), `/mist/status`. Upgrades from round 2: `GET /gms/group` → **200 group tree**
+(`{"id":"13.Network","name":"Orlando","parentId":"6.Network",…}`); `GET /deployment?nePk=19.NE` → **200** real readback.
+Mist: 200 — `/orgs/{org}/sites` (Allow POST/GET, **6 live site names confirmed**), `/networktemplates` (Allow POST/GET), `/inventory`
+(Allow POST/PUT/GET), `/devices` (GET only), `/orgs/{org}`, `/self/usage` (5000/5000), `/vars/search` (empty, known gotcha);
+`OPTIONS 200 Allow:GET` — `/ocdevices/outbound_ssh_cmd` (GET intentionally not called: mints a fresh secret).
