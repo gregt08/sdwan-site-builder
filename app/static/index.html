@@ -566,7 +566,7 @@ function cardHTML(s, i){
   const multi = (s.interfaces || []).length > 0;
   return `
   <section class="site-card${s.deployment_type === "standalone" ? " ha-off" : ""}${multi ? " multi" : ""}" data-idx="${i}">
-    <div class="card-head"><span class="card-num">Site ${i + 1}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
+    <div class="card-head"><span class="card-num">Site ${i + 1}${s.editing ? ` &mdash; editing <code>${esc(s.editing)}</code>` : ""}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
     <div class="grid2">
       ${g("name", `<label>Site name <span class="ovr" data-collide="name" title="Checked against Mist org sites and saved sites"></span></label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
       ${g("code", `<label>Site code <button type="button" class="mini" data-auto="code" title="Re-suggest from the name's first letters">auto</button></label><input type="text" data-field="code" value="${esc(s.code)}" maxlength="6" placeholder="SPT1" autocomplete="off">`)}
@@ -1139,7 +1139,10 @@ function validateLan(i){
   if (!cidr){ clearMsg(i, "lan_cidr"); return; }
   lanTimers[i] = setTimeout(async () => {
     try {
-      const res = await fetch("/api/validate/lan?cidr=" + encodeURIComponent(cidr));
+      // Issue #35: an edit card excludes its own saved site from the
+      // occupied union so keeping its LAN is not a self-conflict.
+      const exclude = s.editing ? "&exclude=" + encodeURIComponent(s.editing) : "";
+      const res = await fetch("/api/validate/lan?cidr=" + encodeURIComponent(cidr) + exclude);
       const data = await res.json();
       if (!res.ok){
         // 422: malformed / out-of-range — same wording the server uses
@@ -1280,7 +1283,13 @@ function renderBadges(forced){
 
 /* --------------------------------------------------------------- actions */
 async function doValidate(){
-  const { data } = await postJSON("/api/validate", { sites: payload() });
+  // Issue #35: a single edit card passes its own code so the batch
+  // validator does not report the site as conflicting with itself.
+  const editCode = sites.length === 1 && sites[0].editing
+    ? String(sites[0].editing) : null;
+  const { data } = await postJSON(
+    "/api/validate" + (editCode ? "?exclude=" + encodeURIComponent(editCode) : ""),
+    { sites: payload() });
   applyResult(data);
   if (data.valid) setGlobal("✓ All " + sites.length + " site(s) valid — ready to save.", "ok");
   else {
@@ -1290,10 +1299,24 @@ async function doValidate(){
 }
 
 async function doSave(){
-  const { ok, data } = await postJSON("/api/sites", { sites: payload() });
+  // Issue #35: a single card loaded from a saved site (editing flag set)
+  // updates that site in place via PUT /api/sites/<code>; any other mix is
+  // the normal batch create via POST /api/sites.
+  const editCode = sites.length === 1 && sites[0].editing
+    ? String(sites[0].editing) : null;
+  const { ok, data } = await postJSON(
+    editCode ? "/api/sites/" + encodeURIComponent(editCode) : "/api/sites",
+    { sites: payload() });
   applyResult(data);
   sites.forEach(s => { s.status = ""; });
-  if (ok && data.saved){
+  if (ok && editCode){
+    sites[0].status = "Updated ✓";
+    const w = Object.keys(data.warnings || {}).length;
+    setGlobal("Updated " + editCode + "."
+      + (w ? " (" + w + " site(s) have warnings.)" : ""), "ok");
+    refreshSaved();
+    loadOptions();
+  } else if (ok && data.saved){
     data.saved.forEach(x => { if (sites[x.index]) sites[x.index].status = "Saved ✓"; });
     const w = Object.keys(data.warnings || {}).length;
     setGlobal("Saved " + data.saved.length + " site(s)." + (w ? " " + w + " site(s) have warnings." : ""), "ok");
@@ -1624,6 +1647,131 @@ async function doBuild(code){
   }
 }
 
+/* -------------------------------------------------- edit a saved site (#35) */
+/**
+ * Rebuild one card's state from a saved manifest — the inverse of payload()
+ * + build_manifest.  Every "was this overridden?" decision is re-derived by
+ * comparing the saved value with what the server would have derived, so
+ * re-saving an untouched edit reproduces the same manifest byte-for-byte
+ * (modulo generated_utc).
+ */
+function manifestToSite(m){
+  const mSite = m.site || {}, lan = m.lan || {};
+  const dep = m.deployment_type
+    || (m.edge_ha === false ? "standalone" : "edge_ha");
+  const s = {
+    name: mSite.name || "", code: mSite.code || "", codeTouched: true,
+    address: mSite.address || "",
+    country: mSite.country_code || "US",
+    timezone: mSite.timezone || "America/New_York",
+    lat: (mSite.lat === null || mSite.lat === undefined) ? "" : String(mSite.lat),
+    lng: (mSite.lng === null || mSite.lng === undefined) ? "" : String(mSite.lng),
+    lan: "", vlan: "", vlanTouched: true,
+    ipOverride: { gateway: false, ec01: false, ec02: false },
+    gw: "", ec1: "", ec2: "",
+    interfaces: [],
+    deployment_type: dep, vrrpInstances: [], pri1: 200, pri2: 128,
+    hpe_sse: m.hpe_sse !== false, mist: m.mist_onboarding !== false,
+    ids_mode: m.ids_mode || "ips_lookaside",
+    adv: m.advanced_security_license !== false,
+    templates: (m.template_groups || []).slice(),
+    region: m.region || "NorthAmerica",
+    tier: (m.base_license_tier && m.base_license_tier.display) || "Unlimited",
+    wan_ec01: ((m.wan_labels || {}).ec01 || []).slice(),
+    wan_ec02: ((m.wan_labels || {}).ec02 || []).slice(),
+    notes: mSite.notes || "",
+    geocodeNote: null, editing: mSite.code || "",
+    errors: {}, warnings: {}, status: ""
+  };
+  // a code that still matches the name's suggestion stays auto-following
+  if (suggestCode(s.name) === s.code) s.codeTouched = false;
+
+  if (Array.isArray(m.interfaces) && m.interfaces.length){
+    // Interface mode (issue #15): one state row per manifest entry.  The
+    // gateway "override" is inferred the same way the server builds it.
+    s.interfaces = m.interfaces.map(row => {
+      const wan = row.role === "wan";
+      const savedGw = wan ? "" : String(row.gateway || "").trim();
+      return {
+        role: wan ? "wan" : "lan",
+        name: String(row.name || "").trim(),
+        vlan: (row.vlan === null || row.vlan === undefined) ? "" : String(row.vlan),
+        cidr: String(row.cidr || "").trim(),
+        dhcp: !!row.dhcp,
+        gateway: savedGw,
+        gwTouched: !wan && !!savedGw && savedGw !== derivedIfaceGw(row.cidr),
+        label: String(row.label || "").trim(),
+        vrrp: !!row.vrrp,
+        vip: String(row.vip || "").trim()
+      };
+    });
+  } else {
+    // Legacy single-LAN mode: rebuild lan/vlan + the override flags from
+    // the saved lan block vs the derived .1/.2/.3 defaults.
+    s.lan = String(lan.cidr || "").trim();
+    s.vlan = (lan.vlan === null || lan.vlan === undefined) ? "" : String(lan.vlan);
+    s.vlanTouched = s.vlan !== defaultVlan(s.lan);
+    const base = parseLan(s.lan);
+    [["gateway", lan.gateway, 1], ["ec01", lan.ec01_ip, 2], ["ec02", lan.ec02_ip, 3]]
+      .forEach(([key, saved, idx]) => {
+        const derived = base ? base + "." + idx : "";
+        const val = (saved === null || saved === undefined) ? "" : String(saved).trim();
+        s.ipOverride[key] = !!val && val !== derived;
+        if (key === "gateway") s.gw = val || derived;
+        else if (key === "ec01") s.ec1 = val || derived;
+        else s.ec2 = val || derived;
+      });
+  }
+
+  // VRRP: explicit instances win; touched flags stay set so refreshDerived
+  // never overwrites what was saved.  (Interface mode sends vrrp.instances
+  // empty on save — the server re-derives from the row toggles.)
+  const vrrp = m.vrrp;
+  if (vrrp && Array.isArray(vrrp.instances)){
+    s.vrrpInstances = vrrp.instances.map(it => ({
+      side: it.side === "wan" ? "wan" : "lan",
+      vlan: (it.vlan === null || it.vlan === undefined) ? "" : String(it.vlan),
+      vip: String(it.vip || "").trim(),
+      vlanTouched: true, vipTouched: true
+    }));
+    s.pri1 = (vrrp.ec01_priority === null || vrrp.ec01_priority === undefined)
+      ? 200 : vrrp.ec01_priority;
+    s.pri2 = (vrrp.ec02_priority === null || vrrp.ec02_priority === undefined)
+      ? 128 : vrrp.ec02_priority;
+  }
+  return s;
+}
+
+/** Load a saved manifest into one edit card (issue #35).  The card carries
+ *  `editing: <code>`; doSave/doValidate/validateLan switch to the PUT/exclude
+ *  paths while that flag is set.  Ask before replacing an in-progress form. */
+async function doEdit(code){
+  const dirty = sites.some(s =>
+    String(s.name || "").trim() || String(s.code || "").trim()
+    || String(s.lan || "").trim() || (s.interfaces || []).length);
+  if (dirty && !window.confirm(
+      "Loading " + code + " for editing replaces the form —\n"
+      + "unsaved entries will be lost. Continue?")) return;
+  let manifest = null;
+  try {
+    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
+    if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
+    manifest = await res.json();
+  } catch (e) {
+    setGlobal("Could not reach the server — try again.", "bad");
+    return;
+  }
+  if (!manifest || !manifest.site){
+    setGlobal("Manifest for " + code + " is unreadable.", "bad");
+    return;
+  }
+  sites = [manifestToSite(manifest)];
+  countEl.value = 1;
+  renderCards();
+  setGlobal("Editing " + code + " — change what you need, then Save to update it.", "ok");
+  window.scrollTo(0, 0);
+}
+
 /* ----------------------------------------------------------- saved-sites UI */
 function pill(text, on){
   return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
@@ -1662,6 +1810,7 @@ async function refreshSaved(){
       <td>${depPill(r)}</td>
       <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
       <td class="actions">
+        <button type="button" data-act="edit" data-code="${esc(r.code)}">Edit</button>
         <button type="button" data-act="build" data-code="${esc(r.code)}">Build (dry run)</button>
         <button type="button" data-act="testrun" data-code="${esc(r.code)}">Test run</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
@@ -1681,6 +1830,8 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
     const manifest = await res.json();
     showPre(code + " — build manifest", JSON.stringify(manifest, null, 2));
+  } else if (act === "edit"){
+    doEdit(code);
   } else if (act === "build"){
     doBuild(code);
   } else if (act === "testrun"){

@@ -176,18 +176,29 @@ def api_option_source(source: str) -> Any:
 
 # ------------------------------------------------- live LAN validation (#18)
 @app.get("/api/validate/lan")
-def api_validate_lan(cidr: str = "") -> Any:
+def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
     """Real-time occupied/reserved check for one candidate LAN subnet.
 
     Returns ``{cidr, valid, conflicts, messages, occupied, next_free}``.
     A malformed/out-of-range cidr is a 422 (FastAPI's own shape) so the
     picker can never send anything the manifest gate would reject later.
+
+    ``exclude`` (issue #35) names one saved site to drop from the occupied
+    union — the edit card passes its own code so keeping the site's saved
+    LAN is not reported as a conflict with itself.  Reserved and live
+    UniFi/Orchestrator networks are never excluded.
     """
     net, err = parse_lan(cidr)
     if err:
         raise HTTPException(status_code=422, detail=err)
     assert net is not None
     occupied = OPTIONS.occupied(data_dir())
+    if CODE_RE.fullmatch(exclude or ""):
+        occupied = [
+            entry for entry in occupied
+            if not (entry.get("source") == "saved"
+                    and str(entry.get("label") or "") == exclude)
+        ]
     conflicts = find_conflicts(net, occupied)
     return {
         "cidr": str(net),
@@ -201,16 +212,22 @@ def api_validate_lan(cidr: str = "") -> Any:
 
 
 @app.post("/api/validate")
-def api_validate(submission: SiteSubmission) -> dict[str, Any]:
+def api_validate(submission: SiteSubmission, exclude: str = "") -> dict[str, Any]:
     """Server-side validation -> {valid, errors, warnings} (per-site, per-field).
 
     Runs against the LIVE option lists (Orchestrator/Mist) and the live
     occupied union; both degrade to the static/reserved sets when a source is
     down, so validation is never blocked by an unreachable upstream.
+
+    ``exclude`` (issue #35) names one saved site to leave out of the
+    saved-site union — the edit card passes its own code so the Validate
+    button does not report the site as conflicting with itself.
     """
+    exclude_codes = {exclude} if CODE_RE.fullmatch(exclude or "") else set()
     errors, warnings = validate_submission(
         submission.sites, data_dir(),
         options=_live_options(), occupied=_occupied(),
+        exclude_codes=exclude_codes,
     )
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
@@ -306,6 +323,54 @@ def api_save(submission: SiteSubmission) -> Any:
         tmp.replace(path)  # atomic-ish: readers never see a half-written file
         saved.append({"index": index, "code": site.code, "status": "saved"})
     return {"valid": True, "saved": saved, "warnings": warnings}
+
+
+@app.put("/api/sites/{code}")
+def api_update_site(code: str, submission: SiteSubmission) -> Any:
+    """Replace one saved site in place (issue #35) — edit without re-entering.
+
+    Body is the same ``{"sites": [...]}`` shape as POST but must carry
+    EXACTLY ONE site whose ``code`` matches the URL (the code is the
+    manifest's filename key, so v1 edits cannot rename — delete and
+    re-create instead).  Validation runs the full save gate with the site
+    being edited EXCLUDED from the saved-site union (and from the Mist code
+    collision set), so keeping its own LAN/VLAN/code is not reported as a
+    self-conflict; every other saved site, reserved range and live
+    UniFi/Orchestrator network still is.  On success the manifest is
+    rewritten atomically at the same path (same tmp+replace dance as the
+    save endpoint, so readers never see a half-written file).
+    """
+    path = _manifest_path(code)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    if len(submission.sites) != 1:
+        raise HTTPException(
+            status_code=400, detail="an edit updates exactly one site at a time"
+        )
+    site = submission.sites[0]
+    if site.code != code:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"site code cannot be changed when editing "
+                f"('{site.code}' does not match '{code}')"
+            ),
+        )
+    errors, warnings = validate_submission(
+        [site], data_dir(),
+        options=_live_options(), occupied=_occupied(),
+        exclude_codes={code},
+    )
+    if errors:
+        return JSONResponse(
+            status_code=400,
+            content={"valid": False, "errors": errors, "warnings": warnings},
+        )
+    manifest = build_manifest(site)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)  # atomic-ish: readers never see a half-written file
+    return {"valid": True, "updated": code, "warnings": warnings}
 
 
 @app.get("/api/sites")
