@@ -1,0 +1,357 @@
+"""Background site builds (issue #31): in-process pipeline runs + registry.
+
+``POST /api/build`` starts a build, ``GET /api/build/{id}`` reports
+stage-by-stage progress.  The pipeline runs IN-PROCESS
+(``pipeline.build_site.run_build``) on a daemon thread — no subprocess —
+into ``$DATA_DIR/builds/<CODE>-<timestamp>/``.  The registry lives in
+memory and is written through to ``$DATA_DIR/builds/<build_id>.json`` so
+a status lookup survives a restart.
+
+Hard rules (ratified design, do not relax):
+
+* **dry-run only.**  No pipeline stage performs HTTP today (issue #6
+  review note), so ``dry_run=True`` is passed explicitly and the UI
+  labels the button "dry run" — claiming live execution would be a lie.
+* **Responses never carry env values or API payloads** — only stage
+  names, statuses, artifact FILENAMES, timestamps and scrubbed error
+  text.  :func:`scrub` blanks the configured env values plus
+  token-shaped fragments out of every summary/error string.
+* **A failed stage stops the run** (``stop_on_failure=True``); the
+  remaining stages are reported ``skipped`` and the failure is named.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from pipeline import build_site
+from pipeline.manifest import ManifestError
+from pipeline.stages import StageResult, stages_for_lane
+
+#: Env vars the deployed CT sets for live option polling — their VALUES
+#: must never appear in an API response, even inside an exception text.
+SECRET_ENV: tuple[str, ...] = (
+    "ORCH_HOST", "ORCH_API_KEY", "MIST_TOKEN", "MIST_ORG_ID",
+    "UNIFI_HOST", "UNIFI_API_KEY", "EVE_HOST", "EVE_USER", "EVE_PASS",
+    "CLOUD_PORTAL_ACCOUNT_KEY",
+)
+
+#: Build ids are uuid4 hex; anything else can never resolve to a file.
+BUILD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+#: ``key: value`` / ``key=value`` shapes that may carry a credential.
+_TOKEN_ASSIGN_RE = re.compile(
+    r"(?i)\b(authorization|api[_-]?key|apikey|token|secret|password|passwd)"
+    r"(\s*[:=]\s*)([^\s,;\"'<>]{4,})"
+)
+#: ``Bearer <jwt-ish>`` — must run BEFORE the assign rule, which would
+#: otherwise stop at the space after "Bearer" and leave the token.
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}")
+
+_lock = threading.Lock()
+#: build_id -> record (see :func:`start_build` for the shape).
+_BUILDS: dict[str, dict[str, Any]] = {}
+
+
+class BuildConflictError(RuntimeError):
+    """A build for this site is already running (HTTP 409)."""
+
+
+# ------------------------------------------------------------------ storage
+def data_dir() -> Path:
+    """Same rule as ``app.main.data_dir`` (kept local: no import cycle)."""
+    return Path(os.environ.get("DATA_DIR", "/data"))
+
+
+def builds_dir() -> Path:
+    """``$DATA_DIR/builds/`` — registry files + per-build artifact dirs."""
+    path = data_dir() / "builds"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def sites_dir() -> Path:
+    path = data_dir() / "sites"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+# ------------------------------------------------------------- scrubbing
+def scrub(text: Any) -> str:
+    """Blank env secret values and token-shaped fragments; never raises.
+
+    Every error/summary string stored in a record passes through here,
+    so a stage exception that interpolates a credential can never reach
+    a response.  Absolute server paths (the data root and the process
+    cwd) are replaced with the ``DATA_DIR-REDACTED`` placeholder, so a
+    filesystem path cannot ride along in an API error field either.
+    """
+    out = "" if text is None else str(text)
+    for key in SECRET_ENV:
+        value = os.environ.get(key, "")
+        # >= 4 chars: a shorter value would match inside innocent words.
+        if len(value) >= 4:
+            out = out.replace(value, f"<{key}>")
+    # Absolute server paths must not reach an API error field either:
+    # the data root and the process cwd become one literal placeholder
+    # (longest first, so a nested root cannot leave a prefix behind).
+    for root in sorted({str(data_dir()), str(Path.cwd())},
+                      key=len, reverse=True):
+        if len(root) >= 4:
+            out = out.replace(root, "DATA_DIR-REDACTED")
+    out = _BEARER_RE.sub("Bearer ***", out)
+    out = _TOKEN_ASSIGN_RE.sub(r"\1\2***", out)
+    return out
+
+
+# ---------------------------------------------------------------- registry
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _persist(record: dict[str, Any]) -> None:
+    """Write-through the registry file (atomic-ish, same pattern as sites)."""
+    path = builds_dir() / f"{record['build_id']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _stage_view(stage: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": stage.get("name"),
+        "status": stage.get("status"),
+        "ok": stage.get("ok"),
+        "summary": stage.get("summary"),
+        "artifacts": list(stage.get("artifacts") or []),
+    }
+
+
+def public_view(record: dict[str, Any]) -> dict[str, Any]:
+    """Whitelisted projection for API responses.
+
+    Explicit key list — the internal ``out_dir`` path and anything else
+    a future edit might add to the record can never leak by accident.
+    """
+    return {
+        "build_id": record.get("build_id"),
+        "code": record.get("code"),
+        "lane": record.get("lane"),
+        "status": record.get("status"),
+        "dry_run": record.get("dry_run", True),
+        "started_utc": record.get("started_utc"),
+        "finished_utc": record.get("finished_utc"),
+        "stages": [
+            _stage_view(stage)
+            for stage in record.get("stages") or []
+            if isinstance(stage, dict)
+        ],
+        "artifacts": list(record.get("artifacts") or []),
+        "error": record.get("error"),
+    }
+
+
+def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
+    with _lock:
+        record = _BUILDS.get(build_id)
+        if record is None:
+            return
+        mutate(record)
+        _persist(record)
+
+
+def build_status(build_id: str) -> dict[str, Any] | None:
+    """Public status view: memory first, then the persisted file.
+
+    The disk fallback keeps ``GET /api/build/{id}`` working after a
+    restart (terminal states are already written through).
+    """
+    if not BUILD_ID_RE.fullmatch(build_id or ""):
+        return None
+    with _lock:
+        record = _BUILDS.get(build_id)
+        if record is not None:
+            return public_view(record)
+    path = builds_dir() / f"{build_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("build_id") != build_id:
+        return None
+    return public_view(data)
+
+
+def fail_interrupted_runs() -> int:
+    """Startup sweep: a persisted ``running`` record is a lie.
+
+    The thread that owned the run died with the previous process, so a
+    build cannot survive a restart — any record still marked ``running``
+    on disk is rewritten to ``failed`` with the scrubbed reason
+    ``interrupted by restart`` (and its in-flight stages marked
+    ``skipped``, exactly like :func:`_run_build`'s finalize).  Returns
+    the number of records rewritten.
+    """
+    fixed = 0
+    with _lock:
+        for path in sorted(builds_dir().glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # corrupt file: never served, never rewritten
+            if not isinstance(record, dict):
+                continue
+            if record.get("build_id") != path.stem:
+                continue  # foreign/mismatched file: not ours to touch
+            if record.get("status") != "running":
+                continue
+            record["status"] = "failed"
+            record["error"] = scrub("interrupted by restart")
+            record["finished_utc"] = _now()
+            for stage in record.get("stages") or []:
+                if isinstance(stage, dict) and stage.get("status") in (
+                        "pending", "running"):
+                    stage["status"] = "skipped"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(record, indent=2) + "\n",
+                           encoding="utf-8")
+            tmp.replace(path)
+            fixed += 1
+    return fixed
+
+
+# ------------------------------------------------------------- launching
+def start_build(code: str, lane: str) -> dict[str, Any]:
+    """Register a build for the saved site ``code`` and launch it.
+
+    Returns the response-safe snapshot (status ``running``, every stage
+    ``pending``) taken BEFORE the thread starts, so ``POST`` responses
+    are deterministic no matter how fast the stages run.
+
+    Raises :class:`BuildConflictError` when a build for the same site is
+    still running (double-click protection, HTTP 409).
+    """
+    build_id = uuid.uuid4().hex
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = builds_dir() / f"{code}-{stamp}"
+    if out_dir.exists():  # two builds in the same second must not collide
+        out_dir = builds_dir() / f"{code}-{stamp}-{build_id[:8]}"
+    record: dict[str, Any] = {
+        "build_id": build_id,
+        "code": code,
+        "lane": lane,
+        "status": "running",
+        "dry_run": True,
+        "started_utc": _now(),
+        "finished_utc": None,
+        "stages": [
+            {"name": name, "status": "pending", "ok": None,
+             "summary": "", "artifacts": []}
+            for name in stages_for_lane(lane)
+        ],
+        "artifacts": [],
+        "error": None,
+        # internal only — public_view() never projects this key
+        "out_dir": str(out_dir),
+    }
+    with _lock:
+        for existing in _BUILDS.values():
+            if existing.get("status") == "running" and existing.get("code") == code:
+                raise BuildConflictError(
+                    f"a build is already running for {code}"
+                )
+        _BUILDS[build_id] = record
+        _persist(record)
+        snapshot = public_view(record)
+    threading.Thread(
+        target=_run_build,
+        args=(build_id,),
+        daemon=True,
+        name=f"site-build-{code}-{build_id[:8]}",
+    ).start()
+    return snapshot
+
+
+# --------------------------------------------------------------- running
+def _run_build(build_id: str) -> None:
+    """Thread target: run the pipeline in-process, recording every stage."""
+    with _lock:
+        record = _BUILDS.get(build_id)
+        if record is None:  # registry reset while queued (test teardown)
+            return
+        out_dir = Path(record["out_dir"])
+        code = record["code"]
+        lane = record["lane"]
+        if record["stages"]:
+            record["stages"][0]["status"] = "running"
+            _persist(record)
+
+    def on_stage(result: StageResult) -> None:
+        """One stage finished: record it, arm the next, persist."""
+        def mutate(rec: dict[str, Any]) -> None:
+            for index, stage in enumerate(rec["stages"]):
+                if stage.get("name") != result.name:
+                    continue
+                stage["status"] = "ok" if result.ok else "failed"
+                stage["ok"] = bool(result.ok)
+                stage["summary"] = scrub(result.summary)
+                stage["artifacts"] = list(result.artifacts)
+                if not result.ok:
+                    for later in rec["stages"][index + 1:]:
+                        later["status"] = "skipped"
+                elif index + 1 < len(rec["stages"]):
+                    rec["stages"][index + 1]["status"] = "running"
+                break
+        _update(build_id, mutate)
+
+    status = "ok"
+    error: str | None = None
+    artifacts: list[str] = []
+    try:
+        seed = data_dir() / "seed.json"
+        exit_code, report = build_site.run_build(
+            sites_dir() / f"{code}.json",
+            out_dir,
+            lane=lane,
+            dry_run=True,  # ratified: artifacts only — see module docstring
+            seed_path=str(seed) if seed.is_file() else None,
+            on_stage=on_stage,
+            stop_on_failure=True,
+            echo=False,
+        )
+        artifacts = list(report.get("artifacts") or [])
+        if exit_code != 0:
+            status = "failed"
+    except ManifestError as exc:
+        status = "failed"
+        error = scrub(f"manifest rejected: {exc}")
+    except BaseException as exc:  # noqa: BLE001 - a dead thread must report
+        status = "failed"
+        error = scrub(f"{type(exc).__name__}: {exc}")
+
+    def finalize(rec: dict[str, Any]) -> None:
+        rec["status"] = status
+        rec["artifacts"] = artifacts
+        rec["error"] = error
+        rec["finished_utc"] = _now()
+        if status == "failed":
+            for stage in rec["stages"]:
+                if stage.get("status") in ("pending", "running"):
+                    stage["status"] = "skipped"
+            # pre-flight failures carry no failed stage: fall back to one
+            if rec["error"] is None:
+                rec["error"] = next(
+                    (s["summary"] for s in rec["stages"]
+                     if s.get("status") == "failed"),
+                    "build failed",
+                )
+
+    _update(build_id, finalize)
