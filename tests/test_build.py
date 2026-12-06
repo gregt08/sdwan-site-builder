@@ -78,8 +78,9 @@ def site(**overrides: Any) -> dict[str, Any]:
         "base_license_tier": "Unlimited",
         # WAN label NAMES (issue #10) — the legacy "18,19" id form makes
         # ctx.label_id() raise in orch_deploy, failing the real dry run.
-        "wan_labels": {"ec01": "LOCAL_INET,LOCAL_INET2",
-                       "ec02": "LOCAL_INET2,LOCAL_INET"},
+        # Documented form is the LIST of names (see SiteSubmission).
+        "wan_labels": {"ec01": ["LOCAL_INET", "LOCAL_INET2"],
+                       "ec02": ["LOCAL_INET2", "LOCAL_INET"]},
         "vrrp": {"instances": [{"side": "lan", "vlan": 40,
                                 "vip": "192.168.40.1"}]},
     }
@@ -616,3 +617,77 @@ console.log(JSON.stringify({ bad: bad, html: html }));
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout)
     assert result["bad"] == [], result["bad"]
+
+
+def test_scrub_replaces_absolute_server_paths(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ManifestError carrying a real filesystem path must not leak it."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app import builds  # fresh env binding for data_dir()
+    raw = f"manifest rejected: file not found: {tmp_path}/sites/RVB1.json"
+    scrubbed = builds.scrub(raw)
+    assert str(tmp_path) not in scrubbed
+    assert "DATA_DIR-REDACTED" in scrubbed
+    assert "sites/RVB1.json" in scrubbed  # the tail survives, the root does not
+
+
+def test_index_with_body_code_bad_shape_is_404(client: TestClient) -> None:
+    """{index} must CODE_RE-gate the manifest BODY's code (review finding 2)."""
+    from app.main import sites_dir
+    # hand-planted site whose FILENAME passes CODE_RE but whose stored
+    # code is traversal-ish — exactly the reviewer's repro
+    (sites_dir() / "EVIL.json").write_text(
+        json.dumps({"site": {"code": "../probe_evil"}}) + "\n",
+        encoding="utf-8")
+    resp = client.post("/api/build", json={"index": 0})
+    assert resp.status_code == 404, resp.text
+    assert "site at index 0 not found" in resp.text
+    # rejected before any thread or byte: no build record exists
+    assert list(builds.builds_dir().glob("*.json")) == []
+
+
+def test_stale_running_build_is_failed_on_restart(client: TestClient,
+                                                  tmp_path: Path) -> None:
+    """A persisted 'running' record is a lie after a restart (finding 5)."""
+    from app.main import app
+    record = {
+        "build_id": "b20261206T000000-stale",
+        "code": "RVB1", "lane": "wizard", "dry_run": True,
+        "status": "running", "started_utc": "2026-12-06T00:00:00Z",
+        "finished_utc": None,
+        "stages": [{"name": "eve_lab", "status": "running", "ok": None,
+                    "summary": "", "artifacts": []},
+                   {"name": "orch_group", "status": "pending", "ok": None,
+                    "summary": "", "artifacts": []}],
+        "artifacts": [], "error": None,
+    }
+    path = builds.builds_dir() / f"{record['build_id']}.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    # a fresh app lifespan (simulated restart) sweeps the stale record
+    from fastapi.testclient import TestClient as _TC
+    with _TC(app):
+        resp = client.get(f"/api/build/{record['build_id']}")
+    assert resp.status_code == 200, resp.text
+    view = resp.json()
+    assert view["status"] == "failed"
+    assert "interrupted by restart" in view["error"]
+    assert [s["status"] for s in view["stages"]] == ["skipped", "skipped"]
+    assert view["finished_utc"]
+    # the file on disk was rewritten too, not just the served view
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["status"] == "failed"
+
+
+def test_network_fence_is_active_in_this_module() -> None:
+    """The suite-root autouse fence covers this module too (finding 1)."""
+    import socket
+    with pytest.raises(AssertionError, match="network"):
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with pytest.raises(AssertionError, match="network"):
+        socket.create_connection(("example.com", 443), timeout=0.1)
+    # AF_UNIX stays allowed: ASGI self-pipe IPC, not network
+    family = getattr(socket, "AF_UNIX", None)
+    if family is not None:
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.close()

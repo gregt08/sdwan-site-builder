@@ -88,7 +88,9 @@ def scrub(text: Any) -> str:
 
     Every error/summary string stored in a record passes through here,
     so a stage exception that interpolates a credential can never reach
-    a response.
+    a response.  Absolute server paths (the data root and the process
+    cwd) are replaced with the ``DATA_DIR-REDACTED`` placeholder, so a
+    filesystem path cannot ride along in an API error field either.
     """
     out = "" if text is None else str(text)
     for key in SECRET_ENV:
@@ -96,6 +98,13 @@ def scrub(text: Any) -> str:
         # >= 4 chars: a shorter value would match inside innocent words.
         if len(value) >= 4:
             out = out.replace(value, f"<{key}>")
+    # Absolute server paths must not reach an API error field either:
+    # the data root and the process cwd become one literal placeholder
+    # (longest first, so a nested root cannot leave a prefix behind).
+    for root in sorted({str(data_dir()), str(Path.cwd())},
+                      key=len, reverse=True):
+        if len(root) >= 4:
+            out = out.replace(root, "DATA_DIR-REDACTED")
     out = _BEARER_RE.sub("Bearer ***", out)
     out = _TOKEN_ASSIGN_RE.sub(r"\1\2***", out)
     return out
@@ -179,6 +188,44 @@ def build_status(build_id: str) -> dict[str, Any] | None:
     if not isinstance(data, dict) or data.get("build_id") != build_id:
         return None
     return public_view(data)
+
+
+def fail_interrupted_runs() -> int:
+    """Startup sweep: a persisted ``running`` record is a lie.
+
+    The thread that owned the run died with the previous process, so a
+    build cannot survive a restart — any record still marked ``running``
+    on disk is rewritten to ``failed`` with the scrubbed reason
+    ``interrupted by restart`` (and its in-flight stages marked
+    ``skipped``, exactly like :func:`_run_build`'s finalize).  Returns
+    the number of records rewritten.
+    """
+    fixed = 0
+    with _lock:
+        for path in sorted(builds_dir().glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # corrupt file: never served, never rewritten
+            if not isinstance(record, dict):
+                continue
+            if record.get("build_id") != path.stem:
+                continue  # foreign/mismatched file: not ours to touch
+            if record.get("status") != "running":
+                continue
+            record["status"] = "failed"
+            record["error"] = scrub("interrupted by restart")
+            record["finished_utc"] = _now()
+            for stage in record.get("stages") or []:
+                if isinstance(stage, dict) and stage.get("status") in (
+                        "pending", "running"):
+                    stage["status"] = "skipped"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(record, indent=2) + "\n",
+                           encoding="utf-8")
+            tmp.replace(path)
+            fixed += 1
+    return fixed
 
 
 # ------------------------------------------------------------- launching

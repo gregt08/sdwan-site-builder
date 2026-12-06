@@ -4,30 +4,26 @@ The autouse socket guard is the PR #13 review backstop: dry-run safety
 rests on stages staying pure, so ANY accidental real network call from
 pipeline code under test must fail the suite loudly instead of silently
 reaching some LAN host.  DNS resolution is blocked for the same reason.
+
+The fixture now lives in ``tests/conftest.py`` (suite-wide root) so the
+app tests are fenced too — including ``test_build.py``'s real in-process
+pipeline run.  It is re-exported here by loading that file directly:
+``import conftest`` would resolve to THIS module (pytest puts this
+directory on sys.path first), and a real ``tests.conftest`` import is
+shadowed by an unrelated installed ``tests`` package.  The root fixture
+applies to this package anyway; this re-export just keeps the pipeline
+package owning its guard explicitly.
 """
 from __future__ import annotations
 
-import socket
+import importlib.util
+from pathlib import Path
 
-import pytest
+_ROOT_CONFTEST = Path(__file__).resolve().parents[1] / "conftest.py"
+_spec = importlib.util.spec_from_file_location("_suite_root_conftest",
+                                              _ROOT_CONFTEST)
+assert _spec is not None and _spec.loader is not None
+_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_module)
 
-
-@pytest.fixture(autouse=True)
-def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail any socket creation or DNS lookup attempted during a test.
-
-    The pipeline's own HttpShim raises NetworkDisabled before any I/O
-    (covered directly in test_templating.py); this fixture catches every
-    OTHER path a stage might grow over time.
-    """
-
-    def _refuse(*args: object, **kwargs: object) -> None:
-        raise AssertionError(
-            "pipeline test attempted real network I/O — stages must stay "
-            "pure in dry-run (HttpShim is the only sanctioned client)"
-        )
-
-    monkeypatch.setattr(socket, "socket", _refuse)
-    monkeypatch.setattr(socket, "create_connection", _refuse)
-    monkeypatch.setattr(socket, "getaddrinfo", _refuse)
-    monkeypatch.setattr(socket, "gethostbyname", _refuse)
+_no_real_network = _module._no_real_network  # noqa: F401  (re-export)

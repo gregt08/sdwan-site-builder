@@ -90,6 +90,9 @@ def _read_manifest(path: Path) -> dict[str, Any] | None:
 async def lifespan(_: FastAPI):
     data_dir().mkdir(parents=True, exist_ok=True)
     sites_dir()
+    # A build cannot survive a process restart: rewrite any persisted
+    # record still marked running (its thread died with the old process).
+    builds.fail_interrupted_runs()
     yield
 
 
@@ -510,6 +513,17 @@ def api_start_build(payload: BuildRequest) -> Any:
                 detail=f"site at index {payload.index} not found",
             )
         code, path, _ = rows[payload.index]
+        # The code comes from the manifest BODY, not the filename, and it
+        # is about to be used to build paths (out dir, site file) — so it
+        # must pass the same CODE_RE gate the {code} branch gets through
+        # _manifest_path().  A hand-edited manifest with a traversal-ish
+        # code is an unknown site, not an invitation to write outside
+        # the data dir.
+        if not CODE_RE.fullmatch(code or ""):
+            raise HTTPException(
+                status_code=404,
+                detail=f"site at index {payload.index} not found",
+            )
     else:
         raise HTTPException(status_code=422, detail="code or index is required")
     manifest = _read_manifest(path)

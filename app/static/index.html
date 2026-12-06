@@ -1287,8 +1287,14 @@ async function doGeocode(i, btn){
 
 /* ------------------------------------------------------------- test runs */
 let testRunTimer = null;
+// Generation token for the poll loop: stopTestRunPolling() bumps it, and
+// an in-flight pollTestRun() that finds the token changed after an await
+// bails without touching the DOM or arming another timer (the modal was
+// closed / a new run superseded this one).
+let testRunGen = 0;
 
 function stopTestRunPolling(){
+  testRunGen++;
   if (testRunTimer){ clearTimeout(testRunTimer); testRunTimer = null; }
 }
 
@@ -1355,16 +1361,21 @@ function checksPanelHTML(run){
 }
 
 async function pollTestRun(code, runId, tries){
+  const gen = testRunGen;   // snapshot: changed token == polling was stopped
   let run = null;
   try {
     const res = await fetch("/api/testruns/" + encodeURIComponent(runId));
-    if (res.ok) run = await res.json();
-    else if (res.status === 404){
+    if (gen !== testRunGen) return;   // stopped while awaiting the fetch
+    if (res.ok){
+      run = await res.json();
+      if (gen !== testRunGen) return; // stopped while reading the body
+    } else if (res.status === 404){
       stopTestRunPolling();
       showBody(code + " — test run", '<div class="run-pending">Test run result not found (404).</div>');
       return;
     }
   } catch (e) { run = null; }
+  if (gen !== testRunGen) return;
   if (run && run.status && run.status !== "queued"){
     stopTestRunPolling();
     showBody(code + " — test run", checksPanelHTML(run));
@@ -1413,8 +1424,14 @@ async function doTestRun(code){
 let buildTimer = null;
 const BUILD_POLL_MS = 1000;   // 1s cadence, same shape as pollTestRun
 const BUILD_POLL_MAX = 120;   // ~2 minutes of tries, then report honestly
+// Generation token: stopBuildPolling() bumps it, so a pollBuild() that
+// was already awaiting a fetch when polling stopped (modal closed, or a
+// new build superseded this one) bails after every await — no DOM write,
+// no re-armed timer — instead of painting the stale build's panel.
+let buildPollGen = 0;
 
 function stopBuildPolling(){
+  buildPollGen++;
   if (buildTimer){ clearTimeout(buildTimer); buildTimer = null; }
 }
 
@@ -1473,11 +1490,15 @@ function buildPanelHTML(build){
 
 /** 1s poll of GET /api/build/{id} until the build leaves `running`. */
 async function pollBuild(code, buildId, tries){
+  const gen = buildPollGen;  // snapshot: changed token == polling stopped
   let build = null;
   try {
     const res = await fetch("/api/build/" + encodeURIComponent(buildId));
-    if (res.ok) build = await res.json();
-    else if (res.status === 404){
+    if (gen !== buildPollGen) return;   // stopped while awaiting the fetch
+    if (res.ok){
+      build = await res.json();
+      if (gen !== buildPollGen) return; // stopped while reading the body
+    } else if (res.status === 404){
       stopBuildPolling();
       showBody(code + " — build (dry run)",
         `<div class="run-pending">Build <code>${esc(buildId)}</code> not found (404).</div>`);
@@ -1485,6 +1506,7 @@ async function pollBuild(code, buildId, tries){
       return;
     }
   } catch (e) { build = null; }
+  if (gen !== buildPollGen) return;
   if (build && build.status && build.status !== "running"){
     stopBuildPolling();
     showBody(code + " — build (dry run)", buildPanelHTML(build));
