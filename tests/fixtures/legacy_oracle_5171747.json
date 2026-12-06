@@ -1,0 +1,60 @@
+{
+  "schema_version": 2,
+  "generated_utc": "2026-12-05T20:00:00Z",
+  "site": {
+    "name": "Riverbend",
+    "code": "RVB1",
+    "address": "42 Canal Rd, Riverbend, OH",
+    "country_code": "US",
+    "timezone": "America/New_York",
+    "lat": 39.5,
+    "lng": -84.2,
+    "geocode_needed": false,
+    "notes": ""
+  },
+  "lan": {
+    "cidr": "192.168.40.0/24",
+    "vlan": 40,
+    "gateway": "192.168.40.1",
+    "ec01_ip": "192.168.40.2",
+    "ec02_ip": "192.168.40.3"
+  },
+  "edge_ha": true,
+  "deployment_type": "edge_ha",
+  "vrrp": {
+    "instances": [
+      {
+        "side": "lan",
+        "vlan": 40,
+        "vip": "192.168.40.1",
+        "group": 40
+      }
+    ],
+    "ec01_priority": 200,
+    "ec02_priority": 128
+  },
+  "wan_labels": {
+    "ec01": [
+      "18",
+      "19"
+    ],
+    "ec02": [
+      "19",
+      "18"
+    ]
+  },
+  "region": "NorthAmerica",
+  "template_groups": [
+    "Default Template Group",
+    "SEC",
+    "PEER-PRIORITY"
+  ],
+  "base_license_tier": {
+    "display": "Unlimited",
+    "bandwidth": 1000000000
+  },
+  "advanced_security_license": true,
+  "ids_mode": "ips_lookaside",
+  "hpe_sse": true,
+  "mist_onboarding": true
+}

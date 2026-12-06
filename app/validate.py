@@ -20,9 +20,12 @@ from .schemas import (
     REGIONS,
     TIMEZONES,
     TIER_DISPLAYS,
+    InterfaceInput,
     VrrpInstance,
     SiteInput,
+    derived_interface_vrrp_instances,
     derived_vrrp_instance,
+    interface_addresses,
 )
 
 # ------------------------------------------------------------- seed (config)
@@ -209,6 +212,23 @@ def parse_lan(value: Any) -> tuple[ipaddress.IPv4Network | None, str | None]:
     return net, None
 
 
+def parse_wan(value: Any) -> tuple[ipaddress.IPv4Network | None, str | None]:
+    """WAN interface subnet (issue #15): any IPv4 /24, NO supernet/reserved
+    gate — lab WANs legitimately live inside the reserved ranges."""
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return None, "WAN subnet is required"
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None, f"'{text}' is not a valid IPv4 network in CIDR notation"
+    if net.version != 4:
+        return None, "WAN subnet must be IPv4"
+    if net.prefixlen != 24:
+        return None, "WAN subnet must be a /24 (e.g. 192.168.92.0/24)"
+    return net, None
+
+
 def _resolve_ip(
     raw: str | None,
     net: ipaddress.IPv4Network,
@@ -227,6 +247,204 @@ def _resolve_ip(
     if ip in (net.network_address, net.broadcast_address):
         return None, f"{text} is not a usable host address inside {net}"
     return str(ip), None
+
+
+def _vrrp_lan_cidr(site: SiteInput) -> str:
+    """The LAN subnet a lan-side VIP must sit inside (issue #15).
+
+    First LAN interface in interface mode (the legacy ``lan_cidr`` field may
+    be blank there), the legacy field otherwise — so the historic check keeps
+    its exact wording and behaviour.
+    """
+    if site.interfaces is not None:
+        for iface in site.interfaces:
+            if iface.role == "lan":
+                return str(iface.cidr)
+        return ""
+    return str(site.lan_cidr)
+
+
+def _validate_interfaces(
+    site: SiteInput,
+    rows: list[tuple[InterfaceInput, ipaddress.IPv4Network | None, str | None]],
+    *,
+    reserved_nets: list[tuple[Any, dict[str, Any]]],
+    saved: list[dict[str, Any]],
+    extra_nets: list[tuple[Any, dict[str, Any]]],
+    occupied: list[dict[str, Any]],
+    lan_counts: dict[str, int],
+    vlan_sites: dict[int, set[int]],
+    options: dict[str, Any] | None,
+    standalone: bool,
+) -> dict[str, list[str]]:
+    """Interface-mode rules (issue #15) — replaces the legacy LAN/VLAN/IP blocks.
+
+    Returns ``{"interfaces": [msgs]}`` (``{}`` when clean); every message is
+    prefixed with ``interface N (role)``.  LAN rows get the full
+    reserved/saved/occupied treatment inside ``192.168.0.0/16``; WAN rows
+    accept any /24 and skip ONLY the reserved list (lab WANs live there).
+    DHCP + VRRP, duplicate addresses, duplicate VLANs and the WAN label gate
+    apply to every row.
+    """
+    if not rows:
+        return {"interfaces": ["at least one interface is required"]}
+
+    msgs: list[str] = []
+    vlan_in_site = Counter(
+        iface.vlan for iface, _net, _err in rows if iface.vlan is not None
+    )
+    label_authority = live_list(options, "wan_labels", [])
+    #: ip -> [(row number, role, field)] for the per-site duplicate check
+    owners: dict[str, list[tuple[int, str, str]]] = {}
+    first_lan_seen = False
+    has_lan = False
+
+    for number, (iface, net, parse_err) in enumerate(rows, start=1):
+        where = f"interface {number} ({iface.role})"
+        if iface.role == "lan":
+            has_lan = True
+        if parse_err:
+            msgs.append(f"{where}: {parse_err}")
+            continue  # unusable subnet — every check below needs it
+        assert net is not None
+
+        # -------------------------------------------------- addressing rules
+        if iface.dhcp and iface.vrrp:
+            msgs.append(
+                f"{where}: DHCP and VRRP cannot be combined on one interface"
+            )
+        if iface.role == "lan" and not first_lan_seen:
+            first_lan_seen = True
+            if iface.dhcp:
+                msgs.append(f"{where}: the first LAN interface must be static")
+
+        # ------------------------------------------------------ WAN labels
+        # Issue #10/#17 rules, gated on the LIVE list exactly like the
+        # wan_labels pair above (offline Orchestrator -> format check only).
+        if iface.role == "wan":
+            label = str(iface.label or "").strip()
+            if not label:
+                msgs.append(f"{where}: WAN label is required")
+            elif not WAN_LABEL_RE.fullmatch(label):
+                msgs.append(
+                    f"{where}: '{label}' is invalid — labels are "
+                    "2-32 characters of A-Z, 0-9, _ or -"
+                )
+            elif label_authority and label not in label_authority:
+                msgs.append(
+                    f"{where}: label '{label}' is not defined in the Orchestrator"
+                )
+
+        # -------------------------------------------------- subnet conflicts
+        cidr = str(net)
+        if iface.role == "lan":
+            for reserved_net, meta in reserved_nets:
+                if net.overlaps(reserved_net):
+                    msgs.append(f"{where}: {conflict_message(meta, cidr)}")
+            if lan_counts.get(cidr, 0) > 1:
+                msgs.append(
+                    f"{where}: LAN {cidr} is used by more than one site in "
+                    "this submission"
+                )
+        for entry in saved:
+            if not entry.get("cidr"):
+                continue
+            try:
+                saved_net = ipaddress.ip_network(entry["cidr"], strict=False)
+            except ValueError:
+                continue
+            if net.overlaps(saved_net):
+                msgs.append(
+                    f"{where}: "
+                    + conflict_message(
+                        {
+                            "source": "saved",
+                            "label": entry["code"],
+                            "cidr": str(saved_net),
+                        },
+                        cidr,
+                    )
+                )
+        # live occupied union (issue #18): UniFi / Orchestrator networks —
+        # reserved entries are already reported by the loop above (LAN only).
+        for extra_net, meta in extra_nets:
+            if net.overlaps(extra_net):
+                msgs.append(f"{where}: {conflict_message(meta, cidr)}")
+
+        # ------------------------------------------------------------- VLAN
+        vlan = iface.vlan
+        if vlan is None:
+            msgs.append(f"{where}: VLAN id is required")
+        elif not 1 <= vlan <= 4094:
+            msgs.append(f"{where}: VLAN id must be between 1 and 4094")
+        else:
+            if vlan_in_site[vlan] > 1:
+                msgs.append(
+                    f"{where}: VLAN {vlan} is used by more than one interface "
+                    "of this site"
+                )
+            if len(vlan_sites.get(vlan, ())) > 1:
+                msgs.append(
+                    f"{where}: VLAN {vlan} is used by more than one site in "
+                    "this submission"
+                )
+            else:
+                saved_owner = next(
+                    (entry for entry in saved if entry.get("vlan") == vlan),
+                    None,
+                )
+                if saved_owner is not None:
+                    msgs.append(
+                        f"{where}: VLAN {vlan} already used by saved site "
+                        f"{saved_owner['code']}"
+                    )
+                else:
+                    unifi_owner = next(
+                        (
+                            entry
+                            for entry in occupied
+                            if entry.get("source") == "unifi"
+                            and entry.get("vlan") == vlan
+                        ),
+                        None,
+                    )
+                    if unifi_owner is not None:
+                        unifi_label = unifi_owner.get("label") or "unnamed"
+                        msgs.append(
+                            f"{where}: VLAN {vlan} already used by UniFi "
+                            f"network {unifi_label}"
+                        )
+
+        # --------------------------------------------------------- addresses
+        # Appliance IPs are derived (:func:`interface_addresses`); only a LAN
+        # gateway override is user input, and it must stay a usable host.
+        addrs = dict(interface_addresses(iface))
+        if iface.role == "lan":
+            gateway, gw_err = _resolve_ip(iface.gateway, net, 1)
+            if gw_err:
+                msgs.append(f"{where}: Gateway: {gw_err}")
+            elif gateway is not None:
+                addrs["gateway"] = gateway
+        if standalone:
+            addrs.pop("ec02_ip", None)  # no second appliance to address
+        for field, ip in addrs.items():
+            owners.setdefault(ip, []).append((number, iface.role, field))
+
+    if not has_lan:
+        msgs.append("at least one LAN interface is required")
+
+    # --------------------------------------- per-site duplicate addresses
+    # Two rows on one subnet (or a gateway override landing on a derived
+    # host) collide here — every derived address of the site is checked.
+    for ip, who in owners.items():
+        for other in who[1:]:
+            msgs.append(
+                f"duplicate address {ip} — interface {who[0][0]} "
+                f"({who[0][1]}) {who[0][2]} and interface {other[0]} "
+                f"({other[1]}) {other[2]}"
+            )
+
+    return {"interfaces": msgs} if msgs else {}
 
 
 def validate_submission(
@@ -278,9 +496,55 @@ def validate_submission(
         parsed_lans.append(net)
         lan_msgs.append(msg)
 
+    # Interface mode (issue #15): parse every interface row up front too, so
+    # the counters below see BOTH modes at once — a legacy site and an
+    # interface site must still collide with each other.
+    parsed_ifaces: list[
+        list[tuple[InterfaceInput, ipaddress.IPv4Network | None, str | None]]
+    ] = []
+    for site in sites:
+        rows: list[tuple[InterfaceInput, ipaddress.IPv4Network | None, str | None]] = []
+        if site.interfaces is not None:
+            for iface in site.interfaces:
+                if iface.role == "lan":
+                    iface_net, iface_msg = parse_lan(iface.cidr)
+                else:
+                    iface_net, iface_msg = parse_wan(iface.cidr)
+                rows.append((iface, iface_net, iface_msg))
+        parsed_ifaces.append(rows)
+
     code_counts = Counter(s.code for s in sites if s.code)
-    vlan_counts = Counter(s.vlan for s in sites if s.vlan is not None)
-    lan_counts = Counter(str(n) for n in parsed_lans if n is not None)
+    # Effective VLANs: the interface rows in interface mode, the legacy field
+    # otherwise (interface mode replaces the legacy VLAN block entirely).
+    effective_vlans: list[list[int]] = [
+        [iface.vlan for iface, _net, _err in rows if iface.vlan is not None]
+        if site.interfaces is not None
+        else ([site.vlan] if site.vlan is not None else [])
+        for site, rows in zip(sites, parsed_ifaces)
+    ]
+    vlan_counts = Counter(v for vlans in effective_vlans for v in vlans)
+    vlan_sites: dict[int, set[int]] = {}
+    for site_index, vlans in enumerate(effective_vlans):
+        for vlan_id in vlans:
+            vlan_sites.setdefault(vlan_id, set()).add(site_index)
+    # LAN subnets owned per site: interface LAN rows + legacy single LANs.
+    lan_owners: dict[str, set[int]] = {}
+    for site_index, site in enumerate(sites):
+        if site.interfaces is not None:
+            cidrs = {
+                str(net)
+                for iface, net, _err in parsed_ifaces[site_index]
+                if net is not None and iface.role == "lan"
+            }
+        else:
+            cidrs = (
+                {str(parsed_lans[site_index])}
+                if parsed_lans[site_index] is not None
+                else set()
+            )
+        for cidr in cidrs:
+            lan_owners.setdefault(cidr, set()).add(site_index)
+    lan_counts = {cidr: len(owners) for cidr, owners in lan_owners.items()}
 
     for i, site in enumerate(sites):
         errs: dict[str, list[str]] = {}
@@ -384,101 +648,119 @@ def validate_submission(
         if site.lng is not None and not -180.0 <= site.lng <= 180.0:
             errs["lng"] = ["longitude must be between -180 and 180"]
 
-        # ---------------------------------------------------------------- LAN
-        net = parsed_lans[i]
-        if net is None:
-            errs["lan_cidr"] = [lan_msgs[i] or "invalid LAN subnet"]
+        # ------------------------------------- interface mode (issue #15)
+        # Interface rows replace ONLY the legacy LAN / VLAN / appliance-IP
+        # blocks below; identity, labels, deployment, IDS etc. stay shared.
+        if site.interfaces is not None:
+            for field, messages in _validate_interfaces(
+                site,
+                parsed_ifaces[i],
+                reserved_nets=reserved_nets,
+                saved=saved,
+                extra_nets=extra_nets,
+                occupied=occupied or [],
+                lan_counts=lan_counts,
+                vlan_sites=vlan_sites,
+                options=options,
+                standalone=site.deployment_type == "standalone",
+            ).items():
+                errs.setdefault(field, []).extend(messages)
         else:
-            lan_msgs_out: list[str] = []
-            cidr = str(net)
-            for reserved_net, meta in reserved_nets:
-                if net.overlaps(reserved_net):
-                    lan_msgs_out.append(conflict_message(meta, cidr))
-            if lan_counts[cidr] > 1:
-                lan_msgs_out.append(
-                    f"LAN {cidr} is used by more than one site in this submission"
-                )
-            for entry in saved:
-                if not entry.get("cidr"):
-                    continue
-                try:
-                    saved_net = ipaddress.ip_network(entry["cidr"], strict=False)
-                except ValueError:
-                    continue
-                if net.overlaps(saved_net):
-                    lan_msgs_out.append(
-                        conflict_message(
-                            {"source": "saved", "label": entry["code"],
-                             "cidr": str(saved_net)},
-                            cidr,
-                        )
-                    )
-            # live occupied union (issue #18): UniFi networks and any other
-            # source that is not already reported above.
-            for extra_net, meta in extra_nets:
-                if net.overlaps(extra_net):
-                    lan_msgs_out.append(conflict_message(meta, cidr))
-            if lan_msgs_out:
-                errs["lan_cidr"] = lan_msgs_out
-
-        # --------------------------------------------------------------- VLAN
-        vlan = site.vlan
-        if vlan is None:
-            errs["vlan"] = ["VLAN id is required"]
-        elif not 1 <= vlan <= 4094:
-            errs["vlan"] = ["VLAN id must be between 1 and 4094"]
-        elif vlan_counts[vlan] > 1:
-            errs["vlan"] = [
-                f"VLAN {vlan} is used by more than one site in this submission"
-            ]
-        else:
-            for entry in saved:
-                if entry.get("vlan") == vlan:
-                    errs["vlan"] = [
-                        f"VLAN {vlan} already used by saved site {entry['code']}"
-                    ]
-                    break
+            # ---------------------------------------------------------------- LAN
+            net = parsed_lans[i]
+            if net is None:
+                errs["lan_cidr"] = [lan_msgs[i] or "invalid LAN subnet"]
             else:
-                # PR #21 review: UniFi networks own VLAN ids too — the
-                # occupied union carries vlan on unifi entries.
-                unifi_owner = next(
-                    (
-                        entry
-                        for entry in (occupied or [])
-                        if entry.get("source") == "unifi"
-                        and entry.get("vlan") == vlan
-                    ),
-                    None,
-                )
-                if unifi_owner is not None:
-                    label = unifi_owner.get("label") or "unnamed"
-                    errs["vlan"] = [
-                        f"VLAN {vlan} already used by UniFi network {label}"
-                    ]
+                lan_msgs_out: list[str] = []
+                cidr = str(net)
+                for reserved_net, meta in reserved_nets:
+                    if net.overlaps(reserved_net):
+                        lan_msgs_out.append(conflict_message(meta, cidr))
+                if lan_counts[cidr] > 1:
+                    lan_msgs_out.append(
+                        f"LAN {cidr} is used by more than one site in this submission"
+                    )
+                for entry in saved:
+                    if not entry.get("cidr"):
+                        continue
+                    try:
+                        saved_net = ipaddress.ip_network(entry["cidr"], strict=False)
+                    except ValueError:
+                        continue
+                    if net.overlaps(saved_net):
+                        lan_msgs_out.append(
+                            conflict_message(
+                                {"source": "saved", "label": entry["code"],
+                                 "cidr": str(saved_net)},
+                                cidr,
+                            )
+                        )
+                # live occupied union (issue #18): UniFi networks and any other
+                # source that is not already reported above.
+                for extra_net, meta in extra_nets:
+                    if net.overlaps(extra_net):
+                        lan_msgs_out.append(conflict_message(meta, cidr))
+                if lan_msgs_out:
+                    errs["lan_cidr"] = lan_msgs_out
 
-        # --------------------------------------------------------- appliance IPs
-        if net is not None:
-            wanted: list[tuple[str, str, str | None, int]] = [
-                ("gateway_ip", "Gateway IP", site.gateway_ip, 1),
-                ("ec01_ip", "EC01 IP", site.ec01_ip, 2),
-            ]
-            if site.deployment_type != "standalone":
-                wanted.append(("ec02_ip", "EC02 IP", site.ec02_ip, 3))
-            resolved: dict[str, str] = {}
-            for field, label, raw, index in wanted:
-                ip, msg = _resolve_ip(raw, net, index)
-                if msg:
-                    errs[field] = [f"{label}: {msg}"]
-                elif ip is not None:
-                    resolved[field] = ip
-            for (fa, ia), (fb, ib) in _pairs(resolved):
-                if ia == ib:
-                    errs.setdefault(fa, []).append(
-                        f"{IP_LABELS[fa]} conflicts with {IP_LABELS[fb]} ({ia})"
+            # --------------------------------------------------------------- VLAN
+            vlan = site.vlan
+            if vlan is None:
+                errs["vlan"] = ["VLAN id is required"]
+            elif not 1 <= vlan <= 4094:
+                errs["vlan"] = ["VLAN id must be between 1 and 4094"]
+            elif vlan_counts[vlan] > 1:
+                errs["vlan"] = [
+                    f"VLAN {vlan} is used by more than one site in this submission"
+                ]
+            else:
+                for entry in saved:
+                    if entry.get("vlan") == vlan:
+                        errs["vlan"] = [
+                            f"VLAN {vlan} already used by saved site {entry['code']}"
+                        ]
+                        break
+                else:
+                    # PR #21 review: UniFi networks own VLAN ids too — the
+                    # occupied union carries vlan on unifi entries.
+                    unifi_owner = next(
+                        (
+                            entry
+                            for entry in (occupied or [])
+                            if entry.get("source") == "unifi"
+                            and entry.get("vlan") == vlan
+                        ),
+                        None,
                     )
-                    errs.setdefault(fb, []).append(
-                        f"{IP_LABELS[fb]} conflicts with {IP_LABELS[fa]} ({ia})"
-                    )
+                    if unifi_owner is not None:
+                        label = unifi_owner.get("label") or "unnamed"
+                        errs["vlan"] = [
+                            f"VLAN {vlan} already used by UniFi network {label}"
+                        ]
+
+            # --------------------------------------------------------- appliance IPs
+            if net is not None:
+                wanted: list[tuple[str, str, str | None, int]] = [
+                    ("gateway_ip", "Gateway IP", site.gateway_ip, 1),
+                    ("ec01_ip", "EC01 IP", site.ec01_ip, 2),
+                ]
+                if site.deployment_type != "standalone":
+                    wanted.append(("ec02_ip", "EC02 IP", site.ec02_ip, 3))
+                resolved: dict[str, str] = {}
+                for field, label, raw, index in wanted:
+                    ip, msg = _resolve_ip(raw, net, index)
+                    if msg:
+                        errs[field] = [f"{label}: {msg}"]
+                    elif ip is not None:
+                        resolved[field] = ip
+                for (fa, ia), (fb, ib) in _pairs(resolved):
+                    if ia == ib:
+                        errs.setdefault(fa, []).append(
+                            f"{IP_LABELS[fa]} conflicts with {IP_LABELS[fb]} ({ia})"
+                        )
+                        errs.setdefault(fb, []).append(
+                            f"{IP_LABELS[fb]} conflicts with {IP_LABELS[fa]} ({ia})"
+                        )
 
         # ------------------------------------------ deployment type / VRRP
         # Issue #9: edge_ha and traditional_ha both need >= 1 VRRP instance
@@ -487,7 +769,20 @@ def validate_submission(
             vrrp_in = site.vrrp
             instances = list(vrrp_in.instances) if vrrp_in is not None else []
             vrrp_errs: list[str] = []
-            if not instances:
+            if not instances and site.interfaces is not None:
+                # Issue #15: with no explicit instances, derive them from the
+                # per-interface VRRP toggles (LAN VIP = gateway, WAN VIP =
+                # the row's explicit vip — both validated by then).
+                instances = [
+                    VrrpInstance(**row)
+                    for row in derived_interface_vrrp_instances(site)
+                ]
+                if not instances:
+                    vrrp_errs.append(
+                        f"{site.deployment_type} requires at least one "
+                        "VRRP-enabled interface (or explicit vrrp.instances)"
+                    )
+            if not instances and site.interfaces is None:
                 # v1-style HA payload without vrrp.instances: derive the
                 # default LAN instance (UI parity) instead of rejecting —
                 # bare {"edge_ha": true, "vrrp_group": N} keeps saving.
@@ -525,9 +820,11 @@ def validate_submission(
                         # subnet, exactly like gateway/ec01/ec02 (a VIP on
                         # another subnet would build a broken VRRP config).
                         # An unusable CIDR is reported in its own field.
+                        # Interface mode (issue #15): the first LAN interface
+                        # is that subnet (the legacy field may be blank there).
                         try:
                             lan_net = ipaddress.ip_network(
-                                str(site.lan_cidr).strip(), strict=False
+                                str(_vrrp_lan_cidr(site)).strip(), strict=False
                             )
                         except ValueError:
                             lan_net = None
@@ -543,7 +840,11 @@ def validate_submission(
                         f"{where}: VRRP group id must be between 1 and 65535"
                     )
             if vrrp_errs:
-                errs["vrrp"] = vrrp_errs
+                # Interface mode hides the legacy VRRP rows in the UI, so its
+                # instance errors surface under the visible `interfaces`
+                # section instead (legacy keeps the historic `vrrp` field).
+                vrrp_field = "vrrp" if site.interfaces is None else "interfaces"
+                errs.setdefault(vrrp_field, []).extend(vrrp_errs)
 
             # priorities: vrrp block wins, legacy fields still accepted
             legacy = {
