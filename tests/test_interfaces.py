@@ -67,8 +67,9 @@ LEGACY_PAYLOAD: dict = {
 #: Multi-LAN + multi-WAN site (the values below are the ones verified by
 #: the end-to-end smoke probe: 2 LANs, 2 WANs, VRRP on lan0.40 + wan0.93,
 #: run pre-#30 when neither WAN row carried a name).  With issue #30 the
-#: same blank rows RESOLVE to lan0/lan1/wan0/wan1, so the second WAN
-#: row's VRRP instance lands on its own name: wan1.93.
+#: blank rows RESOLVE to lan0/lan1/wan0/wan2 — wan1 is RESERVED for the
+#: edge_ha HA link, so the second WAN row's VRRP instance lands on
+#: wan2.93 (wan1.93 is legal only under traditional_ha, covered separately).
 INTERFACES: list[dict] = [
     {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
     {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24"},
@@ -269,24 +270,36 @@ def built(tmp_path: Path) -> tuple[dict, dict]:
 
 def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     """2 LANs + 2 WANs through build_deployment/build_vrrp — the values
-    verified by the end-to-end smoke probe."""
+    verified by the end-to-end smoke probe, now rendered PER ROW (issue #30):
+    one modeIfs entry per manifest row, rtr5+ for the later rows."""
     _manifest, ctx = built
 
     ec01 = orch_deploy.build_deployment(ctx, "ec01")
     assert ec01 is not None
-    assert [e["devNum"] for e in ec01["modeIfs"]] == ["rtr1", "rtr2", "rtr3", "rtr4"]
+    # first LAN -> rtr1, first WAN -> rtr2, later rows -> rtr5/rtr6 in
+    # manifest order, extras appended BEFORE edge_ha's rtr3/rtr4
+    assert [e["devNum"] for e in ec01["modeIfs"]] == [
+        "rtr1", "rtr2", "rtr5", "rtr6", "rtr3", "rtr4"]
+    assert [e["ifName"] for e in ec01["modeIfs"]] == [
+        "lan0", "wan0", "lan1", "wan2", "wan1", "wan1"]
+    # every per-row entry carries EXACTLY one address
+    assert all(
+        len(e["applianceIPs"]) == 1
+        for e in ec01["modeIfs"]
+        if e["devNum"] in ("rtr1", "rtr2", "rtr5", "rtr6")
+    )
 
-    # rtr1/lan0: one address per LAN row, LAN label id 8, no nexthop
+    # rtr1/lan0: the first LAN row only, LAN label id 8, no nexthop
     assert _tuples(ec01, "rtr1") == [
-        ("192.168.40.2", 24, 40, "8", "0.0.0.0"),
-        ("192.168.41.2", 24, 41, "8", "0.0.0.0"),
-    ]
-    # rtr2/wan0: one address per WAN row, derived .30/.31 + nexthop .1,
-    # label NAME -> id (LOCAL_INET=18, LOCAL_INET2=19) on ec01
+        ("192.168.40.2", 24, 40, "8", "0.0.0.0")]
+    assert _tuples(ec01, "rtr5") == [
+        ("192.168.41.2", 24, 41, "8", "0.0.0.0")]
+    # rtr2/rtr6: one WAN row each, derived .30 + nexthop .1, label NAME ->
+    # id (LOCAL_INET=18, LOCAL_INET2=19) on ec01
     assert _tuples(ec01, "rtr2") == [
-        ("192.168.92.30", 24, 92, "18", "192.168.92.1"),
-        ("192.168.93.30", 24, 93, "19", "192.168.93.1"),
-    ]
+        ("192.168.92.30", 24, 92, "18", "192.168.92.1")]
+    assert _tuples(ec01, "rtr6") == [
+        ("192.168.93.30", 24, 93, "19", "192.168.93.1")]
     assert all(a["intf_mode"] == "static" for a in _addrs(ec01, "rtr2"))
     # edge-HA cross-connects unchanged
     assert _tuples(ec01, "rtr3") == [
@@ -305,23 +318,24 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     assert rows is not None
     assert [(r["interface"], r["groupId"], r["vipaddr"], r["priority"])
             for r in rows] == [
-        # name-driven (issue #30): the vlan-93 row resolves to wan1, so its
-        # VRRP lands on wan1.93 — pre-#30 the payload lookup said wan0.93.
+        # name-driven (issue #30): blank rows under edge_ha resolve
+        # lan0/lan1/wan0/wan2 (wan1 is the HA link), so the vlan-93 VRRP
+        # lands on wan2.93 — pre-#30 the payload lookup said wan0.93.
         ("lan0.40", "40", "192.168.40.1", 200),
-        ("wan1.93", "93", "192.168.93.100", 200),
+        ("wan2.93", "93", "192.168.93.100", 200),
     ]
 
     # ---- ec02: peer swap (18/19 -> 19/18), .31/.5 addresses, priority 128
     ec02 = orch_deploy.build_deployment(ctx, "ec02")
     assert ec02 is not None
     assert _tuples(ec02, "rtr1") == [
-        ("192.168.40.3", 24, 40, "8", "0.0.0.0"),
-        ("192.168.41.3", 24, 41, "8", "0.0.0.0"),
-    ]
+        ("192.168.40.3", 24, 40, "8", "0.0.0.0")]
+    assert _tuples(ec02, "rtr5") == [
+        ("192.168.41.3", 24, 41, "8", "0.0.0.0")]
     assert _tuples(ec02, "rtr2") == [
-        ("192.168.92.31", 24, 92, "19", "192.168.92.1"),
-        ("192.168.93.31", 24, 93, "18", "192.168.93.1"),
-    ]
+        ("192.168.92.31", 24, 92, "19", "192.168.92.1")]
+    assert _tuples(ec02, "rtr6") == [
+        ("192.168.93.31", 24, 93, "18", "192.168.93.1")]
     assert _tuples(ec02, "rtr3") == [
         ("169.254.1.5", 30, 101, "18", "169.254.1.6")]
     assert _tuples(ec02, "rtr4") == [
@@ -335,7 +349,7 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     assert rows2 is not None
     assert [(r["interface"], r["vipaddr"], r["priority"]) for r in rows2] == [
         ("lan0.40", "192.168.40.1", 128),
-        ("wan1.93", "192.168.93.100", 128),
+        ("wan2.93", "192.168.93.100", 128),
     ]
 
 
@@ -532,15 +546,16 @@ def test_named_lan_row_round_trips_to_ifname_and_vrrp(tmp_path: Path) -> None:
 
 
 def test_absent_names_render_positional_defaults(tmp_path: Path) -> None:
-    """Pre-#30 payloads carry no ``name`` anywhere — they still render
-    lan0/wan0, byte-compatible with the fixture behavior of #15."""
+    """Pre-#30 rows carry no ``name`` — they still resolve positionally
+    (lan0/lan1, then wan0/wan2 because edge_ha reserves wan1 for the HA
+    link) and render byte-compatible with the fixture behavior of #15."""
     assert all("name" not in row for row in INTERFACES)  # the old shape
     site = iface_site()
     assert iface_errors(site, tmp_path) == {}
 
     manifest = build_manifest(site, generated_utc=GENERATED)
     assert [row["name"] for row in manifest["interfaces"]] == [
-        "lan0", "lan1", "wan0", "wan1"]  # positional, role by role
+        "lan0", "lan1", "wan0", "wan2"]  # positional, wan1 reserved
 
     ctx = BuildContext.from_manifest(manifest)
     ec01 = orch_deploy.build_deployment(ctx, "ec01")
@@ -630,3 +645,221 @@ def test_frontend_name_picker_and_lan_cidr_select() -> None:
     assert 'const name = String(row.name || "").trim()' in html
     assert "return {\n        name: name," in html
     assert 'const wan = (name ? ifaceRole(name) : row.role) === "wan";' in html
+
+
+# ------------------------------- review-fix contracts: HA reservation + parity
+def test_blank_rows_do_not_shadow_explicit_names() -> None:
+    """A blank row resolves around an explicit name, never over it."""
+    from app.schemas import InterfaceInput, effective_interface_names
+
+    rows = [
+        InterfaceInput(role="lan", vlan=40, cidr="192.168.40.0/24"),
+        InterfaceInput(role="lan", vlan=41, cidr="192.168.41.0/24",
+                       name="lan1"),
+    ]
+    assert effective_interface_names(rows, "edge_ha") == ["lan0", "lan1"]
+
+    # blank WAN row skips BOTH the reserved wan1 and the explicit wan2
+    rows = [
+        InterfaceInput(role="wan", vlan=92, cidr="192.168.92.0/24",
+                       label="LOCAL_INET"),
+        InterfaceInput(role="wan", vlan=93, cidr="192.168.93.0/24",
+                       label="LOCAL_INET2", name="wan2"),
+    ]
+    assert effective_interface_names(rows, "edge_ha") == ["wan0", "wan2"]
+
+
+def test_reject_explicit_ha_reserved_name(tmp_path: Path) -> None:
+    """wan1 is the edge_ha HA link: explicit use is rejected, but legal
+    under traditional_ha (the per-row shape covers it there instead)."""
+    rows = [
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+        {"role": "wan", "vlan": 93, "cidr": "192.168.93.0/24",
+         "label": "LOCAL_INET2", "vrrp": True, "vip": "192.168.93.100",
+         "name": "wan1"},
+    ]
+    errs = iface_errors(iface_site(interfaces=rows), tmp_path)
+    assert_iface_keyed(errs)
+    assert any("reserved for the edge_ha HA link" in m
+               for m in errs["interfaces"])
+
+    # the same rows are valid under traditional_ha
+    assert iface_errors(
+        iface_site(deployment_type="traditional_ha", interfaces=rows),
+        tmp_path) == {}
+
+
+def test_reserved_name_error_surfaces_through_the_api(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reserved-name rejection rides the HTTP layer keyed `interfaces`."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app.main import app
+
+    with TestClient(app) as client:
+        resp = client.post("/api/sites", json={"sites": [iface_site(
+            interfaces=[
+                {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+                 "vrrp": True},
+                {"role": "wan", "vlan": 93, "cidr": "192.168.93.0/24",
+                 "label": "LOCAL_INET2", "vrrp": True,
+                 "vip": "192.168.93.100", "name": "wan1"},
+            ]).model_dump()]})
+    assert resp.status_code == 400
+    errs = resp.json()["errors"]["0"]
+    assert_iface_keyed(errs)
+    assert any("reserved for the edge_ha HA link" in m
+               for m in errs["interfaces"])
+
+
+def test_traditional_ha_wan1_per_row_address_matches_vrrp(
+        tmp_path: Path) -> None:
+    """The reviewer's core contract: the vlan-93 address lives on its own
+    rtr entry and its VRRP interface names the SAME interface (wan1.93)."""
+    rows = [
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET", "name": "wan0"},
+        {"role": "wan", "vlan": 93, "cidr": "192.168.93.0/24",
+         "label": "LOCAL_INET2", "vrrp": True, "vip": "192.168.93.100",
+         "name": "wan1"},
+    ]
+    site = iface_site(deployment_type="traditional_ha", interfaces=rows)
+    assert iface_errors(site, tmp_path) == {}
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    ctx = BuildContext.from_manifest(manifest)
+    ec01 = orch_deploy.build_deployment(ctx, "ec01")
+    assert [(e["devNum"], e["ifName"]) for e in ec01["modeIfs"]] == [
+        ("rtr1", "lan0"), ("rtr2", "wan0"), ("rtr5", "wan1")]
+    # one address per entry; the vlan-93 row's address is on ITS entry
+    assert all(len(e["applianceIPs"]) == 1 for e in ec01["modeIfs"])
+    assert _tuples(ec01, "rtr5") == [
+        ("192.168.93.30", 24, 93, "19", "192.168.93.1")]
+    rows_vrrp = orch_deploy.build_vrrp(ctx, "ec01", ec01)
+    interfaces = [r["interface"] for r in rows_vrrp]
+    assert "wan1.93" in interfaces
+    # the VRRP interface agrees with the entry that carries the address
+    assert "wan1.93" == next(
+        f"{e['ifName']}.{a['vlan']}"
+        for e in ec01["modeIfs"] for a in e["applianceIPs"]
+        if a["vlan"] == 93)
+
+
+def test_nameless_manifest_falls_back_to_stacked(
+        built: tuple[dict, dict]) -> None:
+    """A pre-#30 saved manifest (no `name` keys) replays stacked, exactly
+    like origin/main — per-row rendering is gated on FULLY named rows."""
+    manifest, _ = built
+    stripped = json.loads(json.dumps(manifest))
+    for row in stripped["interfaces"]:
+        row.pop("name", None)
+    ctx = BuildContext.from_manifest(stripped)
+    ec01 = orch_deploy.build_deployment(ctx, "ec01")
+    # historic roster: stacked addresses, HA entries last
+    assert [(e["devNum"], e["ifName"], len(e["applianceIPs"]))
+            for e in ec01["modeIfs"]] == [
+        ("rtr1", "lan0", 2), ("rtr2", "wan0", 2),
+        ("rtr3", "wan1", 1), ("rtr4", "wan1", 1)]
+    rows = orch_deploy.build_vrrp(ctx, "ec01", ec01)
+    # positional VRRP derivation — wan1 is the HA link, so wan0.93
+    assert [r["interface"] for r in rows] == ["lan0.40", "wan0.93"]
+
+
+def test_format_and_duplicate_name_errors_both_report(
+        tmp_path: Path) -> None:
+    """A malformed name duplicated across rows reports BOTH problems —
+    the checks are independent, no elif swallow."""
+    rows = [
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+         "vrrp": True, "name": "eth0"},
+        {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24",
+         "name": "eth0"},
+    ]
+    errs = iface_errors(iface_site(interfaces=rows), tmp_path)
+    assert_iface_keyed(errs)
+    msgs = " | ".join(errs["interfaces"])
+    assert "must look like lan0 or wan1" in msgs
+    assert "is used by more than one interface of this site" in msgs
+
+
+def test_free_subnet_options_keeps_current_value() -> None:
+    """The LAN-row picker keeps a non-free current value visible (logic)."""
+    import shutil
+    import subprocess
+
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+    start = html.index("function freeSubnetOptions(cur){")
+    open_brace = html.index("{", start)
+    depth = 0
+    end = open_brace
+    for index in range(open_brace, len(html)):
+        if html[index] == "{":
+            depth += 1
+        elif html[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    source = html[start:end]
+
+    node = shutil.which("node") or "/root/.hermes/node/bin/node"
+    if not Path(node).is_file():
+        pytest.skip("node not available for the JS logic test")
+    harness = (
+        "const OPT = {next_free: ['192.168.250.0/24',"
+        " '192.168.251.0/24']};\n"
+        + source + "\n"
+        + "console.log(JSON.stringify(["
+        "freeSubnetOptions('192.168.99.0/24'),"
+        " freeSubnetOptions(''),"
+        " freeSubnetOptions('192.168.250.0/24')]));")
+    proc = subprocess.run([node, "-e", harness], capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    kept, empty, already = json.loads(proc.stdout)
+    assert kept == ["192.168.99.0/24", "192.168.250.0/24",
+                    "192.168.251.0/24"]
+    assert empty == ["192.168.250.0/24", "192.168.251.0/24"]
+    assert already == ["192.168.250.0/24", "192.168.251.0/24"]
+
+
+# ------------------------------------------------- origin/main parity oracle
+ORIGIN_MAIN_ORACLE = (Path(__file__).resolve().parent / "fixtures"
+                      / "origin_main_artifacts_oracle.json")
+
+#: Legacy payload with WAN label NAMES (the id form is pinned by the frozen
+#: manifest oracle; ctx.label_id() resolves names on the artifact path).
+LEGACY_LABEL_NAMES: dict = dict(LEGACY_PAYLOAD, wan_labels={
+    "ec01": "LOCAL_INET,LOCAL_INET2", "ec02": "LOCAL_INET2,LOCAL_INET"})
+
+
+def test_branch_artifacts_match_origin_main_oracle(
+        built: tuple[dict, dict]) -> None:
+    """Byte-parity with origin/main for everything the name feature did
+    not intentionally change: the legacy single-LAN site, and a pre-#30
+    (name-less) interface manifest replayed through the new code."""
+    oracle = json.loads(ORIGIN_MAIN_ORACLE.read_text(encoding="utf-8"))
+
+    # case 1: legacy single-LAN site (label names) — unchanged path
+    legacy = build_manifest(SiteInput(**LEGACY_LABEL_NAMES),
+                            generated_utc=GENERATED)
+    ctx = BuildContext.from_manifest(legacy)
+    deploy = orch_deploy.build_deployment(ctx, "ec01")
+    vrrp = orch_deploy.build_vrrp(ctx, "ec01", deploy)
+    assert deploy == oracle["legacy_single_lan"]["deploy"]
+    assert vrrp == oracle["legacy_single_lan"]["vrrp"]
+
+    # case 2: name-less (pre-#30) interface manifest — stacked fallback
+    manifest, _ = built
+    stripped = json.loads(json.dumps(manifest))
+    for row in stripped["interfaces"]:
+        row.pop("name", None)
+    ctx = BuildContext.from_manifest(stripped)
+    deploy = orch_deploy.build_deployment(ctx, "ec01")
+    vrrp = orch_deploy.build_vrrp(ctx, "ec01", deploy)
+    assert deploy == oracle["nameless_multi_interface"]["deploy"]
+    assert vrrp == oracle["nameless_multi_interface"]["vrrp"]

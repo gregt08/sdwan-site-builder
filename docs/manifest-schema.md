@@ -195,14 +195,26 @@ the v2 contract order:
 
 - The legacy `lan` block is derived from the **first LAN interface**, so
   every pipeline stage that reads `lan` keeps working unchanged.
-- **`name` drives the rendered interface names** (issue #30): the
-  deployment roster's `rtr1`/`rtr2` `ifName` come from the **first LAN /
-  first WAN row's** `name`, and every VRRP instance renders as
-  `<name>.<vlan>` on its own row's interface (`lan1.40`, `wan1.93`).
-  Every row always carries a resolved `name` — an explicit pick, else the
-  first free `lan{N}`/`wan{N}` of the row's role — so a manifest built
-  without names still renders `lan0`/`wan0` exactly as pre-#30 payloads
-  did.
+- **`name` drives the rendered interface names** (issue #30) — but only a
+  **fully named** manifest (every row carrying a resolved `name`) renders
+  **one `modeIfs` entry per row**: the first LAN row is `rtr1`, the first
+  WAN row `rtr2`, and every later row takes the next free `rtr5`/`rtr6`/…
+  `devNum` **in manifest order**, each with exactly one `applianceIPs`
+  entry (the `rtr5+` entries are appended **before** edge_ha's `rtr3`/
+  `rtr4`; a site with no WAN rows still ships `rtr2` with an empty
+  `applianceIPs`). If **any** row lacks a `name`, the historic stacked
+  roster renders instead — `rtr1`/`rtr2` hold every address — so the two
+  shapes are never mixed, and VRRP falls back to the positional
+  `<role>0.<vlan>` derivation. On a fully named manifest each VRRP
+  instance renders as `<name>.<vlan>` on its own row's interface
+  (`lan1.40`, `wan2.93`).
+- Every row always carries a resolved `name` — an explicit pick, else the
+  first free `lan{N}`/`wan{N}` of the row's role — **skipping whatever the
+  deployment type reserves**: under `edge_ha`, `wan1` is the HA
+  cross-connect (`rtr3`/`rtr4`), so blank WAN rows resolve `wan0`, `wan2`,
+  … and validation rejects an explicit `wan1` pick with
+  *"interface name 'wan1' is reserved for the edge_ha HA link"*.
+  `traditional_ha`/`standalone` reserve nothing and keep `wan1`.
 - `wan_labels` still comes from the legacy `wan_labels` pair (the peer
   18/19 swap); WAN rows carry their own `label` name for the address rows.
 - `vrrp.instances` are derived from the per-row `vrrp` toggles when the

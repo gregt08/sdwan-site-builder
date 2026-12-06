@@ -257,6 +257,16 @@ const INTERFACE_ROLES = ["lan","wan"];
  * derives from its prefix (lan* -> lan, wan* -> wan) — the lab appliances
  * are really named lan0/wan0/wan1 with VLAN subinterfaces (lan0.248). */
 const INTERFACE_NAMES = ["lan0","lan1","lan2","lan3","wan0","wan1","wan2","wan3"];
+/* Names RESERVED per deployment type (issue #30): under edge_ha the wan1
+ * subinterface is the HA cross-connect the rtr3/rtr4 entries configure, so
+ * blank rows never resolve to it and the server rejects an explicit pick.
+ * traditional_ha / standalone have no HA link and keep wan1. */
+const HA_INTERFACE_NAMES = { edge_ha: ["wan1"] };
+
+/** Reserved interface names for a deployment type ([] when none). */
+function reservedIfaceNames(deployment){
+  return HA_INTERFACE_NAMES[deployment] || [];
+}
 const DEFAULT_TEMPLATES = ["Default Template Group","SEC","PEER-PRIORITY"];
 const DEFAULT_WAN_LABELS = ["LOCAL_INET","LOCAL_INET2"];
 const DEFAULT_WAN_LABELS_EC02 = ["LOCAL_INET2","LOCAL_INET"];
@@ -410,18 +420,20 @@ function ifaceRole(name){
   return String(name || "").trim().indexOf("wan") === 0 ? "wan" : "lan";
 }
 
-/** First INTERFACE_NAMES entry of *role* this site's rows do not use yet. */
+/** First INTERFACE_NAMES entry of *role* this site's rows do not use yet,
+ *  skipping the names the deployment type reserves (edge_ha: wan1). */
 function nextIfaceName(s, role){
   const want = role || "lan";
   const used = new Set((s.interfaces || [])
     .map(r => String(r.name || "").trim())
     .filter(Boolean));
+  const reserved = new Set(reservedIfaceNames(s.deployment_type));
   for (const n of INTERFACE_NAMES){
-    if (n.indexOf(want) === 0 && !used.has(n)) return n;
+    if (n.indexOf(want) === 0 && !used.has(n) && !reserved.has(n)) return n;
   }
   // more rows than the picker lists (lan0..lan3 taken): keep counting
   let k = INTERFACE_NAMES.filter(n => n.indexOf(want) === 0).length;
-  while (used.has(want + k)) k++;
+  while (used.has(want + k) || reserved.has(want + k)) k++;
   return want + k;
 }
 
@@ -665,7 +677,7 @@ function ifaceSectionHTML(s){
           <button type="button" class="mini" data-iface-add title="Add an interface row">+ add interface</button>
         </label>
         ${ifaceRowsHTML(s)}
-        <div style="font-size:11px;color:var(--muted)">The first row starts from the LAN fields above and inherits their VRRP toggle. Each row picks its EdgeConnect interface name (<code>lan0</code>&hellip;<code>wan3</code>) — the role follows the name's prefix (<code>lan*</code> = LAN, <code>wan*</code> = WAN) and the build renders it as the <code>rtr1</code>/<code>rtr2</code> <code>ifName</code>. Appliance addresses are derived, never typed: LAN gateway <code>.1</code> / EC01 <code>.2</code> / EC02 <code>.3</code>, WAN nexthop <code>.1</code> / EC01 <code>.30</code> / EC02 <code>.31</code>. LAN rows pick a free /24 inside 192.168.0.0/16 from the live list; WAN rows keep free text and may sit in the lab uplinks (192.168.92/93.0/24). A LAN row's VRRP VIP is its gateway; a toggled WAN row needs an explicit VIP.</div>
+        <div style="font-size:11px;color:var(--muted)">The first row starts from the LAN fields above and inherits their VRRP toggle. Each row picks its EdgeConnect interface name (<code>lan0</code>&hellip;<code>wan3</code>) — the role follows the name's prefix (<code>lan*</code> = LAN, <code>wan*</code> = WAN) and, when every row is named, the build renders ONE payload entry per row (<code>rtr1</code>/<code>rtr2</code> for the first row of each role, <code>rtr5</code>+ for the rest) instead of the stacked <code>rtr1</code>/<code>rtr2</code> roster. Under <code>edge_ha</code>, <code>wan1</code> is reserved for the HA cross-connect: blank WAN rows skip it (<code>wan0</code>, <code>wan2</code>, &hellip;) and an explicit <code>wan1</code> pick is rejected. Appliance addresses are derived, never typed: LAN gateway <code>.1</code> / EC01 <code>.2</code> / EC02 <code>.3</code>, WAN nexthop <code>.1</code> / EC01 <code>.30</code> / EC02 <code>.31</code>. LAN rows pick a free /24 inside 192.168.0.0/16 from the live list; WAN rows keep free text and may sit in the lab uplinks (192.168.92/93.0/24). A LAN row's VRRP VIP is its gateway; a toggled WAN row needs an explicit VIP.</div>
         <div class="msg" data-msg="interfaces"></div>
       </div>`;
 }

@@ -77,6 +77,14 @@ INTERFACE_NAMES: list[str] = [
     "wan0", "wan1", "wan2", "wan3",
 ]
 
+#: Interface names RESERVED per deployment type (issue #30).  Under
+#: ``edge_ha`` the ``wan1`` subinterface is the HA cross-connect the
+#: ``rtr3``/``rtr4`` entries configure, so a site may neither default to it
+#: (:func:`effective_interface_names` skips it while filling blank rows) nor
+#: pick it explicitly (``app.validate`` rejects it under ``interfaces``).
+#: ``traditional_ha``/``standalone`` have no HA link and keep ``wan1``.
+HA_INTERFACE_NAMES: dict[str, set[str]] = {"edge_ha": {"wan1"}}
+
 
 # ------------------------------------------------------------------- schemas
 class WanLabels(BaseModel):
@@ -320,22 +328,28 @@ def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
     return str(ipaddress.ip_address(str(raw).strip()))
 
 
-def effective_interface_names(ifaces: list[InterfaceInput]) -> list[str]:
+def effective_interface_names(
+    ifaces: list[InterfaceInput], deployment_type: str = "edge_ha"
+) -> list[str]:
     """Resolved EdgeConnect name for every row (issue #30).
 
     Explicit ``name`` values win (and are reserved FIRST, so they can never
     be shadowed); blank rows take the first free ``lan{N}``/``wan{N}`` of
     their role — the positional derivation that pre-#30 manifests rendered
-    (``lan0``/``wan0``).  ``app.validate`` runs the same function, so the
-    saved manifest and the rejected/accepted submission can never disagree.
+    (``lan0``/``wan0``) — skipping whatever the deployment type reserves
+    (:data:`HA_INTERFACE_NAMES`: blank WAN rows under ``edge_ha`` resolve
+    ``wan0``, ``wan2``, … because ``wan1`` is the HA link).  ``app.validate``
+    runs the same function, so the saved manifest and the
+    rejected/accepted submission can never disagree.
     """
+    reserved = HA_INTERFACE_NAMES.get(deployment_type, set())
     names: list[str] = [str(iface.name or "").strip() for iface in ifaces]
     used: set[str] = {name for name in names if name}
     for index, (iface, name) in enumerate(zip(ifaces, names)):
         if name:
             continue
         position = 0
-        while f"{iface.role}{position}" in used:
+        while f"{iface.role}{position}" in used or f"{iface.role}{position}" in reserved:
             position += 1
         names[index] = f"{iface.role}{position}"
         used.add(names[index])
@@ -488,9 +502,12 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
     pipeline stage that reads ``lan`` keeps working unchanged, and all
     appliance addresses come from :func:`interface_addresses` (derived, never
     typed).  Every row also carries its resolved EdgeConnect ``name``
-    (issue #30 — explicit pick, else ``lan0``/``wan0``-style positional),
-    which ``pipeline.stages.orch_deploy`` renders as the ``rtr1``/``rtr2``
-    ``ifName``.  Key order otherwise matches the v2 contract exactly.
+    (issue #30 — explicit pick, else ``lan0``/``wan0``-style positional,
+    skipping the deployment type's reserved names), which
+    ``pipeline.stages.orch_deploy`` renders as ONE ``modeIfs`` entry per row
+    when every row is named (``rtr1``/``rtr2``/``rtr5``…), falling back to the
+    historic stacked roster for a manifest that still lacks names.  Key order
+    otherwise matches the v2 contract exactly.
     """
     if generated_utc is None:
         generated_utc = datetime.now(timezone.utc).isoformat()
@@ -524,7 +541,9 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         }
 
     entries: list[dict[str, Any]] = []
-    iface_names = effective_interface_names(list(site.interfaces or []))
+    iface_names = effective_interface_names(
+        list(site.interfaces or []), site.deployment_type
+    )
     for iface, iface_name in zip(site.interfaces or [], iface_names):
         inet = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
         addrs = interface_addresses(iface)

@@ -16,6 +16,7 @@ from typing import Any
 
 from .schemas import (
     COUNTRIES,
+    HA_INTERFACE_NAMES,
     IDS_MODES,
     REGIONS,
     TIMEZONES,
@@ -302,7 +303,10 @@ def _validate_interfaces(
     # the first free ``lan{N}``/``wan{N}`` of their role, so only what the
     # user actually picked can fail: format, role prefix, then per-site
     # duplicates (every row sharing a name is flagged, like duplicate VLANs).
-    resolved_names = effective_interface_names([iface for iface, _n, _e in rows])
+    resolved_names = effective_interface_names(
+        [iface for iface, _n, _e in rows], site.deployment_type
+    )
+    reserved_names = HA_INTERFACE_NAMES.get(site.deployment_type, set())
     name_counts = Counter(resolved_names)
     for number, ((iface, _net, _err), name) in enumerate(
         zip(rows, resolved_names), start=1
@@ -313,14 +317,25 @@ def _validate_interfaces(
                 f"{where}: interface name '{name}' must look like lan0 or wan1"
             )
         elif not name.startswith(iface.role):
+            # role prefix only makes sense once the format check passed
+            # (``foobar`` has no lan/wan prefix to compare against).
             msgs.append(
                 f"{where}: interface name '{name}' does not match role "
                 f"'{iface.role}'"
             )
-        elif name_counts[name] > 1:
+        # The two checks below are INDEPENDENT of the role-prefix verdict
+        # above: a duplicated or HA-reserved name is reported on its own,
+        # even when the role prefix is wrong (or the format is off), so one
+        # bad row never hides another problem behind an elif chain.
+        if name_counts[name] > 1:
             msgs.append(
                 f"{where}: interface name '{name}' is used by more than one "
                 "interface of this site"
+            )
+        if name in reserved_names:
+            msgs.append(
+                f"{where}: interface name '{name}' is reserved for the "
+                f"{site.deployment_type} HA link"
             )
 
     vlan_in_site = Counter(
