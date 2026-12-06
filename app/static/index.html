@@ -921,7 +921,7 @@ cardsEl.addEventListener("click", e => {
     if (delCard){
       const di = Number(delCard.dataset.idx);
       const ds = sites[di];
-      (ds.interfaces || []).splice(Number(del.dataset.ifaceDel), 1);
+      (ds.interfaces || []).splice(Number(ifaceDel.dataset.ifaceDel), 1);
       // dropping the last row returns the site to legacy single-LAN mode
       renderCards();
       clearMsg(di, "interfaces");
