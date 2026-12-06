@@ -20,15 +20,42 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..manifest import LANES
+
+#: Canonical execution order (also the ``--stages`` vocabulary).  The two
+#: declarative-path stages (#19 preconfig ZTP, #20 Mist switch template) sit
+#: in the order here but are NOT part of the proven ``wizard`` default run —
+#: see :func:`stages_for_lane`.
 STAGE_ORDER: tuple[str, ...] = (
     "eve_lab",
     "orch_group",
     "orch_deploy",
+    "preconfig_ztp",
     "orch_extras",
     "mist_site",
+    "mist_switch_template",
     "console_plan",
     "verify",
 )
+
+#: Stages only the ``preconfig_ztp`` lane runs by default.  The ``wizard``
+#: lane keeps the exact seven-stage proven run (golden assertion), so these
+#: two must never join its default set.
+DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
+
+
+def stages_for_lane(lane: str | None) -> tuple[str, ...]:
+    """Default stage set for a deployment lane.
+
+    ``wizard`` (default) = the proven run, byte-for-byte the pre-#19 stage
+    list; ``preconfig_ztp`` = every stage in ``STAGE_ORDER`` (adds the
+    declarative EC preconfig + Mist switch template).  An unknown/absent
+    lane falls back to the wizard set, so historical manifests keep building
+    exactly as before.
+    """
+    if lane == "preconfig_ztp":
+        return STAGE_ORDER
+    return tuple(name for name in STAGE_ORDER if name not in DECLARATIVE_STAGES)
 
 
 class NetworkDisabled(RuntimeError):

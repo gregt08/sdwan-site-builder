@@ -1,0 +1,298 @@
+{
+  "site": "SPR1",
+  "rate_model": {
+    "short_line_cps": 25,
+    "long_line_cps": 25,
+    "wait_formula": "ceil(len(command) / cps) + 1 second",
+    "note": "verified ~25 chars/sec on the Spring vEX console; long key lines get the same rate but their own session"
+  },
+  "quoting_pitfalls": [
+    "outbound-ssh device-id must be double-quoted with the per-box MAC: set system services outbound-ssh client mist device-id \"<org_id>.<mac12>\" (junos_stage_mist_outbound.py rewrite rule)",
+    "ssh-rsa/ssh-ecdsa keys: key material AND comment live inside ONE pair of double quotes: set system login user mist authentication ssh-rsa \"ssh-rsa <KEY> mist@<org_id>\"",
+    "encrypted-password / secret lines: never echo, never log, never print — send char-by-char and verify only the exit status",
+    "any syntax error / unknown command -> rollback 0 immediately (junos_adopt_mist.py failure path)",
+    "long lines (ssh-rsa, ssh-ecdsa, encrypted-password, secret) must be the LAST command of their own fresh session; the vJunos parser corrupts whatever line follows a long key",
+    "commit in yet another fresh session after all set-lines applied"
+  ],
+  "fresh_blob_fetch": {
+    "method": "GET",
+    "path": "/orgs/<MIST_ORG_ID>/ocdevices/outbound_ssh_cmd",
+    "headers": {
+      "Authorization": "Token <MIST_TOKEN>"
+    },
+    "per_generation": true
+  },
+  "fresh_blob_rule": "fetch GET /orgs/{org}/ocdevices/outbound_ssh_cmd per box at build time; never reuse a stanza (60s peer-close redial loop, verified on Spring)",
+  "sessions": [
+    {
+      "session": "vex-base",
+      "target": "Spring-Taylor-vEX",
+      "fresh_session": true,
+      "rate_cps": 25,
+      "command_count": 19,
+      "commands": [
+        {
+          "command": "configure",
+          "wait_seconds": 2
+        },
+        {
+          "command": "delete chassis auto-image-upgrade",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set system host-name Spring-Taylor-vEX",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set system services ssh",
+          "wait_seconds": 2
+        },
+        {
+          "command": "set system time-zone UTC",
+          "wait_seconds": 2
+        },
+        {
+          "command": "set system commit synchronize",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set vlans LAB-CORE vlan-id 254",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set vlans SPR1 vlan-id 248",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+          "wait_seconds": 5
+        },
+        {
+          "command": "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members all",
+          "wait_seconds": 4
+        },
+        {
+          "command": "set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access",
+          "wait_seconds": 5
+        },
+        {
+          "command": "set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members SPR1",
+          "wait_seconds": 4
+        },
+        {
+          "command": "set interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members SPR1",
+          "wait_seconds": 4
+        },
+        {
+          "command": "set interfaces ge-0/0/4 unit 0 family ethernet-switching interface-mode access",
+          "wait_seconds": 5
+        },
+        {
+          "command": "set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members SPR1",
+          "wait_seconds": 4
+        },
+        {
+          "command": "set interfaces ge-0/0/9 native-vlan-id 254",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set interfaces ge-0/0/9 unit 0 family ethernet-switching vlan members all",
+          "wait_seconds": 4
+        },
+        {
+          "command": "commit check",
+          "wait_seconds": 2
+        },
+        {
+          "command": "commit",
+          "wait_seconds": 2
+        }
+      ],
+      "note": "19-command vEX base config (spring-vex-apply1.raw + junos_adopt_mist.py)"
+    },
+    {
+      "session": "vex-mist-purge",
+      "target": "Spring-Taylor-vEX",
+      "fresh_session": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "delete system services outbound-ssh client mist",
+          "wait_seconds": 3
+        },
+        {
+          "command": "delete system login user mist",
+          "wait_seconds": 3
+        },
+        {
+          "command": "delete system authentication-order password",
+          "wait_seconds": 3
+        }
+      ],
+      "note": "purge-FIRST — run before any fresh blob line"
+    },
+    {
+      "session": "blob-short",
+      "fresh_session": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "set system services ssh protocol-version v2",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set system authentication-order password",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set system login user mist class super-user",
+          "wait_seconds": 3
+        },
+        {
+          "command": "set system services outbound-ssh client mist device-id \"<MIST_ORG_ID>.<VEX_MAC12>\"",
+          "wait_seconds": 5
+        },
+        {
+          "command": "set system services outbound-ssh client mist services netconf keep-alive retry 12 timeout 5",
+          "wait_seconds": 5
+        },
+        {
+          "command": "set system services outbound-ssh client mist oc-term-staging.mistsys.net port 2200 timeout 60 retry 1000",
+          "wait_seconds": 6
+        },
+        {
+          "command": "delete system phone-home",
+          "wait_seconds": 2
+        }
+      ],
+      "note": "all short lines in ONE session, ~25 chars/sec"
+    },
+    {
+      "session": "blob-long-1",
+      "fresh_session": true,
+      "separate_session": true,
+      "staged_last": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "set system login user mist authentication encrypted-password <ENCRYPTED_PASSWORD>",
+          "wait_seconds": 5
+        }
+      ],
+      "note": "LONG key line alone in its own fresh session — the vJunos parser corrupts the command immediately following a long key"
+    },
+    {
+      "session": "blob-long-2",
+      "fresh_session": true,
+      "separate_session": true,
+      "staged_last": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "set system login user mist authentication ssh-rsa \"ssh-rsa <SSH_PUBLIC_KEY> mist@<MIST_ORG_ID>\"",
+          "wait_seconds": 5
+        }
+      ],
+      "note": "LONG key line alone in its own fresh session — the vJunos parser corrupts the command immediately following a long key"
+    },
+    {
+      "session": "blob-long-3",
+      "fresh_session": true,
+      "separate_session": true,
+      "staged_last": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "set system services outbound-ssh client mist secret <OUTBOUND_SSH_SECRET>",
+          "wait_seconds": 4
+        }
+      ],
+      "note": "LONG key line alone in its own fresh session — the vJunos parser corrupts the command immediately following a long key"
+    },
+    {
+      "session": "vex-mist-commit",
+      "target": "Spring-Taylor-vEX",
+      "fresh_session": true,
+      "rate_cps": 25,
+      "commands": [
+        {
+          "command": "commit check",
+          "wait_seconds": 20.0
+        },
+        {
+          "command": "commit",
+          "wait_seconds": 40.0
+        }
+      ],
+      "note": "fresh session — 'configuration check succeeds' then 'commit complete' required (junos_adopt_mist.py)"
+    },
+    {
+      "target": "Spring-Taylor-EC01",
+      "session": "ecv-registration",
+      "fresh_session": true,
+      "commands": [
+        {
+          "command": "<await login prompt>",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "admin",
+          "wait_seconds": 1.0,
+          "note": "default lab login"
+        },
+        {
+          "command": "enable",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "configure terminal",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "system registration <CLOUD_PORTAL_ACCOUNT_KEY> \"<CLOUD_PORTAL_ACCOUNT>\"",
+          "wait_seconds": 10.0,
+          "secret": true,
+          "note": "key never printed; echo redacted to [REDACTED]"
+        },
+        {
+          "command": "write memory",
+          "wait_seconds": 10.0
+        }
+      ]
+    },
+    {
+      "target": "Spring-Taylor-EC02",
+      "session": "ecv-registration",
+      "fresh_session": true,
+      "commands": [
+        {
+          "command": "<await login prompt>",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "admin",
+          "wait_seconds": 1.0,
+          "note": "default lab login"
+        },
+        {
+          "command": "enable",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "configure terminal",
+          "wait_seconds": 1.0
+        },
+        {
+          "command": "system registration <CLOUD_PORTAL_ACCOUNT_KEY> \"<CLOUD_PORTAL_ACCOUNT>\"",
+          "wait_seconds": 10.0,
+          "secret": true,
+          "note": "key never printed; echo redacted to [REDACTED]"
+        },
+        {
+          "command": "write memory",
+          "wait_seconds": 10.0
+        }
+      ]
+    }
+  ]
+}

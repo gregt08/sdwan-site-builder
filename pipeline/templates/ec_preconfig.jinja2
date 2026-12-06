@@ -1,0 +1,103 @@
+# EdgeConnect preconfiguration YAML — rendered by
+# pipeline/stages/preconfig_ztp.py (deployment_lane=preconfig_ztp).
+#
+# Shape mirrors the upstream pyedgeconnect example template
+# (aruba/pyedgeconnect examples/generate_preconfig/templates/
+# ec_preconfig_template.jinja2) and the reference YAML exposed at
+# Orchestrator Configuration -> Overlays & Security -> Discovery ->
+# Preconfiguration -> New.  Rendered with
+# jinja2.Environment(trim_blocks=True, lstrip_blocks=True).
+#
+# Values come from BuildContext + the proven spr1 payloads:
+#   zones Trusted/Untrusted     spr1/payload-ec0N.json::sysConfig.zones 1/2
+#   WAN bandwidth 500000/100000 spr1/payload-ec0N.json::modeIfs maxBW
+#   bandwidthLevel (ecTierBW)   manifest base_license_tier.bandwidth
+#   interface names lan0/wan0/wan1.<vlan>  orch_deploy._vrrp_interface
+#
+# Deliberately NOT in this document — staged post-approval by other stages:
+#   VRRP instances        -> orch_deploy vrrp-<appliance>.json
+#   DHCP failover on lan0 -> orch_deploy deploy-<appliance>.json
+#   edge-HA cluster init  -> orch_deploy cluster-init.json
+#   businessIntentOverlays-> orch_extras overlay-association.json
+#     (overlay names are not manifest-derivable, so no BIO section here)
+#   bgpSystemConfig / loopbackInterface — no manifest input today
+
+applianceInfo:
+  hostname: {{ hostname | quote }}
+  group: {{ group | quote }}
+  site: {{ site | quote }}
+  networkRole: {{ network_role | quote }}
+  region: {{ region | quote }}
+  location:
+    address: {{ address | quote }}
+    address2: ""
+    city: {{ city | quote }}
+    state: {{ state | quote }}
+    zipCode: {{ zip_code | quote }}
+    country: {{ country | quote }}
+    latitude: {{ latitude }}
+    longitude: {{ longitude }}
+  contact:
+    name: ""
+    email: ""
+    phoneNumber: ""
+
+# businessIntentOverlays: omitted on purpose (see header) — overlay
+# association stays a post-approval Orchestrator call.
+
+templateGroups:
+  groups:
+{% for group_name in template_groups %}
+    - {{ group_name | quote }}
+{% endfor %}
+
+deploymentInfo:
+  deploymentMode: {{ deployment_mode | quote }}
+  totalOutboundBandwidth: {{ total_outbound }}
+  totalInboundBandwidth: {{ total_inbound }}
+  shapeInboundTraffic: {{ shape_inbound | lower }}
+  passThroughShapedTraffic:
+    outboundMaxBandwidth: {{ total_outbound }}
+  deploymentInterfaces:
+{% for intf in interfaces %}
+    - interfaceName: {{ intf.name | quote }}
+      interfaceType: {{ intf.type | quote }}
+{% if intf.comment %}
+      interfaceComment: {{ intf.comment | quote }}
+{% endif %}
+{% if intf.label %}
+      interfaceLabel: {{ intf.label | quote }}
+{% endif %}
+      ipAddressMask: {{ intf.ip_address_mask | quote }}
+{% if intf.next_hop %}
+      nextHop: {{ intf.next_hop | quote }}
+{% endif %}
+{% if intf.segment %}
+      segment: {{ intf.segment | quote }}
+{% endif %}
+      zone: {{ intf.zone | quote }}
+{% if intf.firewall_mode %}
+      firewallMode: {{ intf.firewall_mode | quote }}
+{% endif %}
+      behindNat: {{ intf.behind_nat | quote }}
+{% if intf.inbound_bandwidth is not none %}
+      inboundMaxBandwidth: {{ intf.inbound_bandwidth }}
+      outboundMaxBandwidth: {{ intf.outbound_bandwidth }}
+{% endif %}
+{% endfor %}
+
+# Routes page for the lab LAN segment (upstream key: segmentLocalRoutes).
+segmentLocalRoutes:
+  - segment: {{ lan_segment | quote }}
+    useSharedSubnetInfo: true
+    advertiseLocalLanSubnets: true
+    advertiseLocalWanSubnets: false
+    localMetric: 50
+    localCommunities: ""
+    filterRoutesWithLocalASN: true
+    redistToSDwanFabricRouteMap: default_rtmap_to_subsh
+
+ecLicensing:
+  useDefaultAccount: {{ use_default_account | lower }}
+  bandwidthLevel: {{ bandwidth_level }}
+  boost: {{ boost }}

@@ -1,0 +1,451 @@
+"""Issue #19 — preconfig ZTP lane: YAML render, form data, lane gating.
+
+Everything here is the dry-run artifact a live stage would POST: the
+rendered YAML is validated with PyYAML, the base64 ``configData`` is
+asserted to round-trip, and the lane gating (wizard vs ``preconfig_ztp``)
+is exercised through the real CLI.  No network, no secrets — the autouse
+socket guard in ``tests/pipeline/conftest.py`` enforces the first.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pipeline import build_site  # noqa: E402
+from pipeline.ctx import Appliance, BuildContext  # noqa: E402
+from pipeline.manifest import LANES, load_manifest  # noqa: E402
+from pipeline.stages import (  # noqa: E402
+    DECLARATIVE_STAGES,
+    STAGE_ORDER,
+    StageIO,
+    preconfig_ztp,
+    stages_for_lane,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_LAB = REPO_ROOT / "tests" / "fixtures" / "spr1" / "Yoder-Taylor.unl"
+
+#: The pre-#19 proven run — must not change for the default wizard lane.
+WIZARD_STAGES: list[str] = [
+    "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+    "mist_site", "console_plan", "verify",
+]
+
+
+def fixture_manifest(deployment_type: str = "edge_ha",
+                     **overrides: Any) -> dict[str, Any]:
+    """Spring-shaped fixture site (the proven SPR1 build spec)."""
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": deployment_type == "edge_ha",
+        "deployment_type": deployment_type,
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited", "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+    }
+    if deployment_type == "traditional_ha":
+        manifest["vrrp"] = {
+            "instances": [
+                {"side": "wan", "vlan": 10, "vip": "10.254.0.1", "group": 10},
+                {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        }
+    elif deployment_type == "standalone":
+        manifest["vrrp"] = None
+        manifest["lan"]["ec02_ip"] = None
+    manifest.update(overrides)
+    return manifest
+
+
+def make_ctx(deployment_type: str = "edge_ha", **overrides: Any) -> BuildContext:
+    return BuildContext.from_manifest(
+        fixture_manifest(deployment_type, **overrides), source_lab=FIXTURE_LAB
+    )
+
+
+def write_manifest(tmp_path: Path, manifest: dict[str, Any],
+                   name: str = "manifest.json") -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+# ------------------------------------------------------------- lane contract
+def test_stages_for_lane_contract() -> None:
+    """Wizard keeps the exact proven 7 stages; preconfig_ztp adds two."""
+    assert list(stages_for_lane("wizard")) == WIZARD_STAGES
+    assert set(stages_for_lane("wizard")).isdisjoint(DECLARATIVE_STAGES)
+    assert list(stages_for_lane("preconfig_ztp")) == list(STAGE_ORDER)
+    assert list(stages_for_lane("preconfig_ztp"))[:3] == WIZARD_STAGES[:3]
+    # unknown/absent lane -> wizard set (historical manifests keep building)
+    assert list(stages_for_lane(None)) == WIZARD_STAGES
+    assert list(stages_for_lane("nonsense")) == WIZARD_STAGES
+
+
+def test_ctx_lane_defaults_to_wizard_and_lands_in_plan(tmp_path: Path) -> None:
+    default_ctx = BuildContext.from_manifest(fixture_manifest(),
+                                             source_lab=FIXTURE_LAB)
+    assert default_ctx.lane == "wizard"
+    assert default_ctx.to_plan()["deployment_lane"] == "wizard"
+
+    ztp_ctx = make_ctx(deployment_lane="preconfig_ztp")
+    assert ztp_ctx.lane == "preconfig_ztp"
+    assert ztp_ctx.to_plan()["deployment_lane"] == "preconfig_ztp"
+
+    # an invalid value never reaches the stages: falls back to wizard
+    odd = BuildContext.from_manifest(fixture_manifest(deployment_lane="hybrid"),
+                                     source_lab=FIXTURE_LAB)
+    assert odd.lane == "wizard"
+    assert set(LANES) == {"wizard", "preconfig_ztp"}
+
+
+# ------------------------------------------------------------- YAML rendering
+#: Interface names per deployment type / appliance (orch_deploy naming).
+EXPECTED_INTERFACES: dict[tuple[str, str], list[str]] = {
+    ("edge_ha", "ec01"): ["lan0.248", "wan0.92", "wan1.100", "wan1.101"],
+    ("edge_ha", "ec02"): ["lan0.248", "wan0.92", "wan1.101", "wan1.100"],
+    ("traditional_ha", "ec01"): ["lan0.248", "wan0.92", "wan0.93"],
+    ("traditional_ha", "ec02"): ["lan0.248", "wan0.92", "wan0.93"],
+    ("standalone", "ec01"): ["lan0.248", "wan0.92"],
+}
+
+_INTERFACE_KEYS = {
+    "interfaceName", "interfaceType", "interfaceComment", "interfaceLabel",
+    "ipAddressMask", "nextHop", "segment", "zone", "firewallMode",
+    "behindNat", "inboundMaxBandwidth", "outboundMaxBandwidth",
+}
+
+
+@pytest.mark.parametrize(
+    "deployment_type,appliance",
+    [
+        ("edge_ha", "ec01"), ("edge_ha", "ec02"),
+        ("traditional_ha", "ec01"), ("traditional_ha", "ec02"),
+        ("standalone", "ec01"),
+    ],
+)
+def test_rendered_yaml_is_valid_and_shaped(
+    deployment_type: str, appliance: Appliance,
+) -> None:
+    """Both appliances, standalone and traditional_ha: valid YAML, right shape."""
+    ctx = make_ctx(deployment_type, deployment_lane="preconfig_ztp")
+    text = preconfig_ztp.render_preconfig(ctx, appliance)
+    doc = yaml.safe_load(text)  # must parse as YAML
+    assert isinstance(doc, dict)
+    assert "businessIntentOverlays" not in doc  # post-approval by design
+
+    # ------------------------------------------------------ applianceInfo
+    info = doc["applianceInfo"]
+    assert info["hostname"] == f"Spring-Taylor-{appliance.upper()}"
+    assert info["group"] == "Spring"            # group-create.json name
+    assert info["site"] == "Spring-Taylor"
+    assert info["networkRole"] == "non-hub"
+    assert info["region"] == "NorthAmerica"
+    loc = info["location"]
+    assert loc["address"] == "1701 E Mossy Oaks Rd, Spring, TX 77389"
+    assert loc["country"] == "US"
+    assert isinstance(loc["latitude"], float) and isinstance(loc["longitude"], float)
+    assert set(info["contact"]) == {"name", "email", "phoneNumber"}
+
+    # --------------------------------------------------- deploymentInfo
+    deployment = doc["deploymentInfo"]
+    assert deployment["deploymentMode"] == "router"
+    assert deployment["shapeInboundTraffic"] is True
+    interfaces = deployment["deploymentInterfaces"]
+    assert [i["interfaceName"] for i in interfaces] == EXPECTED_INTERFACES[
+        (deployment_type, appliance)
+    ]
+    for intf in interfaces:
+        assert set(intf) <= _INTERFACE_KEYS, set(intf) - _INTERFACE_KEYS
+        assert intf["behindNat"] == "none"
+        assert intf["ipAddressMask"]
+        if intf["interfaceType"] == "lan":
+            assert intf["zone"] == "Trusted"
+            assert intf["segment"] == "LAN"
+            assert "inboundMaxBandwidth" not in intf  # LAN is not shaped
+            assert "nextHop" not in intf
+        else:
+            assert intf["zone"] == "Untrusted"
+            assert intf["firewallMode"] == "all"
+    shaped = [i for i in interfaces if "inboundMaxBandwidth" in i]
+    assert all(i["inboundMaxBandwidth"] == 500000 for i in shaped)
+    assert all(i["outboundMaxBandwidth"] == 100000 for i in shaped)
+    # totals = sum of the shaped WANs (proven 500000/100000 per WAN)
+    assert deployment["totalInboundBandwidth"] == 500000 * len(shaped)
+    assert deployment["totalOutboundBandwidth"] == 100000 * len(shaped)
+    if deployment_type == "standalone":
+        assert len(shaped) == 1
+    elif deployment_type == "traditional_ha":
+        assert len(shaped) == 2  # one per WAN label
+    else:
+        assert len(shaped) == 2  # wan0 + wan-side wan1 (rtr4: proven maxBW {})
+
+    # ------------------------------------------ template groups / routes / licensing
+    assert doc["templateGroups"]["groups"] == [
+        "Default Template Group", "SEC", "PEER-PRIORITY",
+    ]
+    routes = doc["segmentLocalRoutes"]
+    assert routes and routes[0]["segment"] == "LAN"
+    assert routes[0]["useSharedSubnetInfo"] is True
+    licensing = doc["ecLicensing"]
+    assert licensing == {"useDefaultAccount": True, "bandwidthLevel": 1000000000,
+                         "boost": 0}
+
+
+# -------------------------------------------------- form data / base64 round-trip
+@pytest.mark.parametrize(
+    "deployment_type,appliance",
+    [
+        ("edge_ha", "ec01"), ("edge_ha", "ec02"),
+        ("traditional_ha", "ec01"), ("standalone", "ec01"),
+    ],
+)
+def test_config_data_base64_round_trips(
+    deployment_type: str, appliance: Appliance,
+) -> None:
+    """configData decodes byte-for-byte back to the rendered YAML text."""
+    ctx = make_ctx(deployment_type, deployment_lane="preconfig_ztp")
+    text = preconfig_ztp.render_preconfig(ctx, appliance)
+
+    validate = preconfig_ztp.build_validate_artifact(ctx, appliance, text)
+    create = preconfig_ztp.build_create_artifact(ctx, appliance, text)
+    assert validate["method"] == create["method"] == "POST"
+    assert validate["path"] == "/gms/appliance/preconfiguration/validate"
+    assert create["path"] == "/gms/appliance/preconfiguration"
+    assert validate["content_type"] == create["content_type"] == (
+        "application/x-www-form-urlencoded"
+    )
+    assert validate["yaml_artifact"] == create["yaml_artifact"] == (
+        f"preconfig-{appliance}.yaml"
+    )
+
+    for artifact in (validate, create):
+        form = artifact["data"]
+        assert set(form) == set(preconfig_ztp.FORM_FIELDS)
+        decoded = base64.b64decode(form["configData"]).decode("utf-8")
+        assert decoded == text
+        assert yaml.safe_load(decoded) == yaml.safe_load(text)
+        assert form["autoApply"] is False  # staging only, approval stays manual
+        assert form["name"] == ctx.hostnames[appliance]
+        assert form["serialNum"] == "" and form["tag"] == ""
+        assert f"lane={ctx.lane}" in form["comment"]
+    assert "autoApply=false" in create["note"]
+
+
+def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = preconfig_ztp.run(ctx, io)
+    assert result.ok, result.summary
+    assert result.artifacts == [
+        "preconfig-ec01.yaml", "preconfig-validate-ec01.json",
+        "preconfig-create-ec01.json",
+        "preconfig-ec02.yaml", "preconfig-validate-ec02.json",
+        "preconfig-create-ec02.json",
+    ]
+    for name in result.artifacts:
+        assert (io.out_dir / name).is_file()
+    text = (io.out_dir / "preconfig-ec01.yaml").read_text(encoding="utf-8")
+    assert yaml.safe_load(text)["applianceInfo"]["hostname"] == "Spring-Taylor-EC01"
+    # post-approval concerns stay OUT of the YAML (documented, not emitted)
+    assert "VRRP" in text and "DHCP failover" in text  # header notes only
+    assert "vrrp:" not in text
+
+
+# ------------------------------------------------------------------ CLI lanes
+def _run_cli(tmp_path: Path, manifest: dict[str, Any], *extra: str,
+             out_name: str = "out") -> tuple[int, dict[str, Any], set[str]]:
+    manifest_path = write_manifest(tmp_path, manifest, f"{out_name}.json")
+    out = tmp_path / out_name
+    code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(out),
+        "--seed", "none",  # SPR1/248 are in the live seed (golden replay)
+        *extra,
+    ])
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    produced = {p.name for p in out.iterdir()}
+    return code, report, produced
+
+
+def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
+    """The default wizard run must keep the exact pre-#19 stages + artifacts."""
+    code, report, produced = _run_cli(tmp_path, fixture_manifest())
+    assert code == 0, report
+    assert report["ok"] is True
+    assert report["deployment_lane"] == "wizard"
+    assert report["stages_run"] == WIZARD_STAGES
+    # wizard lane: no preconfig artifacts, no Mist switch template artifacts,
+    # but the wizard envelopes are still written
+    assert not [n for n in produced if n.startswith("preconfig-")]
+    assert not [n for n in produced if n.startswith("mist-switch-template")]
+    assert not [n for n in produced if n.startswith("mist-site-vars")]
+    assert {"wizard-ec01.json", "wizard-ec02.json", "deploy-ec01.json",
+            "deploy-ec02.json", "vrrp-ec01.json", "vrrp-ec02.json",
+            "cluster-init.json"} <= produced
+    plan = json.loads((tmp_path / "out" / "plan.json").read_text(encoding="utf-8"))
+    assert plan["deployment_lane"] == "wizard"
+
+
+def test_wizard_run_console_runbook_matches_golden(tmp_path: Path) -> None:
+    """Review MINOR-3: byte-pin the default wizard lane's console runbook
+    against a committed golden so lane-conditional annotations (issue #20
+    fallback label) can never silently leak into the proven output."""
+    import base64
+
+    _, _, produced = _run_cli(tmp_path, fixture_manifest())
+    assert "console-runbook.json" in produced
+    golden = Path(__file__).parents[1] / "fixtures" / "spr1" / \
+        "console-runbook-wizard.json"
+    runbook = (tmp_path / "out" / "console-runbook.json").read_text(
+        encoding="utf-8")
+    assert runbook == golden.read_text(encoding="utf-8"), \
+        "default wizard console-runbook.json drifted from golden"
+    # the fallback annotation belongs to the preconfig lane only
+    assert "fallback_for" not in runbook
+
+
+def test_preconfig_artifact_files_round_trip(tmp_path: Path) -> None:
+    """Review MINOR-4: the WRITTEN validate/create artifacts must carry
+    configData that base64-decodes to the WRITTEN YAML bytes — verified
+    at file level for every appliance and deployment type."""
+    import base64
+
+    for deployment_type in ("edge_ha", "traditional_ha"):
+        for appliance in ("ec01", "ec02"):
+            out = tmp_path / f"{deployment_type}-{appliance}"
+            _run_cli(tmp_path, fixture_manifest(deployment_type),
+                     "--lane", "preconfig_ztp", out_name=out.name)
+            yaml_bytes = (out / f"preconfig-{appliance}.yaml").read_bytes()
+            for kind in ("validate", "create"):
+                art = json.loads(
+                    (out / f"preconfig-{kind}-{appliance}.json").read_text(
+                        encoding="utf-8"))
+                data = art["data"]["configData"]
+                assert base64.b64decode(data) == yaml_bytes, \
+                    f"{kind}/{deployment_type}/{appliance}: configData " \
+                    "does not decode to the written YAML"
+                assert art["data"]["autoApply"] is False
+
+
+def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:
+    """preconfig_ztp lane: all stages, YAML staged, wizard-*.json omitted."""
+    manifest = fixture_manifest(deployment_lane="preconfig_ztp")
+    code, report, produced = _run_cli(tmp_path, manifest, out_name="ztp")
+    assert code == 0, report
+    assert report["ok"] is True
+    assert report["deployment_lane"] == "preconfig_ztp"
+    assert report["stages_run"] == list(STAGE_ORDER)
+
+    # declarative artifacts present
+    assert {"preconfig-ec01.yaml", "preconfig-ec02.yaml",
+            "preconfig-validate-ec01.json", "preconfig-create-ec01.json",
+            "preconfig-validate-ec02.json", "preconfig-create-ec02.json",
+            "mist-switch-template.json", "mist-site-vars.json",
+            "mist-switch-template-assign.json"} <= produced
+    # wizard envelopes omitted; everything else shared stays
+    assert "wizard-ec01.json" not in produced
+    assert "wizard-ec02.json" not in produced
+    assert {"deploy-ec01.json", "deploy-ec02.json", "vrrp-ec01.json",
+            "vrrp-ec02.json", "cluster-init.json",
+            "console-runbook.json"} <= produced
+
+
+def test_lane_cli_override_wins_over_manifest(tmp_path: Path) -> None:
+    """--lane flips a wizard manifest to preconfig_ztp and back."""
+    code, report, produced = _run_cli(
+        tmp_path, fixture_manifest(), "--lane", "preconfig_ztp",
+        out_name="forced-ztp",
+    )
+    assert code == 0, report
+    assert report["deployment_lane"] == "preconfig_ztp"
+    assert report["stages_run"] == list(STAGE_ORDER)
+    assert "preconfig-ec01.yaml" in produced and "wizard-ec01.json" not in produced
+
+    code, report, produced = _run_cli(
+        tmp_path, fixture_manifest(deployment_lane="preconfig_ztp"),
+        "--lane", "wizard", out_name="forced-wizard",
+    )
+    assert code == 0, report
+    assert report["deployment_lane"] == "wizard"
+    assert report["stages_run"] == WIZARD_STAGES
+    assert "wizard-ec01.json" in produced
+    assert not [n for n in produced if n.startswith("preconfig-")]
+
+
+def test_bad_lane_rejected(tmp_path: Path) -> None:
+    """--lane validates against LANES (exit 2, like a bad manifest)."""
+    manifest_path = write_manifest(tmp_path, fixture_manifest())
+    out = tmp_path / "out"
+    assert build_site.main([
+        "--manifest", str(manifest_path), "--out", str(out),
+        "--lane", "turbo", "--seed", "none",
+    ]) == 2
+    # an invalid manifest lane is rejected by validation, not silently used
+    bad = fixture_manifest(deployment_lane="turbo")
+    bad_path = write_manifest(tmp_path, bad, "bad-lane.json")
+    from pipeline.manifest import ManifestError
+    with pytest.raises(ManifestError) as excinfo:
+        load_manifest(bad_path)
+    assert "deployment_lane" in excinfo.value.errors
+
+
+def test_stages_filter_selects_declarative_stages_in_wizard_lane(
+    tmp_path: Path,
+) -> None:
+    """Ratified #19 design: --stages may pick the new stages in ANY lane."""
+    code, report, produced = _run_cli(
+        tmp_path, fixture_manifest(),
+        "--stages", "preconfig_ztp,mist_switch_template",
+        out_name="filtered",
+    )
+    assert code == 0, report
+    assert report["deployment_lane"] == "wizard"
+    assert report["stages_run"] == ["preconfig_ztp", "mist_switch_template"]
+    assert {"preconfig-ec01.yaml", "mist-switch-template.json"} <= produced
+    assert "SPR1.unl" not in produced  # not the default set
