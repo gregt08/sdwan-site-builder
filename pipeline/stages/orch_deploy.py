@@ -31,11 +31,12 @@ Provenance (field-by-field):
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 from pathlib import Path
 from typing import Any
 
-from ..ctx import LAN_DNS, Appliance, BuildContext
+from ..ctx import LAN_DNS, Appliance, BuildContext, WanLink
 from . import StageIO, StageResult
 
 STAGE = "orch_deploy"
@@ -82,6 +83,94 @@ def _wan_address(appliance: Appliance, link: Any, label_id: str,
     return address
 
 
+def _interface_vlan(row: dict[str, Any]) -> int:
+    """VLAN of one manifest interface row — a broken row fails the stage loudly."""
+    vlan = row.get("vlan")
+    if isinstance(vlan, bool) or not isinstance(vlan, int):
+        raise ValueError(f"interface row has no valid vlan: {row!r}")
+    return vlan
+
+
+def _interface_lan_address(ctx: BuildContext, appliance: Appliance,
+                           template: dict[str, Any],
+                           row: dict[str, Any]) -> dict[str, Any]:
+    """One rtr1/lan0 address per LAN interface row (issue #15).
+
+    Same dhcpd-server shape the legacy path renders, filled from the row's
+    own subnet; appliance IPs come from the manifest (derived at build time:
+    gateway ``.1``, ec01 ``.2``, ec02 ``.3``).
+    """
+    net = ipaddress.ip_network(str(row.get("cidr")), strict=False)
+    address = copy.deepcopy(template)
+    ip = row.get("ec01_ip") if appliance == "ec01" else row.get("ec02_ip")
+    fallback = net.network_address + (2 if appliance == "ec01" else 3)
+    address.update({
+        "ip": str(ip) if ip else str(fallback),
+        "mask": net.prefixlen,
+        "vlan": _interface_vlan(row),
+        "dhcp": bool(row.get("dhcp")),
+    })
+    server = address["dhcpd"]["server"]
+    server["prefix"] = str(net)
+    server["ipStart"] = str(net.network_address + 10)
+    server["ipEnd"] = str(net.broadcast_address - 1)
+    server["gw"] = [str(row.get("gateway") or (net.network_address + 1))]
+    server["dns"] = list(LAN_DNS)
+    server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
+    return address
+
+
+def _peer_label(ctx: BuildContext, appliance: Appliance, name: str) -> str:
+    """WAN label NAME for *appliance* on the row labelled *name* (issue #15).
+
+    ec01 keeps the row's own label; ec02 mirrors it through the
+    ``wan_labels`` pair at the same position — the same peer swap the legacy
+    path gets from ``wan_labels[appliance][0]``, so a default pair still
+    renders ec01 ``18`` / ec02 ``19`` on the same segment.
+    """
+    if appliance == "ec01":
+        return name
+    labels = ctx.manifest.get("wan_labels") or {}
+    primary = [str(value) for value in (labels.get("ec01") or [])]
+    mirror = [str(value) for value in (labels.get("ec02") or [])]
+    try:
+        position = primary.index(name)
+    except ValueError:
+        return name
+    return mirror[position] if position < len(mirror) else name
+
+
+def _interface_wan_address(ctx: BuildContext, appliance: Appliance,
+                           template: dict[str, Any],
+                           row: dict[str, Any]) -> dict[str, Any]:
+    """One rtr2/wan0 address per WAN interface row (issue #15).
+
+    Reuses the proven ``_wan_address`` shape; appliance IPs come from the
+    manifest (nexthop ``.1``, ec01 ``.30``, ec02 ``.31``).
+    """
+    net = ipaddress.ip_network(str(row.get("cidr")), strict=False)
+    ec01_ip = str(row.get("ec01_ip") or (net.network_address + 30))
+    ec02_ip = str(row.get("ec02_ip") or (net.network_address + 31))
+    link = WanLink(
+        name=str(row.get("label") or ""),
+        vlan=_interface_vlan(row),
+        subnet=str(net),
+        ec01_ip=ec01_ip,
+        ec02_ip=ec02_ip,
+        nexthop=str(row.get("nexthop") or (net.network_address + 1)),
+    )
+    address = _wan_address(
+        appliance, link, ctx.label_id(_peer_label(ctx, appliance, link.name)),
+        template,
+    )
+    if row.get("dhcp"):
+        # proven dhcpv4 shape (ec02's source wan0): dhcpv4 mode + version kept.
+        address["dhcp"] = True
+        address["intf_mode"] = "dhcpv4"
+        address["version"] = 4
+    return address
+
+
 def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     """Build the deployment body for one appliance (``None`` if not present).
 
@@ -107,37 +196,67 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
                 f"{source_path} lacks modeIfs entry {required}"
             )
 
-    # ------------------------------------------------------------- LAN0
-    lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
-    lan_address = modeifs["rtr1"]["applianceIPs"][0]
-    lan_address["ip"] = lan_ip
-    lan_address["mask"] = ctx.lan_mask
-    lan_address["vlan"] = ctx.lan_vlan
-    server = lan_address["dhcpd"]["server"]
-    server["prefix"] = str(ctx.lan_net)
-    server["ipStart"] = str(ctx.lan_net.network_address + 10)
-    server["ipEnd"] = str(ctx.lan_net.broadcast_address - 1)
-    server["gw"] = [ctx.gateway]
-    server["dns"] = list(LAN_DNS)
-    server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
-
-    # ------------------------------------------------------------- WAN0
-    labels = ctx.wan_labels(appliance)
-    # Both peers share the SAME wan0 segment; only the label NAME is swapped
-    # between them (18/19 rule) — never derive the link from the label name.
-    primary_link = ctx.wan_links[0]
-    wan_template = modeifs["rtr2"]["applianceIPs"][0]
-    wan_addresses = [
-        _wan_address(appliance, primary_link, ctx.label_id(labels[0]), wan_template)
+    # ------------------------------------------ LAN0/WAN0 (issue #15 branch)
+    interfaces = [
+        entry
+        for entry in (ctx.manifest.get("interfaces") or [])
+        if isinstance(entry, dict)
     ]
-    if ctx.is_traditional_ha:
-        # Each box has its OWN WAN: one address per WAN label (PITT1-style).
-        for position, label in enumerate(labels[1:], start=1):
-            link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
-            wan_addresses.append(
-                _wan_address(appliance, link, ctx.label_id(label), wan_template)
+    if interfaces:
+        # Interface mode: one address per manifest row.  The legacy branch
+        # below stays untouched — byte-equality with the proven payloads
+        # (spr1/payload-ec01.json / -ec02.json) depends on it.
+        lan_rows = [row for row in interfaces if row.get("role") == "lan"]
+        wan_rows = [row for row in interfaces if row.get("role") == "wan"]
+        if not lan_rows:
+            raise ValueError(
+                "interface-mode manifest requires at least one LAN interface"
             )
-    modeifs["rtr2"]["applianceIPs"] = wan_addresses
+        lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
+        labels = ctx.wan_labels(appliance)
+        modeifs["rtr1"]["applianceIPs"] = [
+            _interface_lan_address(
+                ctx, appliance, modeifs["rtr1"]["applianceIPs"][0], row
+            )
+            for row in lan_rows
+        ]
+        wan_template = modeifs["rtr2"]["applianceIPs"][0]
+        modeifs["rtr2"]["applianceIPs"] = [
+            _interface_wan_address(ctx, appliance, wan_template, row)
+            for row in wan_rows
+        ]
+    else:
+        # ------------------------------------------------------------- LAN0
+        lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
+        lan_address = modeifs["rtr1"]["applianceIPs"][0]
+        lan_address["ip"] = lan_ip
+        lan_address["mask"] = ctx.lan_mask
+        lan_address["vlan"] = ctx.lan_vlan
+        server = lan_address["dhcpd"]["server"]
+        server["prefix"] = str(ctx.lan_net)
+        server["ipStart"] = str(ctx.lan_net.network_address + 10)
+        server["ipEnd"] = str(ctx.lan_net.broadcast_address - 1)
+        server["gw"] = [ctx.gateway]
+        server["dns"] = list(LAN_DNS)
+        server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
+
+        # ------------------------------------------------------------- WAN0
+        labels = ctx.wan_labels(appliance)
+        # Both peers share the SAME wan0 segment; only the label NAME is swapped
+        # between them (18/19 rule) — never derive the link from the label name.
+        primary_link = ctx.wan_links[0]
+        wan_template = modeifs["rtr2"]["applianceIPs"][0]
+        wan_addresses = [
+            _wan_address(appliance, primary_link, ctx.label_id(labels[0]), wan_template)
+        ]
+        if ctx.is_traditional_ha:
+            # Each box has its OWN WAN: one address per WAN label (PITT1-style).
+            for position, label in enumerate(labels[1:], start=1):
+                link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
+                wan_addresses.append(
+                    _wan_address(appliance, link, ctx.label_id(label), wan_template)
+                )
+        modeifs["rtr2"]["applianceIPs"] = wan_addresses
 
     # ---------------------------------------------------- modeIfs roster
     roster: list[dict[str, Any]] = [modeifs["rtr1"], modeifs["rtr2"]]

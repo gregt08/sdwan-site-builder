@@ -79,6 +79,19 @@
   .vrrp-row button{flex:0 0 auto}
   .vrrp-empty{font-size:12px;color:var(--muted);font-style:italic}
 
+  /* interface rows (issue #15) */
+  .iface-rows{display:flex;flex-direction:column;gap:6px}
+  .iface-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .iface-row select{width:auto;flex:0 0 auto;min-width:76px}
+  .iface-row input[type=text]{flex:1 1 104px;min-width:0}
+  .iface-row .ovr{flex:0 0 auto}
+  .iface-row button{flex:0 0 auto}
+  .iface-empty{font-size:12px;color:var(--muted);font-style:italic}
+  /* multi-interface mode (issue #15): >=1 interface row replaces the legacy
+     single-LAN block and the legacy VRRP instance rows (server derives) */
+  .multi .single-lan{display:none}
+  .multi .legacy-vrrp{display:none}
+
   /* live source-status badges (issue #17) */
   .badges{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
   .badge{font-size:11px;font-weight:650;border-radius:999px;padding:2px 9px;white-space:nowrap;border:1px solid transparent}
@@ -239,6 +252,7 @@ const IDS_MODES = ["off","ids","ips_lookaside","ips_inline"];
 const TIERS = ["Unlimited","1 Gbps","200 Mbps","50 Mbps"];
 const DEPLOYMENT_TYPES = ["edge_ha","traditional_ha","standalone"];
 const VRRP_SIDES = ["lan","wan"];
+const INTERFACE_ROLES = ["lan","wan"];
 const DEFAULT_TEMPLATES = ["Default Template Group","SEC","PEER-PRIORITY"];
 const DEFAULT_WAN_LABELS = ["LOCAL_INET","LOCAL_INET2"];
 const DEFAULT_WAN_LABELS_EC02 = ["LOCAL_INET2","LOCAL_INET"];
@@ -345,6 +359,8 @@ function newSite(){
     lan: "", vlan: "", vlanTouched: false,
     ipOverride: { gateway: false, ec01: false, ec02: false },
     gw: "", ec1: "", ec2: "",
+    // multi-interface mode (issue #15): [] -> legacy single-LAN payload
+    interfaces: [],
     deployment_type: d.deployment, vrrpInstances: [], pri1: 200, pri2: 128,
     hpe_sse: d.hpe_sse, mist: d.mist, ids_mode: d.ids_mode, adv: d.adv,
     templates: d.templates, region: d.region, tier: d.tier,
@@ -356,6 +372,45 @@ function newSite(){
   // traditional_ha -> one wan instance on vlan 10 with a blank VIP.
   s.vrrpInstances = defaultInstances(s.deployment_type, s.vlan, "");
   return s;
+}
+
+/* --------------------------------------------------- interface rows (#15) */
+/**
+ * One interface row for ``s.interfaces``.  The FIRST row (``first``) is
+ * prefilled from the legacy single-LAN fields already on the card — subnet,
+ * VLAN, gateway — and inherits the legacy lan-side VRRP toggle, so turning a
+ * spec into multi-interface mode starts from what is already there.  Every
+ * later row starts blank (role lan; the role select switches it to wan).
+ * ``gwTouched`` is UI-only state: an untouched gateway follows the row's
+ * subnet, a typed one is kept (and re-checked server-side).
+ */
+function newInterface(s, first){
+  const blank = { role: "lan", vlan: "", cidr: "", dhcp: false,
+                  gateway: "", gwTouched: false, label: "",
+                  vrrp: false, vip: "" };
+  if (!first) return blank;
+  const lan = String(s.lan || "").trim();
+  return Object.assign(blank, {
+    vlan: s.vlan || defaultVlan(lan) || "",
+    cidr: lan,
+    gateway: String(s.gw || "").trim(),
+    gwTouched: !!s.ipOverride.gateway,
+    // a site whose legacy VRRP block has a lan-side instance keeps VRRP on
+    // the first row (the manifest derives the same instance anyway)
+    vrrp: (s.vrrpInstances || []).some(it => it.side === "lan")
+  });
+}
+
+/** First WAN label name — what the label select shows for a blank state. */
+function defaultWanLabel(){
+  const list = optList("orchestrator", "wan_labels", DEFAULT_WAN_LABELS);
+  return list.length ? String(list[0]) : "";
+}
+
+function derivedIfaceGw(cidr){
+  // same /24-in-192.168.0.0/16 rule the server applies to a LAN row
+  const base = parseLan(cidr);
+  return base ? base + ".1" : "";
 }
 
 /* --------------------------------------------------------- derivation helpers */
@@ -425,7 +480,7 @@ function lanField(s){
     ? `${free.length} free /24${free.length === 1 ? "" : "s"} from the live occupied set`
     : "loading free-subnet list&hellip;";
   return `
-    <div class="field span2" data-f="lan_cidr">
+    <div class="field span2 single-lan" data-f="lan_cidr">
       <label>LAN subnet (/24 in 192.168.0.0/16) <span class="ovr">${hint}</span></label>
       <div class="iprow">
         <select data-field="lan_cidr" aria-label="Next free LAN subnet">
@@ -448,8 +503,11 @@ function cardHTML(s, i){
   const chk = (field, checked, label, cls) =>
     `<div class="field check${cls ? " " + cls : ""}" data-f="${field}"><label class="chk"><input type="checkbox" data-field="${field}"${checked ? " checked" : ""}> ${label}</label><div class="msg" data-msg="${field}"></div></div>`;
 
+  // >=1 interface row -> multi-interface mode: the single-LAN block and the
+  // legacy VRRP rows are hidden (CSS .multi) and the payload switches over.
+  const multi = (s.interfaces || []).length > 0;
   return `
-  <section class="site-card${s.deployment_type === "standalone" ? " ha-off" : ""}" data-idx="${i}">
+  <section class="site-card${s.deployment_type === "standalone" ? " ha-off" : ""}${multi ? " multi" : ""}" data-idx="${i}">
     <div class="card-head"><span class="card-num">Site ${i + 1}</span><span class="card-status" data-status>${esc(s.status)}</span></div>
     <div class="grid2">
       ${g("name", `<label>Site name <span class="ovr" data-collide="name" title="Checked against Mist org sites and saved sites"></span></label><input type="text" data-field="name" value="${esc(s.name)}" placeholder="Spring-Taylor" autocomplete="off">`)}
@@ -461,12 +519,14 @@ function cardHTML(s, i){
       ${g("lat", `<label>Latitude <button type="button" class="mini" data-geocode title="Resolve lat/lng from the address via Nominatim">Geocode</button></label><input type="text" inputmode="decimal" data-field="lat" value="${esc(s.lat)}" placeholder="optional">`)}
       ${g("lng", `<label>Longitude</label><input type="text" inputmode="decimal" data-field="lng" value="${esc(s.lng)}" placeholder="optional">`)}
       <div class="field span2" data-f="geocode"><div class="msg" data-msg="geocode"></div></div>
-      <div class="section">LAN / VLAN / appliance IPs</div>
+      <div class="section single-lan">LAN / VLAN / appliance IPs</div>
       ${lanField(s)}
-      ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`)}
-      ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway)}
-      ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01)}
-      ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only")}
+      ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`, "single-lan")}
+      ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway, "single-lan")}
+      ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01, "single-lan")}
+      ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only single-lan")}
+      <div class="section">Interfaces</div>
+      ${ifaceSectionHTML(s)}
       <div class="section">Deployment / HA / failover</div>
       ${sel("deployment_type", staticList("deployment_types", DEPLOYMENT_TYPES), s.deployment_type, "Deployment type")}
       <div class="ha-off-note">Standalone &mdash; single-appliance semantics: the manifest carries <code>ec01_ip</code> only; EC02, VRRP instances and failover fields are dropped.</div>
@@ -505,13 +565,57 @@ function vrrpRowsHTML(s){
           <button type="button" class="mini" data-vrrp-del="${n}" title="Remove this VRRP instance">remove</button>
         </div>`).join("");
   return `
-      <div class="field span2 ha-only" data-f="vrrp">
+      <div class="field span2 ha-only legacy-vrrp" data-f="vrrp">
         <label>VRRP instances
           <button type="button" class="mini" data-vrrp-add title="Add a VRRP instance">+ add instance</button>
         </label>
         <div class="vrrp-rows">${rows || `<div class="vrrp-empty">No instances yet &mdash; HA needs at least one.</div>`}</div>
         <div style="font-size:11px;color:var(--muted)">Side <code>lan</code> or <code>wan</code> (either HA type may use both); the VRRP group defaults to the VLAN. Hidden for standalone.</div>
         <div class="msg" data-msg="vrrp"></div>
+      </div>`;
+}
+
+/* ----------------------------------------------------- interface rows (#15) */
+/** One interface row: role, vlan, subnet, addressing, VRRP, remove. */
+function ifaceRowHTML(row, n){
+  const wan = row.role === "wan";
+  // LAN rows edit the gateway; WAN rows pick a label from the live list and
+  // carry the explicit VRRP VIP (a LAN row's VIP is its derived gateway).
+  const addr = wan
+    ? `<select data-field="iface_label_${n}" aria-label="WAN label">${opts(optList("orchestrator", "wan_labels", DEFAULT_WAN_LABELS), row.label)}</select>`
+    : `<input type="text" data-field="iface_gateway_${n}" value="${esc(row.gateway)}" placeholder="gateway (derived .1)" aria-label="LAN gateway">`;
+  const vip = (wan && row.vrrp)
+    ? `<input type="text" data-field="iface_vip_${n}" value="${esc(row.vip)}" placeholder="VRRP VIP (IPv4)" aria-label="VRRP VIP">`
+    : "";
+  return `
+        <div class="iface-row" data-iface-row="${n}">
+          <select data-field="iface_role_${n}" title="Interface role">${opts(INTERFACE_ROLES, row.role)}</select>
+          <input type="text" inputmode="numeric" data-field="iface_vlan_${n}" value="${esc(row.vlan)}" placeholder="VLAN (1-4094)" aria-label="VLAN">
+          <input type="text" data-field="iface_cidr_${n}" value="${esc(row.cidr)}" placeholder="192.168.x.0/24" autocomplete="off" aria-label="Interface subnet">
+          <label class="ovr"><input type="checkbox" data-field="iface_dhcp_${n}"${row.dhcp ? " checked" : ""}> DHCP</label>
+          ${addr}
+          <label class="ovr"><input type="checkbox" data-field="iface_vrrp_${n}"${row.vrrp ? " checked" : ""}> VRRP</label>
+          ${vip}
+          <button type="button" class="mini" data-iface-del="${n}" title="Remove this interface">remove</button>
+        </div>`;
+}
+
+function ifaceRowsHTML(s){
+  const rows = (s.interfaces || []).map((row, n) => ifaceRowHTML(row, n)).join("");
+  return `<div class="iface-rows">${rows
+    || `<div class="iface-empty">No interface rows &mdash; legacy single-LAN mode (the payload sends no interfaces key).</div>`}</div>`;
+}
+
+/** The whole Interfaces section: rows + add button + messages. */
+function ifaceSectionHTML(s){
+  return `
+      <div class="field span2" data-f="interfaces">
+        <label>Interfaces <span class="ovr">1+ rows = multi-interface mode</span>
+          <button type="button" class="mini" data-iface-add title="Add an interface row">+ add interface</button>
+        </label>
+        ${ifaceRowsHTML(s)}
+        <div style="font-size:11px;color:var(--muted)">The first row starts from the LAN fields above and inherits their VRRP toggle. Appliance addresses are derived, never typed: LAN gateway <code>.1</code> / EC01 <code>.2</code> / EC02 <code>.3</code>, WAN nexthop <code>.1</code> / EC01 <code>.30</code> / EC02 <code>.31</code>. LAN rows need a free /24 inside 192.168.0.0/16; WAN rows may sit in the lab uplinks (192.168.92/93.0/24). A LAN row's VRRP VIP is its gateway; a toggled WAN row needs an explicit VIP. Interface <code>cidr</code> is free text until the subnet picker is wired to it.</div>
+        <div class="msg" data-msg="interfaces"></div>
       </div>`;
 }
 
@@ -602,6 +706,14 @@ function handleFieldEvent(el){
       }
     }
     clearMsg(i, key === "gateway" ? "gateway_ip" : key + "_ip");
+    return;
+  }
+
+  // Interface rows (issue #15): iface_<part>_<n> — role, vlan, cidr, dhcp,
+  // gateway (lan) / label (wan), vrrp toggle and the explicit wan vip.
+  const ifaceM = /^iface_(role|vlan|cidr|dhcp|gateway|label|vrrp|vip)_(\d+)$/.exec(field);
+  if (ifaceM){
+    handleIfaceEvent(s, i, ifaceM[1], Number(ifaceM[2]), el);
     return;
   }
 
@@ -729,6 +841,45 @@ function handleFieldEvent(el){
   clearMsg(i, field);
 }
 
+/** One interface-row edit (issue #15).  Layout changes (role, VRRP toggle)
+ *  re-render the card; text edits only touch state so focus is kept. */
+function handleIfaceEvent(s, i, part, n, el){
+  const row = (s.interfaces || [])[n];
+  if (!row) return;
+  if (part === "role"){
+    row.role = el.value;
+    // role decides which address control the row renders (gateway vs label,
+    // and the wan VRRP VIP field) — a blank wan label must not leave state
+    // empty while the select already shows the first live option.
+    if (row.role === "wan" && !row.label) row.label = defaultWanLabel();
+    renderCards();
+  } else if (part === "vlan"){
+    row.vlan = el.value;
+  } else if (part === "cidr"){
+    row.cidr = el.value;
+    // an untouched gateway follows the row's subnet (legacy derived-IP rule);
+    // a typed one is kept and re-checked by the server on save.
+    if (row.role === "lan" && !row.gwTouched){
+      const gw = derivedIfaceGw(row.cidr);
+      if (gw){ row.gateway = gw; setField(i, "iface_gateway_" + n, gw); }
+    }
+  } else if (part === "dhcp"){
+    row.dhcp = el.checked;
+  } else if (part === "gateway"){
+    row.gateway = el.value;
+    row.gwTouched = true;
+  } else if (part === "label"){
+    row.label = el.value;
+  } else if (part === "vrrp"){
+    row.vrrp = el.checked;
+    renderCards();          // the wan VIP field only exists while toggled on
+  } else if (part === "vip"){
+    row.vip = el.value;
+  }
+  // interface-mode errors are all keyed 'interfaces' server-side
+  clearMsg(i, "interfaces");
+}
+
 /** Multi-select fields (issue #16): value is the ordered selection array. */
 function isMultiField(field){
   return field === "template_groups" || field === "wan_ec01" || field === "wan_ec02";
@@ -748,6 +899,33 @@ cardsEl.addEventListener("click", e => {
   if (geo){
     const geoCard = geo.closest(".site-card");
     if (geoCard) doGeocode(Number(geoCard.dataset.idx), geo);
+    return;
+  }
+  const ifaceAdd = e.target.closest("[data-iface-add]");
+  if (ifaceAdd){
+    const addCard = ifaceAdd.closest(".site-card");
+    if (addCard){
+      const ai = Number(addCard.dataset.idx);
+      const as = sites[ai];
+      as.interfaces = as.interfaces || [];
+      // first row seeds from the legacy LAN fields; later rows start blank
+      as.interfaces.push(newInterface(as, as.interfaces.length === 0));
+      renderCards();
+      clearMsg(ai, "interfaces");
+    }
+    return;
+  }
+  const ifaceDel = e.target.closest("[data-iface-del]");
+  if (ifaceDel){
+    const delCard = ifaceDel.closest(".site-card");
+    if (delCard){
+      const di = Number(delCard.dataset.idx);
+      const ds = sites[di];
+      (ds.interfaces || []).splice(Number(del.dataset.ifaceDel), 1);
+      // dropping the last row returns the site to legacy single-LAN mode
+      renderCards();
+      clearMsg(di, "interfaces");
+    }
     return;
   }
   const add = e.target.closest("[data-vrrp-add]");
@@ -785,39 +963,63 @@ cardsEl.addEventListener("click", e => {
 
 /* ------------------------------------------------------------------ payload */
 function payload(){
-  return sites.map(s => ({
-    name: String(s.name).trim(),
-    code: String(s.code).trim(),
-    address: String(s.address).trim(),
-    country_code: s.country,
-    timezone: s.timezone,
-    lat: numOrNull(s.lat),
-    lng: numOrNull(s.lng),
-    notes: s.notes,
-    lan_cidr: String(s.lan).trim(),
-    vlan: intOrNull(s.vlan),
-    gateway_ip: s.ipOverride.gateway ? String(s.gw).trim() : null,
-    ec01_ip: s.ipOverride.ec01 ? String(s.ec1).trim() : null,
-    ec02_ip: (s.deployment_type !== "standalone" && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
-    deployment_type: s.deployment_type,
-    vrrp: s.deployment_type === "standalone" ? null : {
-      instances: s.vrrpInstances.map(it => ({
-        side: it.side,
-        vlan: intOrNull(it.vlan),
-        vip: String(it.vip || "").trim()
-      })),
-      ec01_priority: intOrNull(s.pri1),
-      ec02_priority: intOrNull(s.pri2)
-    },
-    hpe_sse: !!s.hpe_sse,
-    mist_onboarding: !!s.mist,
-    ids_mode: s.ids_mode,
-    advanced_security_license: !!s.adv,
-    template_groups: toArray(s.templates),
-    region: s.region,
-    base_license_tier: s.tier,
-    wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) }
-  }));
+  return sites.map(s => {
+    const ifaces = Array.isArray(s.interfaces) ? s.interfaces : [];
+    // >=1 interface row -> interface mode (issue #15): the legacy LAN /
+    // VLAN / appliance-IP fields are sent blank (the server ignores them and
+    // derives the lan block from the first LAN row), and vrrp.instances is
+    // sent empty so the server derives it from the per-row toggles.
+    const multi = ifaces.length > 0;
+    const out = {
+      name: String(s.name).trim(),
+      code: String(s.code).trim(),
+      address: String(s.address).trim(),
+      country_code: s.country,
+      timezone: s.timezone,
+      lat: numOrNull(s.lat),
+      lng: numOrNull(s.lng),
+      notes: s.notes,
+      lan_cidr: multi ? "" : String(s.lan).trim(),
+      vlan: multi ? null : intOrNull(s.vlan),
+      gateway_ip: !multi && s.ipOverride.gateway ? String(s.gw).trim() : null,
+      ec01_ip: !multi && s.ipOverride.ec01 ? String(s.ec1).trim() : null,
+      ec02_ip: (!multi && s.deployment_type !== "standalone" && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
+      deployment_type: s.deployment_type,
+      vrrp: s.deployment_type === "standalone" ? null : {
+        instances: multi ? [] : s.vrrpInstances.map(it => ({
+          side: it.side,
+          vlan: intOrNull(it.vlan),
+          vip: String(it.vip || "").trim()
+        })),
+        ec01_priority: intOrNull(s.pri1),
+        ec02_priority: intOrNull(s.pri2)
+      },
+      hpe_sse: !!s.hpe_sse,
+      mist_onboarding: !!s.mist,
+      ids_mode: s.ids_mode,
+      advanced_security_license: !!s.adv,
+      template_groups: toArray(s.templates),
+      region: s.region,
+      base_license_tier: s.tier,
+      wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) }
+    };
+    if (multi) out.interfaces = ifaces.map(row => {
+      const wan = row.role === "wan";
+      return {
+        role: wan ? "wan" : "lan",
+        vlan: intOrNull(row.vlan),
+        cidr: String(row.cidr || "").trim(),
+        dhcp: !!row.dhcp,
+        // appliance addresses are derived server-side; gateway is the one
+        // LAN value a user may override, vip the explicit WAN-side VIP.
+        gateway: wan ? null : (String(row.gateway || "").trim() || null),
+        label: wan ? String(row.label || "").trim() : "",
+        vrrp: !!row.vrrp,
+        vip: wan ? String(row.vip || "").trim() : ""
+      };
+    });
+    return out;
+  });
 }
 
 function applyResult(data){
@@ -968,6 +1170,14 @@ async function loadOptions(){
     const w1 = multi("wan_ec01"), w2 = multi("wan_ec02");
     if (w1) s.wan_ec01 = w1;
     if (w2) s.wan_ec02 = w2;
+    // per-interface WAN label selects (issue #15): a late live list can drop
+    // the label a row's state holds — re-sync from what the select shows so
+    // a save never submits an invisible stale label.
+    (s.interfaces || []).forEach((row, n) => {
+      if (row.role !== "wan") return;   // only wan rows render the label select
+      const el = card.querySelector(`select[data-field="iface_label_${n}"]`);
+      if (el && el.value) row.label = el.value;
+    });
   });
   sites.forEach((_, i) => {
     checkCollisions(i);   // Mist name/code data just arrived

@@ -62,6 +62,11 @@ DEFAULT_WAN_ECO2: list[str] = ["LOCAL_INET2", "LOCAL_INET"]
 DEPLOYMENT_TYPES: list[str] = ["edge_ha", "traditional_ha", "standalone"]
 VRRP_SIDES: list[str] = ["lan", "wan"]
 
+#: Interface roles (issue #15): a site may define multiple LAN and/or WAN
+#: interfaces, each with its own VLAN, address (static or DHCP), label
+#: (WAN) and VRRP toggle.
+INTERFACE_ROLES: list[str] = ["lan", "wan"]
+
 
 # ------------------------------------------------------------------- schemas
 class WanLabels(BaseModel):
@@ -113,6 +118,28 @@ class VrrpInput(BaseModel):
     ec02_priority: int | None = None
 
 
+class InterfaceInput(BaseModel):
+    """One interface row (issue #15): a LAN or WAN segment of the site.
+
+    Appliance addresses are DERIVED from ``cidr`` at manifest build time
+    (LAN ``.1``/``.2``/``.3``, WAN nexthop ``.1`` / ``.30``/``.31``) — users
+    never type them.  ``gateway`` only means something on a LAN row, ``label``
+    only on a WAN row (name form — same live list as ``wan_labels``) and
+    ``vip`` is the explicit WAN-side VRRP address (a LAN row's VIP is its
+    gateway).  ``[]`` is rejected by ``app.validate`` (a site needs >= 1
+    interface, >= 1 of them a LAN).
+    """
+
+    role: Literal[tuple(INTERFACE_ROLES)] = "lan"
+    vlan: int | None = None
+    cidr: str = ""
+    dhcp: bool = False
+    gateway: str | None = None
+    label: str = ""
+    vrrp: bool = False
+    vip: str = ""
+
+
 class SiteInput(BaseModel):
     """One client-site spec as posted by the form / API client."""
 
@@ -130,6 +157,13 @@ class SiteInput(BaseModel):
     gateway_ip: str | None = None
     ec01_ip: str | None = None
     ec02_ip: str | None = None
+
+    #: Issue #15: multi-interface mode.  ``None`` -> legacy single-LAN path
+    #: (manifest is byte-identical to before, no ``interfaces`` key); a list
+    #: (even ``[]``) switches to interface mode, where the legacy
+    #: lan_cidr/vlan/gateway/ec01_ip/ec02_ip fields are ignored and the
+    #: manifest's ``lan`` block is derived from the first LAN interface.
+    interfaces: list[InterfaceInput] | None = Field(default=None, max_length=16)
 
     deployment_type: Literal["edge_ha", "traditional_ha", "standalone"] = "edge_ha"
     #: Legacy input only (issue #9): consulted when ``deployment_type`` is
@@ -218,6 +252,16 @@ class SiteInput(BaseModel):
                 for key in ("ec01_priority", "ec02_priority"):
                     if isinstance(vrrp.get(key), bool):
                         vrrp[key] = "not-an-integer"
+            interfaces = data.get("interfaces")
+            if isinstance(interfaces, list):
+                fixed_ifaces: list[Any] = []
+                for iface in interfaces:
+                    if isinstance(iface, dict):
+                        iface = dict(iface)
+                        if isinstance(iface.get("vlan"), bool):
+                            iface["vlan"] = "not-an-integer"  # forces a clean validation error
+                    fixed_ifaces.append(iface)
+                data["interfaces"] = fixed_ifaces
         return data
 
 
@@ -259,8 +303,60 @@ def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
     return str(ipaddress.ip_address(str(raw).strip()))
 
 
+def interface_addresses(iface: InterfaceInput) -> dict[str, str]:
+    """Derived appliance addresses for one interface — never user-typed.
+
+    LAN rows: gateway ``.1``, ec01 ``.2``, ec02 ``.3``.  WAN rows: nexthop
+    ``.1``, ec01 ``.30``, ec02 ``.31`` (the proven ``plan.json`` values).
+    Both the manifest build and ``app.validate``'s per-site duplicate-IP
+    check read this one function so they can never disagree.
+    """
+    net = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
+    base = net.network_address
+    if iface.role == "lan":
+        return {
+            "gateway": _host(iface.gateway, net, 1),
+            "ec01_ip": str(base + 2),
+            "ec02_ip": str(base + 3),
+        }
+    return {
+        "nexthop": str(base + 1),
+        "ec01_ip": str(base + 30),
+        "ec02_ip": str(base + 31),
+    }
+
+
+def derived_interface_vrrp_instances(site: SiteInput) -> list[dict[str, Any]]:
+    """VRRP instances derived from the per-interface toggles (issue #15).
+
+    Explicit ``vrrp.instances`` always win (the caller only reaches this when
+    the list is empty).  A LAN row's VIP is its gateway; a WAN row must carry
+    the explicit ``vip`` (``app.validate`` rejects a toggled WAN row without
+    one before a save can happen).
+    """
+    out: list[dict[str, Any]] = []
+    for iface in site.interfaces or []:
+        if not iface.vrrp:
+            continue
+        addrs = interface_addresses(iface)
+        vip = addrs["gateway"] if iface.role == "lan" else str(iface.vip or "").strip()
+        out.append(
+            {
+                "side": iface.role,
+                "vlan": iface.vlan,
+                "vip": vip,
+                "group": iface.vlan,
+            }
+        )
+    return out
+
+
 def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[str, Any]:
     """Build the exported manifest (schema v2) with keys in contract order."""
+    if site.interfaces is not None:
+        # Interface mode (issue #15): separate builder so the legacy body
+        # below stays byte-for-byte what it has always been.
+        return _build_interface_manifest(site, generated_utc)
     net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
     vlan = site.vlan
     deployment = site.deployment_type
@@ -323,6 +419,150 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
             "ec01_ip": _host(site.ec01_ip, net, 2),
             "ec02_ip": ec02_ip,
         },
+        # Derived: true only for edge_ha — kept for pipeline compat.
+        "edge_ha": deployment == "edge_ha",
+        "deployment_type": deployment,
+        "vrrp": vrrp,
+        "wan_labels": {
+            "ec01": list(site.wan_labels.ec01),
+            "ec02": list(site.wan_labels.ec02),
+        },
+        "region": site.region,
+        "template_groups": [
+            g.strip() for g in site.template_groups if str(g).strip()
+        ],
+        "base_license_tier": {
+            "display": site.base_license_tier,
+            "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),
+        },
+        "advanced_security_license": bool(site.advanced_security_license),
+        "ids_mode": site.ids_mode,
+        "hpe_sse": bool(site.hpe_sse),
+        "mist_onboarding": bool(site.mist_onboarding),
+    }
+
+
+def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dict[str, Any]:
+    """Interface-mode manifest (issue #15): ``interfaces`` inserted after ``lan``.
+
+    The legacy ``lan`` block is derived from the FIRST LAN interface so every
+    pipeline stage that reads ``lan`` keeps working unchanged, and all
+    appliance addresses come from :func:`interface_addresses` (derived, never
+    typed).  Key order otherwise matches the v2 contract exactly.
+    """
+    if generated_utc is None:
+        generated_utc = datetime.now(timezone.utc).isoformat()
+
+    deployment = site.deployment_type
+    standalone = deployment == "standalone"
+    lan_ifaces = [i for i in (site.interfaces or []) if i.role == "lan"]
+
+    if lan_ifaces:
+        first = lan_ifaces[0]
+        net = ipaddress.ip_network(str(first.cidr).strip(), strict=False)
+        first_addrs = interface_addresses(first)
+        lan_block: dict[str, Any] = {
+            "cidr": str(net),
+            "vlan": first.vlan,
+            "gateway": first_addrs["gateway"],
+            "ec01_ip": first_addrs["ec01_ip"],
+            "ec02_ip": None if standalone else first_addrs["ec02_ip"],
+        }
+    else:
+        # app.validate rejects a site with no LAN interface; fall back to the
+        # legacy fields so this fails exactly like the legacy path would
+        # (blank lan_cidr) instead of inventing a new error type.
+        net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
+        lan_block = {
+            "cidr": str(net),
+            "vlan": site.vlan,
+            "gateway": _host(site.gateway_ip, net, 1),
+            "ec01_ip": _host(site.ec01_ip, net, 2),
+            "ec02_ip": None if standalone else _host(site.ec02_ip, net, 3),
+        }
+
+    entries: list[dict[str, Any]] = []
+    for iface in site.interfaces or []:
+        inet = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
+        addrs = interface_addresses(iface)
+        if iface.role == "lan":
+            entry: dict[str, Any] = {
+                "role": "lan",
+                "vlan": iface.vlan,
+                "cidr": str(inet),
+                "dhcp": bool(iface.dhcp),
+                "gateway": addrs["gateway"],
+                "ec01_ip": addrs["ec01_ip"],
+                "ec02_ip": None if standalone else addrs["ec02_ip"],
+            }
+            vip = addrs["gateway"] if iface.vrrp else ""
+        else:
+            entry = {
+                "role": "wan",
+                "vlan": iface.vlan,
+                "cidr": str(inet),
+                "dhcp": bool(iface.dhcp),
+                "label": str(iface.label or "").strip(),
+                "nexthop": addrs["nexthop"],
+                "ec01_ip": addrs["ec01_ip"],
+                "ec02_ip": None if standalone else addrs["ec02_ip"],
+            }
+            vip = str(iface.vip or "").strip() if iface.vrrp else ""
+        entry["vip"] = vip
+        entry["vrrp"] = bool(iface.vrrp)
+        entries.append(entry)
+
+    # ------------------------------------------- VRRP (issue #9 + #15 rules)
+    if deployment != "standalone":
+        vrrp_in = site.vrrp if site.vrrp is not None else VrrpInput()
+        instances: list[dict[str, Any]] = []
+        for inst in vrrp_in.instances:
+            instances.append(
+                {
+                    "side": inst.side,
+                    "vlan": inst.vlan,
+                    "vip": str(inst.vip or "").strip(),
+                    "group": inst.group if inst.group is not None else inst.vlan,
+                }
+            )
+        if not instances:
+            # explicit instances always win; otherwise derive from toggles.
+            instances = derived_interface_vrrp_instances(site)
+        if not instances:
+            # unreachable through the API (validate rejects an HA site with
+            # neither); mirrors the legacy fallback for direct callers.
+            instances = [derived_vrrp_instance(site)]
+        ec01_pri = vrrp_in.ec01_priority
+        if ec01_pri is None:
+            ec01_pri = site.ec01_priority
+        ec02_pri = vrrp_in.ec02_priority
+        if ec02_pri is None:
+            ec02_pri = site.ec02_priority
+        vrrp: dict[str, Any] | None = {
+            "instances": instances,
+            "ec01_priority": ec01_pri if ec01_pri is not None else 200,
+            "ec02_priority": ec02_pri if ec02_pri is not None else 128,
+        }
+    else:
+        vrrp = None
+
+    return {
+        "schema_version": 2,
+        "generated_utc": generated_utc,
+        "site": {
+            "name": site.name,
+            "code": site.code,
+            "address": site.address,
+            "country_code": site.country_code,
+            "timezone": site.timezone,
+            "lat": site.lat,
+            "lng": site.lng,
+            "geocode_needed": (site.lat is None or site.lng is None),
+            "notes": site.notes,
+        },
+        "lan": lan_block,
+        # Interface mode only (issue #15): never emitted on the legacy path.
+        "interfaces": entries,
         # Derived: true only for edge_ha — kept for pipeline compat.
         "edge_ha": deployment == "edge_ha",
         "deployment_type": deployment,

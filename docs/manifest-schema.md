@@ -129,6 +129,98 @@ PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and
 - `template_groups` must match the reference site set exactly.
 - `deployment_lane`: `wizard` (default) | `preconfig_ztp`. Selects how EdgeConnect config is delivered. `wizard` emits the appliance-approval wizard payloads (`wizard-ec0N.json`). `preconfig_ztp` stages the same config on the Orchestrator as preconfig YAML **before** appliance approval (ZTP): `POST /gms/appliance/preconfiguration/validate` + `POST /gms/appliance/preconfiguration` (form data, `configData` = base64 of the YAML, `autoApply: false`). VRRP, DHCP failover, and cluster-init remain post-approval steps in both lanes (documented in the YAML header). The CLI can override the manifest with `--lane`.
 
+## Interfaces mode (issue #15)
+
+A site may carry an optional `interfaces` list instead of the single-LAN
+fields. **1+ rows = interface mode**: the payload switches over completely;
+with no `interfaces` key the legacy single-LAN path above runs unchanged
+(byte-identical manifest, no `interfaces` key).
+
+### Input rows (`SiteInput.interfaces`, max 16)
+
+| field | type | applies to | meaning |
+|---|---|---|---|
+| `role` | `lan` \| `wan` | both | segment role (default `lan`) |
+| `vlan` | int 1-4094 | both | required, unique per site |
+| `cidr` | string | both | the segment's /24 (free text today, see scope note) |
+| `dhcp` | bool | both | DHCP server on this segment |
+| `gateway` | IPv4 | LAN only | optional override of the derived `.1` |
+| `label` | string | WAN only | WAN label **name** (live list, `A-Z 0-9 _ -`) |
+| `vrrp` | bool | both | enable VRRP on this segment |
+| `vip` | IPv4 | WAN only | explicit WAN-side VRRP address |
+
+A site needs **>= 1 interface, >= 1 of them a LAN**; `[]` is rejected
+("at least one interface is required").
+
+### Derived values (never user-entered)
+
+Appliance addresses are computed from the row's `cidr` at manifest build
+time by `app.schemas.interface_addresses`:
+
+- **LAN rows**: gateway `.1`, ec01 `.2`, ec02 `.3` — e.g.
+  `192.168.40.0/24` → gateway `192.168.40.1`, ec01 `.2`, ec02 `.3`.
+- **WAN rows**: nexthop `.1`, ec01 `.30`, ec02 `.31` — e.g.
+  `192.168.92.0/24` → nexthop `192.168.92.1`, ec01 `.30`, ec02 `.31`.
+- A **LAN row's VRRP VIP is always its gateway** (`.1`, or the `gateway`
+  override); a **WAN row's VIP is the explicit `vip`** field.
+- `gateway` is only meaningful on a LAN row, `label`/`vip` only on a WAN
+  row; the pipeline reads the derived values, never raw user input.
+
+### Manifest shape
+
+`interfaces` is inserted **immediately after `lan`**; every other key keeps
+the v2 contract order:
+
+`schema_version, generated_utc, site, lan, interfaces, edge_ha, deployment_type, vrrp, wan_labels, region, template_groups, base_license_tier, advanced_security_license, ids_mode, hpe_sse, mist_onboarding`
+
+```json
+"lan":    { "cidr": "192.168.40.0/24", "vlan": 40, "gateway": "192.168.40.1",
+            "ec01_ip": "192.168.40.2", "ec02_ip": "192.168.40.3" },
+"interfaces": [
+  { "role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "dhcp": false,
+    "gateway": "192.168.40.1", "ec01_ip": "192.168.40.2",
+    "ec02_ip": "192.168.40.3", "vip": "192.168.40.1", "vrrp": true },
+  { "role": "wan", "vlan": 92, "cidr": "192.168.92.0/24", "dhcp": false,
+    "label": "LOCAL_INET", "nexthop": "192.168.92.1",
+    "ec01_ip": "192.168.92.30", "ec02_ip": "192.168.92.31",
+    "vip": "", "vrrp": false }
+]
+```
+
+- The legacy `lan` block is derived from the **first LAN interface**, so
+  every pipeline stage that reads `lan` keeps working unchanged.
+- `wan_labels` still comes from the legacy `wan_labels` pair (the peer
+  18/19 swap); WAN rows carry their own `label` name for the address rows.
+- `vrrp.instances` are derived from the per-row `vrrp` toggles when the
+  input sends an empty list (LAN VIP = gateway, WAN VIP = the row's `vip`);
+  an explicit instance list always wins. `standalone` drops `vrrp` to
+  `null` and `ec02_ip` to `null` on every row, exactly as before.
+- **Cross-site dedup is LAN-only**: WAN rows skip the reserved list only
+  (lab WANs legitimately live inside `192.168.92/93.0/24`); duplicate IPs
+  are checked **per site**, duplicate VLANs across the whole submission.
+
+### Legacy fields in interface mode
+
+The UI sends `lan_cidr: ""`, `vlan: null`, `gateway_ip/ec01_ip/ec02_ip:
+null` and `vrrp.instances: []` — the server **ignores** them and derives
+everything from the rows. Sending neither the legacy fields nor any
+interface row is the legacy path (blank `lan_cidr` then errors under
+`lan_cidr` as always).
+
+### Errors
+
+Every interface-mode message — row rules, VRRP derivation failures, and the
+HA "needs a VRRP-enabled interface" gate — is keyed under the single
+visible section name **`interfaces`**
+(`{"interfaces": ["interface 2 (wan): ..."]}`), never under `lan_cidr`,
+`vlan`, `vrrp` or the IP fields.
+
+### Scope note
+
+`cidr` on an interface row is **free text for now** (validated as an IPv4
+/24, LAN rows additionally inside `192.168.0.0/16`); wiring it to the
+reserved/saved subnet picker is deferred — see issue #15.
+
 ## v1 (deprecated)
 
 v1 manifests had `schema_version: 1`, a boolean `edge_ha` as input, and `vrrp: {group, ec01_priority, ec02_priority}` (single group, LAN side only). They remain readable: `summarize()` maps `edge_ha: false` to `deployment_type: "standalone"` for the saved-sites table, but new saves always emit v2.

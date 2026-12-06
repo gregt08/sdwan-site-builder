@@ -1,0 +1,492 @@
+"""Issue #15: multi-interface mode — schema, validation, pipeline, frontend.
+
+Four layers, one file:
+
+1. the FROZEN legacy oracle (base commit ``5171747``) proving the legacy
+   single-LAN path still emits a byte-identical manifest;
+2. interface-mode manifest shape (derived LAN/WAN addresses, VRRP toggles);
+3. that manifest driven through ``BuildContext`` -> ``build_deployment`` /
+   ``build_vrrp`` with the values verified by the end-to-end smoke probe;
+4. every interface-mode rejection, all keyed ``interfaces``, plus the
+   frontend controls.
+
+No network, no secrets: validation runs against an empty tmp DATA_DIR.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.schemas import SiteInput, build_manifest  # noqa: E402
+from app.validate import validate_submission  # noqa: E402
+from pipeline.ctx import BuildContext  # noqa: E402
+from pipeline.stages import orch_deploy  # noqa: E402
+
+GENERATED = "2026-12-05T20:00:00Z"
+
+#: Frozen manifest dumped by the BASE commit (5171747) worktree's own
+#: ``app.schemas`` — the legacy path must keep producing exactly this.
+ORACLE = Path(__file__).resolve().parent / "fixtures" / "legacy_oracle_5171747.json"
+#: The same dump, kept in scratch by the generator script; compared when
+#: present so the pinned fixture can never silently drift from the source.
+SCRATCH_ORACLE = Path("/root/.hermes/cache/scratch/legacy_oracle_5171747.json")
+
+#: Standard legacy site: the tests/test_api.py ``site()`` baseline payload.
+LEGACY_PAYLOAD: dict = {
+    "name": "Riverbend",
+    "code": "RVB1",
+    "address": "42 Canal Rd, Riverbend, OH",
+    "country_code": "US",
+    "timezone": "America/New_York",
+    "lat": 39.5,
+    "lng": -84.2,
+    "notes": "",
+    "lan_cidr": "192.168.40.0/24",
+    "vlan": 40,
+    "gateway_ip": "192.168.40.1",
+    "ec01_ip": "192.168.40.2",
+    "ec02_ip": "192.168.40.3",
+    "edge_ha": True,
+    "hpe_sse": True,
+    "mist_onboarding": True,
+    "ids_mode": "ips_lookaside",
+    "advanced_security_license": True,
+    "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+    "region": "NorthAmerica",
+    "base_license_tier": "Unlimited",
+    "wan_labels": {"ec01": "18,19", "ec02": "19,18"},
+    "vrrp": {"instances": [{"side": "lan", "vlan": 40, "vip": "192.168.40.1"}]},
+}
+
+#: Multi-LAN + multi-WAN site (the values below are the ones verified by
+#: the end-to-end smoke probe: 2 LANs, 2 WANs, VRRP on lan0.40 + wan0.93).
+INTERFACES: list[dict] = [
+    {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+    {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24"},
+    {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
+    {"role": "wan", "vlan": 93, "cidr": "192.168.93.0/24", "label": "LOCAL_INET2",
+     "vrrp": True, "vip": "192.168.93.100"},
+]
+
+IFACE_SITE: dict = {
+    "name": "Multi-Test",
+    "code": "MLT1",
+    "address": "1 Test Way, Testville, OH",
+    "country_code": "US",
+    "timezone": "America/New_York",
+    "lat": 39.5,
+    "lng": -84.2,
+    "notes": "",
+    # legacy single-LAN fields left blank — the rows carry everything
+    "lan_cidr": "",
+    "vlan": None,
+    "interfaces": INTERFACES,
+    "deployment_type": "edge_ha",
+    "vrrp": {"instances": []},
+    "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+    "region": "NorthAmerica",
+    "base_license_tier": "Unlimited",
+    "ids_mode": "ips_lookaside",
+    "hpe_sse": True,
+    "mist_onboarding": True,
+    "advanced_security_license": True,
+}
+
+
+def iface_site(**overrides) -> SiteInput:
+    """Interface-mode baseline site (deep-copied rows so edits never leak)."""
+    payload = dict(IFACE_SITE)
+    payload["interfaces"] = [dict(row) for row in INTERFACES]
+    payload.update(overrides)
+    return SiteInput(**payload)
+
+
+def iface_errors(site: SiteInput, data_dir: Path) -> dict[str, list[str]]:
+    """``{field: messages}`` for site 0 against an empty DATA_DIR."""
+    errors, _warnings = validate_submission(
+        [site], data_dir, options=None, occupied=None
+    )
+    return errors.get("0") or {}
+
+
+def assert_iface_keyed(errs: dict[str, list[str]]) -> None:
+    """Interface-mode failures live under `interfaces`, never the legacy keys."""
+    assert "interfaces" in errs, f"expected an interfaces error, got {list(errs)}"
+    for legacy in ("lan_cidr", "vlan", "vrrp", "gateway_ip", "ec01_ip",
+                   "ec02_ip", "wan_labels"):
+        assert legacy not in errs, f"{legacy} must stay silent in interface mode: {errs}"
+
+
+# ------------------------------------------------- (a) frozen legacy oracle
+def test_legacy_manifest_matches_frozen_base_5171747() -> None:
+    """The legacy path is byte-frozen against the base commit's own builder.
+
+    The oracle JSON was produced by importing ``app.schemas`` from a
+    worktree at 5171747 (pre-issue-#15) and running ``build_manifest`` on
+    the standard legacy site below.  A regression that changes ANY legacy
+    manifest field — value, type or key order — fails here.
+    """
+    oracle = json.loads(ORACLE.read_text(encoding="utf-8"))
+    try:
+        # CI portability (cf. pipeline/ctx.py _ref): on hosted runners
+        # /root is unreadable — Path.is_file() PROPAGATES that Permission
+        # Error, so probe inside try/except and treat as absent.
+        scratch_present = SCRATCH_ORACLE.is_file()
+        scratch_text = (SCRATCH_ORACLE.read_text(encoding="utf-8")
+                        if scratch_present else None)
+    except OSError:
+        scratch_present, scratch_text = False, None
+    if scratch_present and scratch_text is not None:
+        # same dump the generator wrote to scratch — the pinned copy is the
+        # byte-identical snapshot of it
+        assert json.loads(scratch_text) == oracle
+
+    site = SiteInput(**LEGACY_PAYLOAD)
+    assert site.interfaces is None, "legacy site must not enter interface mode"
+
+    current = build_manifest(site, generated_utc=GENERATED)
+    assert current == oracle            # deep-equal, every field
+    assert list(current) == list(oracle)  # and the key ORDER is frozen too
+    assert "interfaces" not in current  # legacy mode never emits the key
+
+
+def test_legacy_site_with_no_interfaces_key_stays_legacy(tmp_path: Path) -> None:
+    """Omitting `interfaces` entirely (the UI's legacy payload) validates
+    and builds through the historic field names."""
+    site = SiteInput(**LEGACY_PAYLOAD)
+    errors, _ = validate_submission([site], tmp_path, options=None, occupied=None)
+    assert errors == {}
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    assert "interfaces" not in manifest
+    assert manifest["lan"]["cidr"] == "192.168.40.0/24"
+
+
+# ------------------------------------------- (b) interface-mode manifest
+def test_interface_mode_manifest_shape(tmp_path: Path) -> None:
+    """Blank legacy fields + rows -> `interfaces` right after `lan`, with
+    every appliance address derived (LAN .1/.2/.3, WAN .1/.30/.31)."""
+    site = iface_site()
+    assert site.lan_cidr == "" and site.vlan is None  # legacy block is blank
+
+    assert iface_errors(site, tmp_path) == {}  # the smoke site is clean
+
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    keys = list(manifest)
+    assert keys.index("interfaces") == keys.index("lan") + 1
+    assert keys == [
+        "schema_version", "generated_utc", "site", "lan", "interfaces",
+        "edge_ha", "deployment_type", "vrrp", "wan_labels", "region",
+        "template_groups", "base_license_tier", "advanced_security_license",
+        "ids_mode", "hpe_sse", "mist_onboarding",
+    ]
+
+    # legacy `lan` block derived from the FIRST LAN row (blank fields ignored)
+    assert manifest["lan"] == {
+        "cidr": "192.168.40.0/24",
+        "vlan": 40,
+        "gateway": "192.168.40.1",
+        "ec01_ip": "192.168.40.2",
+        "ec02_ip": "192.168.40.3",
+    }
+
+    lan0, lan1, wan0, wan1 = manifest["interfaces"]
+    assert (lan0["role"], lan0["vlan"], lan0["cidr"], lan0["dhcp"]) == (
+        "lan", 40, "192.168.40.0/24", False)
+    assert (lan0["gateway"], lan0["ec01_ip"], lan0["ec02_ip"]) == (
+        "192.168.40.1", "192.168.40.2", "192.168.40.3")
+    assert (lan0["vip"], lan0["vrrp"]) == ("192.168.40.1", True)  # LAN vip = gw
+    assert (lan1["vip"], lan1["vrrp"]) == ("", False)
+    assert (lan1["gateway"], lan1["ec01_ip"], lan1["ec02_ip"]) == (
+        "192.168.41.1", "192.168.41.2", "192.168.41.3")
+
+    assert (wan0["role"], wan0["label"], wan0["nexthop"]) == (
+        "wan", "LOCAL_INET", "192.168.92.1")
+    assert (wan0["ec01_ip"], wan0["ec02_ip"], wan0["vip"]) == (
+        "192.168.92.30", "192.168.92.31", "")
+    assert (wan1["nexthop"], wan1["ec01_ip"], wan1["ec02_ip"]) == (
+        "192.168.93.1", "192.168.93.30", "192.168.93.31")
+    assert (wan1["vip"], wan1["vrrp"]) == ("192.168.93.100", True)  # explicit
+
+    # VRRP derived from the toggles: LAN vip = gateway, WAN vip = row vip
+    assert manifest["vrrp"] == {
+        "instances": [
+            {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 40},
+            {"side": "wan", "vlan": 93, "vip": "192.168.93.100", "group": 93},
+        ],
+        "ec01_priority": 200,
+        "ec02_priority": 128,
+    }
+    assert manifest["edge_ha"] is True
+    assert manifest["wan_labels"] == {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+    }
+
+
+def test_interface_mode_ignores_poisoned_legacy_fields() -> None:
+    """Even legacy values that ARE filled in never reach the manifest —
+    the rows are the single source of truth in interface mode."""
+    site = iface_site(lan_cidr="192.168.99.0/24", vlan=99,
+                      gateway_ip="192.168.99.1", ec01_ip="192.168.99.2")
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    assert manifest["lan"] == {
+        "cidr": "192.168.40.0/24", "vlan": 40, "gateway": "192.168.40.1",
+        "ec01_ip": "192.168.40.2", "ec02_ip": "192.168.40.3",
+    }
+
+
+# ------------------------------------- (c) multi-LAN + multi-WAN pipeline
+def _addrs(payload: dict, devnum: str) -> list[dict]:
+    entry = next(e for e in payload["modeIfs"] if e["devNum"] == devnum)
+    return entry["applianceIPs"]
+
+
+def _tuples(payload: dict, devnum: str) -> list[tuple]:
+    return [
+        (a["ip"], a["mask"], a["vlan"], a["label"], a["wanNexthop"])
+        for a in _addrs(payload, devnum)
+    ]
+
+
+@pytest.fixture()
+def built(tmp_path: Path) -> tuple[dict, dict]:
+    """Validated interface site -> manifest -> BuildContext -> payloads."""
+    site = iface_site()
+    assert iface_errors(site, tmp_path) == {}
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    ctx = BuildContext.from_manifest(manifest)
+    return manifest, ctx
+
+
+def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
+    """2 LANs + 2 WANs through build_deployment/build_vrrp — the values
+    verified by the end-to-end smoke probe."""
+    _manifest, ctx = built
+
+    ec01 = orch_deploy.build_deployment(ctx, "ec01")
+    assert ec01 is not None
+    assert [e["devNum"] for e in ec01["modeIfs"]] == ["rtr1", "rtr2", "rtr3", "rtr4"]
+
+    # rtr1/lan0: one address per LAN row, LAN label id 8, no nexthop
+    assert _tuples(ec01, "rtr1") == [
+        ("192.168.40.2", 24, 40, "8", "0.0.0.0"),
+        ("192.168.41.2", 24, 41, "8", "0.0.0.0"),
+    ]
+    # rtr2/wan0: one address per WAN row, derived .30/.31 + nexthop .1,
+    # label NAME -> id (LOCAL_INET=18, LOCAL_INET2=19) on ec01
+    assert _tuples(ec01, "rtr2") == [
+        ("192.168.92.30", 24, 92, "18", "192.168.92.1"),
+        ("192.168.93.30", 24, 93, "19", "192.168.93.1"),
+    ]
+    assert all(a["intf_mode"] == "static" for a in _addrs(ec01, "rtr2"))
+    # edge-HA cross-connects unchanged
+    assert _tuples(ec01, "rtr3") == [
+        ("169.254.1.1", 30, 100, "19", "169.254.1.2")]
+    assert _tuples(ec01, "rtr4") == [
+        ("169.254.1.6", 30, 101, "", "0.0.0.0")]
+
+    # DHCP failover intact (primary on ec01, derived LAN addrs)
+    fo = ec01["dhcpFailover"]["lan0"]
+    assert fo["role"] == "primary"
+    assert (fo["my_ip"], fo["peer_ip"]) == ("192.168.40.2", "192.168.40.3")
+    assert fo["dhcp_fo_rel_name"] == "dhcp-failover-lan0"
+    assert (fo["my_port"], fo["peer_port"], fo["split"]) == (647, 647, 128)
+
+    rows = orch_deploy.build_vrrp(ctx, "ec01", ec01)
+    assert rows is not None
+    assert [(r["interface"], r["groupId"], r["vipaddr"], r["priority"])
+            for r in rows] == [
+        ("lan0.40", "40", "192.168.40.1", 200),
+        ("wan0.93", "93", "192.168.93.100", 200),
+    ]
+
+    # ---- ec02: peer swap (18/19 -> 19/18), .31/.5 addresses, priority 128
+    ec02 = orch_deploy.build_deployment(ctx, "ec02")
+    assert ec02 is not None
+    assert _tuples(ec02, "rtr1") == [
+        ("192.168.40.3", 24, 40, "8", "0.0.0.0"),
+        ("192.168.41.3", 24, 41, "8", "0.0.0.0"),
+    ]
+    assert _tuples(ec02, "rtr2") == [
+        ("192.168.92.31", 24, 92, "19", "192.168.92.1"),
+        ("192.168.93.31", 24, 93, "18", "192.168.93.1"),
+    ]
+    assert _tuples(ec02, "rtr3") == [
+        ("169.254.1.5", 30, 101, "18", "169.254.1.6")]
+    assert _tuples(ec02, "rtr4") == [
+        ("169.254.1.2", 30, 100, "", "0.0.0.0")]
+
+    fo2 = ec02["dhcpFailover"]["lan0"]
+    assert fo2["role"] == "secondary"
+    assert (fo2["my_ip"], fo2["peer_ip"]) == ("192.168.40.3", "192.168.40.2")
+
+    rows2 = orch_deploy.build_vrrp(ctx, "ec02", ec02)
+    assert rows2 is not None
+    assert [(r["interface"], r["vipaddr"], r["priority"]) for r in rows2] == [
+        ("lan0.40", "192.168.40.1", 128),
+        ("wan0.93", "192.168.93.100", 128),
+    ]
+
+
+# ------------------------------------------------------- (d) rejections
+def test_reject_dhcp_plus_vrrp(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+         "dhcp": True, "vrrp": True},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("DHCP and VRRP cannot be combined" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_duplicate_ip_within_site(tmp_path: Path) -> None:
+    # two LAN rows on the SAME subnet -> derived .1/.2/.3 collide twice
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "lan", "vlan": 41, "cidr": "192.168.40.0/24"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any(m.startswith("duplicate address 192.168.40.")
+               for m in errs["interfaces"])
+
+
+def test_reject_duplicate_vlan_in_site(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 40, "cidr": "192.168.93.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("VLAN 40 is used by more than one interface of this site" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_teleport_overlap_on_lan_row(tmp_path: Path) -> None:
+    """192.168.2.0/24 is UniFi Teleport — reserved for LANs (issue #24)."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 2, "cidr": "192.168.2.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 93, "cidr": "192.168.93.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("UniFi Teleport" in m for m in errs["interfaces"])
+
+
+def test_reject_empty_interfaces_list(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert "at least one interface is required" in errs["interfaces"]
+
+
+def test_reject_ha_without_vrrp_toggles(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24"},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("edge_ha requires at least one VRRP-enabled interface" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_first_lan_dhcp(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "dhcp": True},
+        {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24"},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET", "vrrp": True, "vip": "192.168.92.100"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("the first LAN interface must be static" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_bad_wan_label_format(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "local inet"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("'local inet' is invalid" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_missing_wan_label(tmp_path: Path) -> None:
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24", "label": ""},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert "interface 2 (wan): WAN label is required" in errs["interfaces"]
+
+
+def test_wan_rows_accept_reserved_lab_subnets(tmp_path: Path) -> None:
+    """The reserved list is LAN-only: lab WANs live in 192.168.92/93.0/24."""
+    site = iface_site()  # WAN rows are .92/.93 — reserved, yet accepted
+    assert iface_errors(site, tmp_path) == {}
+
+
+def test_interface_errors_surface_through_the_api(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch
+                                                  ) -> None:
+    """The `interfaces` key survives the HTTP layer (400 + errors bag)."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app.main import app
+
+    with TestClient(app) as client:
+        resp = client.post("/api/sites", json={"sites": [iface_site(
+            interfaces=[
+                {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+                 "vrrp": True},
+                {"role": "lan", "vlan": 40, "cidr": "192.168.41.0/24"},
+            ]).model_dump()]})
+    assert resp.status_code == 400
+    errs = resp.json()["errors"]["0"]
+    assert_iface_keyed(errs)
+    assert any("VLAN 40 is used by more than one interface" in m
+               for m in errs["interfaces"])
+    assert not list((tmp_path / "sites").glob("*.json"))  # nothing persisted
+
+
+# ------------------------------------------------------- (e) frontend
+def test_frontend_interface_controls_present() -> None:
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+
+    # the Interfaces section (label + error slot + rows container)
+    assert "<label>Interfaces" in html
+    assert 'data-f="interfaces"' in html
+    assert 'data-msg="interfaces"' in html
+    assert "ifaceSectionHTML" in html and "ifaceRowHTML" in html
+
+    # add / remove row controls
+    assert "data-iface-add" in html
+    assert "data-iface-del" in html
+
+    # >=1 row switches the card into `.multi`, hiding the legacy blocks
+    assert ".multi .single-lan{display:none}" in html
+    assert ".multi .legacy-vrrp{display:none}" in html
+    assert '${multi ? " multi" : ""}' in html
+
+    # payload: multi mode blanks the legacy fields and sends only the rows
+    assert 'lan_cidr: multi ? "" : String(s.lan).trim()' in html
+    assert "vlan: multi ? null : intOrNull(s.vlan)" in html
+    assert "if (multi) out.interfaces = ifaces.map" in html
