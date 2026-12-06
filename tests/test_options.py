@@ -323,6 +323,31 @@ def test_save_rejects_overlap_with_saved_and_reserved(client: TestClient):
                for m in reserved.json()["errors"]["0"]["lan_cidr"])
 
 
+def test_save_rejects_unifi_teleport_subnet(client: TestClient):
+    """Issue #24: 192.168.2.0/24 is consumed by UniFi Teleport (never
+    surfaced by the UniFi API) — the save gate must refuse it."""
+    resp = client.post("/api/sites", json={"sites": [
+        site(code="TLT1", lan_cidr="192.168.2.0/24", vlan=2)]})
+    assert resp.status_code == 400
+    assert any("UniFi Teleport" in m
+               for m in resp.json()["errors"]["0"]["lan_cidr"])
+
+
+def test_next_free_scans_top_down():
+    """Issue #24: suggestions come from the TOP of the supernet so the
+    picker reaches the lab's allocation region (248–254), not just the
+    low octets."""
+    from app.options import free_subnets
+    out = free_subnets([
+        {"cidr": "192.168.254.0/24", "source": "reserved", "label": "mgmt"},
+        {"cidr": "192.168.253.0/24", "source": "reserved", "label": "yoder"},
+    ])
+    assert out[0] == "192.168.255.0/24"
+    assert out[1] == "192.168.252.0/24"
+    assert all(c not in out for c in
+               ("192.168.254.0/24", "192.168.253.0/24"))
+
+
 # ------------------------------------------------------ pick-lists (#16/#17)
 def test_template_groups_round_trip_as_a_multi_select(client: TestClient,
                                                       monkeypatch: pytest.MonkeyPatch):
