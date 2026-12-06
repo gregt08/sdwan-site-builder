@@ -133,10 +133,19 @@ def test_legacy_manifest_matches_frozen_base_5171747() -> None:
     manifest field — value, type or key order — fails here.
     """
     oracle = json.loads(ORACLE.read_text(encoding="utf-8"))
-    if SCRATCH_ORACLE.is_file():
+    try:
+        # CI portability (cf. pipeline/ctx.py _ref): on hosted runners
+        # /root is unreadable — Path.is_file() PROPAGATES that Permission
+        # Error, so probe inside try/except and treat as absent.
+        scratch_present = SCRATCH_ORACLE.is_file()
+        scratch_text = (SCRATCH_ORACLE.read_text(encoding="utf-8")
+                        if scratch_present else None)
+    except OSError:
+        scratch_present, scratch_text = False, None
+    if scratch_present and scratch_text is not None:
         # same dump the generator wrote to scratch — the pinned copy is the
         # byte-identical snapshot of it
-        assert json.loads(SCRATCH_ORACLE.read_text(encoding="utf-8")) == oracle
+        assert json.loads(scratch_text) == oracle
 
     site = SiteInput(**LEGACY_PAYLOAD)
     assert site.interfaces is None, "legacy site must not enter interface mode"
