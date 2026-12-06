@@ -501,6 +501,7 @@ def validate_submission(
     *,
     options: dict[str, Any] | None = None,
     occupied: list[dict[str, Any]] | None = None,
+    exclude_codes: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
     """Validate a whole batch.
 
@@ -513,9 +514,19 @@ def validate_submission(
     occupied union (UniFi networks + saved-site LANs + reserved ranges) —
     entries already covered by the reserved/saved loops below are skipped so
     no conflict is ever reported twice.
+
+    ``exclude_codes`` (issue #35) removes saved sites from the saved-site
+    union AND from the Mist code collision check — the edit endpoint passes
+    the code being edited so re-saving a site is never reported as a
+    conflict with itself (own LAN/VLAN/code all stay legal).  Every other
+    saved site, reserved range and live network still is.
     """
+    excluded = {str(code).upper() for code in exclude_codes}
     seed = load_seed(data_dir)
-    saved = load_saved_index(data_dir)
+    saved = [
+        entry for entry in load_saved_index(data_dir)
+        if str(entry.get("code") or "").upper() not in excluded
+    ]
     seed_codes = set(seed["taken_codes"])
     saved_codes = {entry["code"] for entry in saved}
     reserved_nets = [
@@ -530,7 +541,13 @@ def validate_submission(
         if str(entry.get("source") or "") not in ("reserved", "saved")
         and _valid_cidr(entry.get("cidr"))
     ]
-    mist_codes = set(live_list(options, "mist_codes", []))
+    # Issue #35: a site being edited already carries its own code in Mist —
+    # excluding it from the collision set keeps the edit savable (the code
+    # itself cannot change, so the site still owns that Mist entry).
+    mist_codes = {
+        code for code in live_list(options, "mist_codes", [])
+        if str(code).upper() not in excluded
+    }
     mist_names = set(live_list(options, "mist_names", []))
 
     errors: dict[str, dict[str, list[str]]] = {}
