@@ -138,6 +138,13 @@
   .check-details div{padding:1px 0}
   .run-summary{margin-top:10px;padding:8px 10px;border-radius:6px;background:var(--pill);font-weight:600}
   .run-pending{color:var(--muted)}
+  /* build panel (issue #31) */
+  .build-stages{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+  .build-stage{border-bottom:1px dashed var(--line);padding:4px 0}
+  .build-arts{margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--pill);font-size:12px}
+  .build-arts code{background:#fff;padding:1px 5px;border-radius:4px;margin-right:4px}
+  .st-live{color:var(--accent);font-weight:650}
+  .st-skip{color:var(--muted)}
   footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
   @media (max-width:760px){.grid2{grid-template-columns:1fr}.defaults .row{flex-direction:column;align-items:stretch}}
 </style>
@@ -1398,6 +1405,133 @@ async function doTestRun(code){
   }
 }
 
+/* ------------------------------------------------------- site builds (#31) */
+/* DRY RUN only: no pipeline stage performs HTTP today, so the button, the
+ * confirm text and this panel all say "dry run".  Artifacts land in
+ * $DATA_DIR/builds/<CODE>-<timestamp>/ — claiming live execution would
+ * be a lie (ratified design). */
+let buildTimer = null;
+const BUILD_POLL_MS = 1000;   // 1s cadence, same shape as pollTestRun
+const BUILD_POLL_MAX = 120;   // ~2 minutes of tries, then report honestly
+
+function stopBuildPolling(){
+  if (buildTimer){ clearTimeout(buildTimer); buildTimer = null; }
+}
+
+/** pending/running -> live blue; ok/failed/skipped reuse the check colors. */
+function buildStageClass(status){
+  const st = String(status || "").toLowerCase();
+  if (st === "ok") return "st-pass";
+  if (st === "failed") return "st-fail";
+  if (st === "skipped") return "st-skip";
+  return "st-live";
+}
+
+/* Build panel: status header, stage-by-stage rows, artifact list and the
+ * server-scrubbed error.  Every dynamic value interpolated into this
+ * template goes through esc() first (see the innerHTML note at the top),
+ * so a stage summary carrying markup can never inject into the modal. */
+function buildPanelHTML(build){
+  const b = (build && typeof build === "object") ? build : {};
+  const stages = Array.isArray(b.stages) ? b.stages : [];
+  const statusCls = b.status === "ok" ? "st-pass"
+    : (b.status === "failed" ? "st-fail" : "run-pending");
+  const dryNote = b.dry_run
+    ? " &middot; <strong>dry run</strong> (artifacts only &mdash; no live API calls)"
+    : "";
+  const head = `<div class="run-summary ${statusCls}">`
+    + `Status: <strong>${esc(b.status || "unknown")}</strong>`
+    + ` &middot; site <code>${esc(b.code || "?")}</code>`
+    + ` &middot; lane ${esc(b.lane || "wizard")}`
+    + dryNote
+    + (b.started_utc ? ` &middot; started ${esc(b.started_utc)}` : "")
+    + (b.finished_utc ? ` &middot; finished ${esc(b.finished_utc)}` : "")
+    + `</div>`;
+  const rows = stages.map(st => {
+    const s = (st && typeof st === "object") ? st : {};
+    const cls = buildStageClass(s.status);
+    const summary = s.summary
+      ? `<div class="check-details">${esc(s.summary)}</div>` : "";
+    const stageArts = Array.isArray(s.artifacts) && s.artifacts.length
+      ? `<div class="check-details">artifacts: ${s.artifacts.map(a => `<code>${esc(a)}</code>`).join(" ")}</div>`
+      : "";
+    return `<div class="build-stage"><span class="check-name">${esc(s.name || "(stage)")}</span> `
+      + `<span class="${cls}">${esc(s.status || "")}</span>`
+      + summary + stageArts + `</div>`;
+  }).join("");
+  const stagesBlock = stages.length
+    ? `<div class="build-stages">${rows}</div>`
+    : `<div class="run-pending">No stage reported yet.</div>`;
+  const artifactList = Array.isArray(b.artifacts) && b.artifacts.length
+    ? `<div class="build-arts"><strong>Artifacts</strong> `
+      + b.artifacts.map(a => `<code>${esc(a)}</code>`).join(" ") + `</div>`
+    : "";
+  const errorBlock = b.error
+    ? `<div class="run-summary st-fail">${esc(b.error)}</div>` : "";
+  return head + stagesBlock + artifactList + errorBlock;
+}
+
+/** 1s poll of GET /api/build/{id} until the build leaves `running`. */
+async function pollBuild(code, buildId, tries){
+  let build = null;
+  try {
+    const res = await fetch("/api/build/" + encodeURIComponent(buildId));
+    if (res.ok) build = await res.json();
+    else if (res.status === 404){
+      stopBuildPolling();
+      showBody(code + " — build (dry run)",
+        `<div class="run-pending">Build <code>${esc(buildId)}</code> not found (404).</div>`);
+      setGlobal("Build status not found for " + code, "bad");
+      return;
+    }
+  } catch (e) { build = null; }
+  if (build && build.status && build.status !== "running"){
+    stopBuildPolling();
+    showBody(code + " — build (dry run)", buildPanelHTML(build));
+    setGlobal("Dry-run build " + buildId.slice(0, 8) + " finished: "
+      + build.status, build.status === "ok" ? "ok" : "bad");
+    return;
+  }
+  if (tries >= BUILD_POLL_MAX){
+    stopBuildPolling();
+    showBody(code + " — build (dry run)",
+      `<div class="run-pending">Still running after ${tries} polls &mdash; `
+      + `build <code>${esc(buildId)}</code> may still finish; reload this panel later.</div>`);
+    setGlobal("Build still running for " + code + " — no status yet.", "");
+    return;
+  }
+  showBody(code + " — build (dry run)", buildPanelHTML(build || { status: "running" }));
+  buildTimer = setTimeout(() => pollBuild(code, buildId, tries + 1), BUILD_POLL_MS);
+}
+
+/** Start a dry-run build for one saved site (confirm -> POST -> poll). */
+async function doBuild(code){
+  const sure = window.confirm(
+    "Start a DRY-RUN build for " + code + "?\n\n"
+    + "Artifacts are written to $DATA_DIR/builds/ only — no live API "
+    + "calls are made (issue #31).");
+  if (!sure) return;
+  stopBuildPolling();
+  showBody(code + " — build (dry run)", `<div class="run-pending">Starting dry-run build&hellip;</div>`);
+  try {
+    const { ok, status, data } = await postJSON("/api/build", { code: code });
+    if (!ok || !data.build_id){
+      const detail = data && data.detail ? String(data.detail)
+        : "could not start a build (" + status + ")";
+      showBody(code + " — build (dry run)", `<div class="run-pending">${esc(detail)}</div>`);
+      setGlobal(status === 409
+        ? "Build already running for " + code
+        : "Build failed to start for " + code, "bad");
+      return;
+    }
+    setGlobal("Dry-run build started for " + code, "ok");
+    pollBuild(code, String(data.build_id), 1);
+  } catch (e) {
+    showBody(code + " — build (dry run)", `<div class="run-pending">Could not reach the server &mdash; try again.</div>`);
+    setGlobal("Build request failed", "bad");
+  }
+}
+
 /* ----------------------------------------------------------- saved-sites UI */
 function pill(text, on){
   return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
@@ -1436,6 +1570,7 @@ async function refreshSaved(){
       <td>${depPill(r)}</td>
       <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
       <td class="actions">
+        <button type="button" data-act="build" data-code="${esc(r.code)}">Build (dry run)</button>
         <button type="button" data-act="testrun" data-code="${esc(r.code)}">Test run</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
@@ -1454,6 +1589,8 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
     const manifest = await res.json();
     showPre(code + " — build manifest", JSON.stringify(manifest, null, 2));
+  } else if (act === "build"){
+    doBuild(code);
   } else if (act === "testrun"){
     doTestRun(code);
   } else if (act === "dl"){
@@ -1469,11 +1606,13 @@ document.getElementById("savedBody").addEventListener("click", async e => {
 });
 document.getElementById("modalClose").addEventListener("click", () => {
   stopTestRunPolling();
+  stopBuildPolling();
   document.getElementById("modal").classList.add("hidden");
 });
 document.getElementById("modal").addEventListener("click", e => {
   if (e.target.id === "modal"){
     stopTestRunPolling();
+    stopBuildPolling();
     document.getElementById("modal").classList.add("hidden");
   }
 });

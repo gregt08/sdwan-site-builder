@@ -4,6 +4,10 @@ Runs the lane's stages in order against one manifest and writes, in a dry
 run: ``out/plan.json`` (the BuildContext), one artifact file per stage
 step, and ``out/report.json`` (final per-stage results).
 
+:func:`run_build` is the in-process core both this CLI and the web app's
+Build button (issue #31) share: the app imports it directly so a site
+build runs inside the server thread with no subprocess.
+
 The default stage set follows the manifest's ``deployment_lane`` (issue
 #19): ``wizard`` = the proven seven-stage run, ``preconfig_ztp`` = every
 stage in ``STAGE_ORDER`` (adds the EC preconfig YAML stage and the Mist
@@ -36,7 +40,7 @@ import ipaddress
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .ctx import BuildContext
 from .manifest import LANES, ManifestError, load_manifest
@@ -137,48 +141,82 @@ def _select_stages(raw: str | None, lane: str) -> list[str]:
     return [name for name in STAGE_ORDER if name in requested]
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        manifest = load_manifest(args.manifest)
-    except ManifestError as exc:
-        print(f"manifest rejected: {exc}", file=sys.stderr)
-        for field, messages in sorted(exc.errors.items()):
-            for message in messages:
-                print(f"  {field}: {message}", file=sys.stderr)
-        return 2
+class SeedGuardError(ValueError):
+    """Raised by :func:`run_build` when the seed guard rejects a manifest.
 
-    seed_problems = _seed_errors(manifest, args.seed)
+    Carries the individual problem lines so the CLI can print them
+    exactly the way it always has.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = list(problems)
+        super().__init__("; ".join(problems))
+
+
+def run_build(
+    manifest_path: str | Path,
+    out_dir: str | Path,
+    *,
+    lane: str | None = None,
+    stages: str | None = None,
+    dry_run: bool = True,
+    source_lab: str | Path | None = None,
+    seed_path: str | None = str(DEFAULT_SEED),
+    on_stage: Callable[[StageResult], None] | None = None,
+    stop_on_failure: bool = False,
+    echo: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    """Run the pipeline in-process; returns ``(exit_code, report)``.
+
+    Shared core behind the CLI (above) and the web app's Build button
+    (issue #31): no subprocess, same stages, same ``report.json``.
+
+    Pre-flight problems raise BEFORE any stage runs:
+
+    * :class:`ManifestError` — schema validation failed (exit code 2),
+    * :class:`SeedGuardError` — taken code / occupied subnet (exit 2),
+    * ``ValueError`` — unknown deployment lane (exit 2).
+
+    Stage-level failures never raise: each lands in ``report["stages"]``
+    with ``ok: False`` and the run continues (exit code 1) — the CLI's
+    historical behaviour.  With ``stop_on_failure=True`` the run stops at
+    the first failed stage and the remaining stage names go into
+    ``report["stages_skipped"]`` (the app's status endpoint uses this).
+
+    ``on_stage(result)`` fires after every executed stage — the app turns
+    that into live per-stage status.  ``echo=False`` silences the
+    per-stage CLI lines (the server gets the status endpoint instead).
+    """
+    manifest = load_manifest(manifest_path)
+
+    seed_problems = _seed_errors(manifest, seed_path)
     if seed_problems:
-        print("manifest rejected by seed guard "
-              "(--seed none only for historical replays):",
-              file=sys.stderr)
-        for problem in seed_problems:
-            print(f"  {problem}", file=sys.stderr)
-        return 2
+        raise SeedGuardError(seed_problems)
 
     # --lane overrides the manifest's deployment_lane (validated in both
     # directions against LANES; normalize() already defaulted the field).
-    lane = args.lane if args.lane is not None else str(
+    effective_lane = lane if lane is not None else str(
         manifest.get("deployment_lane") or "wizard"
     )
-    if lane not in LANES:
-        print(f"deployment_lane: must be one of: {', '.join(LANES)}",
-              file=sys.stderr)
-        return 2
-    manifest["deployment_lane"] = lane
+    if effective_lane not in LANES:
+        raise ValueError(f"deployment_lane: must be one of: {', '.join(LANES)}")
+    manifest["deployment_lane"] = effective_lane
 
-    ctx = BuildContext.from_manifest(
-        manifest, source_lab=args.source_lab
-    )
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    io = StageIO(dry_run=args.dry_run, out_dir=out_dir)
+    ctx = BuildContext.from_manifest(manifest, source_lab=source_lab)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    io = StageIO(dry_run=dry_run, out_dir=out_path)
 
     plan_artifact = io.write_json("plan.json", ctx.to_plan())
 
     results: list[StageResult] = []
-    for name in _select_stages(args.stages, ctx.lane):
+    skipped: list[str] = []
+    stopped = False
+    for name in _select_stages(stages, ctx.lane):
+        if stopped:
+            # stop_on_failure: remaining stages are reported, never executed
+            skipped.append(name)
+            continue
         try:
             module = load_stage(name)
             result = module.run(ctx, io)
@@ -186,28 +224,64 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = StageResult(name, False, [],
                                  f"{type(exc).__name__}: {exc}")
         results.append(result)
-        status = "ok" if result.ok else "FAILED"
-        print(f"[{status}] {result.name}: {result.summary}")
+        if echo:
+            status = "ok" if result.ok else "FAILED"
+            print(f"[{status}] {result.name}: {result.summary}")
+        if on_stage is not None:
+            on_stage(result)
+        if not result.ok and stop_on_failure:
+            stopped = True
 
     report: dict[str, Any] = {
         "site": ctx.code,
         "name": ctx.name,
         "deployment_type": ctx.deployment_type,
         "deployment_lane": ctx.lane,
-        "dry_run": args.dry_run,
+        "dry_run": dry_run,
         "stages_run": [result.name for result in results],
         "stages": [result.as_dict() for result in results],
+        "stages_skipped": skipped,
         "artifacts": [plan_artifact] + [
             artifact
             for result in results
             for artifact in result.artifacts
         ],
-        "ok": all(result.ok for result in results),
+        "ok": all(result.ok for result in results) and not skipped,
     }
     io.write_json("report.json", report)
-    print(f"report: {out_dir / 'report.json'} "
+    return (0 if report["ok"] else 1), report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        exit_code, report = run_build(
+            args.manifest,
+            args.out,
+            lane=args.lane,
+            stages=args.stages,
+            dry_run=args.dry_run,
+            source_lab=args.source_lab,
+            seed_path=args.seed,
+        )
+    except ManifestError as exc:
+        print(f"manifest rejected: {exc}", file=sys.stderr)
+        for field, messages in sorted(exc.errors.items()):
+            for message in messages:
+                print(f"  {field}: {message}", file=sys.stderr)
+        return 2
+    except SeedGuardError as exc:
+        print("manifest rejected by seed guard "
+              "(--seed none only for historical replays):", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  {problem}", file=sys.stderr)
+        return 2
+    except ValueError as exc:  # bad --lane (unknown --stages SystemExit passes)
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(f"report: {Path(args.out) / 'report.json'} "
           f"({'ok' if report['ok'] else 'FAILED'})")
-    return 0 if report["ok"] else 1
+    return exit_code
 
 
 if __name__ == "__main__":  # pragma: no cover

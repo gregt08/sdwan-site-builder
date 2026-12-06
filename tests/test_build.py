@@ -1,0 +1,618 @@
+"""Issue #31 — Build button backend: /api/build wiring, status, scrubbing.
+
+Stage functions are mocked (monkeypatched ``build_site.load_stage``) so
+endpoint wiring, stop-on-failure propagation, the status shape and the
+secret-free response contract are proven deterministically; one test
+runs the REAL dry-run pipeline end to end through the endpoint.  The
+app hard-codes ``dry_run=True``, so nothing here can reach the network.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import builds  # module-global registry + scrub(), used throughout
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+#: The exact whitelist GET /api/build/{id} must answer with — anything
+#: more (an out_dir path, an env value, a payload) fails the test.
+STATUS_KEYS = {
+    "build_id", "code", "lane", "status", "dry_run",
+    "started_utc", "finished_utc", "stages", "artifacts", "error",
+}
+STAGE_KEYS = {"name", "status", "ok", "summary", "artifacts"}
+
+WIZARD_STAGES = [
+    "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+    "mist_site", "console_plan", "verify",
+]
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    seed_src = PROJECT_ROOT / "data" / "seed.json"
+    if seed_src.is_file():
+        shutil.copy(seed_src, tmp_path / "seed.json")
+    from app import builds
+    from app.main import app
+
+    builds._BUILDS.clear()  # module-global registry: never leak between tests
+    with TestClient(app) as test_client:
+        yield test_client
+    builds._BUILDS.clear()
+
+
+def site(**overrides: Any) -> dict[str, Any]:
+    """A valid baseline site (unique code/lan/vlan unless overridden)."""
+    base = {
+        "name": "Riverbend",
+        "code": "RVB1",
+        "address": "42 Canal Rd, Riverbend, OH",
+        "country_code": "US",
+        "timezone": "America/New_York",
+        "lat": 39.5,
+        "lng": -84.2,
+        "notes": "",
+        "lan_cidr": "192.168.40.0/24",
+        "vlan": 40,
+        "edge_ha": True,
+        "hpe_sse": True,
+        "mist_onboarding": True,
+        "ids_mode": "ips_lookaside",
+        "advanced_security_license": True,
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "region": "NorthAmerica",
+        "base_license_tier": "Unlimited",
+        # WAN label NAMES (issue #10) — the legacy "18,19" id form makes
+        # ctx.label_id() raise in orch_deploy, failing the real dry run.
+        "wan_labels": {"ec01": "LOCAL_INET,LOCAL_INET2",
+                       "ec02": "LOCAL_INET2,LOCAL_INET"},
+        "vrrp": {"instances": [{"side": "lan", "vlan": 40,
+                                "vip": "192.168.40.1"}]},
+    }
+    base.update(overrides)
+    return base
+
+
+def save(client: TestClient, *sites: dict[str, Any]) -> None:
+    resp = client.post("/api/sites", json={"sites": list(sites)})
+    assert resp.status_code == 200, resp.text
+
+
+def wait_build(client: TestClient, build_id: str,
+               timeout: float = 15.0) -> dict[str, Any]:
+    """Poll GET /api/build/{id} until the build leaves ``running``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/build/{build_id}")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        if data["status"] != "running":
+            return data
+        time.sleep(0.02)
+    raise AssertionError(f"build {build_id} still running after {timeout}s")
+
+
+def install_stages(monkeypatch: pytest.MonkeyPatch,
+                   plan: dict[str, Any] | None = None) -> list[str]:
+    """Replace ``build_site.load_stage`` with fakes.
+
+    ``plan`` maps a stage name to either a ``run(ctx, io)`` callable or
+    an Exception instance to raise.  Unplanned stages get a default ok
+    stage that writes one artifact.  Returns the list of stage names the
+    pipeline actually loaded (in order) — the stop-on-failure proof.
+    """
+    from pipeline import build_site
+    from pipeline.stages import StageResult
+
+    plan = plan or {}
+    loaded: list[str] = []
+
+    def default_run(name: str):
+        def run(ctx: Any, io: Any) -> StageResult:
+            io.write_json(f"{name}.json", {"stage": name})
+            return StageResult(name, True, [f"{name}.json"], f"{name} done")
+        return run
+
+    def fake_load(name: str) -> SimpleNamespace:
+        loaded.append(name)
+        spec = plan.get(name, default_run(name))
+        if isinstance(spec, BaseException):
+            error = spec
+
+            def boom(ctx: Any, io: Any) -> Any:
+                raise error
+            return SimpleNamespace(run=boom)
+        return SimpleNamespace(run=spec)
+
+    monkeypatch.setattr(build_site, "load_stage", fake_load)
+    return loaded
+
+
+# ----------------------------------------------------- happy path, real run
+def test_build_runs_real_pipeline_dry_run(client: TestClient,
+                                          tmp_path: Path) -> None:
+    """End to end: saved site -> POST /api/build -> artifacts + report."""
+    save(client, site())
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    started = resp.json()
+    # POST answers BEFORE the thread runs: deterministic initial snapshot
+    assert started["status"] == "running"
+    assert started["dry_run"] is True
+    assert started["finished_utc"] is None
+    assert [s["status"] for s in started["stages"]] == ["pending"] * 7
+
+    final = wait_build(client, started["build_id"])
+    assert final["status"] == "ok", final
+    assert [s["name"] for s in final["stages"]] == WIZARD_STAGES
+    assert all(s["ok"] is True for s in final["stages"])
+    assert all(s["status"] == "ok" for s in final["stages"])
+    assert "plan.json" in final["artifacts"]
+    assert final["error"] is None
+    assert final["finished_utc"]
+
+    out_dirs = [p for p in (tmp_path / "builds").iterdir() if p.is_dir()]
+    assert len(out_dirs) == 1, out_dirs
+    assert out_dirs[0].name.startswith("RVB1-")  # <code>-<timestamp>/
+    report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["dry_run"] is True  # artifacts only, no execution
+    # registry persisted next to the artifact dirs
+    assert (tmp_path / "builds" / f"{started['build_id']}.json").is_file()
+
+
+def test_build_by_index_and_lane_override(client: TestClient,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """{index} resolves like GET /api/sites; lane selects the stage set."""
+    save(client, site(), site(code="RVB2", name="Riverbend Two",
+                              lan_cidr="192.168.41.0/24", vlan=41,
+                              vrrp={"instances": [{"side": "lan", "vlan": 41,
+                                                   "vip": "192.168.41.1"}]}))
+    loaded = install_stages(monkeypatch)
+    resp = client.post("/api/build", json={"index": 1, "lane": "preconfig_ztp"})
+    assert resp.status_code == 200, resp.text
+    final = wait_build(client, resp.json()["build_id"])
+    assert final["status"] == "ok", final
+    assert final["lane"] == "preconfig_ztp"
+    # preconfig_ztp lane = every stage in STAGE_ORDER (9 stages)
+    names = [s["name"] for s in final["stages"]]
+    assert names == ["eve_lab", "orch_group", "orch_deploy", "preconfig_ztp",
+                     "orch_extras", "mist_site", "mist_switch_template",
+                     "console_plan", "verify"]
+    assert loaded == names  # every stage really went through load_stage
+    # index 1 in code-sorted order = RVB2
+    assert final["code"] == "RVB2"
+
+
+def test_status_shape_while_running(client: TestClient,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whitelist keys, live first-stage progress, pending after it."""
+    save(client, site())
+    release = threading.Event()
+
+    def blocker(ctx: Any, io: Any) -> Any:
+        from pipeline.stages import StageResult
+        assert release.wait(timeout=10), "test never released the stage"
+        return StageResult("eve_lab", True, ["eve_lab.json"], "lab cloned")
+
+    install_stages(monkeypatch, {"eve_lab": blocker})
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    build_id = resp.json()["build_id"]
+
+    # wait until the thread has marked stage 0 live (deterministic),
+    # while the blocker still holds the run open
+    deadline = time.monotonic() + 10
+    mid: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        mid = client.get(f"/api/build/{build_id}").json()
+        if mid["stages"][0]["status"] == "running":
+            break
+        time.sleep(0.01)
+    assert mid["status"] == "running"
+    assert set(mid) == STATUS_KEYS
+    assert mid["dry_run"] is True
+    assert mid["started_utc"] and mid["finished_utc"] is None
+    assert mid["error"] is None and mid["artifacts"] == []
+    first, *rest = mid["stages"]
+    assert first["status"] == "running" and first["ok"] is None
+    assert all(s["status"] == "pending" for s in rest)
+    assert all(set(s) == STAGE_KEYS for s in mid["stages"])
+
+    release.set()
+    final = wait_build(client, build_id)
+    assert final["status"] == "ok"
+    assert set(final) == STATUS_KEYS
+    assert final["finished_utc"]
+    assert final["stages"][0]["summary"] == "lab cloned"
+    assert final["artifacts"][0] == "plan.json"
+
+
+def test_failed_stage_stops_run(client: TestClient,
+                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed stage stops the run and is reported by name."""
+    save(client, site())
+
+    def boom(ctx: Any, io: Any) -> Any:
+        raise RuntimeError("kaput in orch_group")
+
+    loaded = install_stages(monkeypatch, {"orch_group": boom})
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    final = wait_build(client, resp.json()["build_id"])
+
+    assert final["status"] == "failed"
+    by_name = {s["name"]: s for s in final["stages"]}
+    assert by_name["eve_lab"]["status"] == "ok"
+    assert by_name["eve_lab"]["ok"] is True
+    assert by_name["orch_group"]["status"] == "failed"
+    assert by_name["orch_group"]["ok"] is False
+    assert "kaput in orch_group" in by_name["orch_group"]["summary"]
+    assert by_name["orch_group"]["summary"].startswith("RuntimeError:")
+    # the failure stops the run: later stages reported, never executed
+    assert by_name["orch_deploy"]["status"] == "skipped"
+    assert by_name["verify"]["status"] == "skipped"
+    assert loaded == ["eve_lab", "orch_group"]
+    # top-level scrubbed error names the failed stage's text
+    assert final["error"] and "kaput in orch_group" in final["error"]
+    # artifacts: plan + the stage that succeeded only
+    assert "plan.json" in final["artifacts"]
+    assert "eve_lab.json" in final["artifacts"]
+    assert "orch_deploy.json" not in final["artifacts"]
+    # report.json on disk agrees the run failed and stopped
+    from app import builds
+    out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
+    assert len(out_dirs) == 1, out_dirs
+    report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["dry_run"] is True
+    assert report["stages_run"] == ["eve_lab", "orch_group"]
+    assert report["stages_skipped"] == ["orch_deploy", "orch_extras",
+                                        "mist_site", "console_plan", "verify"]
+
+
+def test_response_never_contains_env_values(client: TestClient,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """No env value, bearer token or API payload can reach a response."""
+    monkeypatch.setenv("ORCH_API_KEY", "orch-super-secret-9f2a")
+    monkeypatch.setenv("MIST_TOKEN", "mist-token-4471beef")
+    save(client, site())
+
+    def leaky(ctx: Any, io: Any) -> Any:
+        raise RuntimeError(
+            "orch login failed for " + os.environ["ORCH_API_KEY"]
+            + " with authorization: Bearer eyJhbGciOiJIUzI1NiJ9.c2ln"
+            + " and token=hunter2secretvalue, mist token "
+            + os.environ["MIST_TOKEN"]
+        )
+
+    install_stages(monkeypatch, {"orch_group": leaky})
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    final = wait_build(client, resp.json()["build_id"])
+
+    assert final["status"] == "failed"
+    text = json.dumps(final)
+    # the configured env values are blanked by name...
+    assert "orch-super-secret-9f2a" not in text
+    assert "mist-token-4471beef" not in text
+    assert "<ORCH_API_KEY>" in text
+    assert "<MIST_TOKEN>" in text
+    # ...and token-shaped fragments are replaced, wherever they came from
+    assert "eyJhbGciOiJIUzI1NiJ9.c2ln" not in text
+    assert "hunter2secretvalue" not in text
+    assert "authorization: ***" in text
+    assert "token=***" in text
+    # the internal artifact path is never projected (whitelist, not a denylist)
+    assert str(builds.data_dir()) not in text
+    assert "out_dir" not in final
+    assert set(final) == STATUS_KEYS
+    # stage summaries are scrubbed on the way into the record, not just at
+    # the top level
+    by_name = {s["name"]: s for s in final["stages"]}
+    assert "orch-super-secret-9f2a" not in by_name["orch_group"]["summary"]
+    # artifacts stay bare filenames — no absolute paths anywhere
+    assert all("/" not in a for a in final["artifacts"])
+
+
+def test_preflight_manifest_rejection(client: TestClient,
+                                      tmp_path: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """A manifest that fails schema validation dies BEFORE any stage runs."""
+    sites = tmp_path / "sites"
+    sites.mkdir(exist_ok=True)
+    # written straight to disk: /api/sites would never accept this document
+    (sites / "BAD1.json").write_text(
+        json.dumps({"site": {"code": "BAD1"}}), encoding="utf-8")
+
+    loaded = install_stages(monkeypatch)
+    resp = client.post("/api/build", json={"code": "BAD1"})
+    assert resp.status_code == 200, resp.text
+    final = wait_build(client, resp.json()["build_id"])
+
+    assert final["status"] == "failed"
+    assert final["error"] and final["error"].startswith("manifest rejected:")
+    assert loaded == []                    # no stage was ever loaded
+    assert final["artifacts"] == []        # plan.json is written after pre-flight
+    assert all(s["status"] == "skipped" for s in final["stages"])
+    assert all(s["ok"] is None for s in final["stages"])
+    # the out dir/report never materialise either — pre-flight raised first
+    assert [p for p in builds.builds_dir().iterdir() if p.is_dir()] == []
+    # the record itself was persisted for the status lookup
+    assert (tmp_path / "builds" / f"{final['build_id']}.json").is_file()
+
+
+def test_validation_and_404s(client: TestClient) -> None:
+    """Selector/lane validation and every 404 — none of them start a build."""
+    # no selector at all (handler-level check, before any thread)
+    resp = client.post("/api/build", json={})
+    assert resp.status_code == 422, resp.text
+    assert "code or index is required" in resp.text
+    # no body at all (pydantic-level check)
+    assert client.post("/api/build").status_code == 422
+    # unknown site code / bad code shape
+    resp = client.post("/api/build", json={"code": "ZZZ9"})
+    assert resp.status_code == 404, resp.text
+    assert "site 'ZZZ9' not found" in resp.text
+    assert client.post("/api/build", json={"code": "../etc"}).status_code == 404
+    # index out of range — the listing is empty here
+    for index in (0, 3, -1):
+        resp = client.post("/api/build", json={"index": index})
+        assert resp.status_code == 404, resp.text
+        assert "not found" in resp.text
+    # an unknown lane is rejected by pydantic before a thread is spawned
+    resp = client.post("/api/build", json={"code": "RVB1", "lane": "nope"})
+    assert resp.status_code == 422, resp.text
+    # status lookups: unknown id, malformed id (never a path), missing id
+    assert client.get("/api/build/no-such-build").status_code == 404
+    assert client.get("/api/build/not a valid id").status_code == 404
+    assert client.get("/api/build/..%2F..%2Fetc%2Fpasswd").status_code == 404
+    # trailing-slash with no id: method/pattern mismatch, still never a build
+    assert client.get("/api/build/").status_code == 405
+    # nothing above launched a build or wrote a byte
+    assert list(builds.builds_dir().iterdir()) == []
+
+
+def test_second_build_for_same_site_conflicts(client: TestClient,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """Double-click protection: 409 while one runs, allowed once it ends."""
+    save(client, site())
+    release = threading.Event()
+
+    def blocker(ctx: Any, io: Any) -> Any:
+        from pipeline.stages import StageResult
+        assert release.wait(timeout=10), "test never released the stage"
+        return StageResult("eve_lab", True, ["eve_lab.json"], "lab cloned")
+
+    install_stages(monkeypatch, {"eve_lab": blocker})
+    first = client.post("/api/build", json={"code": "RVB1"})
+    assert first.status_code == 200, first.text
+
+    conflict = client.post("/api/build", json={"code": "RVB1"})
+    assert conflict.status_code == 409, conflict.text
+    assert "already running" in conflict.json()["detail"]
+    # the same conflict resolves through {index} too
+    assert client.post("/api/build", json={"index": 0}).status_code == 409
+    # the rejected attempts never registered a record or a thread
+    assert len(builds._BUILDS) == 1
+
+    release.set()
+    final = wait_build(client, first.json()["build_id"])
+    assert final["status"] == "ok"
+
+    # finished -> the site is buildable again
+    again = client.post("/api/build", json={"code": "RVB1"})
+    assert again.status_code == 200, again.text
+    assert wait_build(client, again.json()["build_id"])["status"] == "ok"
+
+
+def test_build_status_survives_restart(client: TestClient,
+                                       tmp_path: Path) -> None:
+    """A finished build answers from disk after the registry is wiped."""
+    save(client, site())
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    build_id = resp.json()["build_id"]
+    final = wait_build(client, build_id)
+    assert final["status"] == "ok"
+
+    registry = tmp_path / "builds" / f"{build_id}.json"
+    assert registry.is_file()
+    raw = json.loads(registry.read_text(encoding="utf-8"))
+    # the file keeps the internal path; the API never shows it
+    assert raw["out_dir"].startswith(str(tmp_path / "builds"))
+
+    builds._BUILDS.clear()          # simulate a process restart
+    after = client.get(f"/api/build/{build_id}")
+    assert after.status_code == 200, after.text
+    view = after.json()
+    assert set(view) == STATUS_KEYS
+    assert view == final             # disk fallback answers identically
+    assert "out_dir" not in view
+    assert str(tmp_path) not in after.text
+    # an id that was never persisted still 404s after the restart
+    assert client.get("/api/build/deadbeef").status_code == 404
+
+
+def _script_source() -> str:
+    """The page's single inline <script> block (the whole app)."""
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+    match = re.search(r"<script>(.*)</script>", html, re.S)
+    assert match, "index.html has no inline <script> block"
+    return match.group(1)
+
+
+def _function_source(script: str, name: str) -> str:
+    """Source of ``function name(...) {...}``, inclusive (brace-matched)."""
+    start = script.index(f"function {name}(")
+    open_brace = script.index("{", start)
+    depth = 0
+    for index in range(open_brace, len(script)):
+        if script[index] == "{":
+            depth += 1
+        elif script[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return script[start:index + 1]
+    raise AssertionError(f"unterminated function {name}")
+
+
+def _skip_string(src: str, i: int) -> int:
+    quote = src[i]
+    i += 1
+    while i < len(src):
+        if src[i] == "\\":
+            i += 2
+            continue
+        if src[i] == quote:
+            return i + 1
+        i += 1
+    raise AssertionError("unterminated string literal")
+
+
+def _skip_template(src: str, i: int) -> int:
+    i += 1
+    while i < len(src):
+        if src[i] == "\\":
+            i += 2
+            continue
+        if src[i] == "`":
+            return i + 1
+        if src.startswith("${", i):
+            i = _match_brace(src, i + 1) + 1
+            continue
+        i += 1
+    raise AssertionError("unterminated template literal")
+
+
+def _match_brace(src: str, i: int) -> int:
+    """Index of the ``}`` closing the ``{`` at ``i`` (string/template aware)."""
+    depth = 0
+    while i < len(src):
+        char = src[i]
+        if char in "'\"":
+            i = _skip_string(src, i)
+            continue
+        if char == "`":
+            i = _skip_template(src, i)
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise AssertionError("unbalanced braces")
+
+
+def _interpolations(src: str) -> list[str]:
+    """Inner expression of every ``${...}`` in ``src``, nesting aware."""
+    out: list[str] = []
+    i = 0
+    while i < len(src):
+        if src.startswith("${", i):
+            end = _match_brace(src, i + 1)
+            out.append(src[i + 2:end])
+            i = end + 1
+        else:
+            i += 1
+    return out
+
+
+#: Locals buildPanelHTML composes from already-escaped leaves.  Anything
+#: else interpolated without esc() is an injection risk and fails below.
+_SAFE_LOCALS = {"head", "rows", "stagesBlock", "artifactList", "errorBlock",
+                "statusCls", "dryNote", "cls", "summary", "stageArts"}
+
+
+def test_build_panel_escapes_all_dynamic_values() -> None:
+    """buildPanelHTML: static esc() guard on every interpolation + node run."""
+    script = _script_source()
+    panel = _function_source(script, "buildPanelHTML")
+    esc_src = _function_source(script, "esc")
+
+    # esc() must entity-escape the markup metacharacters (quotes included:
+    # every attribute this panel emits is double-quoted)
+    for needle in ("&amp;", "&lt;", "&gt;", "&quot;"):
+        assert needle in esc_src, needle
+
+    # every ${...} is either esc(...) or a locally composed safe string —
+    # a raw ${b.error} / ${s.summary} / ${a} would fail here
+    expressions = _interpolations(panel)
+    assert expressions, "buildPanelHTML interpolates nothing?"
+    for expr in expressions:
+        if "esc(" in expr:
+            continue
+        name = expr.strip()
+        assert name in _SAFE_LOCALS, f"unescaped interpolation: ${{{expr}}}"
+
+    # the page ships a dry-run button, a confirm before starting, and the
+    # 1s / 120-try poll contract the panel relies on
+    assert "Build (dry run)" in script
+    assert "window.confirm(" in script
+    assert "BUILD_POLL_MS = 1000" in script
+    assert "BUILD_POLL_MAX = 120" in script
+    for fn in ("function doBuild(", "async function pollBuild(",
+               "function stopBuildPolling(", "function buildPanelHTML("):
+        assert fn in script, fn
+
+    # behavioural proof when node is on PATH (it is: node --check gates CI)
+    if shutil.which("node") is None:
+        return
+    harness = "\n".join([
+        esc_src,
+        _function_source(script, "buildStageClass"),
+        panel,
+        """
+const hostile = {
+  status: "ok",
+  code: "<script>alert(1)</script>",
+  lane: 'wiz" onload="alert(2)',
+  dry_run: true,
+  started_utc: "2026-01-01T00:00:00+00:00",
+  finished_utc: "2026-01-01T00:00:05+00:00",
+  stages: [
+    { name: "eve_lab</div><img src=x onerror=alert(3)>", status: "ok",
+      ok: true, summary: '<b>bold</b> "quoted"',
+      artifacts: ["plan.json\\"><script>alert(4)</script>"] },
+    { name: "orch_group", status: "failed", ok: false,
+      summary: "RuntimeError: kaput", artifacts: [] },
+  ],
+  artifacts: ["plan.json", "</code><script>alert(5)</script>"],
+  error: "manifest rejected: kaput <script>alert(6)</script>",
+};
+const html = buildPanelHTML(hostile);
+const bad = [];
+if (/<script/i.test(html)) bad.push("raw <script tag");
+if (/<img/i.test(html)) bad.push("raw <img tag");
+if (html.includes('wiz" onload="')) bad.push("unescaped double quote");
+if (!html.includes("&lt;b&gt;bold&lt;/b&gt;")) bad.push("summary not escaped");
+if (!html.includes("eve_lab&lt;/div&gt;&lt;img")) bad.push("stage name not escaped");
+if (!html.includes("plan.json&quot;&gt;&lt;script&gt;")) bad.push("artifact not escaped");
+if (!html.includes("manifest rejected: kaput &lt;script&gt;")) bad.push("error not escaped");
+if (!html.includes("RuntimeError: kaput")) bad.push("stage summary missing");
+if (!html.includes("plan.json")) bad.push("artifact list missing");
+console.log(JSON.stringify({ bad: bad, html: html }));
+""",
+    ])
+    proc = subprocess.run(["node", "-e", harness], capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["bad"] == [], result["bad"]
