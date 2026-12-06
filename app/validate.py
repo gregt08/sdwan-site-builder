@@ -25,6 +25,7 @@ from .schemas import (
     SiteInput,
     derived_interface_vrrp_instances,
     derived_vrrp_instance,
+    effective_interface_names,
     interface_addresses,
 )
 
@@ -64,6 +65,9 @@ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 #: WAN label names (issue #10): uppercase A-Z, digits, underscore, hyphen;
 #: 2-32 characters each, 1-2 labels per appliance.
 WAN_LABEL_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
+#: EdgeConnect interface name (issue #30): the ``lan*``/``wan*`` + digits
+#: form the picker offers (``lan0``…``wan3``) and the lab payloads use.
+IFACE_NAME_RE = re.compile(r"^(lan|wan)\d+$")
 
 IP_LABELS = {
     "gateway_ip": "Gateway IP",
@@ -290,6 +294,35 @@ def _validate_interfaces(
         return {"interfaces": ["at least one interface is required"]}
 
     msgs: list[str] = []
+
+    # ------------------------------------------------ interface names (#30)
+    # Pre-pass over the RESOLVED names (:func:`app.schemas.effective_interface_names`
+    # — the very function the manifest build runs, so a saved manifest and a
+    # rejected submission can never disagree).  Blank rows already resolved to
+    # the first free ``lan{N}``/``wan{N}`` of their role, so only what the
+    # user actually picked can fail: format, role prefix, then per-site
+    # duplicates (every row sharing a name is flagged, like duplicate VLANs).
+    resolved_names = effective_interface_names([iface for iface, _n, _e in rows])
+    name_counts = Counter(resolved_names)
+    for number, ((iface, _net, _err), name) in enumerate(
+        zip(rows, resolved_names), start=1
+    ):
+        where = f"interface {number} ({iface.role})"
+        if not IFACE_NAME_RE.fullmatch(name):
+            msgs.append(
+                f"{where}: interface name '{name}' must look like lan0 or wan1"
+            )
+        elif not name.startswith(iface.role):
+            msgs.append(
+                f"{where}: interface name '{name}' does not match role "
+                f"'{iface.role}'"
+            )
+        elif name_counts[name] > 1:
+            msgs.append(
+                f"{where}: interface name '{name}' is used by more than one "
+                "interface of this site"
+            )
+
     vlan_in_site = Counter(
         iface.vlan for iface, _net, _err in rows if iface.vlan is not None
     )

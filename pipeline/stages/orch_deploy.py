@@ -214,6 +214,17 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
             )
         lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
         labels = ctx.wan_labels(appliance)
+        # Interface names (issue #30): the roster's ifName follows the FIRST
+        # row of each role when it carries a resolved name — absent `name`
+        # (pre-#30 manifests) keeps the proven positional derivation, so old
+        # payloads stay byte-identical.
+        lan_name = str(lan_rows[0].get("name") or "").strip()
+        if lan_name:
+            modeifs["rtr1"]["ifName"] = lan_name
+        if wan_rows:
+            wan_name = str(wan_rows[0].get("name") or "").strip()
+            if wan_name:
+                modeifs["rtr2"]["ifName"] = wan_name
         modeifs["rtr1"]["applianceIPs"] = [
             _interface_lan_address(
                 ctx, appliance, modeifs["rtr1"]["applianceIPs"][0], row
@@ -348,12 +359,18 @@ def _ha_rtrs(ctx: BuildContext, appliance: Appliance,
     return [rtr3, rtr4]
 
 
-def _vrrp_interface(payload: dict[str, Any], side: str, vlan: int) -> str:
+def _vrrp_interface(payload: dict[str, Any], side: str, vlan: int,
+                    name: str | None = None) -> str:
     """``lan0.<vlan>`` / ``wan0.<vlan>`` / ``wan1.<vlan>`` (task contract).
 
-    For the wan side the interface actually carrying that VLAN is looked up
-    in the payload first, so a wan VRRP instance lands on the real subinterface.
+    ``name`` (issue #30) short-circuits to ``<name>.<vlan>`` — the manifest
+    already resolved the row's EdgeConnect interface name for that
+    ``(role, vlan)`` pair.  Without one (pre-#30 manifests) the historic
+    derivation runs: lan side positional, wan side looked up in the payload
+    so a wan VRRP instance lands on the real subinterface.
     """
+    if name:
+        return f"{name}.{vlan}"
     if side == "lan":
         return f"lan0.{vlan}"
     for entry in payload.get("modeIfs", []):
@@ -370,6 +387,14 @@ def build_vrrp(ctx: BuildContext, appliance: Appliance,
     instances = vrrp.get("instances") or []
     if appliance not in ctx.appliances or not instances:
         return None
+    # manifest rows by (role, vlan) — the resolved interface name of the
+    #: row carrying this instance (issue #30); absent rows/names fall back
+    #: to the positional derivation inside ``_vrrp_interface``.
+    named = {
+        (str(row.get("role") or ""), row.get("vlan")): str(row.get("name") or "").strip()
+        for row in (ctx.manifest.get("interfaces") or [])
+        if isinstance(row, dict)
+    }
     priority = (
         vrrp.get("ec01_priority", 200) if appliance == "ec01"
         else vrrp.get("ec02_priority", 128)
@@ -388,7 +413,9 @@ def build_vrrp(ctx: BuildContext, appliance: Appliance,
             "priority": priority,
             "priorityState": priority,
             "vipaddr": instance.get("vip"),
-            "interface": _vrrp_interface(payload, side, vlan),
+            "interface": _vrrp_interface(
+                payload, side, vlan, name=named.get((side, vlan)) or None
+            ),
             "groupId": str(instance.get("group", vlan)),
             "master_transitions": 0,
             "masterip": "",

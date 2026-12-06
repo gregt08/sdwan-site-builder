@@ -67,6 +67,16 @@ VRRP_SIDES: list[str] = ["lan", "wan"]
 #: (WAN) and VRRP toggle.
 INTERFACE_ROLES: list[str] = ["lan", "wan"]
 
+#: EdgeConnect interface NAMES (issue #30) offered by the row picker.  The
+#: lab evidence (``tests/fixtures/spr1/src-deployment-*.json``) shows real
+#: appliances named ``lan0``/``wan0``/``wan1`` with VLAN subinterfaces
+#: (``lan0.248``, ``wan0.92``, ``wan1.100``), so rows pick a NAME and the
+#: role derives from its prefix (``lan*`` -> lan, ``wan*`` -> wan).
+INTERFACE_NAMES: list[str] = [
+    "lan0", "lan1", "lan2", "lan3",
+    "wan0", "wan1", "wan2", "wan3",
+]
+
 
 # ------------------------------------------------------------------- schemas
 class WanLabels(BaseModel):
@@ -128,9 +138,16 @@ class InterfaceInput(BaseModel):
     ``vip`` is the explicit WAN-side VRRP address (a LAN row's VIP is its
     gateway).  ``[]`` is rejected by ``app.validate`` (a site needs >= 1
     interface, >= 1 of them a LAN).
+
+    ``name`` (issue #30) is the EdgeConnect interface name picked from
+    ``INTERFACE_NAMES`` (``lan0``…``wan3``); the role derives from its
+    prefix and ``app.validate`` rejects a prefix that contradicts ``role``.
+    Blank keeps the historic positional derivation (``lan0``/``wan0``), so
+    pre-#30 payloads build exactly what they built before.
     """
 
     role: Literal[tuple(INTERFACE_ROLES)] = "lan"
+    name: str = ""
     vlan: int | None = None
     cidr: str = ""
     dhcp: bool = False
@@ -303,6 +320,28 @@ def _host(raw: str | None, net: ipaddress.IPv4Network, index: int) -> str:
     return str(ipaddress.ip_address(str(raw).strip()))
 
 
+def effective_interface_names(ifaces: list[InterfaceInput]) -> list[str]:
+    """Resolved EdgeConnect name for every row (issue #30).
+
+    Explicit ``name`` values win (and are reserved FIRST, so they can never
+    be shadowed); blank rows take the first free ``lan{N}``/``wan{N}`` of
+    their role — the positional derivation that pre-#30 manifests rendered
+    (``lan0``/``wan0``).  ``app.validate`` runs the same function, so the
+    saved manifest and the rejected/accepted submission can never disagree.
+    """
+    names: list[str] = [str(iface.name or "").strip() for iface in ifaces]
+    used: set[str] = {name for name in names if name}
+    for index, (iface, name) in enumerate(zip(ifaces, names)):
+        if name:
+            continue
+        position = 0
+        while f"{iface.role}{position}" in used:
+            position += 1
+        names[index] = f"{iface.role}{position}"
+        used.add(names[index])
+    return names
+
+
 def interface_addresses(iface: InterfaceInput) -> dict[str, str]:
     """Derived appliance addresses for one interface — never user-typed.
 
@@ -448,7 +487,10 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
     The legacy ``lan`` block is derived from the FIRST LAN interface so every
     pipeline stage that reads ``lan`` keeps working unchanged, and all
     appliance addresses come from :func:`interface_addresses` (derived, never
-    typed).  Key order otherwise matches the v2 contract exactly.
+    typed).  Every row also carries its resolved EdgeConnect ``name``
+    (issue #30 — explicit pick, else ``lan0``/``wan0``-style positional),
+    which ``pipeline.stages.orch_deploy`` renders as the ``rtr1``/``rtr2``
+    ``ifName``.  Key order otherwise matches the v2 contract exactly.
     """
     if generated_utc is None:
         generated_utc = datetime.now(timezone.utc).isoformat()
@@ -482,12 +524,14 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         }
 
     entries: list[dict[str, Any]] = []
-    for iface in site.interfaces or []:
+    iface_names = effective_interface_names(list(site.interfaces or []))
+    for iface, iface_name in zip(site.interfaces or [], iface_names):
         inet = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
         addrs = interface_addresses(iface)
         if iface.role == "lan":
             entry: dict[str, Any] = {
                 "role": "lan",
+                "name": iface_name,
                 "vlan": iface.vlan,
                 "cidr": str(inet),
                 "dhcp": bool(iface.dhcp),
@@ -499,6 +543,7 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         else:
             entry = {
                 "role": "wan",
+                "name": iface_name,
                 "vlan": iface.vlan,
                 "cidr": str(inet),
                 "dhcp": bool(iface.dhcp),

@@ -65,7 +65,10 @@ LEGACY_PAYLOAD: dict = {
 }
 
 #: Multi-LAN + multi-WAN site (the values below are the ones verified by
-#: the end-to-end smoke probe: 2 LANs, 2 WANs, VRRP on lan0.40 + wan0.93).
+#: the end-to-end smoke probe: 2 LANs, 2 WANs, VRRP on lan0.40 + wan0.93,
+#: run pre-#30 when neither WAN row carried a name).  With issue #30 the
+#: same blank rows RESOLVE to lan0/lan1/wan0/wan1, so the second WAN
+#: row's VRRP instance lands on its own name: wan1.93.
 INTERFACES: list[dict] = [
     {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
     {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24"},
@@ -302,8 +305,10 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     assert rows is not None
     assert [(r["interface"], r["groupId"], r["vipaddr"], r["priority"])
             for r in rows] == [
+        # name-driven (issue #30): the vlan-93 row resolves to wan1, so its
+        # VRRP lands on wan1.93 — pre-#30 the payload lookup said wan0.93.
         ("lan0.40", "40", "192.168.40.1", 200),
-        ("wan0.93", "93", "192.168.93.100", 200),
+        ("wan1.93", "93", "192.168.93.100", 200),
     ]
 
     # ---- ec02: peer swap (18/19 -> 19/18), .31/.5 addresses, priority 128
@@ -330,7 +335,7 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     assert rows2 is not None
     assert [(r["interface"], r["vipaddr"], r["priority"]) for r in rows2] == [
         ("lan0.40", "192.168.40.1", 128),
-        ("wan0.93", "192.168.93.100", 128),
+        ("wan1.93", "192.168.93.100", 128),
     ]
 
 
@@ -490,3 +495,138 @@ def test_frontend_interface_controls_present() -> None:
     assert 'lan_cidr: multi ? "" : String(s.lan).trim()' in html
     assert "vlan: multi ? null : intOrNull(s.vlan)" in html
     assert "if (multi) out.interfaces = ifaces.map" in html
+
+
+# ----------------------------------- (f) interface names + LAN picker (#29/#30)
+def test_named_lan_row_round_trips_to_ifname_and_vrrp(tmp_path: Path) -> None:
+    """A row picked as ``lan1`` survives manifest -> BuildContext -> payloads.
+
+    The manifest resolves and stores the name, ``rtr1``'s ``ifName``
+    follows the FIRST LAN row, and the row's VRRP instance renders on
+    ``lan1.40`` — the whole #30 chain in one pass.
+    """
+    site = iface_site(interfaces=[
+        {"role": "lan", "name": "lan1", "vlan": 40,
+         "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "lan", "vlan": 41, "cidr": "192.168.41.0/24"},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    assert iface_errors(site, tmp_path) == {}  # the pick itself is clean
+
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    # explicit pick wins; blank rows take the first free name of their role
+    assert [row["name"] for row in manifest["interfaces"]] == [
+        "lan1", "lan0", "wan0"]
+
+    ctx = BuildContext.from_manifest(manifest)
+    ec01 = orch_deploy.build_deployment(ctx, "ec01")
+    assert ec01 is not None
+    ifnames = {e["devNum"]: e["ifName"] for e in ec01["modeIfs"]}
+    assert ifnames["rtr1"] == "lan1"
+    assert ifnames["rtr2"] == "wan0"
+
+    rows = orch_deploy.build_vrrp(ctx, "ec01", ec01)
+    assert rows is not None
+    assert [(r["interface"], r["groupId"]) for r in rows] == [("lan1.40", "40")]
+
+
+def test_absent_names_render_positional_defaults(tmp_path: Path) -> None:
+    """Pre-#30 payloads carry no ``name`` anywhere — they still render
+    lan0/wan0, byte-compatible with the fixture behavior of #15."""
+    assert all("name" not in row for row in INTERFACES)  # the old shape
+    site = iface_site()
+    assert iface_errors(site, tmp_path) == {}
+
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    assert [row["name"] for row in manifest["interfaces"]] == [
+        "lan0", "lan1", "wan0", "wan1"]  # positional, role by role
+
+    ctx = BuildContext.from_manifest(manifest)
+    ec01 = orch_deploy.build_deployment(ctx, "ec01")
+    assert ec01 is not None
+    ifnames = {e["devNum"]: e["ifName"] for e in ec01["modeIfs"]}
+    assert ifnames["rtr1"] == "lan0"     # the pre-#30 roster
+    assert ifnames["rtr2"] == "wan0"
+
+    rows = orch_deploy.build_vrrp(ctx, "ec01", ec01)
+    assert rows is not None
+    assert rows[0]["interface"] == "lan0.40"   # positional lan side
+
+
+def test_reject_duplicate_interface_name(tmp_path: Path) -> None:
+    """EVERY row sharing a name is flagged (Counter, like duplicate VLANs)."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "name": "lan0", "vlan": 40,
+         "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "lan", "name": "lan0", "vlan": 41,
+         "cidr": "192.168.41.0/24"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    dup = ("interface name 'lan0' is used by more than one interface "
+           "of this site")
+    flagged = [m for m in errs["interfaces"] if dup in m]
+    assert len(flagged) == 2, errs["interfaces"]   # both rows, not just one
+    assert any(m.startswith("interface 1 (lan):") for m in flagged)
+    assert any(m.startswith("interface 2 (lan):") for m in flagged)
+
+
+def test_reject_interface_name_prefix_role_mismatch(tmp_path: Path) -> None:
+    """``wan0`` on a LAN row contradicts the role the name's prefix says."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "name": "wan0", "vlan": 40,
+         "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("interface name 'wan0' does not match role 'lan'" in m
+               for m in errs["interfaces"])
+
+
+def test_reject_interface_name_format(tmp_path: Path) -> None:
+    """Anything outside the lan*/wan* + digits form the picker offers."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "name": "eth0", "vlan": 40,
+         "cidr": "192.168.40.0/24", "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("interface name 'eth0' must look like lan0 or wan1" in m
+               for m in errs["interfaces"])
+
+
+def test_frontend_name_picker_and_lan_cidr_select() -> None:
+    """#29/#30 in the UI: name select (role from its prefix), LAN rows pick
+    their /24 from the live free list, WAN rows stay free text, and the
+    payload sends the picked ``name``."""
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+
+    # the role select is gone: rows pick a NAME, the role follows its prefix
+    assert '<select data-field="iface_name_${n}" title="Interface name">' in html
+    assert "function ifaceRole(name)" in html
+    assert "row.role = ifaceRole(row.name)" in html
+    assert "const INTERFACE_NAMES = " in html
+
+    # LAN row: a <select> of the server's next-free /24s (freeSubnetOptions)
+    lan_select = (
+        '<select data-field="iface_cidr_${n}" aria-label="LAN subnet">'
+        '<option value=""${cur ? "" : " selected"}>'
+        '&mdash; pick a free /24 &mdash;</option>${freeSubnetOptsHTML(cur)}'
+        '</select>'
+    )
+    assert lan_select in html
+    # WAN row: free text by design — reserved lab uplinks are never free
+    assert "const cidr = wan" in html
+    assert ('<input type="text" data-field="iface_cidr_${n}" '
+            'value="${esc(row.cidr)}" placeholder="192.168.x.0/24"') in html
+
+    # payload() carries the name on every row
+    assert 'const name = String(row.name || "").trim()' in html
+    assert "return {\n        name: name," in html
+    assert 'const wan = (name ? ifaceRole(name) : row.role) === "wan";' in html

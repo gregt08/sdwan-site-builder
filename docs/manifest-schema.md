@@ -141,8 +141,9 @@ with no `interfaces` key the legacy single-LAN path above runs unchanged
 | field | type | applies to | meaning |
 |---|---|---|---|
 | `role` | `lan` \| `wan` | both | segment role (default `lan`) |
+| `name` | string | both | EdgeConnect interface name `lan0`…`wan3` — the role derives from its prefix (`lan*` → lan, `wan*` → wan), a prefix that contradicts `role` is rejected; blank = first free `lan{N}`/`wan{N}` of the row's role |
 | `vlan` | int 1-4094 | both | required, unique per site |
-| `cidr` | string | both | the segment's /24 (free text today, see scope note) |
+| `cidr` | string | both | the segment's /24 (LAN rows use the live picker, WAN rows free text — see scope note) |
 | `dhcp` | bool | both | DHCP server on this segment |
 | `gateway` | IPv4 | LAN only | optional override of the derived `.1` |
 | `label` | string | WAN only | WAN label **name** (live list, `A-Z 0-9 _ -`) |
@@ -150,7 +151,10 @@ with no `interfaces` key the legacy single-LAN path above runs unchanged
 | `vip` | IPv4 | WAN only | explicit WAN-side VRRP address |
 
 A site needs **>= 1 interface, >= 1 of them a LAN**; `[]` is rejected
-("at least one interface is required").
+("at least one interface is required").  `name` is checked per row under the
+same `interfaces` key: it must look like `lan0`/`wan1`, its prefix must match
+the row's `role`, and no name may be used by more than one interface of the
+site.
 
 ### Derived values (never user-entered)
 
@@ -177,10 +181,12 @@ the v2 contract order:
 "lan":    { "cidr": "192.168.40.0/24", "vlan": 40, "gateway": "192.168.40.1",
             "ec01_ip": "192.168.40.2", "ec02_ip": "192.168.40.3" },
 "interfaces": [
-  { "role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "dhcp": false,
+  { "role": "lan", "name": "lan0", "vlan": 40, "cidr": "192.168.40.0/24",
+    "dhcp": false,
     "gateway": "192.168.40.1", "ec01_ip": "192.168.40.2",
     "ec02_ip": "192.168.40.3", "vip": "192.168.40.1", "vrrp": true },
-  { "role": "wan", "vlan": 92, "cidr": "192.168.92.0/24", "dhcp": false,
+  { "role": "wan", "name": "wan0", "vlan": 92, "cidr": "192.168.92.0/24",
+    "dhcp": false,
     "label": "LOCAL_INET", "nexthop": "192.168.92.1",
     "ec01_ip": "192.168.92.30", "ec02_ip": "192.168.92.31",
     "vip": "", "vrrp": false }
@@ -189,6 +195,14 @@ the v2 contract order:
 
 - The legacy `lan` block is derived from the **first LAN interface**, so
   every pipeline stage that reads `lan` keeps working unchanged.
+- **`name` drives the rendered interface names** (issue #30): the
+  deployment roster's `rtr1`/`rtr2` `ifName` come from the **first LAN /
+  first WAN row's** `name`, and every VRRP instance renders as
+  `<name>.<vlan>` on its own row's interface (`lan1.40`, `wan1.93`).
+  Every row always carries a resolved `name` — an explicit pick, else the
+  first free `lan{N}`/`wan{N}` of the row's role — so a manifest built
+  without names still renders `lan0`/`wan0` exactly as pre-#30 payloads
+  did.
 - `wan_labels` still comes from the legacy `wan_labels` pair (the peer
   18/19 swap); WAN rows carry their own `label` name for the address rows.
 - `vrrp.instances` are derived from the per-row `vrrp` toggles when the
@@ -217,9 +231,17 @@ visible section name **`interfaces`**
 
 ### Scope note
 
-`cidr` on an interface row is **free text for now** (validated as an IPv4
-/24, LAN rows additionally inside `192.168.0.0/16`); wiring it to the
-reserved/saved subnet picker is deferred — see issue #15.
+`cidr` on an interface row is still validated as an IPv4 /24 (LAN rows
+additionally inside `192.168.0.0/16`), but the control behind it now
+differs by role:
+
+- **LAN rows use the live next-free picker** (issue #18/#30): the subnet
+  is a `<select>` of the server-computed free /24s — the same list the
+  legacy LAN field offers — with the current value kept visible if it is
+  no longer on it.
+- **WAN rows stay free text by design**: lab uplinks
+  (`192.168.92/93.0/24`) are reserved and therefore never appear in the
+  free list, so a typed WAN subnet is the only way to express them.
 
 ## v1 (deprecated)
 

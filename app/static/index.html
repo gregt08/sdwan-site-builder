@@ -253,6 +253,10 @@ const TIERS = ["Unlimited","1 Gbps","200 Mbps","50 Mbps"];
 const DEPLOYMENT_TYPES = ["edge_ha","traditional_ha","standalone"];
 const VRRP_SIDES = ["lan","wan"];
 const INTERFACE_ROLES = ["lan","wan"];
+/* EdgeConnect interface NAMES (issue #30): rows pick a name and the role
+ * derives from its prefix (lan* -> lan, wan* -> wan) — the lab appliances
+ * are really named lan0/wan0/wan1 with VLAN subinterfaces (lan0.248). */
+const INTERFACE_NAMES = ["lan0","lan1","lan2","lan3","wan0","wan1","wan2","wan3"];
 const DEFAULT_TEMPLATES = ["Default Template Group","SEC","PEER-PRIORITY"];
 const DEFAULT_WAN_LABELS = ["LOCAL_INET","LOCAL_INET2"];
 const DEFAULT_WAN_LABELS_EC02 = ["LOCAL_INET2","LOCAL_INET"];
@@ -380,13 +384,13 @@ function newSite(){
  * prefilled from the legacy single-LAN fields already on the card — subnet,
  * VLAN, gateway — and inherits the legacy lan-side VRRP toggle, so turning a
  * spec into multi-interface mode starts from what is already there.  Every
- * later row starts blank (role lan; the role select switches it to wan).
+ * later row starts blank (``lan`` role; picking a ``wan*`` name switches it).
  * ``gwTouched`` is UI-only state: an untouched gateway follows the row's
  * subnet, a typed one is kept (and re-checked server-side).
  */
 function newInterface(s, first){
-  const blank = { role: "lan", vlan: "", cidr: "", dhcp: false,
-                  gateway: "", gwTouched: false, label: "",
+  const blank = { role: "lan", name: nextIfaceName(s), vlan: "", cidr: "",
+                  dhcp: false, gateway: "", gwTouched: false, label: "",
                   vrrp: false, vip: "" };
   if (!first) return blank;
   const lan = String(s.lan || "").trim();
@@ -399,6 +403,26 @@ function newInterface(s, first){
     // the first row (the manifest derives the same instance anyway)
     vrrp: (s.vrrpInstances || []).some(it => it.side === "lan")
   });
+}
+
+/** Role derived from a picked interface name's prefix (issue #30). */
+function ifaceRole(name){
+  return String(name || "").trim().indexOf("wan") === 0 ? "wan" : "lan";
+}
+
+/** First INTERFACE_NAMES entry of *role* this site's rows do not use yet. */
+function nextIfaceName(s, role){
+  const want = role || "lan";
+  const used = new Set((s.interfaces || [])
+    .map(r => String(r.name || "").trim())
+    .filter(Boolean));
+  for (const n of INTERFACE_NAMES){
+    if (n.indexOf(want) === 0 && !used.has(n)) return n;
+  }
+  // more rows than the picker lists (lan0..lan3 taken): keep counting
+  let k = INTERFACE_NAMES.filter(n => n.indexOf(want) === 0).length;
+  while (used.has(want + k)) k++;
+  return want + k;
 }
 
 /** First WAN label name — what the label select shows for a blank state. */
@@ -466,16 +490,31 @@ function refreshDerived(i){
 
 /* ---------------------------------------------------------------- rendering */
 /**
+ * The free /24 options the live picker offers (issue #18): the server's
+ * next-free list with *cur* kept visible when it is not on it (a typed /
+ * already-saved subnet still shows up).  Shared by the legacy LAN field and
+ * every LAN interface row's subnet select.
+ */
+function freeSubnetOptions(cur){
+  const free = (OPT.next_free || []).slice();
+  if (cur && free.indexOf(cur) === -1) free.unshift(cur);
+  return free;
+}
+/** <option> markup for the free-subnet picker (LAN field + LAN rows). */
+function freeSubnetOptsHTML(cur){
+  return freeSubnetOptions(cur).map(o =>
+    `<option value="${esc(o)}"${o === cur ? " selected" : ""}>${esc(o)}</option>`).join("");
+}
+
+/**
  * LAN subnet picker (issue #18): a dropdown of server-computed next-free /24s
  * plus a manual entry box — both validated live against the same occupied
  * union, so a hand-typed CIDR gets identical conflict feedback.
  */
 function lanField(s){
   const cur = String(s.lan || "").trim();
-  const free = (OPT.next_free || []).slice();
-  if (cur && free.indexOf(cur) === -1) free.unshift(cur);
-  const options = free.map(o =>
-    `<option value="${esc(o)}"${o === cur ? " selected" : ""}>${esc(o)}</option>`).join("");
+  const free = freeSubnetOptions(cur);
+  const options = freeSubnetOptsHTML(cur);
   const hint = OPT.loaded
     ? `${free.length} free /24${free.length === 1 ? "" : "s"} from the live occupied set`
     : "loading free-subnet list&hellip;";
@@ -576,9 +615,21 @@ function vrrpRowsHTML(s){
 }
 
 /* ----------------------------------------------------- interface rows (#15) */
-/** One interface row: role, vlan, subnet, addressing, VRRP, remove. */
-function ifaceRowHTML(row, n){
+/** One interface row: name (role follows its prefix), vlan, subnet,
+ *  addressing, VRRP, remove. */
+function ifaceRowHTML(s, row, n){
+  // a row without a name (state built before #30) takes the first free one
+  if (!String(row.name || "").trim()) row.name = nextIfaceName(s, row.role);
   const wan = row.role === "wan";
+  const names = INTERFACE_NAMES.indexOf(row.name) === -1
+    ? INTERFACE_NAMES.concat([row.name])   // overflow lan4+ stays visible
+    : INTERFACE_NAMES;
+  // LAN rows pick their /24 from the live free-subnet list (issue #18/#30);
+  // WAN rows keep free text — lab uplinks (192.168.92/93.0/24) may not be free.
+  const cur = String(row.cidr || "").trim();
+  const cidr = wan
+    ? `<input type="text" data-field="iface_cidr_${n}" value="${esc(row.cidr)}" placeholder="192.168.x.0/24" autocomplete="off" aria-label="Interface subnet">`
+    : `<select data-field="iface_cidr_${n}" aria-label="LAN subnet"><option value=""${cur ? "" : " selected"}>&mdash; pick a free /24 &mdash;</option>${freeSubnetOptsHTML(cur)}</select>`;
   // LAN rows edit the gateway; WAN rows pick a label from the live list and
   // carry the explicit VRRP VIP (a LAN row's VIP is its derived gateway).
   const addr = wan
@@ -589,9 +640,9 @@ function ifaceRowHTML(row, n){
     : "";
   return `
         <div class="iface-row" data-iface-row="${n}">
-          <select data-field="iface_role_${n}" title="Interface role">${opts(INTERFACE_ROLES, row.role)}</select>
+          <select data-field="iface_name_${n}" title="Interface name">${opts(names, row.name)}</select>
           <input type="text" inputmode="numeric" data-field="iface_vlan_${n}" value="${esc(row.vlan)}" placeholder="VLAN (1-4094)" aria-label="VLAN">
-          <input type="text" data-field="iface_cidr_${n}" value="${esc(row.cidr)}" placeholder="192.168.x.0/24" autocomplete="off" aria-label="Interface subnet">
+          ${cidr}
           <label class="ovr"><input type="checkbox" data-field="iface_dhcp_${n}"${row.dhcp ? " checked" : ""}> DHCP</label>
           ${addr}
           <label class="ovr"><input type="checkbox" data-field="iface_vrrp_${n}"${row.vrrp ? " checked" : ""}> VRRP</label>
@@ -601,7 +652,7 @@ function ifaceRowHTML(row, n){
 }
 
 function ifaceRowsHTML(s){
-  const rows = (s.interfaces || []).map((row, n) => ifaceRowHTML(row, n)).join("");
+  const rows = (s.interfaces || []).map((row, n) => ifaceRowHTML(s, row, n)).join("");
   return `<div class="iface-rows">${rows
     || `<div class="iface-empty">No interface rows &mdash; legacy single-LAN mode (the payload sends no interfaces key).</div>`}</div>`;
 }
@@ -614,7 +665,7 @@ function ifaceSectionHTML(s){
           <button type="button" class="mini" data-iface-add title="Add an interface row">+ add interface</button>
         </label>
         ${ifaceRowsHTML(s)}
-        <div style="font-size:11px;color:var(--muted)">The first row starts from the LAN fields above and inherits their VRRP toggle. Appliance addresses are derived, never typed: LAN gateway <code>.1</code> / EC01 <code>.2</code> / EC02 <code>.3</code>, WAN nexthop <code>.1</code> / EC01 <code>.30</code> / EC02 <code>.31</code>. LAN rows need a free /24 inside 192.168.0.0/16; WAN rows may sit in the lab uplinks (192.168.92/93.0/24). A LAN row's VRRP VIP is its gateway; a toggled WAN row needs an explicit VIP. Interface <code>cidr</code> is free text until the subnet picker is wired to it.</div>
+        <div style="font-size:11px;color:var(--muted)">The first row starts from the LAN fields above and inherits their VRRP toggle. Each row picks its EdgeConnect interface name (<code>lan0</code>&hellip;<code>wan3</code>) — the role follows the name's prefix (<code>lan*</code> = LAN, <code>wan*</code> = WAN) and the build renders it as the <code>rtr1</code>/<code>rtr2</code> <code>ifName</code>. Appliance addresses are derived, never typed: LAN gateway <code>.1</code> / EC01 <code>.2</code> / EC02 <code>.3</code>, WAN nexthop <code>.1</code> / EC01 <code>.30</code> / EC02 <code>.31</code>. LAN rows pick a free /24 inside 192.168.0.0/16 from the live list; WAN rows keep free text and may sit in the lab uplinks (192.168.92/93.0/24). A LAN row's VRRP VIP is its gateway; a toggled WAN row needs an explicit VIP.</div>
         <div class="msg" data-msg="interfaces"></div>
       </div>`;
 }
@@ -709,9 +760,10 @@ function handleFieldEvent(el){
     return;
   }
 
-  // Interface rows (issue #15): iface_<part>_<n> — role, vlan, cidr, dhcp,
-  // gateway (lan) / label (wan), vrrp toggle and the explicit wan vip.
-  const ifaceM = /^iface_(role|vlan|cidr|dhcp|gateway|label|vrrp|vip)_(\d+)$/.exec(field);
+  // Interface rows (issue #15/#30): iface_<part>_<n> — the picked name
+  // (role derives from its prefix), vlan, cidr, dhcp, gateway (lan) /
+  // label (wan), vrrp toggle and the explicit wan vip.
+  const ifaceM = /^iface_(name|vlan|cidr|dhcp|gateway|label|vrrp|vip)_(\d+)$/.exec(field);
   if (ifaceM){
     handleIfaceEvent(s, i, ifaceM[1], Number(ifaceM[2]), el);
     return;
@@ -841,16 +893,18 @@ function handleFieldEvent(el){
   clearMsg(i, field);
 }
 
-/** One interface-row edit (issue #15).  Layout changes (role, VRRP toggle)
- *  re-render the card; text edits only touch state so focus is kept. */
+/** One interface-row edit (issue #15/#30).  Layout changes (name/role, VRRP
+ *  toggle) re-render the card; text edits only touch state so focus is kept. */
 function handleIfaceEvent(s, i, part, n, el){
   const row = (s.interfaces || [])[n];
   if (!row) return;
-  if (part === "role"){
-    row.role = el.value;
-    // role decides which address control the row renders (gateway vs label,
-    // and the wan VRRP VIP field) — a blank wan label must not leave state
-    // empty while the select already shows the first live option.
+  if (part === "name"){
+    row.name = el.value;
+    // the picked name's prefix IS the role (issue #30): it decides which
+    // address control the row renders (gateway vs label, and the wan VRRP
+    // VIP field) — a blank wan label must not leave state empty while the
+    // select already shows the first live option.
+    row.role = ifaceRole(row.name);
     if (row.role === "wan" && !row.label) row.label = defaultWanLabel();
     renderCards();
   } else if (part === "vlan"){
@@ -1004,8 +1058,12 @@ function payload(){
       wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) }
     };
     if (multi) out.interfaces = ifaces.map(row => {
-      const wan = row.role === "wan";
+      const name = String(row.name || "").trim();
+      // role always follows the picked name's prefix (issue #30); rows that
+      // somehow lost their name keep the role they were created with.
+      const wan = (name ? ifaceRole(name) : row.role) === "wan";
       return {
+        name: name,
         role: wan ? "wan" : "lan",
         vlan: intOrNull(row.vlan),
         cidr: String(row.cidr || "").trim(),
