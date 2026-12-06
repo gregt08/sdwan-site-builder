@@ -16,13 +16,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import geocode
+from . import builds, geocode
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import SiteSubmission, build_manifest, summarize
 from .validate import CODE_RE, conflict_message, load_seed, parse_lan, validate_submission
@@ -90,6 +90,9 @@ def _read_manifest(path: Path) -> dict[str, Any] | None:
 async def lifespan(_: FastAPI):
     data_dir().mkdir(parents=True, exist_ok=True)
     sites_dir()
+    # A build cannot survive a process restart: rewrite any persisted
+    # record still marked running (its thread died with the old process).
+    builds.fail_interrupted_runs()
     yield
 
 
@@ -451,6 +454,103 @@ def api_get_testrun(run_id: str) -> Any:
         out["status"] = "queued" if queued else _run_status(run)
         return out
     raise HTTPException(status_code=404, detail=f"test run '{run_id}' not found")
+
+
+# ------------------------------------------------------- site builds (#31)
+class BuildRequest(BaseModel):
+    """Body for ``POST /api/build``: one saved site, by code or index."""
+
+    #: Site code (wins when both fields are given)
+    code: str | None = Field(default=None, max_length=16)
+    #: Position in the GET /api/sites listing (sorted by code)
+    index: int | None = None
+    #: Optional deployment-lane override — pydantic rejects anything
+    #: outside the two lanes with a 422 before a thread is spawned.
+    lane: Literal["wizard", "preconfig_ztp"] | None = None
+
+
+def _saved_sites() -> list[tuple[str, Path, dict[str, Any]]]:
+    """``(code, path, manifest)`` per readable site, sorted by code.
+
+    Mirrors GET /api/sites exactly (same skips, same sort) so ``index``
+    means the same position in both endpoints.
+    """
+    rows: list[tuple[str, Path, dict[str, Any]]] = []
+    for path in sites_dir().glob("*.json"):
+        manifest = _read_manifest(path)
+        if manifest is None:
+            continue
+        rows.append((str((manifest.get("site") or {}).get("code") or ""),
+                     path, manifest))
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
+@app.post("/api/build")
+def api_start_build(payload: BuildRequest) -> Any:
+    """Kick a background dry-run build of a saved site (issue #31).
+
+    Body: ``{code}`` or ``{index}`` (position in GET /api/sites), plus an
+    optional ``lane`` override.  Returns the build id and its initial
+    status (``running``, every stage ``pending``); poll
+    ``GET /api/build/{id}`` for stage-by-stage progress.
+
+    The pipeline runs IN-PROCESS on a daemon thread — dry-run only, no
+    live API calls — into ``$DATA_DIR/builds/<CODE>-<timestamp>/``.  A
+    second build for the same site while one is running is a 409.
+    """
+    if payload.code:
+        path = _manifest_path(payload.code)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404,
+                                detail=f"site '{payload.code}' not found")
+        code = payload.code
+    elif payload.index is not None:
+        rows = _saved_sites()
+        if payload.index < 0 or payload.index >= len(rows):
+            raise HTTPException(
+                status_code=404,
+                detail=f"site at index {payload.index} not found",
+            )
+        code, path, _ = rows[payload.index]
+        # The code comes from the manifest BODY, not the filename, and it
+        # is about to be used to build paths (out dir, site file) — so it
+        # must pass the same CODE_RE gate the {code} branch gets through
+        # _manifest_path().  A hand-edited manifest with a traversal-ish
+        # code is an unknown site, not an invitation to write outside
+        # the data dir.
+        if not CODE_RE.fullmatch(code or ""):
+            raise HTTPException(
+                status_code=404,
+                detail=f"site at index {payload.index} not found",
+            )
+    else:
+        raise HTTPException(status_code=422, detail="code or index is required")
+    manifest = _read_manifest(path)
+    if manifest is None:
+        raise HTTPException(status_code=500, detail="stored manifest is unreadable")
+    # lane: explicit request wins; otherwise the manifest's own value
+    # (absent -> wizard, exactly like pipeline.manifest.normalize).
+    lane = payload.lane or str(manifest.get("deployment_lane") or "wizard")
+    try:
+        return builds.start_build(code=code, lane=lane)
+    except builds.BuildConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.get("/api/build/{build_id}")
+def api_build_status(build_id: str) -> Any:
+    """Build status: ``running``/``ok``/``failed`` + stages, artifacts, times.
+
+    Response carries ONLY stage names/statuses/summaries, artifact
+    filenames, timestamps and a secret-scrubbed error — never env values
+    and never full API payloads (see ``app.builds.scrub``).
+    """
+    view = builds.build_status(build_id)
+    if view is None:
+        raise HTTPException(status_code=404,
+                            detail=f"build '{build_id}' not found")
+    return view
 
 
 @app.get("/api/export")
