@@ -96,6 +96,22 @@ Base notes (verified live):
   configData` (base64 YAML) — pyedgeconnect 0.16.0a1 contract.
 - **Status:** both routes **[V]** (`GET …/preconfiguration` → 200 `[]` list route; `GET …/validate` → 405
   POST-only). **HttpShim gap:** must support `Content-Type: application/x-www-form-urlencoded` bodies.
+- **YAML shape verification (2026-12-06, per Greg's review ask):** the rendered
+  `ec_preconfig.jinja2` was compared section-by-section against the UPSTREAM template
+  `aruba/pyedgeconnect/examples/generate_preconfig/templates/ec_preconfig_template.jinja2`
+  (fetched from the source repo): `applianceInfo` (hostname/group/site/networkRole/region/
+  location{address,address2,city,state,zipCode,country,latitude,longitude}/contact), `templateGroups.groups`
+  list, and `deploymentInfo` (deploymentMode/totalOutboundBandwidth/totalInboundBandwidth/
+  shapeInboundTraffic/passThroughShapedTraffic.outboundMaxBandwidth) all match the upstream shapes.
+  Upstream sections we deliberately omit — `deploymentInfo.deploymentInterfaces`, `haConfig`,
+  `businessIntentOverlays`, `virtualTunnelInterface`, `bridgeGroups`, `linkAggregation`, ospf,
+  `managementIp`, `interfaceConfig` — are staged POST-APPROVAL by other stages (deployment
+  interfaces/VRRP/DHCP-failover/cluster-init → orch_deploy; overlay association → orch_extras;
+  each omission is documented in the template header). The upstream template's own header names
+  ground truth for field validity: the Orchestrator UI's Preconfiguration → New reference file
+  (heavily commented, all possible fields). Execute enforcement: the `validate` endpoint is the
+  authoritative gate — a validate pass before create is the contract that our YAML is field-correct
+  for this Orchestrator build; any validate error stops before the create call lands.
 - **Idempotency:** create with the same `name` on re-run → **[U]** likely duplicate error or upsert; gate with
   `GET /gms/appliance/preconfiguration` (verified, returns list) → skip when `<hostname>` present.
   Validate is pure/read-only-ish → always safe to re-run.
@@ -109,10 +125,11 @@ Base notes (verified live):
 | ids-state | `PUT {base}/ids/state` body `{nePks, ids, disabled, ips_lookaside, ips_inline}` | **[V]** route + GET shape matches (union-of-4-arrays). **Idempotent by full replace**, BUT re-run must re-read current state (baseline file can be stale) → read-merge-write. |
 | hpe-sse | `POST {base}/thirdPartyServices/axis/applianceAssociation` — **merge**: GET current, keep rows + `lastUpdateTime`, append site rows | **[V]** GET returns `{"enabled":[{nePk,priority,lastUpdateTime}]}` — note the envelope key `enabled`, which the stage's `mode:"merge"` note doesn't name; execute must GET `.enabled`, merge, POST. |
 | appexpress | `POST {base}/applicationDefinition/appExpressGroup/association` — full replacement (baseline + 4 groups × site) | **[V]** GET returns the exact list shape the POST body uses → GET-then-POST is idempotent. |
-| license-grant | `POST {base}/license/portal/ec/account/license?nePk=` | **[X] confirmed absent on this instance**: `GET /license/portal/ec/account/license`, `/license/portal/ec/account`, `/license/ec/account/license`, `/license` all → 404, `OPTIONS` 404. The appliance-lifecycle reference says "the grant itself is UI-only". **Plan: keep artifact, do NOT execute in v1** (recorded `skipped: no-API-route`) until a real route is found in the UI bundle. |
+| license-grant | `POST {base}/license/portal/appliance/ec/account/license?nePk=<nePk>` | **[V-corrected 2026-12-06]** Earlier probing in this plan hit 404s on `/license/portal/ec/account/license` etc. because the path was MISSING the `/appliance/` segment — the proven route is `/license/portal/appliance/ec/account/license?nePk=`, used successfully in the Sunnyvale-Taylor build (site-assignment gate item 4). Two-step: (1) stage the `licenseRequest` — same endpoint with body `{"license":{"license":{"tier":{...},"boost":{...},"mini":{...},"plus":{...},"feature":{"adv_sec_unlimited":{"display":"Advanced Security","reqValue":1}}}}}` mirroring an already-licensed appliance's tier shape (manifest base_license_tier maps to the tier block); (2) grant — same endpoint with `{"action":"grant"}`. Verify with `GET /license/portal/appliance` → per-row `licenseRequest...adv_sec_unlimited.reqValue == 1`. Portal-side `licenses.fx` never flips through the API (UI Licensing page only) — record that as the known open item at closeout, never re-issue the grant. |
 | template-groups | `POST {base}/template/templateGroups` body `{"templates":[…]}` | **[V]** GET route verified (returns full group list). Re-run on existing group name → **[U]** duplicate error → gate with GET and skip. |
 - **report.json:** per call: path, mode (merge/full-replacement), rows-before/rows-after counts, status,
-  error; license recorded as `skipped (route unverified)`.
+  error; license executed per the corrected two-step route above (portal-side completion
+  recorded as the known UI-only open item).
 
 ### Stage 6 — `mist_site`
 | artifact | endpoint | status |
@@ -244,7 +261,7 @@ New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
 | 3 | `orch_group` execute + path/body corrections (`/gms/group/new`, approve `?id=`, region array) + group-tree readback gate | `pipeline/stages/orch_group.py` (+130), `tests/pipeline/test_orch_group_execute.py` (~150) |
 | 4 | `orch_deploy` execute: validate→apply, wizard apply, VRRP (read-gated), cluster init (IP-body + `GET /cluster` gate), saveChanges, nePk reconciliation from `GET /appliance/approved` | `pipeline/stages/orch_deploy.py` (+160), `tests/pipeline/test_orch_deploy_execute.py` (~220) |
 | 5 | `preconfig_ztp` execute: form-urlencoded support, validate→create with list-gate | `pipeline/stages/preconfig_ztp.py` (+90), `tests/pipeline/test_preconfig_execute.py` (~130) |
-| 6 | `orch_extras` execute: GET-merge patterns (SSE `.enabled`, appexpress), ids read-merge-write, templateGroups gate, license = `skipped (no route)` | `pipeline/stages/orch_extras.py` (+130), `tests/pipeline/test_orch_extras_execute.py` (~160) |
+| 6 | `orch_extras` execute: GET-merge patterns (SSE `.enabled`, appexpress), ids read-merge-write, templateGroups gate, license two-step (stage `adv_sec_unlimited` → `{"action":"grant"}` per the corrected `/license/portal/appliance/ec/account/license` route) | `pipeline/stages/orch_extras.py` (+160), `tests/pipeline/test_orch_extras_execute.py` (~180) |
 | 7 | `mist_site` execute: guarded site create + readback, broadcastCli, registration-code (value never logged), registration apply, inventory assign; console steps stay runbook | `pipeline/stages/mist_site.py` (+130), `tests/pipeline/test_mist_site_execute.py` (~160) |
 | 8 | `mist_switch_template` execute: template create gate + GET-merge-PUT site vars (needs site_id plumbing) | `pipeline/stages/mist_switch_template.py` (+80), `tests/pipeline/test_mist_switch_execute.py` (~110) |
 | 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<CODE>.unl`, www-data:www-data 644, backup, sha256 readback, refuse-when-running; compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
@@ -267,7 +284,10 @@ Orch (`GET`, base `…/gms/rest`): 200 — `/regions`, `/template/templateGroups
 `/broadcastCli`, `/mist/registration-code`, `/cluster/initForEdgeHA`, `/appliance/saveChanges`,
 `/gms/appliance/preconfiguration(+validate)`, `/deployment/validate`, `/appliance/rest?url=deployment|vrrp` ·
 **404 route absent** — `/group`, `/group/new`, `/license/portal/ec/account/license` (+ `/license/portal/ec/account`,
-`/license/ec/account/license`, `/license`), `/mist/status`. Upgrades from round 2: `GET /gms/group` → **200 group tree**
+`/license/ec/account/license`, `/license`), `/mist/status`. **CORRECTION (2026-12-06):** the license 404s above were
+wrong-path probes — the real route includes the `/appliance/` segment: `GET /license/portal/appliance` → **200**
+(verified live, per-row `licenses.fx` data present). `/mist/status` remains route-absent (poll via
+`mist/status` family is appliance-level, handled by `mist_site`'s runbook instead). Upgrades from round 2: `GET /gms/group` → **200 group tree**
 (`{"id":"13.Network","name":"Orlando","parentId":"6.Network",…}`); `GET /deployment?nePk=19.NE` → **200** real readback.
 Mist: 200 — `/orgs/{org}/sites` (Allow POST/GET, **6 live site names confirmed**), `/networktemplates` (Allow POST/GET), `/inventory`
 (Allow POST/PUT/GET), `/devices` (GET only), `/orgs/{org}`, `/self/usage` (5000/5000), `/vars/search` (empty, known gotcha);
