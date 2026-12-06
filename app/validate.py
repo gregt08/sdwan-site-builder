@@ -47,6 +47,7 @@ SEED_TAKEN_CODES: list[str] = ["SPR1", "SUN1", "YOD1", "PITT1"]
 #: - HA cross-connects 169.254.0.0/16 (proven /30s at .1.0 and .1.4)
 RESERVED_SUBNETS: list[dict[str, str]] = [
     {"cidr": "192.168.254.0/24", "label": "LAB-CORE mgmt"},
+    {"cidr": "192.168.2.0/24", "label": "UniFi Teleport"},
     {"cidr": "192.168.92.0/24", "label": "lab WAN uplink INET"},
     {"cidr": "192.168.93.0/24", "label": "lab WAN uplink INET2"},
     {"cidr": "169.254.0.0/16", "label": "HA links"},

@@ -600,16 +600,20 @@ def free_subnets(
     occupied: list[dict[str, Any]], limit: int = 24,
     supernet: Any = SUPERNET,
 ) -> list[str]:
-    """First *limit* free /24s inside the LAN supernet (occupied set only)."""
+    """First *limit* free /24s in the LAN supernet, scanning TOP-DOWN.
+
+    Issue #24: bottom-up scanning clustered every suggestion in the low
+    octets and never reached the lab's allocation region near 254.  The
+    lab allocates site LANs from the top of the range (248–253), so the
+    picker scans from 192.168.255.0/24 downward — free space shows up
+    where sites actually get built."""
     taken = [net for net, _ in _parse(occupied)]
-    free: list[str] = []
-    for candidate in supernet.subnets(new_prefix=24):
-        if any(candidate.overlaps(other) for other in taken):
-            continue
-        free.append(str(candidate))
-        if len(free) >= limit:
-            break
-    return free
+    candidates = sorted(
+        (c for c in supernet.subnets(new_prefix=24)
+         if not any(c.overlaps(other) for other in taken)),
+        reverse=True,
+    )
+    return [str(c) for c in candidates[:limit]]
 
 
 #: Process-wide service (``app.main.OPTIONS``).  Tests swap this object for
