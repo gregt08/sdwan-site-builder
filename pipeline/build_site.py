@@ -1,8 +1,14 @@
 """CLI driver: ``python -m pipeline.build_site --manifest M --out DIR``.
 
-Runs the seven stages in order against one manifest and writes, in a dry run:
-``out/plan.json`` (the BuildContext), one artifact file per stage step, and
-``out/report.json`` (final per-stage results).
+Runs the lane's stages in order against one manifest and writes, in a dry
+run: ``out/plan.json`` (the BuildContext), one artifact file per stage
+step, and ``out/report.json`` (final per-stage results).
+
+The default stage set follows the manifest's ``deployment_lane`` (issue
+#19): ``wizard`` = the proven seven-stage run, ``preconfig_ztp`` = every
+stage in ``STAGE_ORDER`` (adds the EC preconfig YAML stage and the Mist
+switch template).  ``--lane`` overrides the manifest; ``--stages`` always
+selects explicit stages in any lane.
 
 Examples::
 
@@ -33,8 +39,8 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .ctx import BuildContext
-from .manifest import ManifestError, load_manifest
-from .stages import STAGE_ORDER, StageIO, StageResult, load_stage
+from .manifest import LANES, ManifestError, load_manifest
+from .stages import STAGE_ORDER, StageIO, StageResult, load_stage, stages_for_lane
 
 #: Business-rule seed (taken codes + occupied subnets), same data the
 #: app uses at save time.  Kept in-repo so CLI builds fail closed.
@@ -88,8 +94,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="source EVE .unl (default: proven Yoder-Taylor lab)")
     parser.add_argument("--out", required=True, help="output directory")
     parser.add_argument("--stages", default=None,
-                        help=f"comma-list of stages to run "
-                             f"(default: all in order: {','.join(STAGE_ORDER)})")
+                        help=f"comma-list of stages to run (default: the "
+                             f"lane's set; wizard: "
+                             f"{','.join(stages_for_lane('wizard'))}; "
+                             f"preconfig_ztp: every stage in "
+                             f"{','.join(STAGE_ORDER)})")
+    parser.add_argument("--lane", default=None,
+                        help=f"deployment lane override: {', '.join(LANES)} "
+                             f"(wins over the manifest's deployment_lane; "
+                             f"default: the manifest's value)")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
                         default=True,
                         help="refuse all network I/O (default)")
@@ -103,9 +116,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _select_stages(raw: str | None) -> list[str]:
+def _select_stages(raw: str | None, lane: str) -> list[str]:
+    """Stage names to run: the lane's default set, or ``--stages``.
+
+    The lane default comes from :func:`stages_for_lane`, so the ``wizard``
+    lane keeps the exact proven seven-stage run (golden assertion) while
+    ``preconfig_ztp`` adds the two declarative stages.  An explicit
+    ``--stages`` list may name ANY stage in ANY lane (ratified #19 design).
+    """
     if not raw:
-        return list(STAGE_ORDER)
+        return list(stages_for_lane(lane))
     requested = [name.strip() for name in raw.split(",") if name.strip()]
     unknown = [name for name in requested if name not in STAGE_ORDER]
     if unknown:
@@ -137,6 +157,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  {problem}", file=sys.stderr)
         return 2
 
+    # --lane overrides the manifest's deployment_lane (validated in both
+    # directions against LANES; normalize() already defaulted the field).
+    lane = args.lane if args.lane is not None else str(
+        manifest.get("deployment_lane") or "wizard"
+    )
+    if lane not in LANES:
+        print(f"deployment_lane: must be one of: {', '.join(LANES)}",
+              file=sys.stderr)
+        return 2
+    manifest["deployment_lane"] = lane
+
     ctx = BuildContext.from_manifest(
         manifest, source_lab=args.source_lab
     )
@@ -147,7 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan_artifact = io.write_json("plan.json", ctx.to_plan())
 
     results: list[StageResult] = []
-    for name in _select_stages(args.stages):
+    for name in _select_stages(args.stages, ctx.lane):
         try:
             module = load_stage(name)
             result = module.run(ctx, io)
@@ -162,6 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "site": ctx.code,
         "name": ctx.name,
         "deployment_type": ctx.deployment_type,
+        "deployment_lane": ctx.lane,
         "dry_run": args.dry_run,
         "stages_run": [result.name for result in results],
         "stages": [result.as_dict() for result in results],

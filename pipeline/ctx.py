@@ -206,6 +206,21 @@ class BuildContext:
         return self.deployment_type == "standalone"
 
     @property
+    def lane(self) -> str:
+        """Deployment lane (issue #19): ``wizard`` or ``preconfig_ztp``.
+
+        Read from the manifest's optional ``deployment_lane`` (normalized to
+        ``wizard`` by :func:`pipeline.manifest.normalize`).  An absent or
+        unknown value falls back to ``wizard`` — the same rule
+        :func:`pipeline.stages.stages_for_lane` applies — so historical
+        manifests and hand-built contexts keep the proven path.
+        """
+        from .manifest import LANES  # local: keep ctx import-light at load
+
+        lane = str(self.manifest.get("deployment_lane") or "wizard")
+        return lane if lane in LANES else "wizard"
+
+    @property
     def lan_mask(self) -> int:
         return self.lan_net.prefixlen
 
@@ -376,6 +391,7 @@ class BuildContext:
                 "notes": self.site_notes,
             },
             "deployment_type": self.deployment_type,
+            "deployment_lane": self.lane,
             "edge_ha": self.is_edge_ha,
             "lan": {
                 "cidr": str(self.lan_net),

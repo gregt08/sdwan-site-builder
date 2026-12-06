@@ -217,8 +217,14 @@ def build_runbook(ctx: BuildContext) -> dict[str, Any]:
                 {"command": cmd, "wait_seconds": wait_seconds(cmd)}
                 for cmd in base_commands
             ],
+            # Explicit fallback label (issue #20): the API path is the
+            # mist_switch_template stage; this 19-command console session
+            # stays the manual fallback and is never removed.
+            "label": "fallback",
+            "fallback_for": "mist_switch_template",
             "note": "19-command vEX base config (spring-vex-apply1.raw + "
-                    "junos_adopt_mist.py)",
+                    "junos_adopt_mist.py); explicit fallback for the "
+                    "mist-switch-template API path (issue #20)",
         },
         {
             "session": "vex-mist-purge",
