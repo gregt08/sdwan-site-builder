@@ -1,4 +1,4 @@
-"""Stage 8 — Mist switch template for the vEX (issue #20).
+"""Stage 7 — Mist switch template for the vEX (issue #20).
 
 Declarative replacement for the 19-command vEX console sequence: an
 org-level Mist network template carrying the same VLANs and port profiles,

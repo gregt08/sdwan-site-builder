@@ -332,6 +332,47 @@ def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
     assert plan["deployment_lane"] == "wizard"
 
 
+def test_wizard_run_console_runbook_matches_golden(tmp_path: Path) -> None:
+    """Review MINOR-3: byte-pin the default wizard lane's console runbook
+    against a committed golden so lane-conditional annotations (issue #20
+    fallback label) can never silently leak into the proven output."""
+    import base64
+
+    _, _, produced = _run_cli(tmp_path, fixture_manifest())
+    assert "console-runbook.json" in produced
+    golden = Path(__file__).parents[1] / "fixtures" / "spr1" / \
+        "console-runbook-wizard.json"
+    runbook = (tmp_path / "out" / "console-runbook.json").read_text(
+        encoding="utf-8")
+    assert runbook == golden.read_text(encoding="utf-8"), \
+        "default wizard console-runbook.json drifted from golden"
+    # the fallback annotation belongs to the preconfig lane only
+    assert "fallback_for" not in runbook
+
+
+def test_preconfig_artifact_files_round_trip(tmp_path: Path) -> None:
+    """Review MINOR-4: the WRITTEN validate/create artifacts must carry
+    configData that base64-decodes to the WRITTEN YAML bytes — verified
+    at file level for every appliance and deployment type."""
+    import base64
+
+    for deployment_type in ("edge_ha", "traditional_ha"):
+        for appliance in ("ec01", "ec02"):
+            out = tmp_path / f"{deployment_type}-{appliance}"
+            _run_cli(tmp_path, fixture_manifest(deployment_type),
+                     "--lane", "preconfig_ztp", out_name=out.name)
+            yaml_bytes = (out / f"preconfig-{appliance}.yaml").read_bytes()
+            for kind in ("validate", "create"):
+                art = json.loads(
+                    (out / f"preconfig-{kind}-{appliance}.json").read_text(
+                        encoding="utf-8"))
+                data = art["data"]["configData"]
+                assert base64.b64decode(data) == yaml_bytes, \
+                    f"{kind}/{deployment_type}/{appliance}: configData " \
+                    "does not decode to the written YAML"
+                assert art["data"]["autoApply"] is False
+
+
 def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:
     """preconfig_ztp lane: all stages, YAML staged, wizard-*.json omitted."""
     manifest = fixture_manifest(deployment_lane="preconfig_ztp")

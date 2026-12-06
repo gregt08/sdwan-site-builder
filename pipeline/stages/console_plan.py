@@ -219,12 +219,18 @@ def build_runbook(ctx: BuildContext) -> dict[str, Any]:
             ],
             # Explicit fallback label (issue #20): the API path is the
             # mist_switch_template stage; this 19-command console session
-            # stays the manual fallback and is never removed.
-            "label": "fallback",
-            "fallback_for": "mist_switch_template",
-            "note": "19-command vEX base config (spring-vex-apply1.raw + "
-                    "junos_adopt_mist.py); explicit fallback for the "
-                    "mist-switch-template API path (issue #20)",
+            # stays the manual fallback and is never removed.  Annotated
+            # ONLY in the preconfig_ztp lane so the default wizard run
+            # stays byte-identical to pre-branch output (review MAJOR-1).
+            **(
+                {"label": "fallback", "fallback_for": "mist_switch_template",
+                 "note": "19-command vEX base config (spring-vex-apply1.raw + "
+                         "junos_adopt_mist.py); explicit fallback for the "
+                         "mist-switch-template API path (issue #20)"}
+                if getattr(ctx, "lane", "wizard") == "preconfig_ztp"
+                else {"note": "19-command vEX base config (spring-vex-apply1"
+                              ".raw + junos_adopt_mist.py)"}
+            ),
         },
         {
             "session": "vex-mist-purge",

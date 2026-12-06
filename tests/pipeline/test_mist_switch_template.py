@@ -177,8 +177,10 @@ def test_run_skips_when_mist_onboarding_false(tmp_path: Path) -> None:
 
 
 def test_console_vex_base_is_labelled_fallback(tmp_path: Path) -> None:
-    """console_plan keeps the 19-command vex-base session as the fallback."""
-    ctx = make_ctx()
+    """console_plan keeps the 19-command vex-base session as the fallback
+    (labelled only in the preconfig_ztp lane, where the Mist switch
+    template is the primary path — the wizard lane stays unannotated)."""
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
     io = StageIO(dry_run=True, out_dir=tmp_path / "out")
     result = console_plan.run(ctx, io)
     assert result.ok, result.summary
