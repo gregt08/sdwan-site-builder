@@ -83,6 +83,23 @@ def _wan_address(appliance: Appliance, link: Any, label_id: str,
     return address
 
 
+def _row_name(row: dict[str, Any]) -> str:
+    """Stripped EdgeConnect ``name`` of one manifest interface row (issue #30)."""
+    return str(row.get("name") or "").strip()
+
+
+def _fully_named(interfaces: list[dict[str, Any]]) -> bool:
+    """True when EVERY manifest interface row carries a resolved ``name``.
+
+    Only a fully named manifest renders ONE ``modeIfs`` entry per row
+    (``rtr1``/``rtr2``/``rtr5``…).  A manifest with names on only some rows
+    (hand-edited, or a pre-#30 leftover) falls back to the historic stacked
+    roster instead, so the build never mixes the two shapes — and
+    :func:`build_vrrp` only trusts the row-name map under the same gate.
+    """
+    return bool(interfaces) and all(_row_name(row) for row in interfaces)
+
+
 def _interface_vlan(row: dict[str, Any]) -> int:
     """VLAN of one manifest interface row — a broken row fails the stage loudly."""
     vlan = row.get("vlan")
@@ -202,6 +219,10 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
         for entry in (ctx.manifest.get("interfaces") or [])
         if isinstance(entry, dict)
     ]
+    #: rtr5+ entries for rows past the first of their role — appended to the
+    #: roster BEFORE edge_ha's rtr3/rtr4 (always empty outside the per-row
+    #: interface branch).
+    extras: list[dict[str, Any]] = []
     if interfaces:
         # Interface mode: one address per manifest row.  The legacy branch
         # below stays untouched — byte-equality with the proven payloads
@@ -214,17 +235,84 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
             )
         lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
         labels = ctx.wan_labels(appliance)
-        modeifs["rtr1"]["applianceIPs"] = [
-            _interface_lan_address(
-                ctx, appliance, modeifs["rtr1"]["applianceIPs"][0], row
-            )
-            for row in lan_rows
-        ]
+        # Templates captured BEFORE any applianceIPs list is replaced.
+        lan_template = modeifs["rtr1"]["applianceIPs"][0]
         wan_template = modeifs["rtr2"]["applianceIPs"][0]
-        modeifs["rtr2"]["applianceIPs"] = [
-            _interface_wan_address(ctx, appliance, wan_template, row)
-            for row in wan_rows
-        ]
+        if _fully_named(interfaces):
+            # ------------------------------------ per-row roster (issue #30)
+            # ONE modeIfs entry per manifest row: the first LAN row renders
+            # rtr1, the first WAN row rtr2 (the proven devNums), every later
+            # row takes the next free ``rtr5``/``rtr6``/… devNum in MANIFEST
+            # order, each with exactly one applianceIP.  A manifest with no
+            # WAN rows still ships rtr2 — with an empty applianceIPs list.
+            modeifs["rtr1"]["ifName"] = _row_name(lan_rows[0])
+            if wan_rows:
+                modeifs["rtr2"]["ifName"] = _row_name(wan_rows[0])
+            else:
+                modeifs["rtr2"]["applianceIPs"] = []
+            next_dev = 5
+            first_lan = True
+            first_wan = True
+            for row in interfaces:
+                role = row.get("role")
+                if role == "lan":
+                    address = _interface_lan_address(
+                        ctx, appliance, lan_template, row
+                    )
+                    if first_lan:
+                        first_lan = False
+                        entry = modeifs["rtr1"]
+                    else:
+                        entry = {
+                            "devNum": f"rtr{next_dev}",
+                            "ifName": "",
+                            "applianceIPs": [],
+                        }
+                        next_dev += 1
+                elif role == "wan":
+                    address = _interface_wan_address(
+                        ctx, appliance, wan_template, row
+                    )
+                    if first_wan:
+                        first_wan = False
+                        entry = modeifs["rtr2"]
+                    else:
+                        entry = {
+                            "devNum": f"rtr{next_dev}",
+                            "ifName": "",
+                            "applianceIPs": [],
+                        }
+                        next_dev += 1
+                else:
+                    # a broken/hand-edited row fails the stage loudly, like
+                    # a missing vlan does inside _interface_vlan.
+                    raise ValueError(
+                        f"interface row has no valid role: {row!r}"
+                    )
+                entry["ifName"] = _row_name(row)
+                entry["applianceIPs"] = [address]
+                if entry is not modeifs["rtr1"] and entry is not modeifs["rtr2"]:
+                    extras.append(entry)
+        else:
+            # Interface names absent on at least one row (pre-#30 manifest):
+            # the historic STACKED rendering — every LAN address on rtr1, every
+            # WAN address on rtr2 — byte-identical to the pre-#30 output, with
+            # the first-row ifName override kept for a row that does carry one.
+            lan_name = _row_name(lan_rows[0])
+            if lan_name:
+                modeifs["rtr1"]["ifName"] = lan_name
+            if wan_rows:
+                wan_name = _row_name(wan_rows[0])
+                if wan_name:
+                    modeifs["rtr2"]["ifName"] = wan_name
+            modeifs["rtr1"]["applianceIPs"] = [
+                _interface_lan_address(ctx, appliance, lan_template, row)
+                for row in lan_rows
+            ]
+            modeifs["rtr2"]["applianceIPs"] = [
+                _interface_wan_address(ctx, appliance, wan_template, row)
+                for row in wan_rows
+            ]
     else:
         # ------------------------------------------------------------- LAN0
         lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
@@ -260,6 +348,7 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
 
     # ---------------------------------------------------- modeIfs roster
     roster: list[dict[str, Any]] = [modeifs["rtr1"], modeifs["rtr2"]]
+    roster.extend(extras)  # per-row rtr5+ entries, before the HA cross-connect
     if ctx.is_edge_ha:
         roster.extend(_ha_rtrs(ctx, appliance, labels))
     payload["modeIfs"] = roster
@@ -348,12 +437,18 @@ def _ha_rtrs(ctx: BuildContext, appliance: Appliance,
     return [rtr3, rtr4]
 
 
-def _vrrp_interface(payload: dict[str, Any], side: str, vlan: int) -> str:
+def _vrrp_interface(payload: dict[str, Any], side: str, vlan: int,
+                    name: str | None = None) -> str:
     """``lan0.<vlan>`` / ``wan0.<vlan>`` / ``wan1.<vlan>`` (task contract).
 
-    For the wan side the interface actually carrying that VLAN is looked up
-    in the payload first, so a wan VRRP instance lands on the real subinterface.
+    ``name`` (issue #30) short-circuits to ``<name>.<vlan>`` — the manifest
+    already resolved the row's EdgeConnect interface name for that
+    ``(role, vlan)`` pair.  Without one (pre-#30 manifests) the historic
+    derivation runs: lan side positional, wan side looked up in the payload
+    so a wan VRRP instance lands on the real subinterface.
     """
+    if name:
+        return f"{name}.{vlan}"
     if side == "lan":
         return f"lan0.{vlan}"
     for entry in payload.get("modeIfs", []):
@@ -370,6 +465,24 @@ def build_vrrp(ctx: BuildContext, appliance: Appliance,
     instances = vrrp.get("instances") or []
     if appliance not in ctx.appliances or not instances:
         return None
+    # manifest rows by (role, vlan) — the resolved interface name of the
+    #: row carrying this instance (issue #30).  The map is GATED on
+    #: ``_fully_named``: only a manifest whose rows all carry names rendered
+    #: per-row modeIfs entries (the stacked fallback renders its own ifNames),
+    #: so a partially named manifest keeps the positional derivation instead
+    #: of pointing VRRP at an interface the payload never built.
+    iface_rows = [
+        row for row in (ctx.manifest.get("interfaces") or [])
+        if isinstance(row, dict)
+    ]
+    named = (
+        {
+            (str(row.get("role") or ""), row.get("vlan")): _row_name(row)
+            for row in iface_rows
+        }
+        if _fully_named(iface_rows)
+        else {}
+    )
     priority = (
         vrrp.get("ec01_priority", 200) if appliance == "ec01"
         else vrrp.get("ec02_priority", 128)
@@ -388,7 +501,9 @@ def build_vrrp(ctx: BuildContext, appliance: Appliance,
             "priority": priority,
             "priorityState": priority,
             "vipaddr": instance.get("vip"),
-            "interface": _vrrp_interface(payload, side, vlan),
+            "interface": _vrrp_interface(
+                payload, side, vlan, name=named.get((side, vlan)) or None
+            ),
             "groupId": str(instance.get("group", vlan)),
             "master_transitions": 0,
             "masterip": "",
