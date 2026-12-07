@@ -383,7 +383,64 @@ def test_from_env_builds_registry() -> None:
 def test_response_shapes_parse() -> None:
     client, fake, _ = make_client()
     fake.add(("return", 200, b""), ("return", 200, b"plain text"),
-             ("return", 200, b'[1, 2, 3]'))
+             ("return", 200, b"[1, 2, 3]"))
     assert client.call("verify", "orch", "GET", "/x1") is None
     assert client.call("verify", "orch", "GET", "/x2") == "plain text"
     assert client.call("verify", "orch", "GET", "/x3") == [1, 2, 3]
+
+
+# ------------------------------------------- secrets-hygiene regression tests
+def test_provider_repr_hides_credentials() -> None:
+    providers = build_providers(dict(ENV_OK, **ENV_EVE))
+    orch_repr = repr(providers["orch"])
+    mist_repr = repr(providers["mist"])
+    # repr=False omits headers/org_id entirely — no value can leak through
+    # an assert diff, log line, or f-string that prints a Provider.
+    assert "X-Auth-Token" not in orch_repr
+    assert ORCH_KEY not in orch_repr
+    assert MIST_TOKEN not in mist_repr
+    assert "org-uuid-000" not in mist_repr
+
+
+def test_ledger_path_scrubs_env_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MIST_ORG_ID", "org-uuid-000")
+    client, fake, ledger = make_client()
+    fake.add(("return", 200, b"[]"))
+    client.call("mist_site", "mist", "GET", "/orgs/org-uuid-000/sites")
+    assert ledger.records[0]["path"] == "/orgs/<MIST_ORG_ID>/sites"
+
+
+def test_error_message_scrubs_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_HOST", "https://orch.example")
+    ledger = CallLedger()
+    providers = {"orch": Provider(name="orch",
+                                  base="https://orch.example/gms/rest")}
+    fake = FakeTransport()
+    fake.add(http_error(500, b"boom"))
+    client = ExecuteHttp(providers, ledger, transport=fake)
+    with pytest.raises(ServerError) as excinfo:
+        client.call("orch_deploy", "orch", "GET", "/deployment",
+                    params={"nePk": "19.NE"})
+    blob = str(excinfo.value) + excinfo.value.url + json_module.dumps(ledger.records)
+    assert "orch.example" not in blob
+    assert "<ORCH_HOST>" in excinfo.value.url
+
+
+def test_params_token_key_masked_outright() -> None:
+    client, fake, ledger = make_client()
+    fake.add(("return", 200, b"[]"))
+    client.call("orch_extras", "orch", "GET", "/x",
+                params={"api_key": "ArbitraryBareSecret999", "nePk": "19.NE"})
+    # scrub() alone cannot catch a bare secret value — the token-shaped
+    # KEY must force the mask.
+    assert ledger.records[0]["params"] == {"api_key": "***", "nePk": "19.NE"}
+
+
+def test_scrub_rules_pinned_to_app_builds() -> None:
+    """pipeline.http mirrors app.builds — one-sided drift fails loudly."""
+    import pipeline.http as http_mod
+    from app import builds as app_builds
+
+    assert http_mod.SECRET_ENV == app_builds.SECRET_ENV
+    assert http_mod._BEARER_RE.pattern == app_builds._BEARER_RE.pattern
+    assert http_mod._TOKEN_ASSIGN_RE.pattern == app_builds._TOKEN_ASSIGN_RE.pattern

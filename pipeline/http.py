@@ -45,6 +45,12 @@ _TOKEN_ASSIGN_RE = re.compile(
     r"(\s*[:=]\s*)([^\s,;\"'<>]{4,})"
 )
 
+#: A params KEY that is itself credential-shaped — its VALUE is masked
+#: outright (scrub on a bare value cannot catch an arbitrary secret).
+_TOKEN_KEY_RE = re.compile(
+    r"(?i)^(authorization|api[_-]?key|apikey|token|secret|password|passwd)$"
+)
+
 #: Mist API base (constant — the org id rides along in the provider).
 MIST_BASE = "https://api.mistsys.com/api/v1"
 
@@ -68,6 +74,20 @@ def scrub(text: Any) -> str:
             out = out.replace(value, f"<{key}>")
     out = _BEARER_RE.sub("Bearer ***", out)
     out = _TOKEN_ASSIGN_RE.sub(r"\1\2***", out)
+    return out
+
+
+def _scrub_params(params: Mapping[str, Any] | None) -> dict[str, str]:
+    """Token-shaped keys mask to ``***``; every other value is scrubbed.
+
+    ``scrub`` only blanks env values and token-shaped *text* — a bare
+    secret string riding as an ordinary param value would pass through,
+    so a key that names a credential masks its value outright.
+    """
+    out: dict[str, str] = {}
+    for key, value in dict(params or {}).items():
+        k = str(key)
+        out[k] = "***" if _TOKEN_KEY_RE.match(k) else scrub(value)
     return out
 
 
@@ -98,9 +118,10 @@ class HttpError(HttpCallError):
     def __init__(self, status: int, method: str, url: str, snippet: str = "") -> None:
         self.status = status
         self.method = method
-        self.url = url
+        # base carries ORCH_HOST; the query may carry token params.
+        self.url = scrub(url)
         self.snippet = snippet
-        super().__init__(f"{method} {url} -> HTTP {status}: {snippet}")
+        super().__init__(f"{method} {self.url} -> HTTP {status}: {snippet}")
 
 
 class AuthError(HttpError):
@@ -124,9 +145,9 @@ class TransportError(HttpCallError):
 
     def __init__(self, method: str, url: str, reason: str) -> None:
         self.method = method
-        self.url = url
+        self.url = scrub(url)
         self.reason = reason
-        super().__init__(f"{method} {url} -> transport error: {reason}")
+        super().__init__(f"{method} {self.url} -> transport error: {reason}")
 
 
 def _map_http_error(status: int, method: str, url: str, snippet: str) -> HttpError:
@@ -153,8 +174,11 @@ class Provider:
 
     name: str
     base: str | None
-    headers: dict[str, str] = field(default_factory=dict)
-    org_id: str | None = None
+    #: Header VALUES are credentials — repr=False keeps them out of any
+    #: log line, assert diff, or f-string that prints a Provider.
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
+    #: Org id rides in request paths (env-secret-shaped) — same rule.
+    org_id: str | None = field(default=None, repr=False)
     #: ``ssh`` providers (eve, chunk 9) refuse HTTP dispatch.
     transport: str = "http"
 
@@ -231,10 +255,12 @@ class CallLedger:
             "stage": stage,
             "provider": provider,
             "method": method.upper(),
-            "path": path,
-            # Contract: stages never put secrets in params; scrub defensively
-            # anyway so a stray value cannot reach report.json.
-            "params": {k: scrub(v) for k, v in dict(params or {}).items()},
+            # Paths interpolate org ids / hosts from env — scrub so a
+            # stage's f-string can never smuggle a secret into report.json.
+            "path": scrub(path),
+            # Contract: stages never put secrets in params; mask
+            # token-shaped KEYS outright and scrub every other value.
+            "params": _scrub_params(params),
             "status": "in-flight",
             "ok": None,
             "response_id": None,
@@ -310,10 +336,12 @@ class ExecuteHttp:
         if json is not None and form is not None:
             raise ValueError("json= and form= are mutually exclusive")
 
-        assert prov.base is not None  # http providers always carry a base
+        if prov.base is None:
+            raise HttpCallError(
+                f"provider {provider!r} has no HTTP base configured")
         url = prov.base + path
         if params:
-            url += "?" + urllib.parse.urlencode(
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(
                 {k: str(v) for k, v in params.items()})
 
         headers = dict(prov.headers)
@@ -362,7 +390,7 @@ class ExecuteHttp:
 def _read_snippet(exc: urllib.error.HTTPError) -> str:
     """Read the error body (capped) and scrub it — never echo secrets."""
     try:
-        raw = exc.read() or b""
+        raw = exc.read(_SNIPPET_MAX) or b""  # cap before buffering
     except Exception:  # body already consumed / unreadable
         raw = b""
     snippet = raw[:_SNIPPET_MAX].decode("utf-8", errors="replace")
