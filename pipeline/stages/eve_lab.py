@@ -31,9 +31,14 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
   read only by paramiko at live connect and never reaches a record,
   summary, or log line.
 - **Refuse-when-running:** a read-only ``ps aux`` line-count against the
-  target lab path runs before ANY write — a live count means the lab is
+  target lab's STEM runs before ANY write — a live count means the lab is
   running and the stage refuses (never stops nodes, never overwrites a
   running lab: 'file vanished' panics / running-lab corruption).
+  Empirical evidence (2026-12-07): running-node processes carry
+  ``<stem>-<node>`` names (``qemu_wrapper -t Pittsgrove-Taylor-EC02``),
+  never the ``.unl`` path, so the check greps the STEM — a ``.unl``-path
+  grep read 0 while a lab was live.  A false positive only refuses the
+  upload (the safe direction).
 - **Backup:** an existing remote lab is copied aside server-side
   (``cp -p <CODE>.unl <CODE>.unl.bak-<UTCstamp>``) before writing; the
   backup path rides the stage detail.
@@ -369,8 +374,10 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
             raise ValueError(f"ssh exec failed: {scrub(exc)}") from exc
         ok = ok_when(status) if ok_when is not None else status == 0
+        # scrub FIRST (secrets become placeholders), then cap like the
+        # HTTP snippet cap so a huge stderr cannot bloat report.json.
         ledger.finish(seq, status=f"exit {status}", ok=ok,
-                      error=None if ok else scrub(err or out))
+                      error=None if ok else scrub(err or out)[:300])
         if not ok:
             raise ValueError(
                 f"ssh command failed (exit {status}) on the EVE host: "
@@ -381,15 +388,24 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     backup: dict[str, Any]
     try:
         # 1 ---- refuse-when-running (read-only; NOTHING may write before it)
+        # Empirical evidence (2026-12-07, bare-metal EVE host, read-only
+        # probe while Pittsgrove-Taylor was live): running-node process
+        # args carry the STEM (`qemu_wrapper -t <STEM>-<node>`), NEVER the
+        # .unl path — `grep -F '<STEM>.unl'` returned 0 while 10 live
+        # lines matched the stem.  Grep the STEM; a false positive (e.g.
+        # an open editor) only makes the stage refuse, which is the safe
+        # direction for a corruption-prevention gate.
         _, out = _exec(
-            f"ps aux | grep -F -- {shlex.quote(remote_path)} "
+            f"ps aux | grep -F -- {shlex.quote(ctx.code)} "
             f"| grep -v grep | wc -l"
         )
         running = _running_count(out)
         if running:
             raise ValueError(
                 f"lab {ctx.code}.unl appears to be RUNNING on the EVE host "
-                f"({running} live process line(s) reference {remote_path}) "
+                f"({running} live process line(s) reference the "
+                f"{ctx.code} stem — running nodes carry "
+                f"'<stem>-<node>' process names) "
                 "— refusing to overwrite it; stop the lab manually (EVE UI) "
                 "and re-run. This stage never stops nodes and never writes "
                 "to a running lab"

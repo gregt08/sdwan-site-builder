@@ -245,7 +245,9 @@ def test_execute_happy_path_exact_sequence(
     # ---- EXACT server-command sequence (stamps normalized) -------------
     exec_cmds = [no_stamp(cmd) for cmd, _status, _out in fake.execs]
     assert exec_cmds == [
-        f"ps aux | grep -F -- {REMOTE} | grep -v grep | wc -l",
+        # running-check greps the STEM: running nodes carry '<stem>-<node>'
+        # process names, never the .unl path (empirical EVE probe 2026-12-07)
+        "ps aux | grep -F -- SPR1 | grep -v grep | wc -l",
         f"test -f {REMOTE}",
         f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>",
         f"mv {REMOTE}.tmp-<STAMP> {REMOTE}",
@@ -333,7 +335,7 @@ def test_execute_refuse_when_running_zero_writes(
     assert "3 live process line" in result.summary
     # zero writes: only the read-only running check ever ran
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
-        f"ps aux | grep -F -- {REMOTE} | grep -v grep | wc -l",
+        "ps aux | grep -F -- SPR1 | grep -v grep | wc -l",
     ]
     assert fake.puts == []
     assert len(io.calls) == 1 and io.calls[0]["ok"] is True
