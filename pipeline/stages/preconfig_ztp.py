@@ -12,6 +12,28 @@ form-data POSTs that ``pyedgeconnect`` 0.16.0a1 issues:
 both with FORM data ``{name, serialNum, tag, comment, autoApply,
 configData}`` where ``configData`` is base64 of the YAML text.
 
+Execute mode (issue #33 chunk 5, ``docs/execute-plan.md`` stage 4) adds
+the live lane behind ``io.call`` only:
+
+- **List-gate** — ``GET /gms/appliance/preconfiguration`` (verified 200,
+  list shape); a preconfig whose ``name`` equals the appliance hostname
+  means the staging already landed -> validate/create skipped.
+- **Validate -> create** — the same FORM body to ``/validate`` then the
+  create route; validate is the authoritative gate, so a non-empty
+  ``err`` payload stops the stage BEFORE the create POST lands (a
+  validate failure names the invalid content, e.g. a missing Template
+  Group, and is deterministic — no retry loop, unlike orch_deploy's
+  activation-timed validate).
+- **Tag-based staging (Greg's correction, 2026-12-07)** — the create
+  form's ``tag`` comes from the execute-only manifest mapping
+  ``appliance_tags`` (chunk 3); ``serialNum`` stays EMPTY: a virtual
+  EC-V's serial is assigned by the Cloud Portal at registration and can
+  never be staged ahead of time.  A missing tag fails BEFORE any call.
+
+Dry-run output is byte-identical to the pre-execute era: the artifacts
+keep ``tag: ""`` / ``serialNum: ""`` and the live corrections live only
+in the execute block (plus ``preconfig-execute.json``).
+
 Decisions (issue #19 plan):
 - one preconfig per appliance — ec01/ec02 differ in LAN/WAN addresses;
 - ``autoApply=false``: staging only, approval stays manual;
@@ -231,17 +253,25 @@ def render_preconfig(ctx: BuildContext, appliance: Appliance) -> str:
 
 
 def build_form_data(ctx: BuildContext, appliance: Appliance,
-                    yaml_text: str) -> dict[str, Any]:
+                    yaml_text: str, *, tag: str = "") -> dict[str, Any]:
     """The FORM body both pyedgeconnect preconfig calls POST.
 
     ``name`` is the hostname (the pyedgeconnect examples name preconfigs
     after the hostname column); ``configData`` is base64 of the YAML text
     (asserted to round-trip by the tests).
+
+    ``tag`` is the appliance's Cloud Portal tag, populated from the
+    execute-only manifest mapping ``appliance_tags`` in execute mode
+    (chunk 5) and empty in the dry-run artifacts, which stay
+    byte-identical to the pre-execute era.  ``serialNum`` is ALWAYS
+    empty: a virtual EC-V's serial is portal-assigned at registration
+    and can never be staged ahead of time (Greg's correction,
+    2026-12-07) — never parameterize it.
     """
     return {
         "name": ctx.hostnames[appliance],
         "serialNum": "",
-        "tag": "",
+        "tag": tag,
         "comment": (
             f"{ctx.code} {appliance} preconfig "
             f"(sdwan-site-builder lane={ctx.lane})"
@@ -294,9 +324,11 @@ def build_create_artifact(ctx: BuildContext, appliance: Appliance,
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write per-appliance YAML + validate/create form-data artifacts."""
     artifacts: list[str] = []
+    rendered: dict[Appliance, str] = {}
     try:
         for appliance in ctx.appliances:
             yaml_text = render_preconfig(ctx, appliance)
+            rendered[appliance] = yaml_text
             artifacts.append(io.write_text(f"preconfig-{appliance}.yaml", yaml_text))
             artifacts.append(io.write_json(
                 f"preconfig-validate-{appliance}.json",
@@ -309,8 +341,172 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     except PreconfigRenderError as exc:
         return StageResult(STAGE, False, artifacts, str(exc))
 
-    return StageResult(
-        STAGE, True, artifacts,
-        f"{ctx.lane}: {len(ctx.appliances)} preconfig YAML(s) + "
-        f"validate/create form-data (autoApply={str(AUTO_APPLY).lower()})",
-    )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live corrections (tag-based
+        # staging, list-gate) live only in the execute block below
+        # (issue #33 chunk 5, AC "dry-run parity").
+        return StageResult(
+            STAGE, True, artifacts,
+            f"{ctx.lane}: {len(ctx.appliances)} preconfig YAML(s) + "
+            f"validate/create form-data (autoApply={str(AUTO_APPLY).lower()})",
+        )
+
+    # ---- execute (issue #33 chunk 5) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, rendered)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded a failed attempt in the ledger (typed
+        # errors) or nothing was dispatched at all (pre-call gate); the
+        # error text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("preconfig-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
+
+
+# ------------------------------------------------------- execute helpers
+def _expected_tags(ctx: BuildContext) -> dict[str, str]:
+    """Per-appliance expected TAG from the optional manifest mapping.
+
+    Same contract as orch_group (chunk 3): ``appliance_tags`` is an
+    execute-only manifest key (appliance code -> Cloud Portal tag).
+    """
+    raw = ctx.manifest.get("appliance_tags") or {}
+    return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
+
+
+def _row_name(row: Any) -> str:
+    """A preconfiguration list row's name, normalized for matching.
+
+    The probe saw only an empty list (§2b), so the row shape is [U] —
+    accept the name under the known spellings, case-insensitive when
+    compared (mirrors chunk 3's tag matching).
+    """
+    if isinstance(row, str):
+        return row.strip()
+    if isinstance(row, dict):
+        for key in ("name", "preconfigName", "preconfig_name"):
+            value = row.get(key)
+            if value:
+                return str(value).strip()
+    return ""
+
+
+def _err_clear(err: Any) -> bool:
+    """Validate ``err`` is null/empty — same reading as orch_deploy."""
+    if err is None:
+        return True
+    if isinstance(err, (list, dict)):
+        return not err
+    return isinstance(err, str) and not err.strip()
+
+
+def _preconfig_id(response: Any) -> str | int | None:
+    """The created preconfig's id, if the reply carries one ([U])."""
+    if isinstance(response, dict):
+        for key in ("id", "preconfigId", "preconfig_id"):
+            value = response.get(key)
+            if value:
+                return value
+    return None
+
+
+def _execute(ctx: BuildContext, io: StageIO,
+             rendered: dict[Appliance, str]) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 5); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible input/gate failure).
+    Call order per appliance: list-gate GET once, then validate POST ->
+    create POST, skipping both when the preconfig name already exists.
+    """
+    from ..http import scrub  # lazy: dry-run never loads pipeline.http
+
+    # ---- pre-call gate: tags BEFORE any dispatch (never stage blind) --
+    tags = _expected_tags(ctx)
+    missing = [app for app, tag in tags.items() if not tag]
+    if missing:
+        raise ValueError(
+            f"execute needs manifest 'appliance_tags' for "
+            f"{', '.join(missing)} — virtual EC-Vs are staged by TAG "
+            f"(a serial is portal-assigned at registration and can never "
+            f"be staged ahead of time); see the stage 2 amendment and "
+            f"stage 4 in docs/execute-plan.md"
+        )
+
+    # ---- list-gate: same-name preconfig means already staged ---------
+    rows = io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration")
+    row_list = rows if isinstance(rows, list) else []
+    existing = {_row_name(row).lower() for row in row_list if _row_name(row)}
+
+    entries: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        name = ctx.hostnames[appliance]
+        entry: dict[str, Any] = {
+            "appliance": appliance,
+            "name": name,
+            "tag": tags[appliance],
+        }
+        if name.lower() in existing:
+            entry["action"] = "skipped"
+            entry["reason"] = "preconfig with the same name exists (list-gate)"
+            entries.append(entry)
+            continue
+
+        # serialNum stays EMPTY (portal-assigned at registration);
+        # the tag is the only appliance identity a preconfig can stage.
+        form = build_form_data(ctx, appliance, rendered[appliance],
+                               tag=tags[appliance])
+
+        # ---- validate: the authoritative gate before the create ------
+        response = io.call(
+            STAGE, "orch", "POST",
+            "/gms/appliance/preconfiguration/validate",
+            form=form, id_field="err",
+        )
+        if not isinstance(response, dict):
+            raise ValueError(
+                f"preconfig validate for {appliance} ({name}) returned an "
+                f"unrecognized shape {scrub(response)!r} — refusing to "
+                f"create blind"
+            )
+        err = response.get("err")
+        if not _err_clear(err):
+            raise ValueError(
+                f"preconfig validate for {appliance} ({name}) reported err: "
+                f"{scrub(err)!r} — the create POST was not sent"
+            )
+
+        # ---- create: stage the YAML against the tag ------------------
+        response = io.call(
+            STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
+            form=form,
+        )
+        entry["action"] = "created"
+        entry["preconfig_id"] = _preconfig_id(response)
+        entries.append(entry)
+
+    return {
+        "list_gate": {
+            "preconfigs": len(row_list),
+            "route": "/gms/appliance/preconfiguration",
+        },
+        "appliances": entries,
+    }
+
+
+def _execute_summary(detail: dict[str, Any]) -> str:
+    """Human line for ``preconfig-execute.json`` (no secrets — the
+    records carry names and tags only, never a serial value)."""
+    entries = detail["appliances"]
+    created = sum(1 for entry in entries if entry["action"] == "created")
+    skipped = len(entries) - created
+    if not created:
+        return (f"idempotent re-run: {skipped} preconfig(s) already "
+                f"staged (list-gate), 0 POSTs")
+    return (f"execute: {created} preconfig(s) staged by tag, "
+            f"{skipped} skipped (list-gate)")
