@@ -426,18 +426,21 @@ def _saved_sites() -> list[tuple[str, Path, dict[str, Any]]]:
 
 
 def _execute_env_check() -> None:
-    """Pre-flight the execute env contract (issue #33 chunk 10).
+    """Pre-flight the execute env contract (issue #33 chunk 10, extended
+    by the eve_start follow-up).
 
     Mirrors EXACTLY what ``run_build(dry_run=False)`` enforces itself —
-    ``pipeline.http.build_providers`` (orch + mist) plus the eve SSH vars
-    that ``pipeline.stages.eve_lab`` gates on (the first stage in both
-    lanes) — so a request that would die pre-flight inside the build
-    thread instead answers a 422 right here, naming the missing vars and
-    carrying no values.  Lazy imports: a dry-run request never loads
-    ``pipeline.http`` or the stage module at all.
+    ``pipeline.http.build_providers`` (orch + mist), the eve SSH vars
+    that ``pipeline.stages.eve_lab`` gates on, and the EVE web-API vars
+    that ``pipeline.stages.eve_start`` gates on (the lab-boot stage that
+    follows eve_lab in both lanes) — so a request that would die
+    pre-flight inside the build thread instead answers a 422 right here,
+    naming the missing vars and carrying no values.  Lazy imports: a
+    dry-run request never loads ``pipeline.http`` or a stage module.
     """
     from pipeline.http import ConfigMissingError, build_providers
     from pipeline.stages.eve_lab import EVE_ENV_VARS
+    from pipeline.stages.eve_start import API_ENV_VARS as EVE_API_ENV_VARS
 
     try:
         build_providers()
@@ -451,6 +454,14 @@ def _execute_env_check() -> None:
         raise HTTPException(
             status_code=422,
             detail=builds.scrub(str(ConfigMissingError("eve", missing))),
+        ) from None
+    missing = [name for name in EVE_API_ENV_VARS
+               if not os.environ.get(name, "").strip()]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=builds.scrub(
+                str(ConfigMissingError("eve_api", missing))),
         ) from None
 
 

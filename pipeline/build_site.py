@@ -9,9 +9,10 @@ Build button (issue #31) share: the app imports it directly so a site
 build runs inside the server thread with no subprocess.
 
 The default stage set follows the manifest's ``deployment_lane`` (issue
-#19): ``wizard`` = the proven seven-stage run, ``preconfig_ztp`` = every
-stage in ``STAGE_ORDER`` (adds the EC preconfig YAML stage and the Mist
-switch template).  ``--lane`` overrides the manifest; ``--stages`` always
+#19): ``wizard`` = the proven run order plus ``eve_start`` (the scripted
+lab boot via the EVE web API); ``preconfig_ztp`` = every stage in
+``STAGE_ORDER`` (adds the EC preconfig YAML stage and the Mist switch
+template).  ``--lane`` overrides the manifest; ``--stages`` always
 selects explicit stages in any lane.
 
 Examples::
@@ -132,8 +133,8 @@ def _select_stages(raw: str | None, lane: str) -> list[str]:
     """Stage names to run: the lane's default set, or ``--stages``.
 
     The lane default comes from :func:`stages_for_lane`, so the ``wizard``
-    lane keeps the exact proven seven-stage run (golden assertion) while
-    ``preconfig_ztp`` adds the two declarative stages.  An explicit
+    lane keeps the proven run order plus ``eve_start`` (golden assertion)
+    while ``preconfig_ztp`` adds the two declarative stages.  An explicit
     ``--stages`` list may name ANY stage in ANY lane (ratified #19 design).
     """
     if not raw:

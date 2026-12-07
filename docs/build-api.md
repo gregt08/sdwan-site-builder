@@ -3,7 +3,7 @@
 The web app can run the deterministic site-build pipeline for any saved site, in-process, from a button — in two modes (issue #33 chunk 10):
 
 - **dry run** (default): artifacts only, zero network.
-- **execute**: the same manifest through the live stage wiring — real API calls to the Aruba EdgeConnect Orchestrator and Mist clouds, plus an SSH upload of the transformed lab to the EVE-NG server.
+- **execute**: the same manifest through the live stage wiring — real API calls to the Aruba EdgeConnect Orchestrator and Mist clouds, an SSH upload of the transformed lab to the EVE-NG server, then a **scripted boot of that lab via the EVE web API** (the `eve_start` stage: staggered node starts, and every EC-V / vEX console must reach a login prompt before the run proceeds).
 
 ## Endpoints
 
@@ -22,7 +22,7 @@ HTTP 422
 {"detail": "config-missing: provider 'orch' needs ORCH_HOST, ORCH_API_KEY set in the environment before execute mode can run"}
 ```
 
-The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces (the same var sets: `pipeline.http.build_providers` for orch/mist, plus the `EVE_*` gate). The two paths fail differently, though: called directly (a bare `run_build(dry_run=False)` inside the app), an unset `EVE_*` surfaces as a failed `eve_lab` stage in the build record with the later stages skipped — while this endpoint's 422 pre-empts that before any stage runs. Either way nothing live is dispatched without the env.
+The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces (the same var sets: `pipeline.http.build_providers` for orch/mist, plus the two `EVE_*` gates — the ssh vars `eve_lab` needs and the web-API vars `eve_start` needs). The two paths fail differently, though: called directly (a bare `run_build(dry_run=False)` inside the app), an unset `EVE_*` surfaces as a failed `eve_lab`/`eve_start` stage in the build record with the later stages skipped — while this endpoint's 422 pre-empts that before any stage runs. Either way nothing live is dispatched without the env.
 
 **Appliance tags (execute only).** Execute-mode appliance approval matches each EC-V by its *Cloud Portal tag*, never by serial — a fresh EC-V reports serial `000000000000` until the portal registers it, so a serial can never be staged ahead of time (issue #33 chunk-3 contract). **[Amended 2026-12-07: no manual tag entry]** tags DEFAULT to the site-code convention **`CODE-EC01` / `CODE-EC02`** (exactly what the scripted EC-V registration assigns); the site-form tag fields prefill those defaults, and a manifest with no `appliance_tags` at all derives them at execute time (app pre-flight, `orch_group`, and `preconfig_ztp` all derive identically — an explicit value always overrides). Tags are not secrets — they are written into records/reports by design. The 422 below is now reachable only when a manifest carries **no usable site code** to derive from (e.g. a v1 legacy record) — still before any stage dispatches:
 
@@ -54,8 +54,9 @@ Execute mode reads its provider config from the environment (docker-compose pass
 | Orchestrator | `ORCH_HOST`, `ORCH_API_KEY` | orch_group, orch_deploy, preconfig_ztp, orch_extras |
 | Mist | `MIST_TOKEN`, `MIST_ORG_ID` | mist_site, mist_switch_template |
 | EVE (SSH) | `EVE_HOST`, `EVE_SSH_USER`, `EVE_SSH_KEY` | eve_lab (first stage in both lanes) |
+| EVE (web API) | `EVE_HOST`, `EVE_API_USER`, `EVE_API_PASS` | eve_start (boots the uploaded lab; both lanes) |
 
-`EVE_SSH_KEY` is a path to the private key inside the container; the key value is only ever read by paramiko at connect time and never reaches a record, summary, or log line.
+`EVE_SSH_KEY` is a path to the private key inside the container; the key value is only ever read by paramiko at connect time and never reaches a record, summary, or log line. `EVE_API_USER` / `EVE_API_PASS` are the EVE web-API login (the dedicated API identity, sourced once from the operator vault — the container never reads the vault itself); the password rides the in-process login body only, and the session cookies it buys live in memory for the duration of the stage — cookie *names* appear in the execute artifact, cookie *values* never reach a record, summary, or log line. The EVE host presents a self-signed certificate: TLS verification is disabled for the EVE web API only, as a documented lab-only exception (it is never disabled for the Orchestrator or Mist).
 
 ## Stop-on-failure semantics (execute)
 
@@ -71,7 +72,7 @@ Execute always stops at the first failed stage — half-applied live changes are
 Per-site actions offer **Build (dry run)** (default; dispatches immediately — it writes artifacts only) and **Build & execute** (styled as a destructive action). Execute refuses to dispatch until the user confirms a dialog naming exactly what will happen:
 
 > EXECUTE build for `<CODE>` — this performs REAL changes:
-> live API calls to the Aruba EdgeConnect Orchestrator (group create, appliance approval + deployment, overlays, preconfigs, licensing); live API calls to the Mist cloud (site create, ECV registration, switch template + site vars); SSH upload of the transformed lab to the EVE-NG server.
+> live API calls to the Aruba EdgeConnect Orchestrator (group create, appliance approval + deployment, overlays, preconfigs, licensing); live API calls to the Mist cloud (site create, ECV registration, switch template + site vars); SSH upload of the transformed lab to the EVE-NG server, then a scripted boot of that lab via the EVE web API (staggered node starts; EC-V + vEX consoles must reach a login prompt before the run proceeds).
 > This is NOT a dry run: real configuration will land on live systems. The run stops at the first failed stage. Continue?
 
 The status panel is mode-aware (`<CODE> — build (execute)` vs `— build (dry run)`) and polls once per second (bounded at ~120 tries), showing stage-by-stage progress, the artifact list on completion, or the scrubbed error on failure — including the legible `config-missing` text if a credential disappears between pre-flight and thread start.

@@ -18,6 +18,11 @@ services:
       - EVE_HOST=${EVE_HOST:-}
       - EVE_SSH_USER=${EVE_SSH_USER:-}
       - EVE_SSH_KEY=${EVE_SSH_KEY:-}
+      # EVE-NG web API (issue #33 follow-up, eve_start): session login
+      # for the scripted lab boot. The password VALUE is only ever read
+      # in-process by the stage's login body — never a record or log.
+      - EVE_API_USER=${EVE_API_USER:-}
+      - EVE_API_PASS=${EVE_API_PASS:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik
