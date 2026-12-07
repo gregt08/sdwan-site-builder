@@ -39,7 +39,7 @@ STATUS_KEYS = {
 STAGE_KEYS = {"name", "status", "ok", "summary", "artifacts"}
 
 WIZARD_STAGES = [
-    "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+    "eve_lab", "eve_start", "orch_group", "orch_deploy", "orch_extras",
     "mist_site", "console_plan", "verify",
 ]
 
@@ -159,7 +159,7 @@ def test_build_runs_real_pipeline_dry_run(client: TestClient,
     assert started["status"] == "running"
     assert started["dry_run"] is True
     assert started["finished_utc"] is None
-    assert [s["status"] for s in started["stages"]] == ["pending"] * 7
+    assert [s["status"] for s in started["stages"]] == ["pending"] * 8
 
     final = wait_build(client, started["build_id"])
     assert final["status"] == "ok", final
@@ -193,11 +193,11 @@ def test_build_by_index_and_lane_override(client: TestClient,
     final = wait_build(client, resp.json()["build_id"])
     assert final["status"] == "ok", final
     assert final["lane"] == "preconfig_ztp"
-    # preconfig_ztp lane = every stage in STAGE_ORDER (9 stages)
+    # preconfig_ztp lane = every stage in STAGE_ORDER (10 stages)
     names = [s["name"] for s in final["stages"]]
-    assert names == ["eve_lab", "orch_group", "orch_deploy", "preconfig_ztp",
-                     "orch_extras", "mist_site", "mist_switch_template",
-                     "console_plan", "verify"]
+    assert names == ["eve_lab", "eve_start", "orch_group", "orch_deploy",
+                     "preconfig_ztp", "orch_extras", "mist_site",
+                     "mist_switch_template", "console_plan", "verify"]
     assert loaded == names  # every stage really went through load_stage
     # index 1 in code-sorted order = RVB2
     assert final["code"] == "RVB2"
@@ -271,10 +271,10 @@ def test_failed_stage_stops_run(client: TestClient,
     # the failure stops the run: later stages reported, never executed
     assert by_name["orch_deploy"]["status"] == "skipped"
     assert by_name["verify"]["status"] == "skipped"
-    assert loaded == ["eve_lab", "orch_group"]
+    assert loaded == ["eve_lab", "eve_start", "orch_group"]
     # top-level scrubbed error names the failed stage's text
     assert final["error"] and "kaput in orch_group" in final["error"]
-    # artifacts: plan + the stage that succeeded only
+    # artifacts: plan + the stages that succeeded only
     assert "plan.json" in final["artifacts"]
     assert "eve_lab.json" in final["artifacts"]
     assert "orch_deploy.json" not in final["artifacts"]
@@ -285,7 +285,7 @@ def test_failed_stage_stops_run(client: TestClient,
     report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
     assert report["ok"] is False
     assert report["dry_run"] is True
-    assert report["stages_run"] == ["eve_lab", "orch_group"]
+    assert report["stages_run"] == ["eve_lab", "eve_start", "orch_group"]
     assert report["stages_skipped"] == ["orch_deploy", "orch_extras",
                                         "mist_site", "console_plan", "verify"]
 
@@ -543,7 +543,7 @@ def test_execute_stop_on_failure_skips_later_stages(
     # the failure stops the run: later stages reported, never dispatched
     assert by_name["orch_deploy"]["status"] == "skipped"
     assert by_name["verify"]["status"] == "skipped"
-    assert loaded == ["eve_lab", "orch_group"]
+    assert loaded == ["eve_lab", "eve_start", "orch_group"]
 
     out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
     report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
@@ -685,9 +685,10 @@ def test_execute_standalone_needs_only_ec01_tag(
     assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
     # both builds ran: the explicit-tag RVB1 (full wizard lane) and the
     # tagless STN1 (standalone lane, ec01 derived)
-    assert len(loaded) == 14
-    assert loaded[-7:] == ["eve_lab", "orch_group", "orch_deploy", "orch_extras",
-                           "mist_site", "console_plan", "verify"]
+    assert len(loaded) == 16
+    assert loaded[-8:] == ["eve_lab", "eve_start", "orch_group", "orch_deploy",
+                           "orch_extras", "mist_site", "console_plan",
+                           "verify"]
 
 
 def test_execute_tags_check_falls_back_for_v1_manifests() -> None:

@@ -706,10 +706,68 @@ def test_console_plan_dry_run_summary_unchanged(tmp_path: Path) -> None:
 
 # ============================ stages_skipped semantics (plan §0 + lane defs)
 WIZARD_STAGES = [
-    "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+    "eve_lab", "eve_start", "orch_group", "orch_deploy", "orch_extras",
     "mist_site", "console_plan", "verify",
 ]
 PRECONFIG_STAGES = list(STAGE_ORDER)
+
+
+def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Script the eve_start seams for a build-level execute test: the
+    lab is ALREADY UP (every node status 2 + the STEM alive in ps), so
+    the stage proves console readiness, makes ZERO start calls, and
+    adds exactly 10 ledger records (login, node map, STEM, 3 port
+    greps, 3 telnet probes, logout)."""
+    from pipeline.stages import eve_start
+
+    monkeypatch.setenv("EVE_API_USER", "fake-eve-api-user-chunk11")
+    monkeypatch.setenv("EVE_API_PASS", "fake-eve-api-pass-chunk11")
+
+    def api_call(method: str, path: str, body: Any = None, *,
+                 host: str | None = None,
+                 cookies: dict[str, str] | None = None
+                 ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+        if path == "/api/auth/login":
+            return (200, {"code": 200, "status": "success"},
+                    ("PHPSESSID",), {"PHPSESSID": "fake-session-chunk11"})
+        if path.endswith("/nodes"):
+            nodes = {
+                "1": {"id": 1, "name": "Spring-Taylor-ecv01",
+                      "template": "silveredge", "status": 2},
+                "6": {"id": 6, "name": "Spring-Taylor-ecv02",
+                      "template": "silveredge", "status": 2},
+                "5": {"id": 5, "name": "Spring-Taylor-vEX",
+                      "template": "vjunosswitch", "status": 2},
+            }
+            return (200, {"code": 200, "status": "success",
+                          "data": {"nodes": nodes}}, (),
+                    dict(cookies or {}))
+        return (200, {"code": 200, "status": "success"}, (),
+                dict(cookies or {}))
+
+    def ssh_exec(command: str, *, timeout: float = 90.0
+                 ) -> tuple[int, str, str]:
+        if command.startswith("ps -eo args | grep -F --"):
+            return 0, "3\n", ""
+        if "qemu_wrapper" in command:
+            for name, port in (("Spring-Taylor-ecv01", 51701),
+                               ("Spring-Taylor-ecv02", 51702),
+                               ("Spring-Taylor-vEX", 51703)):
+                if name in command:
+                    return 0, f"qemu_wrapper -t {name} -C {port}\n", ""
+        return 0, "", ""
+
+    class _Session:
+        def read_until(self, pattern: str, timeout: float) -> str:
+            return "Spring-Taylor-ecv01 login:"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eve_start, "api_call", api_call)
+    monkeypatch.setattr(eve_start, "ssh_exec", ssh_exec)
+    monkeypatch.setattr(eve_start, "open_console",
+                       lambda host, port, **kwargs: _Session())
 
 
 def test_lane_stage_sets() -> None:
@@ -761,7 +819,8 @@ def test_dry_run_stop_on_failure_wizard_lane_skips(
         seed_path="none", echo=False, stop_on_failure=True)
 
     assert exit_code == 1 and report["ok"] is False
-    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy"]
+    assert report["stages_run"] == ["eve_lab", "eve_start", "orch_group",
+                                    "orch_deploy"]
     assert report["stages_skipped"] == \
         ["orch_extras", "mist_site", "console_plan", "verify"]
     assert "preconfig_ztp" not in report["stages_skipped"]
@@ -785,8 +844,8 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
         seed_path="none", echo=False, stop_on_failure=True)
 
     assert exit_code == 1 and report["ok"] is False
-    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy",
-                                    "preconfig_ztp"]
+    assert report["stages_run"] == ["eve_lab", "eve_start", "orch_group",
+                                    "orch_deploy", "preconfig_ztp"]
     assert report["stages_skipped"] == [
         "orch_extras", "mist_site", "mist_switch_template",
         "console_plan", "verify",
@@ -802,6 +861,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     set_eve_env(monkeypatch, tmp_path)
+    # eve_start now runs in this lane (execute mode): script its seams —
+    # the lab is already up, so it lands 10 records and ZERO start calls
+    fake_eve_start_world(monkeypatch)
     monkeypatch.setattr(eve_lab, "ssh_connect", FakeEve())
     manifest = spring_manifest()
     manifest["deployment_lane"] = "preconfig_ztp"
@@ -841,8 +903,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         dry_run=False, seed_path="none", echo=False)
 
     assert exit_code == 1 and report["ok"] is False
-    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy",
-                                    "preconfig_ztp"]
+    assert report["stages_run"] == ["eve_lab", "eve_start", "orch_group",
+                                    "orch_deploy", "preconfig_ztp"]
     assert report["stages_skipped"] == [
         "orch_extras", "mist_site", "mist_switch_template",
         "console_plan", "verify",
@@ -850,19 +912,21 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     by_name = {stage["name"]: stage for stage in report["stages"]}
     assert by_name["preconfig_ztp"]["ok"] is False
     assert by_name["preconfig_ztp"]["summary"].startswith("ServerError:")
-    # 8 eve ssh interactions + 8 orch_group + 13 preconfig-lane
-    # orch_deploy + the preconfig gate GET landed; the validate POST
-    # failed
-    assert report["landed_calls"] == 30
+    # 8 eve ssh interactions + 10 eve_start records (lab already up:
+    # login, node map, STEM, 3 port greps, 3 telnet probes, logout)
+    # + 8 orch_group + 13 preconfig-lane orch_deploy + the preconfig
+    # gate GET landed; the validate POST failed
+    assert report["landed_calls"] == 40
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    # eve's own ledger numbers its ssh records 1-8; the HTTP ledger
-    # restarts at 1 per run_build — the flatten keeps the evidence, not
-    # a globally contiguous seq.
+    # eve's own ledger numbers its ssh records 1-8; eve_start's ledger
+    # numbers its records 1-10; the HTTP ledger restarts at 1 per
+    # run_build — the flatten keeps the evidence, not a contiguous seq.
     assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
-    assert [call["seq"] for call in calls[8:]] == list(range(1, 24))
-    assert calls[30]["stage"] == "preconfig_ztp"
-    assert calls[30]["ok"] is False
+    assert [call["stage"] for call in calls[8:18]] == ["eve_start"] * 10
+    assert [call["seq"] for call in calls[18:]] == list(range(1, 24))
+    assert calls[40]["stage"] == "preconfig_ztp"
+    assert calls[40]["ok"] is False
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
     assert len(fake.seen) == 23

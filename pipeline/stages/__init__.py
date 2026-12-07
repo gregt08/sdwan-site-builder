@@ -7,9 +7,10 @@ accidentally reach the network during a test or a pre-flight run.
 
 Secrets policy (hard rule from the real builds): credentials come from env
 vars (``ORCH_HOST``, ``ORCH_API_KEY``, ``MIST_TOKEN``, ``MIST_ORG_ID``,
-``EVE_HOST``, ``EVE_USER``, ``EVE_PASS``, ``CLOUD_PORTAL_ACCOUNT_KEY``) and
-their values are never written to an artifact or a log line — placeholders
-such as ``<MIST_TOKEN>`` are emitted instead.
+``EVE_HOST``, ``EVE_USER``, ``EVE_PASS``, ``EVE_API_USER``, ``EVE_API_PASS``,
+``CLOUD_PORTAL_ACCOUNT_KEY``) and their values are never written to an
+artifact or a log line — placeholders such as ``<MIST_TOKEN>`` are emitted
+instead.
 """
 from __future__ import annotations
 
@@ -28,9 +29,15 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: Canonical execution order (also the ``--stages`` vocabulary).  The two
 #: declarative-path stages (#19 preconfig ZTP, #20 Mist switch template) sit
 #: in the order here but are NOT part of the proven ``wizard`` default run —
-#: see :func:`stages_for_lane`.
+#: see :func:`stages_for_lane`.  ``eve_start`` (#33 real-world follow-up,
+#: spec ``ecv-activation-spec.md`` §1) boots the uploaded lab via the EVE
+#: web API right after ``eve_lab`` in BOTH lanes — appliance approval needs
+#: discovery, and discovery needs the lab running.  The ``ecv_register``
+#: slot (registration + discovery poll) lands right after ``eve_start`` as
+#: its own stage; it is deliberately NOT added yet (separate chunk).
 STAGE_ORDER: tuple[str, ...] = (
     "eve_lab",
+    "eve_start",
     "orch_group",
     "orch_deploy",
     "preconfig_ztp",
@@ -50,11 +57,11 @@ DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """Default stage set for a deployment lane.
 
-    ``wizard`` (default) = the proven run, byte-for-byte the pre-#19 stage
-    list; ``preconfig_ztp`` = every stage in ``STAGE_ORDER`` (adds the
-    declarative EC preconfig + Mist switch template).  An unknown/absent
-    lane falls back to the wizard set, so historical manifests keep building
-    exactly as before.
+    ``wizard`` (default) = the proven run order plus ``eve_start`` (the
+    scripted lab boot); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
+    (adds the declarative EC preconfig + Mist switch template).  An
+    unknown/absent lane falls back to the wizard set, so historical
+    manifests keep building exactly as before.
     """
     if lane == "preconfig_ztp":
         return STAGE_ORDER

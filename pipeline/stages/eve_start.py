@@ -1,0 +1,609 @@
+"""Stage 2 — eve_start: scripted lab boot via the EVE web API.
+
+Boots the lab ``eve_lab`` uploaded and waits until every target console
+sits at a login prompt — the first half of the scripted EC-V activation
+phase (issue #33 real-world follow-up; authoritative spec
+``ecv-activation-spec.md`` §1.1, calls E1-E8).  No human ever clicks
+"start" on a lab node again.
+
+Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
+
+- ``POST https://{EVE_HOST}/api/auth/login`` body
+  ``{"username","password","html5":"0"}`` answers HTTP 200
+  ``{"code":200,"status":"success"}`` and sets the ``PHPSESSID``,
+  ``unetlab_session``, ``unetlab_user`` cookies (probe 12).  One session
+  per user: a run's login invalidates an interactive UI session
+  (pitfalls #9), so the stage ALWAYS logs out in a ``finally`` and the
+  operator uses the dedicated API identity.
+- ``GET /api/labs/Lab/{CODE}.unl/nodes`` answers ``data.nodes`` keyed by
+  node id, each entry carrying ``name, type, template, console, status``
+  (probe 12).  Node ids are PER-FILE — ORO1 carries ecv01=1, ecv02=6
+  (probe 15) — and are NEVER hardcoded here: EC nodes resolve by
+  ``template == "silveredge"`` plus a name pattern, the vEX by
+  ``template == "vjunosswitch"``.
+- ``GET .../nodes/{id}/start`` is a MUTATING GET: issued at most once
+  per down node, never retried, never prefetched (spec E4), staggered
+  EC01 -> 15 s -> EC02 -> 30 s -> vEX (pitfalls #2: small boot groups).
+- Console ports are per-start and change every boot
+  (``ps -eo args | grep qemu_wrapper`` -> ``-C <port>``, probe 16) —
+  re-read on every run, never cached: a stale port is
+  ``Connection refused`` (pitfalls #3).
+- The console-ready probe uses the in-repo IAC-aware telnet client
+  (:mod:`pipeline.telnet_console`).  ``console_probe.py`` never sends
+  ``IAC WILL ECHO / WILL SGA`` so its reads are unreliable (pitfalls
+  #19) — it is deliberately NOT imported.  A registered EC-V console
+  sits at ``<hostname> login:`` (probe 11); a FRESH EC-V's exact banner
+  is unverified (spec §8.3), so the landmark matched is ``login:`` and
+  the observed prompt line is recorded as evidence for the first live
+  run to confirm.
+- Endpoint nodes (Docker/VPC/Firefox) are deliberately NOT started here:
+  they DHCP against the failover pair and belong to the ``console_plan``
+  execute path (pitfalls #29, spec Q3).
+
+Seams (the ``eve_lab.ssh_connect`` pattern — module-level, monkeypatched
+by the test suite; the root conftest socket fence stays untouched and
+no test ever opens a socket):
+
+- :func:`api_call` — the EVE web-API transport.  Login cookies ride an
+  in-memory jar that NEVER reaches a ledger record, artifact, summary,
+  or log line; the execute detail carries cookie NAMES only.
+- :func:`ssh_exec` — the read-only ``ps`` evidence commands.
+- :func:`open_console` — the telnet console probe.
+
+TLS: the EVE host presents a self-signed certificate — an explicit,
+documented, LAB-ONLY exception inside :func:`api_call` (verification is
+never disabled anywhere else in this repo).
+
+Dry run (zero calls, byte-identical across runs): writes
+``out/eve-start-plan.json`` — the boot plan derived from the context
+alone (roles, resolution rules, stagger, poll budgets).  Execute writes
+the same plan plus ``out/eve-start-execute.json`` after the live work.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import time
+from typing import Any
+
+from ..ctx import BuildContext
+from . import StageIO, StageResult
+
+STAGE = "eve_start"
+
+#: EVE web API env (execute block only — spec E1).  ``EVE_API_PASS`` is a
+#: secret VALUE: it rides the login body in-process and never a record,
+#: artifact, or log line.  The ssh ps-evidence transport reuses the
+#: ``eve_lab`` vars (``EVE_HOST`` / ``EVE_SSH_USER`` / ``EVE_SSH_KEY``).
+API_ENV_VARS: tuple[str, ...] = ("EVE_HOST", "EVE_API_USER", "EVE_API_PASS")
+
+#: Stagger between mutating start calls (pitfalls #2, spec E4): the delay
+#: applies immediately BEFORE that node's own start call, so an
+#: already-running node skips its sleep along with its call.
+START_DELAY_S: dict[str, float] = {"ec02": 15.0, "vex": 30.0}
+
+#: start -> console port appears in qemu_wrapper ps (spec §3).
+PORT_POLL_INTERVAL_S = 10.0
+PORT_POLL_BUDGET_S = 180.0
+
+#: boot -> console reaches a login prompt, per node (spec §3).  A
+#: silent console alone is never a "hung" verdict — the failure text
+#: names the qemu-CPU spin check instead (pitfalls #25).
+CONSOLE_POLL_INTERVAL_S = 15.0
+CONSOLE_POLL_BUDGET_S = 720.0
+
+#: The console landmark (probe 11: "<hostname> login:").
+LOGIN_PROMPT = "login:"
+
+EC_TEMPLATE = "silveredge"
+VEX_TEMPLATE = "vjunosswitch"
+
+#: Name disambiguation per role, case-insensitive (lab node names carry
+#: either the ecvNN or the EC0n spelling — ORO1: "orono-taylor-ecv01").
+_NAME_RE: dict[str, re.Pattern[str]] = {
+    "ec01": re.compile(r"ec[v]?01", re.IGNORECASE),
+    "ec02": re.compile(r"ec[v]?02", re.IGNORECASE),
+    "vex": re.compile(r"vex", re.IGNORECASE),
+}
+
+#: ``-C <port>`` on the qemu_wrapper command line (probe 16).
+_PORT_RE = re.compile(r"-C\s+(\d+)")
+
+
+# ------------------------------------------------------------- plan (pure)
+def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
+    """The dry-run boot plan — derived from the context alone, zero
+    network, deterministic bytes."""
+    return {
+        "site": ctx.code,
+        "lab": f"{ctx.code}.unl",
+        "roles": list(roles),
+        "node_resolution": {
+            role: {"template": VEX_TEMPLATE if role == "vex" else EC_TEMPLATE,
+                   "name_pattern": _NAME_RE[role].pattern}
+            for role in ("ec01", "ec02", "vex")
+        },
+        "node_ids": (
+            "resolved at execute time from GET /api/labs/Lab/"
+            f"{ctx.code}.unl/nodes — never hardcoded (ids are per-file)"
+        ),
+        "start_stagger_s": dict(START_DELAY_S),
+        "port_discovery": {
+            "interval_s": PORT_POLL_INTERVAL_S,
+            "budget_s": PORT_POLL_BUDGET_S,
+            "via": "ps -eo args | grep qemu_wrapper -> -C <port> (re-read every run)",
+        },
+        "console_ready": {
+            "interval_s": CONSOLE_POLL_INTERVAL_S,
+            "budget_s_per_node": CONSOLE_POLL_BUDGET_S,
+            "wait_for": LOGIN_PROMPT,
+            "client": "pipeline.telnet_console (IAC WILL ECHO / WILL SGA)",
+        },
+        "env_required": list(API_ENV_VARS) + ["EVE_SSH_USER", "EVE_SSH_KEY"],
+        "endpoints_not_started": (
+            "Docker/VPC/Firefox stay down here (pitfalls #29) — the "
+            "console_plan execute path owns them"
+        ),
+    }
+
+
+def _resolve_targets(node_map: dict[str, Any],
+                     roles: list[str]) -> dict[str, dict[str, Any]]:
+    """Map each role to its node entry — by TEMPLATE + name, never ids.
+
+    Raises a legible :class:`ValueError` when a role is missing or
+    ambiguous: guessing here would boot the wrong node.
+    """
+    entries = list(node_map.values())
+    targets: dict[str, dict[str, Any]] = {}
+    for role in roles:
+        template = VEX_TEMPLATE if role == "vex" else EC_TEMPLATE
+        candidates = [node for node in entries
+                      if str(node.get("template") or "").lower() == template]
+        if not candidates:
+            seen = ", ".join(
+                f"{node.get('name')}/{node.get('template')}"
+                for node in entries) or "empty node map"
+            raise ValueError(
+                f"no {template!r} node in the lab map for role {role!r} "
+                f"(nodes seen: {seen})"
+            )
+        if role == "ec01" and len(candidates) == 1:
+            # A standalone lab carries a single EC — no ambiguity possible.
+            targets[role] = candidates[0]
+            continue
+        matches = [node for node in candidates
+                   if _NAME_RE[role].search(str(node.get("name") or ""))]
+        if len(matches) != 1:
+            names = ", ".join(str(node.get("name")) for node in candidates)
+            raise ValueError(
+                f"cannot resolve role {role!r}: expected exactly one "
+                f"name match for {_NAME_RE[role].pattern!r}, saw "
+                f"[{names}] — refusing to guess which node to boot"
+            )
+        targets[role] = matches[0]
+    return targets
+
+
+def run(ctx: BuildContext, io: StageIO) -> StageResult:
+    """Plan the lab boot; execute it against the live EVE host."""
+    roles = [*ctx.appliances, "vex"]
+    plan_artifact = io.write_json("eve-start-plan.json", _boot_plan(ctx, roles))
+    artifacts = [plan_artifact]
+    base = (f"lab boot plan for {ctx.code}.unl: {', '.join(roles)} "
+            "(node ids resolve from the EVE node map at execute time)")
+
+    if io.dry_run:
+        # Byte-identical dry-run output: the live web-API/ssh/telnet
+        # wiring lives only in the execute block below.
+        return StageResult(STAGE, True, artifacts, base)
+
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, roles)
+    except (HttpCallError, ValueError) as exc:
+        # Every interaction up to the failure is already recorded in
+        # io.calls; the mapped error text rides the summary, the dry-run
+        # artifacts stay on disk, no execute artifact is written.
+        return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("eve-start-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(base, detail))
+
+
+# --------------------------------------------------------- execute seams
+def api_call(method: str, path: str, body: dict[str, Any] | None = None, *,
+             host: str | None = None,
+             cookies: dict[str, str] | None = None,
+             ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+    """One EVE web-API call over HTTPS — the live seam (tests monkeypatch).
+
+    Returns ``(http_status, parsed_body, set_cookie_names, cookie_jar)``.
+    The jar is merged from the Set-Cookie headers and stays IN MEMORY —
+    callers may record cookie NAMES only, never values.  Non-2xx answers
+    raise the shared typed errors (AuthError/ServerError/…).
+
+    TLS: the EVE host presents a SELF-SIGNED certificate.  Verification
+    is disabled HERE and ONLY here — an explicit, documented, lab-only
+    exception (spec §2.6); every other HTTPS client in this repo
+    verifies.
+    """
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    from ..http import TransportError, _map_http_error, scrub
+
+    if not host:
+        raise ValueError("api_call needs the EVE host (env EVE_HOST)")
+    url = f"https://{host}{path}"
+    headers: dict[str, str] = {}
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if cookies:
+        headers["Cookie"] = "; ".join(
+            f"{name}={value}" for name, value in cookies.items())
+    request = urllib.request.Request(  # noqa: S310 - host comes from env config
+        url, data=data, headers=headers, method=method.upper())
+    context = ssl._create_unverified_context()  # noqa: SLA001 - lab-only, see docstring
+    try:
+        with urllib.request.urlopen(request, timeout=30.0,
+                                    context=context) as response:
+            status = response.status
+            payload = response.read()
+            names, new_cookies = _parse_set_cookies(response.headers)
+    except urllib.error.HTTPError as exc:  # FIRST: subclasses URLError
+        snippet = ""
+        try:
+            snippet = scrub((exc.read(300) or b"")
+                            .decode("utf-8", errors="replace"))
+        except Exception:  # body already consumed / unreadable
+            pass
+        raise _map_http_error(exc.code, method.upper(), url, snippet) from exc
+    except urllib.error.URLError as exc:
+        raise TransportError(method.upper(), url, str(exc.reason)) from exc
+    jar = dict(cookies or {})
+    jar.update(new_cookies)
+    parsed: Any = None
+    if payload:
+        text = payload.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = text
+    return status, parsed, names, jar
+
+
+def _parse_set_cookies(headers: Any) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Names + values from the Set-Cookie headers (values stay in memory)."""
+    jar: dict[str, str] = {}
+    for raw in headers.get_all("Set-Cookie") or []:
+        first = raw.split(";", 1)[0]
+        name, separator, value = first.partition("=")
+        if separator and name.strip():
+            jar[name.strip()] = value.strip()
+    return tuple(jar), jar
+
+
+def ssh_exec(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
+    """One ssh command on the EVE host — the live seam (tests monkeypatch).
+
+    Opens a fresh key-authenticated session per call (a handful of
+    read-only ``ps`` probes — lab-scale, never retried) and reuses the
+    ``eve_lab`` transport env + :func:`eve_lab.ssh_connect`, so exactly
+    one ssh implementation exists in the repo.  The key VALUE is read
+    only by paramiko at connect and never reaches a record or log line.
+    """
+    from . import eve_lab
+
+    host, user, key_path = eve_lab._ssh_env()
+    client = eve_lab.ssh_connect(host, user, key_path)
+    try:
+        return client.exec(command, timeout=timeout)
+    finally:
+        client.close()
+
+
+def open_console(host: str, port: int, *, connect_timeout: float = 10.0):
+    """Open the node's telnet console — the live seam (tests monkeypatch).
+
+    Default implementation is the IAC-aware in-repo client
+    (:class:`pipeline.telnet_console.TelnetConsole`) — see the module
+    docstring for why ``console_probe.py`` is never used.
+    """
+    from ..telnet_console import TelnetConsole
+
+    return TelnetConsole(host, int(port), connect_timeout=connect_timeout)
+
+
+def _api_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
+    """EVE web-API transport config from env — execute block only.
+
+    Raises the shared :class:`~pipeline.http.ConfigMissingError` naming
+    every missing var BEFORE any connection is attempted (spec E1).
+    """
+    from ..http import ConfigMissingError
+
+    source = os.environ if env is None else env
+    missing = [name for name in API_ENV_VARS
+               if not source.get(name, "").strip()]
+    if missing:
+        raise ConfigMissingError("eve_api", missing)
+    return tuple(source[name].strip() for name in API_ENV_VARS)  # type: ignore[return-value]
+
+
+# -------------------------------------------------------------- execute
+def _execute(ctx: BuildContext, io: StageIO,
+             roles: list[str]) -> dict[str, Any]:
+    """Live lab boot (spec §1.1, E1-E8), ledger-recorded throughout.
+
+    Call order: env gate (API + ssh vars, before any connection — a
+    spent login would invalidate the interactive UI session, pitfalls
+    #9) -> login -> node map -> STEM running evidence -> staggered
+    start GETs (only for down nodes; a mutating GET is never retried)
+    -> per-node console-port discovery (re-read every run) -> telnet
+    console-ready probe -> logout in a ``finally``.
+
+    Raises :class:`~pipeline.http.ConfigMissingError` (missing env),
+    the shared typed HTTP errors, or :class:`ValueError` (legible
+    refusal / failure diagnostics).  Cookie VALUES live in the local
+    ``jar`` only — the returned detail carries their NAMES.
+    """
+    from ..http import CallLedger, HttpCallError, scrub
+    from . import eve_lab
+
+    host, user, password = _api_env()
+    # The ps-evidence transport env too, BEFORE the login (see above).
+    eve_lab._ssh_env()
+
+    ledger = CallLedger()
+
+    def _adopt(before: int) -> None:
+        io.calls.extend(ledger.records[before:])
+
+    def _api(method: str, path: str, body: dict[str, Any] | None = None, *,
+             cookies: dict[str, str] | None = None
+             ) -> tuple[Any, tuple[str, ...], dict[str, str]]:
+        """One ledger-recorded web-API call; the body NEVER rides a record
+        (the login body carries the password) — only method + path do."""
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", method.upper(), path)
+        _adopt(before)
+        try:
+            status, response, names, jar = api_call(
+                method, path, body, host=host, cookies=cookies)
+        except HttpCallError as exc:
+            ledger.finish(seq, status="failed", ok=False, error=str(exc))
+            raise
+        except Exception as exc:
+            ledger.finish(seq, status="api-error", ok=False,
+                          error=scrub(exc))
+            raise ValueError(
+                f"EVE web API {method.upper()} {path} failed: "
+                f"{scrub(exc)}") from exc
+        ok = 200 <= status < 300
+        ledger.finish(seq, status=str(status), ok=ok,
+                      error=None if ok else f"unexpected HTTP {status}")
+        if not ok:
+            raise ValueError(
+                f"EVE web API {method.upper()} {path} answered HTTP "
+                f"{status} — refusing to continue on an unconfirmed write")
+        return response, names, jar
+
+    def _ssh(command: str, *, timeout: float = 90.0) -> str:
+        """One ledger-recorded ssh probe; a nonzero exit refuses loudly."""
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+        _adopt(before)
+        try:
+            status, out, err = ssh_exec(command, timeout=timeout)
+        except Exception as exc:
+            ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+            raise ValueError(
+                f"ssh exec on the EVE host failed: {scrub(exc)}") from exc
+        ok = status == 0
+        ledger.finish(seq, status=f"exit {status}", ok=ok,
+                      error=None if ok else scrub(err or out)[:300])
+        if not ok:
+            raise ValueError(
+                f"ssh command failed (exit {status}) on the EVE host: "
+                f"{command} :: {scrub((err or out)[:300])}")
+        return out
+
+    def _discover_port(name: str) -> tuple[int, int]:
+        """E6 — the node's per-start console port, re-read from ps."""
+        command = (f"ps -eo args | grep qemu_wrapper "
+                   f"| grep -F -- {shlex.quote(str(name))} | grep -v grep")
+        attempts = 0
+        deadline = time.monotonic() + PORT_POLL_BUDGET_S
+        while True:
+            attempts += 1
+            match = _PORT_RE.search(_ssh(command))
+            if match:
+                return int(match.group(1)), attempts
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(PORT_POLL_INTERVAL_S)
+        raise ValueError(
+            f"console port for node {name!r} never appeared in "
+            f"qemu_wrapper ps within {PORT_POLL_BUDGET_S:.0f}s — the "
+            "start likely failed; check GET /api/labs/Lab/"
+            f"{ctx.code}.unl/nodes and the qemu exit status on the EVE "
+            "host (spec §3 diagnostics)"
+        )
+
+    def _probe_console(port: int, name: str) -> tuple[bool, str | None, int]:
+        """E7 — telnet the console until it sits at a login prompt.
+
+        One ledger record per NODE (not per attempt): ok when the
+        landmark appears, failed with the last probe error when the
+        per-node budget expires.
+        """
+        attempts = 0
+        last = "never connected"
+        deadline = time.monotonic() + CONSOLE_POLL_BUDGET_S
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
+        _adopt(before)
+        while True:
+            attempts += 1
+            session = None
+            try:
+                session = open_console(host, port)
+                line = session.read_until(LOGIN_PROMPT,
+                                          timeout=CONSOLE_POLL_INTERVAL_S)
+            except Exception as exc:
+                # refused (still booting), reset, or a read timeout —
+                # all retry until the budget expires
+                last = scrub(exc)
+            else:
+                ledger.finish(seq, status="login prompt", ok=True)
+                return True, line.strip()[:120], attempts
+            finally:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:  # pragma: no cover - best-effort
+                        pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(CONSOLE_POLL_INTERVAL_S)
+        ledger.finish(seq, status="console-timeout", ok=False, error=last)
+        raise ValueError(
+            f"console for node {name!r} (port {port}) never reached a "
+            f"login prompt within {CONSOLE_POLL_BUDGET_S:.0f}s — silence "
+            "alone is NOT a 'hung' verdict: check qemu CPU on the EVE "
+            "host (150-180% = spin, pitfalls #25; one stop->start is the "
+            f"documented recovery). last probe: {last}"
+        )
+
+    jar: dict[str, str] = {}
+    detail: dict[str, Any] = {}
+    logout: dict[str, Any] = {
+        "ok": False, "skip_reason": "login never succeeded — no session to release",
+    }
+    try:
+        # E2 — login (the password rides the body in-process ONLY; the
+        # ledger records method + path, never the body).
+        body, names, jar = _api("POST", "/api/auth/login",
+                                {"username": user, "password": password,
+                                 "html5": "0"})
+        if not (isinstance(body, dict) and body.get("code") == 200
+                and body.get("status") == "success"):
+            raise ValueError(
+                f"EVE login refused: {scrub(body)[:200]}")
+        if not names:
+            raise ValueError(
+                "EVE login answered success but set no session cookies "
+                "(expected PHPSESSID / unetlab_session / unetlab_user) — "
+                "refusing to continue without a session"
+            )
+        cookie_names = tuple(names)
+        logout = {"ok": False, "skip_reason": "not reached"}
+
+        # E3 — node map (NEVER hardcoded ids; resolution by template).
+        # The session jar is kept from the login — a response that sets
+        # no cookies must never drop the session.
+        map_body, _, _ = _api(
+            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", cookies=jar)
+        node_map = (map_body.get("data", {}).get("nodes")
+                    if isinstance(map_body, dict) else None)
+        if not isinstance(node_map, dict) or not node_map:
+            raise ValueError(
+                f"the EVE node map for {ctx.code}.unl came back empty — "
+                "is the lab uploaded? (run eve_lab first; probed "
+                f"/api/labs/Lab/{ctx.code}.unl/nodes)"
+            )
+        targets = _resolve_targets(node_map, roles)
+
+        # E5 — STEM running evidence (same STEM grep as eve_lab: live
+        # process args carry the STEM, never the .unl path).
+        out = _ssh(f"ps -eo args | grep -F -- {shlex.quote(ctx.code)} "
+                   "| grep -v grep | wc -l")
+        stem_lines = eve_lab._running_count(out)
+
+        nodes: list[dict[str, Any]] = []
+        started: list[str] = []
+        already_running: list[str] = []
+        for role in roles:
+            node = targets[role]
+            api_status = int(node.get("status") or 0)
+            entry: dict[str, Any] = {
+                "role": role,
+                "node_id": node.get("id"),
+                "name": node.get("name"),
+                "template": node.get("template"),
+                "api_status_before": api_status,
+            }
+            # E4 — the mutating start GET, ONLY when the node is not
+            # already up (API status 2 AND the STEM alive in ps — status
+            # alone is not authoritative on Pro multiuser, spec §4).
+            # Never retried, never prefetched, staggered per role.
+            if api_status == 2 and stem_lines > 0:
+                entry["already_running"] = True
+                already_running.append(role)
+            else:
+                delay = START_DELAY_S.get(role, 0.0)
+                if delay:
+                    time.sleep(delay)
+                    entry["start_delay_s"] = delay
+                _api("GET",
+                     f"/api/labs/Lab/{ctx.code}.unl/nodes/{node['id']}/start",
+                     cookies=jar)
+                entry["already_running"] = False
+                started.append(role)
+            nodes.append(entry)
+
+        # E6 + E7 — per-node console port (re-read every run) and the
+        # console-ready probe.  Already-running nodes get the SAME
+        # checks: an idempotent re-run still proves every console is
+        # reachable before the registration stage touches them.
+        for entry in nodes:
+            entry["console_port"], entry["port_poll_attempts"] = \
+                _discover_port(entry["name"])
+            ready, evidence, attempts = _probe_console(
+                entry["console_port"], entry["name"])
+            entry["console_ready"] = ready
+            entry["console_evidence"] = evidence
+            entry["console_poll_attempts"] = attempts
+
+        detail = {
+            "code": ctx.code,
+            "lab": f"{ctx.code}.unl",
+            "login": {"ok": True, "cookie_names": list(cookie_names)},
+            "running_check": {"live_process_lines": stem_lines},
+            "nodes": nodes,
+            "started": started,
+            "already_running": already_running,
+        }
+    finally:
+        # E8 — ALWAYS release the session (one session per user: an
+        # abandoned login would invalidate the interactive UI session,
+        # pitfalls #9).  A failed logout never masks the original error.
+        if jar:
+            try:
+                _api("GET", "/api/auth/logout", cookies=jar)
+                logout = {"ok": True}
+            except Exception as exc:  # noqa: BLE001 - best-effort release
+                logout = {"ok": False, "error": scrub(exc)}
+        detail["logout"] = logout
+    return detail
+
+
+def _execute_summary(base: str, detail: dict[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    parts = [base]
+    if detail["started"]:
+        parts.append(f"started {', '.join(detail['started'])} "
+                     "(staggered mutating start GETs)")
+    if detail["already_running"]:
+        parts.append(f"already running, start skipped: "
+                     f"{', '.join(detail['already_running'])}")
+    ports = ", ".join(
+        f"{node['name']}:{node['console_port']}" for node in detail["nodes"])
+    parts.append(f"every console ready at a login prompt [{ports}]")
+    return "; ".join(parts)
