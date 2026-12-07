@@ -21,7 +21,9 @@ from pydantic import BaseModel, Field
 
 from . import builds, geocode
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
-from .schemas import SiteSubmission, build_manifest, summarize
+from .schemas import (
+    DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
+)
 from .validate import CODE_RE, conflict_message, load_seed, parse_lan, validate_submission
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -452,6 +454,46 @@ def _execute_env_check() -> None:
         ) from None
 
 
+def _execute_tags_check(manifest: dict[str, Any]) -> None:
+    """Pre-flight the chunk-3 tag contract (issue #33 app follow-up).
+
+    Execute-mode appliance approval matches each EC-V by its Cloud Portal
+    TAG — fresh EC-Vs report serial ``000000000000`` until portal
+    registration, so a serial can never be staged ahead of time — and the
+    approval stages (``orch_group``, ``preconfig_ztp``) refuse mid-run
+    without per-appliance tags.  This check mirrors that refusal HERE,
+    naming the site's missing appliance codes, so a tagless execute
+    answers a legible 422 BEFORE any stage dispatches (otherwise
+    ``eve_lab`` uploads to EVE — and snapshots another backup — before
+    ``orch_group`` refuses, and every retry wastes another upload).
+    Reads ONLY the saved manifest — no pipeline import, no live calls.
+    Dry-run is never gated: the key is execute-only.
+    """
+    deployment = str(manifest.get("deployment_type") or "")
+    if deployment not in DEPLOYMENT_TYPES:
+        # v1 manifests predate deployment_type: fall back to the boolean
+        # (same fallback summarize and pipeline.manifest.normalize use).
+        deployment = "edge_ha" if manifest.get("edge_ha") else "standalone"
+    appliances = ["ec01", "ec02"] if deployment != "standalone" else ["ec01"]
+    raw = manifest.get("appliance_tags") or {}
+    missing = [
+        appliance for appliance in appliances
+        if not str(raw.get(appliance) or "").strip()
+    ]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "execute needs per-appliance Cloud Portal tags for "
+                f"{', '.join(missing)} — fresh EC-Vs are matched by TAG, "
+                "not serial (a serial is portal-assigned at registration "
+                "and unknowable ahead of time). Save the site with each "
+                "appliance's Cloud Portal tag, then execute again; a dry "
+                "run needs no tags (docs/build-api.md)"
+            ),
+        ) from None
+
+
 @app.post("/api/build")
 def api_start_build(payload: BuildRequest) -> Any:
     """Kick a background build of a saved site (issue #31, #33 chunk 10).
@@ -468,8 +510,12 @@ def api_start_build(payload: BuildRequest) -> Any:
     stage wiring (API calls to Orchestrator/Mist + the SSH upload to
     EVE); its env contract (``ORCH_*``, ``MIST_*``, ``EVE_*``) is
     pre-flighted HERE, so missing credentials are a legible 422 naming
-    the vars — never a half-started thread.  A second build for the same
-    site while one is running is a 409 (whatever the mode).
+    the vars — never a half-started thread — and the chunk-3 tag
+    contract is pre-flighted right after it: a saved site missing any
+    appliance's Cloud Portal tag is a 422 naming the codes, also before
+    a thread spawns (approval is TAG-based, execute-only).  A second
+    build for the same site while one is running is a 409 (whatever the
+    mode).
     """
     if payload.code:
         path = _manifest_path(payload.code)
@@ -504,11 +550,14 @@ def api_start_build(payload: BuildRequest) -> Any:
     # lane: explicit request wins; otherwise the manifest's own value
     # (absent -> wizard, exactly like pipeline.manifest.normalize).
     lane = payload.lane or str(manifest.get("deployment_lane") or "wizard")
-    # Execute env pre-flight: AFTER the site resolves (a bad code is a
-    # 404 whatever the mode) and BEFORE a thread is spawned, so a missing
-    # credential never reaches run_build.
+    # Execute pre-flight: AFTER the site resolves (a bad code is a 404
+    # whatever the mode) and BEFORE a thread is spawned, so a missing
+    # credential or a missing appliance tag never reaches run_build (env
+    # first, then the chunk-3 tag contract — site data, read from the
+    # saved manifest with zero pipeline imports or live calls).
     if payload.execute:
         _execute_env_check()
+        _execute_tags_check(manifest)
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute)
