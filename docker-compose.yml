@@ -12,6 +12,12 @@ services:
       - MIST_ORG_ID=${MIST_ORG_ID:-}
       - UNIFI_HOST=${UNIFI_HOST:-}
       - UNIFI_API_KEY=${UNIFI_API_KEY:-}
+      # EVE-NG lab upload (issue #33 chunk 9): ssh transport config for
+      # the eve_lab execute stage. EVE_SSH_KEY is a PATH inside the CT —
+      # the key VALUE never rides env text into a log or record.
+      - EVE_HOST=${EVE_HOST:-}
+      - EVE_SSH_USER=${EVE_SSH_USER:-}
+      - EVE_SSH_KEY=${EVE_SSH_KEY:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik
