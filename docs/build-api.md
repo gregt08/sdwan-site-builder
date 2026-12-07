@@ -1,33 +1,70 @@
 # Build API
 
-The web app can run the deterministic site-build pipeline for any saved site, in-process, from a button.
+The web app can run the deterministic site-build pipeline for any saved site, in-process, from a button — in two modes (issue #33 chunk 10):
+
+- **dry run** (default): artifacts only, zero network.
+- **execute**: the same manifest through the live stage wiring — real API calls to the Aruba EdgeConnect Orchestrator and Mist clouds, plus an SSH upload of the transformed lab to the EVE-NG server.
 
 ## Endpoints
 
 ### `POST /api/build`
 
-Body: `{"code": "RVB1"}` **or** `{"index": 0}` (index follows the same code-sorted order as `GET /api/sites`), plus optional `"lane": "wizard" | "preconfig_ztp"`.
+Body: `{"code": "RVB1"}` **or** `{"index": 0}` (index follows the same code-sorted order as `GET /api/sites`), plus optional `"lane": "wizard" | "preconfig_ztp"` and optional `"execute": true | false` (default `false`).
 
 - Kicks a background in-process pipeline run for that site's saved manifest and returns `{"build_id": "..."}` immediately.
-- `409` if a build for the same site is already running (the first one wins; you can build again once it finishes).
+- `409` if a build for the same site is already running, whatever the mode (the first one wins; you can build again once it finishes).
 - `404` unknown site; `422` malformed body or unknown lane.
+
+**Execute mode (`"execute": true`)** runs `run_build(..., dry_run=False)`: every stage dispatches its live calls after its artifacts are written. Before a thread is spawned the endpoint pre-flights the env contract — a missing credential answers:
+
+```json
+HTTP 422
+{"detail": "config-missing: provider 'orch' needs ORCH_HOST, ORCH_API_KEY set in the environment before execute mode can run"}
+```
+
+The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces itself (`pipeline.http.build_providers` for orch/mist, plus the `EVE_*` gate of the first stage), so the 422 is the same failure the thread would have raised, just earlier and legibly.
 
 ### `GET /api/build/{build_id}`
 
-Returns the whitelisted public view:
+Returns the whitelisted public view — identical shape for both modes:
 
 - `status`: `running | ok | failed`
-- `lane`, `dry_run`, `code`
+- `lane`, `dry_run` (`false` = execute), `code`
 - `stages`: name-by-name `status` (`running|ok|failed|skipped`), `ok`, `summary`, artifact names — live while running
 - `artifacts`: full artifact filename list on completion
 - `started_utc` / `finished_utc`, `error` (secret-scrubbed)
 
-Registry entries persist under `DATA_DIR/builds/<build_id>.json` and artifacts under `DATA_DIR/builds/<code>-<timestamp>/`, so status survives an app restart. `out_dir` is never exposed, and every response passes a scrubber that blanks env secret values and `Bearer`/`key=value` patterns before anything is returned.
+Registry entries persist under `DATA_DIR/builds/<build_id>.json` and artifacts under `DATA_DIR/builds/<code>-<timestamp>/`, so status survives an app restart. `out_dir` is never exposed, and every response passes a scrubber that blanks env secret values and `Bearer`/`key=value` patterns before anything is returned. In execute mode the same whitelist applies — the per-call ledger (calls, response ids) lives in the on-disk `report.json`, not the API response.
 
-## The button is honestly labeled "dry run"
+## Execute env requirements
 
-The pipeline's `--execute` flag has never performed live API calls — every stage currently produces artifacts only (that predates the button; tracked as follow-up). Rather than print "Build" and fake execution, the UI button is labeled **Build (dry run)** and the build report records `dry_run: true`. Everything the pipeline *can* do today — every artifact, plan, payload, and stage-by-stage status — is produced and surfaced; the moment stages gain real execution, the label changes.
+Execute mode reads its provider config from the environment (docker-compose passes all of these through); any missing var is a named 422 before a build starts:
+
+| Provider | Vars | Used by |
+|---|---|---|
+| Orchestrator | `ORCH_HOST`, `ORCH_API_KEY` | orch_group, orch_deploy, preconfig_ztp, orch_extras |
+| Mist | `MIST_TOKEN`, `MIST_ORG_ID` | mist_site, mist_switch_template |
+| EVE (SSH) | `EVE_HOST`, `EVE_SSH_USER`, `EVE_SSH_KEY` | eve_lab (first stage in both lanes) |
+
+`EVE_SSH_KEY` is a path to the private key inside the container; the key value is only ever read by paramiko at connect time and never reaches a record, summary, or log line.
+
+## Stop-on-failure semantics (execute)
+
+Execute always stops at the first failed stage — half-applied live changes are never continued past blindly:
+
+- The failed stage is reported `failed` with its scrubbed summary; every later stage is reported `skipped` and never dispatched.
+- `report.json` in the build's artifact dir is re-written after EVERY stage (not just at the end), so a hard crash mid-site still leaves an exact record of which calls landed.
+- Execute reports additionally carry the flattened call ledger: `calls` (every dispatched call in order: stage, provider, method, scrubbed path/params, status, `response_id`, scrubbed error), plus `landed_calls` / `failed_calls` counts. Dry-run reports keep the historical key set and stay byte-identical to pre-execute runs.
+- `report["ok"]` is true only when every stage ran clean and nothing was skipped.
 
 ## UI
 
-Per-site **Build (dry run)** button in the saved-sites actions (next to the test/validate button). A confirm dialog precedes the run; the status panel polls once per second (bounded at ~120 tries) showing stage-by-stage progress, the artifact list on completion, or the scrubbed error on failure.
+Per-site actions offer **Build (dry run)** (default; dispatches immediately — it writes artifacts only) and **Build & execute** (styled as a destructive action). Execute refuses to dispatch until the user confirms a dialog naming exactly what will happen:
+
+> EXECUTE build for `<CODE>` — this performs REAL changes:
+> live API calls to the Aruba EdgeConnect Orchestrator (group create, appliance approval + deployment, overlays, preconfigs, licensing); live API calls to the Mist cloud (site create, ECV registration, switch template + site vars); SSH upload of the transformed lab to the EVE-NG server.
+> This is NOT a dry run: real configuration will land on live systems. The run stops at the first failed stage. Continue?
+
+The status panel is mode-aware (`<CODE> — build (execute)` vs `— build (dry run)`) and polls once per second (bounded at ~120 tries), showing stage-by-stage progress, the artifact list on completion, or the scrubbed error on failure — including the legible `config-missing` text if a credential disappears between pre-flight and thread start.
+
+**Test runs were removed (issue #33 chunk 10).** The old `POST /api/sites/{code}/testrun` / `GET /api/testruns*` endpoints and their dispatch-queue helpers are gone: the flow duplicated the build button, produced no stage-level output, and a consumer check (repo grep + the deployed CT host: crontab, `/data/dispatch`, `/data/testruns`, `/opt` scripts) found no reader of the queue anywhere. The routes now 404.

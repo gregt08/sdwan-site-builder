@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -793,143 +792,22 @@ def tmp_cache_path(client: TestClient) -> Path:
     return Path(os.environ["DATA_DIR"]) / "geocache.json"
 
 
-# ------------------------------------------------------------ test runs (D)
-def test_testrun_queue_list_and_404(client: TestClient, tmp_path: Path):
-    """POST queue -> dispatch job file -> list shows it queued -> 404 unknown."""
+# ------------------------------ test-run removal (issue #33 chunk 10)
+def test_testrun_endpoints_are_gone(client: TestClient,
+                                    tmp_path: Path) -> None:
+    """The dispatch-queue flow was removed (consumer check found no reader
+    of the queue anywhere — repo, deployed CT host, crontab; see
+    docs/build-api.md): every former route is now a plain 404 and no
+    job file is ever written."""
     assert save(client, site()).status_code == 200
-    resp = client.post("/api/sites/RVB1/testrun")
-    assert resp.status_code == 200, resp.text
-    data = resp.json()
-    assert set(data) == {"run_id", "code", "status"}
-    assert data["code"] == "RVB1" and data["status"] == "queued"
-    run_id = data["run_id"]
-    assert re.fullmatch(r"[0-9a-f]{32}", run_id)  # uuid4().hex
-
-    # the job file lands in $DATA_DIR/dispatch/RUNID.json (mkdir as needed)
-    job_path = tmp_path / "dispatch" / f"{run_id}.json"
-    assert job_path.is_file()
-    job = json.loads(job_path.read_text(encoding="utf-8"))
-    assert job["run_id"] == run_id
-    assert job["code"] == "RVB1"
-    assert job["test_run"] is True
-    assert job["created_utc"]
-    assert job["manifest"]["site"]["code"] == "RVB1"
-    assert job["manifest"]["schema_version"] == 2
-
-    # list: one queued row, newest first
-    listing = client.get("/api/testruns")
-    assert listing.status_code == 200
-    rows = listing.json()["testruns"]
-    assert len(rows) == 1
-    assert rows[0]["run_id"] == run_id
-    assert rows[0]["code"] == "RVB1"
-    assert rows[0]["status"] == "queued"
-    assert rows[0]["created_utc"]
-    assert "finished_utc" not in rows[0] and "summary" not in rows[0]
-
-    # single run: queued
-    single = client.get(f"/api/testruns/{run_id}")
-    assert single.status_code == 200
-    body = single.json()
-    assert body["run_id"] == run_id and body["status"] == "queued"
-    assert body["manifest"]["site"]["code"] == "RVB1"
-
-    # 404s: unknown run, malformed run id, unknown / invalid site code
+    assert client.post("/api/sites/RVB1/testrun").status_code == 404
+    assert client.get("/api/testruns").status_code == 404
     assert client.get(
         "/api/testruns/0123456789abcdef0123456789abcdef"
     ).status_code == 404
-    assert client.get("/api/testruns/bad id").status_code == 404
-    assert client.get("/api/testruns/..").status_code == 404
-    assert client.post("/api/sites/NOPE/testrun").status_code == 404
-    assert client.post("/api/sites/badcode/testrun").status_code == 404
-
-
-def test_testrun_completed_result_visible(client: TestClient, tmp_path: Path):
-    """A fake result file in testruns/ supersedes the queued job and shows
-    its summary + checks through list and single-run endpoints."""
-    assert save(client, site()).status_code == 200
-    run_id = client.post("/api/sites/RVB1/testrun").json()["run_id"]
-
-    runs_dir = tmp_path / "testruns"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    (runs_dir / f"{run_id}.json").write_text(json.dumps({
-        "run_id": run_id,
-        "code": "RVB1",
-        "created_utc": "2030-01-01T00:00:00+00:00",
-        "finished_utc": "2030-01-01T00:00:08+00:00",
-        "summary": {"outcome": "passed", "checks_total": 3, "checks_passed": 3},
-        "checks": [
-            {"name": "lab clone", "status": "pass", "details": ["SPR1 cloned"]},
-            {"name": "orchestrator", "status": "fail", "detail": "approval timeout"},
-            {"name": "mist registration", "status": "warn", "detail": "retrying"},
-        ],
-    }), encoding="utf-8")
-
-    rows = client.get("/api/testruns").json()["testruns"]
-    assert len(rows) == 1  # completed result supersedes the queued dispatch job
-    row = rows[0]
-    assert row["run_id"] == run_id
-    assert row["status"] == "passed"  # the summary outcome
-    assert row["finished_utc"] == "2030-01-01T00:00:08+00:00"
-    assert row["summary"]["outcome"] == "passed"
-
-    single = client.get(f"/api/testruns/{run_id}").json()
-    assert single["status"] == "passed"
-    assert single["finished_utc"] == "2030-01-01T00:00:08+00:00"
-    assert single["summary"]["checks_passed"] == 3
-    assert [c["name"] for c in single["checks"]] == [
-        "lab clone", "orchestrator", "mist registration",
-    ]
-
-
-def test_testruns_tolerant_reads_and_newest_first(client: TestClient,
-                                                  tmp_path: Path):
-    """Corrupt dispatch/testrun files are skipped without a 500; valid rows
-    come back newest-first by created_utc."""
-    dispatch = tmp_path / "dispatch"
-    dispatch.mkdir(parents=True, exist_ok=True)
-    (dispatch / "junkdispatch.json").write_text("{ not json", encoding="utf-8")
-    runs_dir = tmp_path / "testruns"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    (runs_dir / "junkresult.json").write_bytes(b"\xff\xfe\x00bad utf8")
-    (runs_dir / "notadict.json").write_text("[1, 2, 3]", encoding="utf-8")
-
-    # one real queued run (created_utc = now, 2026)
-    assert save(client, site()).status_code == 200
-    queued_id = client.post("/api/sites/RVB1/testrun").json()["run_id"]
-
-    # two completed results, deliberately far-future so ordering is fixed
-    newer_id = "f" * 32
-    older_id = "e" * 32
-    (runs_dir / f"{newer_id}.json").write_text(json.dumps({
-        "run_id": newer_id, "code": "AAA1",
-        "created_utc": "2030-01-01T00:00:00+00:00",
-        "finished_utc": "2030-01-01T00:00:05+00:00",
-        "summary": {"outcome": "passed"},
-    }), encoding="utf-8")
-    (runs_dir / f"{older_id}.json").write_text(json.dumps({
-        "run_id": older_id, "code": "BBB1",
-        "created_utc": "2029-01-01T00:00:00+00:00",
-        "finished_utc": "2029-01-01T00:00:05+00:00",
-        "summary": {"outcome": "failed"},
-        "status": "failed",
-    }), encoding="utf-8")
-
-    resp = client.get("/api/testruns")
-    assert resp.status_code == 200  # corrupt files skipped, never a 500
-    rows = resp.json()["testruns"]
-    assert [r["run_id"] for r in rows] == [newer_id, older_id, queued_id]
-    assert [r["status"] for r in rows] == ["passed", "failed", "queued"]
-    assert rows[0]["summary"] == {"outcome": "passed"}
-    assert rows[1]["finished_utc"] == "2029-01-01T00:00:05+00:00"
-
-    # single-run reads: corrupt files 404 (no 500), results resolve status
-    assert client.get("/api/testruns/junkdispatch").status_code == 404
-    assert client.get("/api/testruns/junkresult").status_code == 404
-    assert client.get("/api/testruns/notadict").status_code == 404
-    older = client.get(f"/api/testruns/{older_id}")
-    assert older.status_code == 200
-    assert older.json()["status"] == "failed"
+    # nothing was created by the attempts
+    assert not (tmp_path / "dispatch").exists()
+    assert not (tmp_path / "testruns").exists()
 
 
 # -------------------------------------------- review-gate regression (2026-12)
@@ -991,33 +869,3 @@ def test_v1_ha_payload_derives_default_vrrp_instance(client: TestClient):
         {"side": "lan", "vlan": 42, "vip": "192.168.42.1", "group": 42}
     ]
     client.delete("/api/sites/V1TST")
-
-
-def test_testrun_list_skips_unfetchable_ids(client: TestClient, tmp_path: Path):
-    """Review finding 6: a foreign dispatch file whose stem is not a valid
-    run id is never listed (listed ids must stay fetchable)."""
-    dispatch = tmp_path / "dispatch"
-    dispatch.mkdir(parents=True, exist_ok=True)
-    (dispatch / "foo.bar.json").write_text(
-        json.dumps({"code": "RVB1", "manifest": {}}), encoding="utf-8")
-    resp = client.get("/api/testruns")
-    assert resp.status_code == 200
-    assert all(r["run_id"] != "foo.bar" for r in resp.json()["testruns"])
-
-
-def test_checks_panel_escapes_all_dynamic_values():
-    """Review finding 7: static guard — every template interpolation inside
-    checksPanelHTML must go through esc()/checkStatusClass(), and the only
-    bare interpolations are pre-escaped local variables."""
-    src = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
-        encoding="utf-8")
-    match = re.search(r"function checksPanelHTML\(run\)\{(.*?)\n\}", src, re.S)
-    assert match, "checksPanelHTML not found in index.html"
-    body = match.group(1)
-    # the pre-escaped locals (see their esc() definitions in the same body)
-    for expr in re.findall(r"\$\{([^}]+)\}", body):
-        assert expr in ("name", "cls", "status", "detailHTML") or (
-            "esc(" in expr or "checkStatusClass(" in expr
-        ), f"unescaped interpolation in checksPanelHTML: ${{{expr}}}"
-    assert "const name = esc(" in body
-    assert "const status = esc(" in body

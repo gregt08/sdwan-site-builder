@@ -128,12 +128,9 @@
   #modalPre{margin:0;padding:14px;overflow:auto;font-size:12px;line-height:1.5;background:#fbfcfe;flex:1}
   #modalPre[hidden],#modalBody[hidden]{display:none}
   .modal-body{padding:14px;overflow:auto;flex:1;font-size:13px}
-  .checks-table{width:100%;border-collapse:collapse;font-size:13px}
-  .checks-table td{border-bottom:1px solid var(--line);padding:6px 8px;vertical-align:top}
   .check-name{font-weight:600;white-space:nowrap}
   .st-pass{color:var(--ok);font-weight:650}
   .st-fail{color:var(--bad);font-weight:650}
-  .st-warn{color:var(--warn);font-weight:650}
   .check-details{color:var(--muted);font-size:12px}
   .check-details div{padding:1px 0}
   .run-summary{margin-top:10px;padding:8px 10px;border-radius:6px;background:var(--pill);font-weight:600}
@@ -1378,18 +1375,9 @@ async function doGeocode(i, btn){
   }
 }
 
-/* ------------------------------------------------------------- test runs */
-let testRunTimer = null;
-// Generation token for the poll loop: stopTestRunPolling() bumps it, and
-// an in-flight pollTestRun() that finds the token changed after an await
-// bails without touching the DOM or arming another timer (the modal was
-// closed / a new run superseded this one).
-let testRunGen = 0;
-
-function stopTestRunPolling(){
-  testRunGen++;
-  if (testRunTimer){ clearTimeout(testRunTimer); testRunTimer = null; }
-}
+/* Test-run flow REMOVED (issue #33 chunk 10): the dispatch-queue flow
+ * duplicated the build button and no consumer ever read the queue —
+ * see docs/build-api.md. Everything below is the build flow only. */
 
 function showPre(title, text){
   document.getElementById("modalTitle").textContent = title;
@@ -1401,7 +1389,7 @@ function showPre(title, text){
 }
 
 /* showBody(html): callers pass ONLY static template strings whose every
- * dynamic value went through esc() (see checksPanelHTML) — same rule as
+ * dynamic value went through esc() (see buildPanelHTML) — same rule as
  * the card renderer above, so no untrusted markup reaches innerHTML. */
 function showBody(title, html){
   document.getElementById("modalTitle").textContent = title;
@@ -1412,110 +1400,15 @@ function showBody(title, html){
   document.getElementById("modal").classList.remove("hidden");
 }
 
-function checkStatusClass(status){
-  const st = String(status || "").toLowerCase();
-  if (st === "pass" || st === "passed" || st === "ok" || st === "success") return "st-pass";
-  if (st === "warn" || st === "warning" || st === "skipped") return "st-warn";
-  return "st-fail";
-}
-
-/** Checks panel: check name, status, colored detail rows, summary line. */
-function checksPanelHTML(run){
-  const checks = Array.isArray(run.checks) ? run.checks : [];
-  let rows;
-  if (checks.length){
-    rows = '<table class="checks-table"><tbody>' + checks.map(c => {
-      const item = (c && typeof c === "object") ? c : {};
-      const name = esc(item.name !== undefined && item.name !== null ? item.name : "(unnamed check)");
-      const status = esc(item.status !== undefined && item.status !== null ? item.status : "");
-      const cls = checkStatusClass(item.status);
-      let details = [];
-      if (Array.isArray(item.details)) details = item.details;
-      else if (item.detail !== undefined && item.detail !== null) details = [item.detail];
-      const detailHTML = details.length
-        ? '<div class="check-details">' + details.map(d => `<div>${esc(d)}</div>`).join("") + "</div>"
-        : "";
-      return `<tr><td class="check-name">${name}</td><td class="${cls}">${status}</td><td>${detailHTML}</td></tr>`;
-    }).join("") + "</tbody></table>";
-  } else {
-    rows = '<div class="run-pending">No check rows in this result.</div>';
-  }
-  let summary = "";
-  const s = run.summary;
-  if (s !== undefined && s !== null && s !== ""){
-    const text = typeof s === "string" ? s : JSON.stringify(s);
-    const outcome = (s && typeof s === "object" && s.outcome) ? s.outcome : run.status;
-    summary = `<div class="run-summary ${checkStatusClass(outcome)}">${esc(text)}</div>`;
-  }
-  const head = `<div class="run-pending">Status: <strong>${esc(run.status || "")}</strong>`
-    + (run.created_utc ? ` &middot; queued ${esc(run.created_utc)}` : "")
-    + (run.finished_utc ? ` &middot; finished ${esc(run.finished_utc)}` : "") + "</div>";
-  return head + rows + summary;
-}
-
-async function pollTestRun(code, runId, tries){
-  const gen = testRunGen;   // snapshot: changed token == polling was stopped
-  let run = null;
-  try {
-    const res = await fetch("/api/testruns/" + encodeURIComponent(runId));
-    if (gen !== testRunGen) return;   // stopped while awaiting the fetch
-    if (res.ok){
-      run = await res.json();
-      if (gen !== testRunGen) return; // stopped while reading the body
-    } else if (res.status === 404){
-      stopTestRunPolling();
-      showBody(code + " — test run", '<div class="run-pending">Test run result not found (404).</div>');
-      return;
-    }
-  } catch (e) { run = null; }
-  if (gen !== testRunGen) return;
-  if (run && run.status && run.status !== "queued"){
-    stopTestRunPolling();
-    showBody(code + " — test run", checksPanelHTML(run));
-    const bad = ["fail", "failed", "error"].includes(String(run.status).toLowerCase());
-    setGlobal("Test run " + runId.slice(0, 8) + " finished: " + run.status, bad ? "bad" : "ok");
-    return;
-  }
-  if (tries >= 10){
-    stopTestRunPolling();
-    showBody(code + " — test run",
-      `<div class="run-pending">Still queued after 10 tries &mdash; the pipeline has not reported yet. Run <code>${esc(runId)}</code>.</div>`);
-    setGlobal("Test run queued for " + code + " — no result yet.", "");
-    return;
-  }
-  showBody(code + " — test run",
-    `<div class="run-pending">Queued &mdash; polling ${tries}/10 &mdash; run <code>${esc(runId)}</code></div>`);
-  testRunTimer = setTimeout(() => pollTestRun(code, runId, tries + 1), 4000);
-}
-
-async function doTestRun(code){
-  stopTestRunPolling();
-  showBody(code + " — test run", '<div class="run-pending">Queueing test run&hellip;</div>');
-  try {
-    const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/testrun", { method: "POST" });
-    let data = {};
-    try { data = await res.json(); } catch (e) { data = {}; }
-    if (!res.ok || !data.run_id){
-      const detail = data.detail ? String(data.detail) : "could not queue a test run (" + res.status + ")";
-      showBody(code + " — test run", `<div class="run-pending">${esc(detail)}</div>`);
-      setGlobal("Test run failed for " + code, "bad");
-      return;
-    }
-    setGlobal("Test run queued for " + code, "ok");
-    pollTestRun(code, String(data.run_id), 1);
-  } catch (e) {
-    showBody(code + " — test run", '<div class="run-pending">Could not reach the server &mdash; try again.</div>');
-    setGlobal("Test run request failed", "bad");
-  }
-}
-
 /* ------------------------------------------------------- site builds (#31) */
-/* DRY RUN only: no pipeline stage performs HTTP today, so the button, the
- * confirm text and this panel all say "dry run".  Artifacts land in
- * $DATA_DIR/builds/<CODE>-<timestamp>/ — claiming live execution would
- * be a lie (ratified design). */
+/* MODE-AWARE (issue #33 chunk 10): dry run (default) writes artifacts
+ * only — no confirm needed, it cannot change anything outside
+ * $DATA_DIR/builds/.  Execute performs REAL changes: live API calls to
+ * the Aruba Orchestrator and Mist clouds plus an SSH upload to the
+ * EVE-NG server — so doBuild(code, true) refuses to dispatch until the
+ * user confirms a dialog that names every one of those targets. */
 let buildTimer = null;
-const BUILD_POLL_MS = 1000;   // 1s cadence, same shape as pollTestRun
+const BUILD_POLL_MS = 1000;   // 1s cadence
 const BUILD_POLL_MAX = 120;   // ~2 minutes of tries, then report honestly
 // Generation token: stopBuildPolling() bumps it, so a pollBuild() that
 // was already awaiting a fetch when polling stopped (modal closed, or a
@@ -1526,6 +1419,11 @@ let buildPollGen = 0;
 function stopBuildPolling(){
   buildPollGen++;
   if (buildTimer){ clearTimeout(buildTimer); buildTimer = null; }
+}
+
+/** Mode-aware panel title: "<code> — build (dry run|execute)". */
+function buildTitle(code, execute){
+  return code + " — build (" + (execute ? "execute" : "dry run") + ")";
 }
 
 /** pending/running -> live blue; ok/failed/skipped reuse the check colors. */
@@ -1546,14 +1444,16 @@ function buildPanelHTML(build){
   const stages = Array.isArray(b.stages) ? b.stages : [];
   const statusCls = b.status === "ok" ? "st-pass"
     : (b.status === "failed" ? "st-fail" : "run-pending");
-  const dryNote = b.dry_run
-    ? " &middot; <strong>dry run</strong> (artifacts only &mdash; no live API calls)"
-    : "";
+  // mode note: execute records carry dry_run:false (chunk 10); an absent
+  // or true field is the artifacts-only dry run
+  const modeNote = b.dry_run === false
+    ? " &middot; <strong>execute</strong> (live API calls dispatched to Orchestrator/Mist + SSH upload to EVE)"
+    : " &middot; <strong>dry run</strong> (artifacts only &mdash; no live API calls)";
   const head = `<div class="run-summary ${statusCls}">`
     + `Status: <strong>${esc(b.status || "unknown")}</strong>`
     + ` &middot; site <code>${esc(b.code || "?")}</code>`
     + ` &middot; lane ${esc(b.lane || "wizard")}`
-    + dryNote
+    + modeNote
     + (b.started_utc ? ` &middot; started ${esc(b.started_utc)}` : "")
     + (b.finished_utc ? ` &middot; finished ${esc(b.finished_utc)}` : "")
     + `</div>`;
@@ -1582,7 +1482,7 @@ function buildPanelHTML(build){
 }
 
 /** 1s poll of GET /api/build/{id} until the build leaves `running`. */
-async function pollBuild(code, buildId, tries){
+async function pollBuild(code, buildId, tries, execute){
   const gen = buildPollGen;  // snapshot: changed token == polling stopped
   let build = null;
   try {
@@ -1593,7 +1493,7 @@ async function pollBuild(code, buildId, tries){
       if (gen !== buildPollGen) return; // stopped while reading the body
     } else if (res.status === 404){
       stopBuildPolling();
-      showBody(code + " — build (dry run)",
+      showBody(buildTitle(code, execute),
         `<div class="run-pending">Build <code>${esc(buildId)}</code> not found (404).</div>`);
       setGlobal("Build status not found for " + code, "bad");
       return;
@@ -1602,47 +1502,66 @@ async function pollBuild(code, buildId, tries){
   if (gen !== buildPollGen) return;
   if (build && build.status && build.status !== "running"){
     stopBuildPolling();
-    showBody(code + " — build (dry run)", buildPanelHTML(build));
-    setGlobal("Dry-run build " + buildId.slice(0, 8) + " finished: "
-      + build.status, build.status === "ok" ? "ok" : "bad");
+    showBody(buildTitle(code, execute), buildPanelHTML(build));
+    setGlobal((execute ? "Execute build " : "Dry-run build ")
+      + buildId.slice(0, 8) + " finished: " + build.status,
+      build.status === "ok" ? "ok" : "bad");
     return;
   }
   if (tries >= BUILD_POLL_MAX){
     stopBuildPolling();
-    showBody(code + " — build (dry run)",
+    showBody(buildTitle(code, execute),
       `<div class="run-pending">Still running after ${tries} polls &mdash; `
       + `build <code>${esc(buildId)}</code> may still finish; reload this panel later.</div>`);
     setGlobal("Build still running for " + code + " — no status yet.", "");
     return;
   }
-  showBody(code + " — build (dry run)", buildPanelHTML(build || { status: "running" }));
-  buildTimer = setTimeout(() => pollBuild(code, buildId, tries + 1), BUILD_POLL_MS);
+  showBody(buildTitle(code, execute), buildPanelHTML(build || { status: "running" }));
+  buildTimer = setTimeout(() => pollBuild(code, buildId, tries + 1, execute), BUILD_POLL_MS);
 }
 
-/** Start a dry-run build for one saved site (confirm -> POST -> poll). */
-async function doBuild(code){
-  const sure = window.confirm(
-    "Start a DRY-RUN build for " + code + "?\n\n"
-    + "Artifacts are written to $DATA_DIR/builds/ only — no live API "
-    + "calls are made (issue #31).");
-  if (!sure) return;
+/**
+ * Start a build for one saved site.  Dry run (execute=false): dispatch
+ * immediately — it writes artifacts only and needs no confirm.  Execute
+ * (execute=true): REFUSE to dispatch until the user confirms exactly
+ * what will happen — this dialog is the last line of defence before
+ * live changes land on real systems.
+ */
+async function doBuild(code, execute){
+  if (execute){
+    const sure = window.confirm(
+      "EXECUTE build for " + code + " — this performs REAL changes:\n\n"
+      + "- Live API calls to the Aruba EdgeConnect Orchestrator\n"
+      + "  (group create, appliance approval + deployment, overlays,\n"
+      + "  preconfigs, licensing)\n"
+      + "- Live API calls to the Mist cloud (site create, ECV\n"
+      + "  registration, switch template + site vars)\n"
+      + "- SSH upload of the transformed lab to the EVE-NG server\n\n"
+      + "This is NOT a dry run: real configuration will land on live\n"
+      + "systems. The run stops at the first failed stage. Continue?");
+    if (!sure) return;
+  }
   stopBuildPolling();
-  showBody(code + " — build (dry run)", `<div class="run-pending">Starting dry-run build&hellip;</div>`);
+  showBody(buildTitle(code, execute),
+    `<div class="run-pending">Starting ${execute ? "execute" : "dry-run"} build&hellip;</div>`);
   try {
-    const { ok, status, data } = await postJSON("/api/build", { code: code });
+    const { ok, status, data } = await postJSON("/api/build",
+      { code: code, execute: !!execute });
     if (!ok || !data.build_id){
       const detail = data && data.detail ? String(data.detail)
         : "could not start a build (" + status + ")";
-      showBody(code + " — build (dry run)", `<div class="run-pending">${esc(detail)}</div>`);
+      showBody(buildTitle(code, execute), `<div class="run-pending">${esc(detail)}</div>`);
       setGlobal(status === 409
         ? "Build already running for " + code
-        : "Build failed to start for " + code, "bad");
+        : (execute ? "Execute build failed to start for " + code
+                    : "Build failed to start for " + code), "bad");
       return;
     }
-    setGlobal("Dry-run build started for " + code, "ok");
-    pollBuild(code, String(data.build_id), 1);
+    setGlobal((execute ? "Execute build started for " : "Dry-run build started for ")
+      + code, "ok");
+    pollBuild(code, String(data.build_id), 1, !!execute);
   } catch (e) {
-    showBody(code + " — build (dry run)", `<div class="run-pending">Could not reach the server &mdash; try again.</div>`);
+    showBody(buildTitle(code, execute), `<div class="run-pending">Could not reach the server &mdash; try again.</div>`);
     setGlobal("Build request failed", "bad");
   }
 }
@@ -1812,7 +1731,7 @@ async function refreshSaved(){
       <td class="actions">
         <button type="button" data-act="edit" data-code="${esc(r.code)}">Edit</button>
         <button type="button" data-act="build" data-code="${esc(r.code)}">Build (dry run)</button>
-        <button type="button" data-act="testrun" data-code="${esc(r.code)}">Test run</button>
+        <button type="button" data-act="build-exec" data-code="${esc(r.code)}" class="danger">Build &amp; execute</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
         <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
@@ -1833,9 +1752,9 @@ document.getElementById("savedBody").addEventListener("click", async e => {
   } else if (act === "edit"){
     doEdit(code);
   } else if (act === "build"){
-    doBuild(code);
-  } else if (act === "testrun"){
-    doTestRun(code);
+    doBuild(code, false);
+  } else if (act === "build-exec"){
+    doBuild(code, true);
   } else if (act === "dl"){
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
@@ -1848,13 +1767,11 @@ document.getElementById("savedBody").addEventListener("click", async e => {
   }
 });
 document.getElementById("modalClose").addEventListener("click", () => {
-  stopTestRunPolling();
   stopBuildPolling();
   document.getElementById("modal").classList.add("hidden");
 });
 document.getElementById("modal").addEventListener("click", e => {
   if (e.target.id === "modal"){
-    stopTestRunPolling();
     stopBuildPolling();
     document.getElementById("modal").classList.add("hidden");
   }
