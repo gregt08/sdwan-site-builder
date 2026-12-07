@@ -475,7 +475,15 @@ def _execute_tags_check(manifest: dict[str, Any]) -> None:
         # (same fallback summarize and pipeline.manifest.normalize use).
         deployment = "edge_ha" if manifest.get("edge_ha") else "standalone"
     appliances = ["ec01", "ec02"] if deployment != "standalone" else ["ec01"]
-    raw = manifest.get("appliance_tags") or {}
+    raw = dict(manifest.get("appliance_tags") or {})
+    # [Amended 2026-12-07 per Greg: no manual tag entry — tags default to
+    # the site-code convention CODE-ECn (the scripted EC-V registration
+    # assigns exactly these); an explicit appliance_tags value still
+    # overrides per appliance. Mirrors orch_group._expected_tags.]
+    code = str((manifest.get("site") or {}).get("code") or "").strip()
+    for appliance in appliances:
+        if not str(raw.get(appliance) or "").strip() and code:
+            raw[appliance] = f"{code}-{appliance.upper()}"
     missing = [
         appliance for appliance in appliances
         if not str(raw.get(appliance) or "").strip()
@@ -487,9 +495,10 @@ def _execute_tags_check(manifest: dict[str, Any]) -> None:
                 "execute needs per-appliance Cloud Portal tags for "
                 f"{', '.join(missing)} — fresh EC-Vs are matched by TAG, "
                 "not serial (a serial is portal-assigned at registration "
-                "and unknowable ahead of time). Save the site with each "
-                "appliance's Cloud Portal tag, then execute again; a dry "
-                "run needs no tags (docs/build-api.md)"
+                "and unknowable ahead of time), and no site code was "
+                "available to derive the default CODE-ECn tag. Fix the "
+                "site code and execute again; a dry run needs no tags "
+                "(docs/build-api.md)"
             ),
         ) from None
 

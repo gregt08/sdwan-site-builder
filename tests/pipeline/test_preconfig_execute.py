@@ -363,48 +363,48 @@ def test_execute_list_gate_matches_case_insensitive(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------- missing tags (gate)
-def test_execute_missing_tags_fails_before_any_call(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC3 via the full run: no ``appliance_tags`` in execute mode ->
-    ok False, legible summary naming the key and citing the plan, zero
-    dispatches, nothing in the ledger."""
-    for key, value in ENV.items():
-        monkeypatch.setenv(key, value)
-    fake = FakeTransport()  # nothing scripted: any call would 200 b"{}"
-    monkeypatch.setattr(http_module, "urllib_transport", fake)
-
-    exit_code, report = build_site.run_build(
-        write_manifest(tmp_path, with_tags=False), tmp_path / "out",
-        stages="preconfig_ztp", dry_run=False, seed_path="none", echo=False,
-    )
-
-    assert exit_code == 1 and report["ok"] is False
-    by_name = {stage["name"]: stage for stage in report["stages"]}
-    stage = by_name["preconfig_ztp"]
-    assert stage["ok"] is False
-    assert stage["summary"].startswith("ValueError:")
-    assert "appliance_tags" in stage["summary"]
-    assert "docs/execute-plan.md" in stage["summary"]
-    assert fake.seen == []          # zero dispatches, zero sockets
-    assert report["calls"] == []    # nothing landed, nothing failed
-    assert report["landed_calls"] == 0
-
-
-def test_execute_missing_one_appliance_tag_fails_before_any_call(
+def test_execute_derived_default_tags_when_manifest_omits_them(
         tmp_path: Path) -> None:
-    """AC3, direct seam: ec02 missing from the mapping -> the summary
-    names ec02 specifically; nothing is dispatched for ec01 either."""
-    fake = FakeTransport()
+    """[Amended 2026-12-07 per Greg: no manual tag entry] a manifest
+    WITHOUT appliance_tags derives the site-code convention CODE-ECn;
+    the preconfig forms stage by those derived tags with serialNum
+    still empty (portal-assigned, never staged)."""
+    fake = FakeTransport().add(*happy_outcomes())
     io = make_io(tmp_path, fake)
-    result = preconfig_ztp.run(make_ctx(partial_tags=True), io)
+    result = preconfig_ztp.run(make_ctx(with_tags=False), io)
 
-    assert result.ok is False
-    assert result.summary.startswith("ValueError:")
-    assert "appliance_tags" in result.summary
-    assert "ec02" in result.summary
-    assert "serial" in result.summary.lower()
-    assert fake.seen == []
-    assert io.calls == []
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    seen = fake.seen
+    assert [call["url"] for call in seen] == [
+        LIST_URL, VALIDATE_URL, CREATE_URL, VALIDATE_URL, CREATE_URL,
+    ]
+    for index, (appliance, tag) in enumerate(
+            (("ec01", "SPR1-EC01"), ("ec02", "SPR1-EC02")), start=1):
+        for form in map(form_of, seen[index * 2 - 1: index * 2 + 1]):
+            assert form["tag"] == [tag]        # derived default
+            assert form["serialNum"] == [""]    # never a serial
+
+
+def test_execute_partial_tag_derives_only_the_missing_one(
+        tmp_path: Path) -> None:
+    """[Amended 2026-12-07] an EXPLICIT ec01 tag overrides the default
+    while the missing ec02 DERIVES from the site code — both land in the
+    forms, nothing is refused."""
+    manifest = spring_manifest()
+    manifest["appliance_tags"] = {"ec01": "CUSTOM-EC01"}  # no ec02
+    ctx = BuildContext.from_manifest(manifest)
+
+    fake = FakeTransport().add(*happy_outcomes())
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok, result.summary
+    seen = fake.seen
+    assert form_of(seen[1])["tag"] == ["CUSTOM-EC01"]   # explicit wins
+    assert form_of(seen[2])["tag"] == ["CUSTOM-EC01"]
+    assert form_of(seen[3])["tag"] == ["SPR1-EC02"]     # derived default
+    assert form_of(seen[4])["tag"] == ["SPR1-EC02"]
 
 
 # ------------------------------------------------------------ validate

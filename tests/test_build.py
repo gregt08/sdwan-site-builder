@@ -616,70 +616,59 @@ def test_execute_env_values_never_reach_the_422_detail(
 
 
 # --------------------------------------- tag pre-flight (chunk-3 contract)
-def test_execute_missing_tags_is_422_before_any_dispatch(
+def test_execute_tagless_site_derives_default_tags_and_builds(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """{execute:true} with a tagless saved site -> legible 422 naming the
-    site's missing appliance codes, BEFORE any stage dispatches (no build
-    record, no artifact dir, no stage ever loaded — today the old refusal
-    came from orch_group AFTER eve_lab had already uploaded).  The SAME
-    request as a dry run succeeds untouched: tags gate execute only."""
+    """[Amended 2026-12-07 per Greg: no manual tag entry] {execute:true}
+    with a tagless saved site DERIVES the CODE-ECn tags from the site
+    code and builds — no 422, no manual entry. The dry run is untouched:
+    tags gate nothing on that path."""
     _fake_execute_env(monkeypatch)
     save(client, site())  # no appliance_tags at all
     loaded = install_stages(monkeypatch)
 
     resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
-    assert resp.status_code == 422, resp.text
-    detail = resp.json()["detail"]
-    assert "Cloud Portal tags" in detail, detail
-    for appliance in ("ec01", "ec02"):
-        assert appliance in detail, (appliance, detail)
-    assert "dry run needs no tags" in detail
-
-    # zero dispatches across the refusal
-    assert loaded == []
-    assert builds._BUILDS == {}
-    assert [p for p in builds.builds_dir().iterdir() if p.is_dir()] == []
-    assert list(builds.builds_dir().glob("*.json")) == []
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    assert loaded == WIZARD_STAGES
 
     # dry-run mode: the same request never touches the tag gate
     resp = client.post("/api/build", json={"code": "RVB1"})
     assert resp.status_code == 200, resp.text
     assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
-    assert loaded == WIZARD_STAGES
 
 
-def test_execute_partial_tags_names_only_the_missing_appliance(
+def test_execute_partial_tags_derive_the_missing_one(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """One tag set, one missing: the 422 names ec02 only, and the SAVED
-    tag value never leaks into the detail (values are not secrets, but
-    the refusal carries no data it does not need)."""
+    """One explicit tag, one missing: the missing appliance DERIVES its
+    CODE-ECn default and the build proceeds. A blank-but-present value
+    is treated as missing (stringly empty tags never pass as-is) and
+    derives the same way."""
     _fake_execute_env(monkeypatch)
     save(client, site(appliance_tags={"ec01": "RVB1-EC01"}))
     loaded = install_stages(monkeypatch)
 
     resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
-    assert resp.status_code == 422, resp.text
-    detail = resp.json()["detail"]
-    assert "ec02" in detail, detail
-    assert "ec01" not in detail, detail
-    assert "RVB1-EC01" not in resp.text
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
 
-    # blank-but-present is missing too (stringly empty tags never pass)
+    # blank-but-present derives too (stringly empty never passes as-is)
     save(client, site(
         code="RVB2", lan_cidr="192.168.41.0/24", vlan=41,
         vrrp={"instances": [{"side": "lan", "vlan": 41, "vip": "192.168.41.1"}]},
         appliance_tags={"ec01": "RVB2-EC01", "ec02": "   "}))
     resp = client.post("/api/build", json={"code": "RVB2", "execute": True})
-    assert resp.status_code == 422, resp.text
-    assert "ec02" in resp.json()["detail"]
-
-    assert loaded == []
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    # two full execute builds ran (RVB1 + RVB2), wizard lane each time
+    assert len(loaded) == 2 * len(WIZARD_STAGES)
+    assert loaded[-len(WIZARD_STAGES):] == WIZARD_STAGES
 
 
 def test_execute_standalone_needs_only_ec01_tag(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Standalone drops EC02: a saved ec02 tag is ignored (never emitted,
-    never demanded), a missing ec01 is still refused."""
+    """Standalone drops EC02: a saved ec02 tag is ignored (never
+    emitted, never demanded), and a tagless standalone site DERIVES its
+    ec01 default and builds."""
     _fake_execute_env(monkeypatch)
     save(client, site(deployment_type="standalone",
                       appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
@@ -692,12 +681,13 @@ def test_execute_standalone_needs_only_ec01_tag(
     save(client, site(code="STN1", lan_cidr="192.168.41.0/24", vlan=41,
                       deployment_type="standalone"))
     resp = client.post("/api/build", json={"code": "STN1", "execute": True})
-    assert resp.status_code == 422, resp.text
-    detail = resp.json()["detail"]
-    assert "ec01" in detail, detail
-    assert "ec02" not in detail, detail
-    assert loaded == ["eve_lab", "orch_group", "orch_deploy", "orch_extras",
-                      "mist_site", "console_plan", "verify"]
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    # both builds ran: the explicit-tag RVB1 (full wizard lane) and the
+    # tagless STN1 (standalone lane, ec01 derived)
+    assert len(loaded) == 14
+    assert loaded[-7:] == ["eve_lab", "orch_group", "orch_deploy", "orch_extras",
+                           "mist_site", "console_plan", "verify"]
 
 
 def test_execute_tags_check_falls_back_for_v1_manifests() -> None:
@@ -738,7 +728,9 @@ def test_appliance_tags_ui_contract() -> None:
     assert 'data-field="ec01_tag"' in card
     assert 'data-field="ec02_tag"' in card
     # both tag values escape through esc() like every other user input
-    assert "esc(s.tag1)" in card and "esc(s.tag2)" in card
+    # (empty values prefill the derived CODE-ECn default first)
+    assert "esc(s.tag1" in card and "esc(s.tag2" in card
+    assert "s.code + \"-EC01\"" in card and "s.code + \"-EC02\"" in card
     # EC02 input is ha-only (gone for standalone); EC01 is always shown
     ec02_at = card.index('data-field="ec02_tag"')
     assert '"ha-only"' in card[ec02_at:ec02_at + 400]

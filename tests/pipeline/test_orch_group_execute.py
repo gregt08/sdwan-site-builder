@@ -369,35 +369,27 @@ def test_execute_failure_mid_approve_via_run_build(
     assert ENV["ORCH_API_KEY"] not in text
 
 
-def test_execute_missing_tags_fails_before_any_call(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No expected tags in the manifest -> legible failure BEFORE any
-    live call (never approve by order alone)."""
-    for key, value in ENV.items():
-        monkeypatch.setenv(key, value)
-    fake = FakeTransport()  # nothing scripted: any call would 200 b"{}"
-    monkeypatch.setattr(http_module, "urllib_transport", fake)
+def test_execute_derived_default_tags_when_manifest_omits_them(
+        tmp_path: Path) -> None:
+    """[Amended 2026-12-07 per Greg: no manual tag entry] a manifest
+    WITHOUT appliance_tags derives the site-code convention CODE-ECn,
+    and the approve flow matches the discovery rows on those derived
+    tags (explicit manifest values still override)."""
+    fake = FakeTransport().add(*happy_outcomes())
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(with_tags=False), io)
 
-    exit_code, report = build_site.run_build(
-        write_manifest(tmp_path, with_tags=False), tmp_path / "out",
-        dry_run=False, seed_path="none", echo=False,
-        # chunk 9: eve_lab execute now needs EVE_* env (unset in this
-        # HTTP-only world) — pin the lane minus eve_lab; it made zero
-        # HTTP calls before, so every count below is unchanged.
-        stages="orch_group,orch_deploy,orch_extras,mist_site,"
-               "console_plan,verify",
-    )
-
-    assert exit_code == 1
-    by_name = {stage["name"]: stage for stage in report["stages"]}
-    orch = by_name["orch_group"]
-    assert orch["ok"] is False
-    assert orch["summary"].startswith("ValueError:")
-    assert "appliance_tags" in orch["summary"]
-    assert fake.seen == []          # zero dispatches, zero sockets
-    assert report["calls"] == []     # nothing landed, nothing failed
-    assert report["landed_calls"] == 0
-    assert report["stages_skipped"] == STAGES_AFTER_ORCH_GROUP
+    assert result.ok, result.summary
+    assert fake.outcomes == []      # the full scripted approve run consumed
+    detail = json.loads((tmp_path / "out" / "group-execute.json")
+                        .read_text(encoding="utf-8"))
+    assert detail["approvals"] == [
+        {"appliance": "ec01", "tag": "SPR1-EC01", "discovery_id": 91,
+         "nePk": "19.NE", "nePk_source": "approve-response"},
+        {"appliance": "ec02", "tag": "SPR1-EC02", "discovery_id": 92,
+         "nePk": "20.NE", "nePk_source": "approve-response"},
+    ]
+    assert detail["not_discovered"] == []
 
 
 def test_execute_missing_coords_fails_before_any_call(
