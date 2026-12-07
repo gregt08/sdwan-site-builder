@@ -869,3 +869,99 @@ def test_v1_ha_payload_derives_default_vrrp_instance(client: TestClient):
         {"side": "lan", "vlan": 42, "vip": "192.168.42.1", "group": 42}
     ]
     client.delete("/api/sites/V1TST")
+
+
+# ----------------------------- appliance tags (chunk-3 app follow-up)
+def _keys_with_appliance_tags() -> list:
+    """The manifest key contract with ``appliance_tags`` spliced in (it
+    sits right after ``wan_labels``, grouped with the appliance keys)."""
+    keys = list(MANIFEST_KEYS)
+    keys.insert(keys.index("wan_labels") + 1, "appliance_tags")
+    return keys
+
+
+def test_appliance_tags_save_manifest_listing_round_trip(
+        client: TestClient, tmp_path: Path):
+    """Save a site with tags -> GET manifest, the stored JSON and the
+    saved-sites listing row all carry them; a PUT edit round-trips new
+    values; a full-replace edit without the key removes the tags."""
+    resp = save(client, site(
+        appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
+    assert resp.status_code == 200, resp.text
+
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}
+    # key order contract: spliced after wan_labels, nothing else moves
+    assert list(m.keys()) == _keys_with_appliance_tags()
+
+    stored = json.loads((tmp_path / "sites" / "RVB1.json").read_text())
+    assert stored["appliance_tags"] == {"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}
+
+    listing = client.get("/api/sites").json()["sites"]
+    assert listing[0]["appliance_tags"] == {"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}
+
+    # PUT edit: change one tag -> both round-trip
+    edited = site(appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02-B"})
+    put = client.put("/api/sites/RVB1", json={"sites": [edited]})
+    assert put.status_code == 200, put.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "RVB1-EC01", "ec02": "RVB1-EC02-B"}
+
+    # full-replace edit without the key: the tags are gone again
+    put = client.put("/api/sites/RVB1", json={"sites": [site()]})
+    assert put.status_code == 200, put.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert list(m.keys()) == MANIFEST_KEYS
+    assert "appliance_tags" not in m
+    assert "appliance_tags" not in client.get("/api/sites").text
+
+
+def test_appliance_tags_schema_is_tolerant(client: TestClient):
+    """Unknown keys, blank values and stray whitespace are normalized;
+    non-string values coerce; an all-empty mapping never emits the key."""
+    save(client, site(
+        appliance_tags={"ec01": "  RVB1-EC01  ", "ec02": "", "junk": "x"}))
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "RVB1-EC01"}
+
+    # non-string values stringify
+    save(client, site(code="TOL1", lan_cidr="192.168.44.0/24", vlan=44,
+                      appliance_tags={"ec01": 12345}))
+    m = client.get("/api/sites/TOL1/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "12345"}
+
+    # all-blank mapping: the key simply never appears
+    save(client, site(code="TOL2", lan_cidr="192.168.45.0/24", vlan=45,
+                      appliance_tags={"ec01": "   ", "ec02": None}))
+    m = client.get("/api/sites/TOL2/manifest").json()
+    assert list(m.keys()) == MANIFEST_KEYS
+    assert "appliance_tags" not in m
+
+
+def test_appliance_tags_filtered_by_deployment(client: TestClient):
+    """ec02 only ever survives for non-standalone deployments — the same
+    appliance set the pipeline's BuildContext approves."""
+    save(client, site(deployment_type="standalone",
+                      appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "RVB1-EC01"}
+
+    # traditional_ha keeps both appliances
+    save(client, site(
+        code="TRD2", lan_cidr="192.168.46.0/24", vlan=46,
+        deployment_type="traditional_ha",
+        vrrp={"instances": [{"side": "wan", "vlan": 10, "vip": "10.254.0.1"}]},
+        appliance_tags={"ec01": "TRD2-EC01", "ec02": "TRD2-EC02"}))
+    m = client.get("/api/sites/TRD2/manifest").json()
+    assert m["appliance_tags"] == {"ec01": "TRD2-EC01", "ec02": "TRD2-EC02"}
+
+
+def test_manifest_without_tags_is_unchanged(client: TestClient):
+    """Byte-parity guard: a site saved without tags renders exactly the
+    pre-tag key set, key absent (never null), listing row unchanged."""
+    resp = save(client, site())
+    assert resp.status_code == 200, resp.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert list(m.keys()) == MANIFEST_KEYS
+    assert "appliance_tags" not in m
+    assert "appliance_tags" not in client.get("/api/sites").text

@@ -215,6 +215,19 @@ class SiteInput(BaseModel):
     base_license_tier: str = "Unlimited"
     wan_labels: WanLabels = Field(default_factory=WanLabels)
 
+    #: Per-appliance Cloud Portal tags (issue #33 chunk-3 contract): the
+    #: execute-only manifest key ``appliance_tags`` maps each appliance
+    #: code to the tag staged on that EC-V in the Cloud Portal.  Optional
+    #: -- a site without tags keeps rendering a byte-identical manifest
+    #: (the key is emitted only when set, never as a null).  Values are
+    #: tags, NOT secrets: they are written into records/reports by design
+    #: (chunk-5 review).  ``_coerce_appliance_tags`` keeps ec01/ec02 only,
+    #: strips values, drops blanks/unknown keys and collapses an
+    #: all-empty mapping to ``None`` (schema tolerant, per existing
+    #: patterns).  ec02 only ever survives for non-standalone sites -- the
+    #: manifest builder filters by deployment.
+    appliance_tags: dict[str, str] | None = None
+
     @model_validator(mode="before")
     @classmethod
     def _templates_from_text(cls, data: Any) -> Any:
@@ -287,6 +300,32 @@ class SiteInput(BaseModel):
                             iface["vlan"] = "not-an-integer"  # forces a clean validation error
                     fixed_ifaces.append(iface)
                 data["interfaces"] = fixed_ifaces
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_appliance_tags(cls, data: Any) -> Any:
+        """Normalize ``appliance_tags`` (issue #33 chunk-3 app follow-up).
+
+        Keeps ``ec01``/``ec02`` only, stringifies and strips the values,
+        drops blanks and ignores unknown keys (schema tolerant, like every
+        other loosely typed input here), and collapses an all-empty
+        mapping to ``None`` so a tagless save is indistinguishable from a
+        pre-tag save and the manifest key simply never appears.
+        """
+        if isinstance(data, dict) and data.get("appliance_tags") is not None:
+            raw = data["appliance_tags"]
+            tags: dict[str, str] = {}
+            if isinstance(raw, dict):
+                for app in ("ec01", "ec02"):
+                    value = raw.get(app)
+                    if value is None:
+                        continue
+                    text = str(value).strip()
+                    if text:
+                        tags[app] = text
+            data = dict(data)
+            data["appliance_tags"] = tags or None
         return data
 
 
@@ -404,6 +443,24 @@ def derived_interface_vrrp_instances(site: SiteInput) -> list[dict[str, Any]]:
     return out
 
 
+def appliance_tags_block(site: SiteInput,
+                         deployment: str) -> dict[str, str] | None:
+    """Execute-only ``appliance_tags`` manifest block (chunk-3 contract).
+
+    Returns the per-appliance Cloud Portal tags for the appliances the
+    deployment actually has (``ec01`` always; ``ec02`` only for
+    non-standalone — the same set ``pipeline.ctx.BuildContext.appliances``
+    derives, so the app can never emit a tag no stage would read, nor omit
+    one a stage will demand), or ``None`` when nothing non-blank was saved.
+    ``None`` means the caller emits NO key at all — a tagless site must
+    keep rendering the byte-identical manifest it always did.
+    """
+    apps = ["ec01", "ec02"] if deployment != "standalone" else ["ec01"]
+    raw = site.appliance_tags or {}
+    tags = {app: str(raw.get(app) or "").strip() for app in apps}
+    return {app: tag for app, tag in tags.items() if tag} or None
+
+
 def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[str, Any]:
     """Build the exported manifest (schema v2) with keys in contract order."""
     if site.interfaces is not None:
@@ -451,6 +508,8 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
         vrrp = None
         ec02_ip = None
 
+    tags = appliance_tags_block(site, deployment)
+
     return {
         "schema_version": 2,
         "generated_utc": generated_utc,
@@ -480,6 +539,10 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
             "ec01": list(site.wan_labels.ec01),
             "ec02": list(site.wan_labels.ec02),
         },
+        # Execute-only (issue #33 chunk 3): emitted ONLY when tags were
+        # saved — a tagless site renders the byte-identical manifest it
+        # always did (key absent, never a null).
+        **({"appliance_tags": tags} if tags else {}),
         "region": site.region,
         "template_groups": [
             g.strip() for g in site.template_groups if str(g).strip()
@@ -610,6 +673,8 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
     else:
         vrrp = None
 
+    tags = appliance_tags_block(site, deployment)
+
     return {
         "schema_version": 2,
         "generated_utc": generated_utc,
@@ -635,6 +700,9 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
             "ec01": list(site.wan_labels.ec01),
             "ec02": list(site.wan_labels.ec02),
         },
+        # Execute-only (issue #33 chunk 3): same emission rule as the
+        # legacy builder — key present ONLY when tags were saved.
+        **({"appliance_tags": tags} if tags else {}),
         "region": site.region,
         "template_groups": [
             g.strip() for g in site.template_groups if str(g).strip()
@@ -660,7 +728,7 @@ def summarize(manifest: dict[str, Any]) -> dict[str, Any]:
     if deployment not in DEPLOYMENT_TYPES:
         # v1 manifests predate deployment_type: fall back to the boolean.
         deployment = "edge_ha" if edge_ha else "standalone"
-    return {
+    row = {
         "code": site.get("code"),
         "name": site.get("name"),
         "lan": lan.get("cidr"),
@@ -674,3 +742,11 @@ def summarize(manifest: dict[str, Any]) -> dict[str, Any]:
         "region": manifest.get("region"),
         "base_license_tier": tier.get("display"),
     }
+    # Execute-only tags (issue #33 chunk-3 follow-up): the saved-card line
+    # shows them only when set — a tagless row keeps its exact shape.
+    tags = manifest.get("appliance_tags")
+    if isinstance(tags, dict) and tags:
+        row["appliance_tags"] = {
+            str(app): str(tag) for app, tag in tags.items() if str(tag).strip()
+        }
+    return row

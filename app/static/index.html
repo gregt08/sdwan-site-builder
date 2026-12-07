@@ -398,6 +398,9 @@ function newSite(){
     hpe_sse: d.hpe_sse, mist: d.mist, ids_mode: d.ids_mode, adv: d.adv,
     templates: d.templates, region: d.region, tier: d.tier,
     wan_ec01: d.wan_ec01, wan_ec02: d.wan_ec02, notes: "",
+    // per-appliance Cloud Portal tags (issue #33 chunk-3): execute-only
+    // manifest key, emitted only when at least one tag is set
+    tag1: "", tag2: "",
     geocodeNote: null,
     errors: {}, warnings: {}, status: ""
   };
@@ -603,6 +606,9 @@ function cardHTML(s, i){
       ${vrrpRowsHTML(s)}
       ${g("ec01_priority", `<label>EC01 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec01_priority" value="${esc(s.pri1)}">`, "ha-only")}
       ${g("ec02_priority", `<label>EC02 priority (1-255)</label><input type="text" inputmode="numeric" data-field="ec02_priority" value="${esc(s.pri2)}">`, "ha-only")}
+      ${g("ec01_tag", `<label>EC01 Cloud Portal tag <span class="ovr" title="Execute mode approves appliances by TAG — fresh EC-Vs report serial 000000000000 until the portal registers them, so a serial can never be staged ahead of time (issue #33 chunk 3). Defaults to the site-code convention CODE-EC01; the scripted EC-V registration assigns exactly this tag.">execute only</span></label><input type="text" data-field="ec01_tag" value="${esc(s.tag1 || (s.code ? s.code + "-EC01" : ""))}" placeholder="RVB1-EC01" autocomplete="off">`)}
+      ${g("ec02_tag", `<label>EC02 Cloud Portal tag <span class="ovr" title="Execute mode approves appliances by TAG — fresh EC-Vs report serial 000000000000 until the portal registers them, so a serial can never be staged ahead of time (issue #33 chunk 3). Defaults to the site-code convention CODE-EC02; the scripted EC-V registration assigns exactly this tag.">execute only</span></label><input type="text" data-field="ec02_tag" value="${esc(s.tag2 || (s.code ? s.code + "-EC02" : ""))}" placeholder="RVB1-EC02" autocomplete="off">`, "ha-only")}
+      <div class="field span2" data-f="appliance_tags"><div class="msg" data-msg="appliance_tags"></div></div>
       <div class="section">Licensing, security &amp; orchestration</div>
       ${sel("ids_mode", optList("orchestrator", "ids_modes", IDS_MODES), s.ids_mode, "IDS/IPS mode")}
       ${sel("base_license_tier", optList("orchestrator", "license_tiers", TIERS), s.tier, "Base license tier")}
@@ -913,6 +919,8 @@ function handleFieldEvent(el){
       break;
     case "ec01_priority": s.pri1 = el.value; break;
     case "ec02_priority": s.pri2 = el.value; break;
+    case "ec01_tag": s.tag1 = el.value; break;
+    case "ec02_tag": s.tag2 = el.value; break;
     case "hpe_sse": s.hpe_sse = el.checked; break;
     case "mist_onboarding": s.mist = el.checked; break;
     case "advanced_security_license": s.adv = el.checked; break;
@@ -1107,6 +1115,14 @@ function payload(){
         vip: wan ? String(row.vip || "").trim() : ""
       };
     });
+    // Per-appliance Cloud Portal tags (issue #33 chunk 3): the key rides
+    // only when at least one tag is set — a tagless site keeps producing
+    // a payload that never adds the execute-only manifest key.
+    const tags = {};
+    if (String(s.tag1 || "").trim()) tags.ec01 = String(s.tag1).trim();
+    if (s.deployment_type !== "standalone" && String(s.tag2 || "").trim())
+      tags.ec02 = String(s.tag2).trim();
+    if (Object.keys(tags).length) out.appliance_tags = tags;
     return out;
   });
 }
@@ -1593,6 +1609,8 @@ function manifestToSite(m){
   const mSite = m.site || {}, lan = m.lan || {};
   const dep = m.deployment_type
     || (m.edge_ha === false ? "standalone" : "edge_ha");
+  // per-appliance Cloud Portal tags round-trip like every other field
+  const mTags = m.appliance_tags || {};
   const s = {
     name: mSite.name || "", code: mSite.code || "", codeTouched: true,
     address: mSite.address || "",
@@ -1614,6 +1632,8 @@ function manifestToSite(m){
     wan_ec01: ((m.wan_labels || {}).ec01 || []).slice(),
     wan_ec02: ((m.wan_labels || {}).ec02 || []).slice(),
     notes: mSite.notes || "",
+    tag1: mTags.ec01 ? String(mTags.ec01) : "",
+    tag2: mTags.ec02 ? String(mTags.ec02) : "",
     geocodeNote: null, editing: mSite.code || "",
     errors: {}, warnings: {}, status: ""
   };
@@ -1716,6 +1736,15 @@ function depPill(r){
   if (dep === "traditional_ha") return pill("trad HA", true);
   return pill("HA", true);
 }
+/** Small per-appliance line under the code, ONLY when tags were saved
+ *  (issue #33 chunk-3 execute contract) — a tagless card shows nothing. */
+function savedTagLine(r){
+  const t = r.appliance_tags || {};
+  const parts = ["ec01", "ec02"].filter(k => t[k])
+    .map(k => `${k}: ${esc(t[k])}`);
+  if (!parts.length) return "";
+  return `<div style="font-size:11px;color:var(--muted)">portal tags — ${parts.join(" &middot; ")}</div>`;
+}
 async function refreshSaved(){
   const body = document.getElementById("savedBody");
   let rows = [];
@@ -1737,7 +1766,7 @@ async function refreshSaved(){
   }
   body.innerHTML = rows.map(r => `
     <tr>
-      <td data-label="Code"><code>${esc(r.code)}</code></td>
+      <td data-label="Code"><code>${esc(r.code)}</code>${savedTagLine(r)}</td>
       <td data-label="Name">${esc(r.name)}</td>
       <td data-label="LAN">${esc(r.lan)}</td>
       <td data-label="VLAN">${esc(r.vlan)}</td>

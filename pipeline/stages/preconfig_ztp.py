@@ -372,9 +372,18 @@ def _expected_tags(ctx: BuildContext) -> dict[str, str]:
 
     Same contract as orch_group (chunk 3): ``appliance_tags`` is an
     execute-only manifest key (appliance code -> Cloud Portal tag).
+    [Amended 2026-12-07 per Greg: no manual tag entry — an appliance
+    with no explicit tag DEFAULTS to the site-code convention
+    ``<CODE>-EC0n``, which the scripted EC-V registration assigns; an
+    explicit manifest value still overrides.]
     """
     raw = ctx.manifest.get("appliance_tags") or {}
-    return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
+    tags = {app: str(raw.get(app) or "").strip()
+            for app in ctx.appliances}
+    for app in ctx.appliances:
+        if not tags[app] and ctx.code:
+            tags[app] = f"{ctx.code}-{app.upper()}"
+    return tags
 
 
 def _row_name(row: Any) -> str:

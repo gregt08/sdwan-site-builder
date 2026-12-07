@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app import builds  # module-global registry + scrub(), used throughout
@@ -488,7 +489,9 @@ def test_execute_build_runs_pipeline_with_mocked_stages(
     keeps the exact dry-run whitelist shape with ``dry_run: false``.
     """
     _fake_execute_env(monkeypatch)
-    save(client, site())
+    # the chunk-3 tag contract is now a pre-flight: an execute build of a
+    # saved site carries both appliances' Cloud Portal tags
+    save(client, site(appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
     loaded = install_stages(monkeypatch)
     resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
     assert resp.status_code == 200, resp.text
@@ -521,7 +524,7 @@ def test_execute_stop_on_failure_skips_later_stages(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """Execute stops at the first failed stage; later stages never load."""
     _fake_execute_env(monkeypatch)
-    save(client, site())
+    save(client, site(appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
 
     def boom(ctx: Any, io: Any) -> Any:
         raise RuntimeError("kaput in orch_group")
@@ -610,6 +613,144 @@ def test_execute_env_values_never_reach_the_422_detail(
     text = resp.text
     assert "orch.example.invalid" not in text
     assert "orch-key-fake-4471" not in text
+
+
+# --------------------------------------- tag pre-flight (chunk-3 contract)
+def test_execute_tagless_site_derives_default_tags_and_builds(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Amended 2026-12-07 per Greg: no manual tag entry] {execute:true}
+    with a tagless saved site DERIVES the CODE-ECn tags from the site
+    code and builds — no 422, no manual entry. The dry run is untouched:
+    tags gate nothing on that path."""
+    _fake_execute_env(monkeypatch)
+    save(client, site())  # no appliance_tags at all
+    loaded = install_stages(monkeypatch)
+
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    assert loaded == WIZARD_STAGES
+
+    # dry-run mode: the same request never touches the tag gate
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+
+
+def test_execute_partial_tags_derive_the_missing_one(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One explicit tag, one missing: the missing appliance DERIVES its
+    CODE-ECn default and the build proceeds. A blank-but-present value
+    is treated as missing (stringly empty tags never pass as-is) and
+    derives the same way."""
+    _fake_execute_env(monkeypatch)
+    save(client, site(appliance_tags={"ec01": "RVB1-EC01"}))
+    loaded = install_stages(monkeypatch)
+
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+
+    # blank-but-present derives too (stringly empty never passes as-is)
+    save(client, site(
+        code="RVB2", lan_cidr="192.168.41.0/24", vlan=41,
+        vrrp={"instances": [{"side": "lan", "vlan": 41, "vip": "192.168.41.1"}]},
+        appliance_tags={"ec01": "RVB2-EC01", "ec02": "   "}))
+    resp = client.post("/api/build", json={"code": "RVB2", "execute": True})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    # two full execute builds ran (RVB1 + RVB2), wizard lane each time
+    assert len(loaded) == 2 * len(WIZARD_STAGES)
+    assert loaded[-len(WIZARD_STAGES):] == WIZARD_STAGES
+
+
+def test_execute_standalone_needs_only_ec01_tag(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone drops EC02: a saved ec02 tag is ignored (never
+    emitted, never demanded), and a tagless standalone site DERIVES its
+    ec01 default and builds."""
+    _fake_execute_env(monkeypatch)
+    save(client, site(deployment_type="standalone",
+                      appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
+    loaded = install_stages(monkeypatch)
+
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+
+    save(client, site(code="STN1", lan_cidr="192.168.41.0/24", vlan=41,
+                      deployment_type="standalone"))
+    resp = client.post("/api/build", json={"code": "STN1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+    # both builds ran: the explicit-tag RVB1 (full wizard lane) and the
+    # tagless STN1 (standalone lane, ec01 derived)
+    assert len(loaded) == 14
+    assert loaded[-7:] == ["eve_lab", "orch_group", "orch_deploy", "orch_extras",
+                           "mist_site", "console_plan", "verify"]
+
+
+def test_execute_tags_check_falls_back_for_v1_manifests() -> None:
+    """v1 saved manifests predate deployment_type: the pre-flight falls
+    back to the edge_ha boolean, exactly like summarize / normalize."""
+    from app.main import _execute_tags_check
+
+    # v1 HA manifest: both appliances demanded, ec02 missing
+    with pytest.raises(HTTPException) as exc:
+        _execute_tags_check({"edge_ha": True, "appliance_tags": {"ec01": "T"}})
+    assert exc.value.status_code == 422
+    assert "ec02" in str(exc.value.detail)
+    assert "ec01" not in str(exc.value.detail)
+
+    # v1 standalone manifest: ec01 only
+    with pytest.raises(HTTPException) as exc:
+        _execute_tags_check({"edge_ha": False, "appliance_tags": {}})
+    assert "ec01" in str(exc.value.detail)
+    assert "ec02" not in str(exc.value.detail)
+
+    # fully tagged: no refusal at all (no HTTPException escapes)
+    _execute_tags_check({"deployment_type": "edge_ha",
+                         "appliance_tags": {"ec01": "T1", "ec02": "T2"}})
+    _execute_tags_check({"deployment_type": "standalone",
+                         "appliance_tags": {"ec01": "T1"}})
+
+
+def test_appliance_tags_ui_contract() -> None:
+    """Chunk-3 app follow-up UI: a text input per appliance (EC02 hidden
+    for standalone, following the ha-only pattern), payload emission only
+    when set, edit round-trip from the manifest, and the saved-card line
+    rendered only when tags exist."""
+    script = _script_source()
+
+    card = _function_source(script, "cardHTML")
+    assert "EC01 Cloud Portal tag" in card
+    assert "EC02 Cloud Portal tag" in card
+    assert 'data-field="ec01_tag"' in card
+    assert 'data-field="ec02_tag"' in card
+    # both tag values escape through esc() like every other user input
+    # (empty values prefill the derived CODE-ECn default first)
+    assert "esc(s.tag1" in card and "esc(s.tag2" in card
+    assert "s.code + \"-EC01\"" in card and "s.code + \"-EC02\"" in card
+    # EC02 input is ha-only (gone for standalone); EC01 is always shown
+    ec02_at = card.index('data-field="ec02_tag"')
+    assert '"ha-only"' in card[ec02_at:ec02_at + 400]
+    ec01_at = card.index('data-field="ec01_tag"')
+    assert '"ha-only"' not in card[ec01_at:ec01_at + 400]
+
+    payload_fn = _function_source(script, "payload")
+    assert "out.appliance_tags = tags" in payload_fn
+    assert 'String(s.tag1 || "")' in payload_fn
+    # ec02 tag only rides for non-standalone — same appliance set the
+    # manifest builder and the pipeline approve
+    assert 's.deployment_type !== "standalone" && String(s.tag2' in payload_fn
+
+    m2s = _function_source(script, "manifestToSite")
+    assert "m.appliance_tags" in m2s
+    assert "mTags.ec01" in m2s and "mTags.ec02" in m2s
+
+    tagline = _function_source(script, "savedTagLine")
+    assert "r.appliance_tags" in tagline
+    assert "portal tags" in tagline
 
 
 def _script_source() -> str:

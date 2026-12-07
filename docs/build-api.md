@@ -24,6 +24,15 @@ HTTP 422
 
 The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces (the same var sets: `pipeline.http.build_providers` for orch/mist, plus the `EVE_*` gate). The two paths fail differently, though: called directly (a bare `run_build(dry_run=False)` inside the app), an unset `EVE_*` surfaces as a failed `eve_lab` stage in the build record with the later stages skipped — while this endpoint's 422 pre-empts that before any stage runs. Either way nothing live is dispatched without the env.
 
+**Appliance tags (execute only).** Execute-mode appliance approval matches each EC-V by its *Cloud Portal tag*, never by serial — a fresh EC-V reports serial `000000000000` until the portal registers it, so a serial can never be staged ahead of time (issue #33 chunk-3 contract). **[Amended 2026-12-07: no manual tag entry]** tags DEFAULT to the site-code convention **`CODE-EC01` / `CODE-EC02`** (exactly what the scripted EC-V registration assigns); the site-form tag fields prefill those defaults, and a manifest with no `appliance_tags` at all derives them at execute time (app pre-flight, `orch_group`, and `preconfig_ztp` all derive identically — an explicit value always overrides). Tags are not secrets — they are written into records/reports by design. The 422 below is now reachable only when a manifest carries **no usable site code** to derive from (e.g. a v1 legacy record) — still before any stage dispatches:
+
+```json
+HTTP 422
+{"detail": "execute needs per-appliance Cloud Portal tags for ec01, ec02 — fresh EC-Vs are matched by TAG, not serial ... and no site code was available to derive the default CODE-ECn tag. Fix the site code and execute again; a dry run needs no tags (docs/build-api.md)"}
+```
+
+Dry-run is **never** gated on tags: `appliance_tags` is an execute-only manifest key, and a site saved without tags produces a byte-identical manifest to before (the key is simply absent, not null — derivation happens at execute time only, so dry-run bytes never change).
+
 ### `GET /api/build/{build_id}`
 
 Returns the whitelisted public view — identical shape for both modes:
