@@ -30,15 +30,17 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
   connection attempt.  ``EVE_SSH_KEY`` carries a PATH; the key VALUE is
   read only by paramiko at live connect and never reaches a record,
   summary, or log line.
-- **Refuse-when-running:** a read-only ``ps aux`` line-count against the
-  target lab's STEM runs before ANY write — a live count means the lab is
-  running and the stage refuses (never stops nodes, never overwrites a
-  running lab: 'file vanished' panics / running-lab corruption).
+- **Running-lab check:** a read-only ``ps aux`` line-count against the
+  target lab's STEM runs before ANY write.  A live lab means the upload is
+  **SKIPPED** (a running lab is never overwritten) and the chain
+  proceeds against the live lab — the orchestrator/Mist stages require
+  the lab up, so a live lab is the normal resume path: upload (lab down)
+  → scripted boot/register/tag the EC-Vs → re-run (upload skipped).
   Empirical evidence (2026-12-07): running-node processes carry
   ``<stem>-<node>`` names (``qemu_wrapper -t Pittsgrove-Taylor-EC02``),
   never the ``.unl`` path, so the check greps the STEM — a ``.unl``-path
-  grep read 0 while a lab was live.  A false positive only refuses the
-  upload (the safe direction).
+  grep read 0 while a lab was live.  [Amended 2026-12-07 per Greg: skip,
+  never refuse, and never overwrite.]
 - **Backup:** an existing remote lab is copied aside server-side
   (``cp -p <CODE>.unl <CODE>.unl.bak-<UTCstamp>``) before writing; the
   backup path rides the stage detail.
@@ -323,8 +325,9 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     """Live ssh upload for this stage (issue #33 chunk 9).
 
     Call order (every step ledger-recorded, shared record shape):
-    env check -> connect -> running-check (refuse if live) -> backup when
-    an existing lab is present -> SFTP tmp + server-side atomic ``mv`` ->
+    env check -> connect -> running-check (SKIP the upload when live,
+    never overwrite a running lab) -> backup when an existing lab is
+    present -> SFTP tmp + server-side atomic ``mv`` ->
     ``chown www-data:www-data`` + ``chmod 644`` -> ``sha256sum`` readback
     (mismatch refuses).
 
@@ -387,29 +390,37 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
 
     backup: dict[str, Any]
     try:
-        # 1 ---- refuse-when-running (read-only; NOTHING may write before it)
+        # 1 ---- running check (read-only; NOTHING may write before it)
         # Empirical evidence (2026-12-07, bare-metal EVE host, read-only
         # probe while Pittsgrove-Taylor was live): running-node process
         # args carry the STEM (`qemu_wrapper -t <STEM>-<node>`), NEVER the
         # .unl path — `grep -F '<STEM>.unl'` returned 0 while 10 live
-        # lines matched the stem.  Grep the STEM; a false positive (e.g.
-        # an open editor) only makes the stage refuse, which is the safe
-        # direction for a corruption-prevention gate.
+        # lines matched the stem.  Grep the STEM.
+        # [Amended 2026-12-07 per Greg: a RUNNING lab is a SKIP, not a
+        # refusal — a running lab is never overwritten (the upload is
+        # skipped), and the orchestrator/Mist stages REQUIRE the lab up,
+        # so a live lab is the normal resume path of the flow: upload
+        # (lab down) -> scripted boot/register/tag (follow-up work) ->
+        # re-run (lab up, upload skipped, chain proceeds).]
         _, out = _exec(
             f"ps aux | grep -F -- {shlex.quote(ctx.code)} "
             f"| grep -v grep | wc -l"
         )
         running = _running_count(out)
         if running:
-            raise ValueError(
-                f"lab {ctx.code}.unl appears to be RUNNING on the EVE host "
-                f"({running} live process line(s) reference the "
-                f"{ctx.code} stem — running nodes carry "
-                f"'<stem>-<node>' process names) "
-                "— refusing to overwrite it; stop the lab manually (EVE UI) "
-                "and re-run. This stage never stops nodes and never writes "
-                "to a running lab"
-            )
+            return {
+                "code": ctx.code,
+                "dest": remote_path,
+                "skipped": "running",
+                "running_check": {"live_process_lines": running},
+                "reason": (
+                    f"lab {ctx.code}.unl is RUNNING on the EVE host "
+                    f"({running} live process line(s) reference the "
+                    f"{ctx.code} stem) — upload skipped, a running lab "
+                    "is never overwritten; the Orchestrator/Mist stages "
+                    "expect the lab up"
+                ),
+            }
 
         # 2 ---- backup the existing lab BEFORE any write (AC ordering)
         status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
@@ -476,6 +487,11 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
 
 def _execute_summary(base: str, detail: dict[str, Any]) -> str:
     """Human-readable execute summary (report.json + CLI line)."""
+    if detail.get("skipped") == "running":
+        lines = detail["running_check"]["live_process_lines"]
+        return (f"{base}; upload SKIPPED — lab is RUNNING on the EVE host "
+                f"({lines} live process line(s)); a running lab is never "
+                "overwritten; the chain proceeds against the live lab")
     backup = detail["backup"]
     note = (f"backup {backup['path']}" if backup["performed"]
             else "no prior lab file (no backup)")

@@ -62,15 +62,17 @@ Base notes (verified live):
   recommended: add `paramiko` and use `EVE_HOST/EVE_USER/EVE_PASS` (already in SECRET_ENV; compose passthrough
   to be added). Alternative: EVE REST `POST /api/auth/login` + undocumented upload — not recommended for v1.
 - **Idempotency:** output is deterministic (uuid5/firstmac per code) → re-run is a byte-identical overwrite.
-  Semantics: refuse if the target lab is currently running (EVE start/stop are GET-mutating — never auto-call);
-  overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).
+  Semantics: if the target lab is currently running the upload is SKIPPED (a running lab is never
+  overwritten, and the chain proceeds against the live lab — the orchestrator/Mist stages need it
+  up); overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).
 - **report.json:** one call record `{op: "eve.upload", dest: "/opt/unetlab/labs/Lab/<CODE>.unl", sha256,
   bytes, status: uploaded|skipped-running|failed, error}`.
-  **[Amended 2026-12-07] superseded by chunk 9 (PR #46): the shipped implementation is the chunk-2
-  call ledger (shared record shape) plus an `eve-lab-execute.json` detail artifact
-  (`dest/bytes/sha256/sha256_verified/backup/running_check/upload/owner/mode`), and `skipped-running`
-  no longer exists — a lab that is currently running is a HARD REFUSAL (`ValueError`, stage fails,
-  nothing is uploaded); there is no skip-instead-of-upload path.**
+  **[Amended 2026-12-07] superseded by chunk 9 (PR #46) and the running-skip follow-up (PR #52): the
+  shipped implementation is the chunk-2 call ledger (shared record shape) plus an `eve-lab-execute.json`
+  detail artifact. A lab that is currently running is a recorded SKIP, not a refusal — the upload is
+  skipped (zero writes; a running lab is never overwritten), `skipped: "running"` +
+  `running_check: {live_process_lines: N}` ride the detail, and the chain proceeds against the live lab
+  (the natural resume path once EC-Vs are registered).**
 
 ### Stage 2 — `orch_group`
 | artifact | real endpoint | status |
@@ -275,7 +277,7 @@ New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
 | 6 | `orch_extras` execute: GET-merge patterns (SSE `.enabled`, appexpress), ids read-merge-write, templateGroups gate, license two-step (stage `adv_sec_unlimited` → `{"action":"grant"}` per the corrected `/license/portal/appliance/ec/account/license` route) | `pipeline/stages/orch_extras.py` (+160), `tests/pipeline/test_orch_extras_execute.py` (~180) |
 | 7 | `mist_site` execute: guarded site create + readback, broadcastCli, registration-code (value never logged), registration apply, inventory assign; console steps stay runbook | `pipeline/stages/mist_site.py` (+130), `tests/pipeline/test_mist_site_execute.py` (~160) |
 | 8 | `mist_switch_template` execute: template create gate + GET-merge-PUT site vars (needs site_id plumbing) | `pipeline/stages/mist_switch_template.py` (+80), `tests/pipeline/test_mist_switch_execute.py` (~110) |
-| 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<CODE>.unl`, www-data:www-data 644, backup, sha256 readback, refuse-when-running; compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
+| 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<CODE>.unl`, www-data:www-data 644, backup, sha256 readback, skip-when-running (PR #52); compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
 | 10 | App + UI: `execute` flag end-to-end, mode-aware confirm, relabel, Test run removal (after consumer check), docs | `app/builds.py`, `app/main.py`, `app/static/index.html`, `docs/build-api.md` (+200), `tests/test_build.py`/`test_api.py` (+220) |
 | 11 | (follow-up) `verify` execute of read-only GET checks + `stages_skipped` semantics for preconfig_ztp ordering | `pipeline/stages/verify.py` (+120), tests (~150) |
 
