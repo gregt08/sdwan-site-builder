@@ -24,15 +24,76 @@ Provenance:
 - Template groups — ``POST /template/templateGroups`` (bundle
   ``saveTemplateGroups``), same list the wizard carries
   (``build_wizard_payloads.py::TEMPLATES``).
+
+Execute mode (issue #33 chunk 6, ``docs/execute-plan.md`` stage 5; every
+live route below is verified in the §2b probe log — no re-probing):
+
+- **nePk reconciliation FIRST** — the chunk-4 pattern reused via the
+  ``orch_deploy`` helpers: build-time ``19.NE/20.NE`` are guesses, so
+  execute reads ``GET /appliance/approved`` and hostname-matches each
+  manifest appliance (never by order, never by the guess); a missing row
+  fails legibly BEFORE any per-artifact write.  Every later record is
+  stamped ``nePk_source: "allocated" | "reconciled"``.
+- **overlay-association** — readback-gated: ``GET
+  /gms/overlays/association`` (verified shape ``{"1": [nePks…], …}``);
+  the POST body (site pairs x overlays 1-5, reconciled nePks) only fires
+  when a site nePk is missing from any overlay's list.
+- **ids-state** — read-merge-write: the baseline file can be stale, so the
+  live ``GET /ids/state`` is authoritative; site nePks already in ANY
+  bucket stay put (never moved), missing ones append to the
+  ``manifest.ids_mode`` bucket, and the PUT only fires when the fresh
+  read disagrees.  An unrecognized read shape is a loud refusal — never
+  PUT blind.
+- **hpe-sse** — merge: ``GET /thirdPartyServices/axis/applianceAssociation``
+  reads the **``.enabled``** envelope (rows ``{nePk, priority,
+  lastUpdateTime}``); existing rows and their ``lastUpdateTime`` are
+  preserved verbatim, the site's rows append, and the POST only fires
+  when something was actually appended.
+- **appexpress** — full replacement, gated: ``GET
+  /applicationDefinition/appExpressGroup/association`` returns the exact
+  list shape the POST body uses; when every site ``(nePk, group)`` pair
+  is already present the POST is skipped, else the body (baseline +
+  groups x site, build-time guesses swapped for reconciled nePks) is
+  posted.
+- **license-grant (two-step, CORRECTED route)** — ``POST
+  /license/portal/appliance/ec/account/license?nePk=`` (the §2b
+  correction: the earlier 404s were missing-path probes; the proven route
+  includes the ``/appliance/`` segment — the dry-run artifact keeps the
+  historical path, dry-run parity).  (1) stage the ``licenseRequest``
+  body, (2) grant with ``{"action": "grant"}``, then the verification
+  gate ``GET /license/portal/appliance`` must show the appliance row's
+  ``licenseRequest…adv_sec_unlimited.reqValue == 1``; on re-run that GET
+  is the idempotency gate — the grant is NEVER re-issued once staged.
+  Portal-side ``licenses.fx`` never flips through the API (UI Licensing
+  page only) — recorded as ``portal_licenses_fx: "UI-only known open
+  item"`` in the execute artifact, never a re-grant reason.
+- **template-groups** — gated on ``GET /template/templateGroups`` (route
+  verified): only group names MISSING from the live list are POSTed (a
+  re-run POST of an existing name is a duplicate error); all names
+  present -> no POST at all.
+
+Dry-run parity: the seven artifacts stay byte-identical to the
+pre-execute era — every live correction above lives ONLY in the execute
+block (``dry_run=False``), which additionally writes
+``orch-extras-execute.json``.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
+# Chunk-4 nePk reconciliation helpers — reused, not duplicated (the
+# card blesses importing them rather than copying the matching logic).
+from .orch_deploy import (
+    _NE_PK_RE,
+    _approved_rows,
+    _match_approved,
+    _row_hostname,
+    _row_ne_pk,
+)
 
 STAGE = "orch_extras"
 
@@ -169,7 +230,7 @@ def build_template_groups(ctx: BuildContext) -> dict[str, Any]:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write all stage-4 artifacts."""
+    """Write all stage-4 artifacts; execute adds the live lane."""
     artifacts: list[str] = [
         io.write_json("overlay-association.json", build_overlay_association(ctx)),
         io.write_json("ids-state.json", build_ids_state(ctx)),
@@ -181,9 +242,573 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         artifacts.append(io.write_json(
             f"license-grant-{appliance}.json", build_license_grant(ctx, appliance)
         ))
-    return StageResult(
-        STAGE, True, artifacts,
+    summary = (
         f"overlays {len(OVERLAY_IDS)} + ids '{ctx.manifest.get('ids_mode')}' "
         f"+ appexpress {len(APPEXPRESS_GROUPS)} groups x {len(ctx.appliances)} "
-        "appliance(s) + licenses",
+        "appliance(s) + licenses"
     )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live corrections (readback
+        # gates, merges, corrected license route) live only in the
+        # execute block below (issue #33 chunk 6, AC "dry-run parity").
+        return StageResult(STAGE, True, artifacts, summary)
+
+    # ---- execute (issue #33 chunk 6) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger (or
+        # nothing was dispatched at all — a pre-call gate); the error
+        # text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("orch-extras-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
+
+
+# ------------------------------------------------------- execute helpers
+#: Corrected license route (plan §2b): the proven path includes the
+#: ``/appliance/`` segment the dry-run artifact predates — the artifact
+#: bytes keep the historical path (dry-run parity).
+_LICENSE_STAGE_PATH = "/license/portal/appliance/ec/account/license"
+
+#: The four ids-state bucket arrays (PUT body / GET readback union).
+_IDS_BUCKETS: tuple[str, ...] = ("ids", "disabled", "ips_lookaside", "ips_inline")
+
+#: Envelope keys a ``GET /license/portal/appliance`` payload may wrap its
+#: row list in (route verified 200 with per-row ``licenses.fx`` data; the
+#: wrapper shape is [U] — tolerated so an unexpected live shape degrades
+#: legibly instead of crashing).
+_LICENSE_ENVELOPE_KEYS: tuple[str, ...] = ("appliances", "data", "rows", "licenses")
+
+#: Envelope keys a ``GET /template/templateGroups`` payload may wrap its
+#: group list in (route verified 200; row shape [U]).
+_GROUP_ENVELOPE_KEYS: tuple[str, ...] = (
+    "templateGroups", "templates", "groups", "data", "rows",
+)
+
+
+def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
+          **kwargs: Any) -> Any:
+    """``io.call`` with every record the call creates stamped
+    ``nePk_source`` — success or typed error, the ledger is the evidence
+    and the stamp rides it into ``report["calls"]`` (chunk-4 pattern)."""
+    before = len(io.calls)
+    try:
+        return io.call(STAGE, "orch", method, path, **kwargs)
+    finally:
+        for record in io.calls[before:]:
+            record["nePk_source"] = ne_pk_source
+
+
+def _reconcile_ne_pks(io: StageIO, ctx: BuildContext
+                      ) -> tuple[dict[Appliance, str], dict[Appliance, str],
+                                 list[dict[str, Any]]]:
+    """nePk reconciliation from ``GET /appliance/approved`` — the single
+    biggest first-execute risk (chunk-4 pattern, helpers imported from
+    ``orch_deploy``): build-time ``19.NE/20.NE`` are guesses, the live
+    Orchestrator's 10-20.NE can be foreign, so each manifest appliance is
+    matched by HOSTNAME — the identity the builder controls — never by
+    order and never by the guess.  Raises before any per-artifact write."""
+    rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    ne_pks: dict[Appliance, str] = {}
+    sources: dict[Appliance, str] = {}
+    detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        hostname = ctx.hostnames[appliance]
+        row = _match_approved(rows, hostname)
+        if row is None:
+            seen = ", ".join(sorted(
+                {_row_hostname(other) or "<no hostname>" for other in rows}
+            )) or "<empty>"
+            raise ValueError(
+                f"appliance {appliance} (hostname {hostname!r}) not found "
+                f"in GET /appliance/approved — matched by HOSTNAME never "
+                f"by order; approved rows show: {seen}"
+            )
+        ne_pk = _row_ne_pk(row)
+        if ne_pk is None:
+            raise ValueError(
+                f"approved row for {appliance} (hostname {hostname!r}) "
+                f"carries no nePk-looking id — refusing to write onto a "
+                f"guessed nePk"
+            )
+        build_time = ctx.ne_pk(appliance)
+        source = "allocated" if ne_pk == build_time else "reconciled"
+        ne_pks[appliance] = ne_pk
+        sources[appliance] = source
+        detail.append({
+            "appliance": appliance,
+            "hostname": hostname,
+            "nePk": ne_pk,
+            "build_time_nePk": build_time,
+            "nePk_source": source,
+        })
+    return ne_pks, sources, detail
+
+
+def _aggregate_source(sources: Mapping[Appliance, str]) -> str:
+    """Site-level calls carry the shared source, or ``mixed``."""
+    distinct = set(sources.values())
+    return distinct.pop() if len(distinct) == 1 else "mixed"
+
+
+def _overlay_map(payload: Any) -> dict[str, list[str]]:
+    """``GET /gms/overlays/association`` -> ``{overlayId: [nePk, …]}``
+    (verified shape ``{"1": [nePks…], …}``)."""
+    if isinstance(payload, dict):
+        return {
+            str(key): [str(pk) for pk in value]
+            for key, value in payload.items() if isinstance(value, list)
+        }
+    return {}
+
+
+def _ids_current(payload: Any) -> dict[str, list[str]]:
+    """``GET /ids/state`` -> the four bucket lists; anything else is a
+    LOUD refusal — read-merge-write never PUTs without a fresh, legible
+    read (the baseline file can be stale, the live read cannot)."""
+    if not isinstance(payload, dict):
+        raise ValueError(
+            "GET /ids/state returned an unrecognized shape — refusing to "
+            "PUT blind (read-merge-write requires the fresh read)"
+        )
+    buckets: dict[str, list[str]] = {}
+    for name in _IDS_BUCKETS:
+        value = payload.get(name)
+        if not isinstance(value, list):
+            raise ValueError(
+                f"GET /ids/state bucket {name!r} is not a list — refusing "
+                f"to PUT blind"
+            )
+        buckets[name] = [str(pk) for pk in value]
+    return buckets
+
+
+def _merge_ids(current: Mapping[str, list[str]], site_pks: list[str],
+               mode: Any) -> tuple[dict[str, list[str]], str, list[str]]:
+    """Append site nePks not in ANY bucket to the ``ids_mode`` bucket.
+
+    An appliance already bucketed (even in a DIFFERENT bucket) stays put —
+    a live drift is never silently moved; only genuinely missing nePks
+    append.  Returns the merged buckets, the target bucket, the added.
+    """
+    target = str(mode or "off")
+    if target not in _IDS_BUCKETS:
+        target = "disabled"
+    merged = {name: list(current[name]) for name in _IDS_BUCKETS}
+    added: list[str] = []
+    for pk in site_pks:
+        if any(pk in merged[name] for name in _IDS_BUCKETS):
+            continue
+        merged[target].append(pk)
+        added.append(pk)
+    return merged, target, added
+
+
+def _ids_union(buckets: Mapping[str, list[str]]) -> list[str]:
+    """``nePks`` == the union of the four arrays (plan gate item 10)."""
+    union: list[str] = []
+    for name in _IDS_BUCKETS:
+        for pk in buckets[name]:
+            if pk not in union:
+                union.append(pk)
+    return union
+
+
+def _sse_enabled(payload: Any) -> list[Any]:
+    """``GET …/applianceAssociation`` -> the ``.enabled`` envelope rows
+    (verified: rows ``{nePk, priority, lastUpdateTime}`` — the envelope
+    key the dry-run note does not name).  Missing envelope = loud refusal:
+    the merge must keep the existing rows AND their lastUpdateTime."""
+    if isinstance(payload, dict) and isinstance(payload.get("enabled"), list):
+        return list(payload["enabled"])
+    raise ValueError(
+        "GET /thirdPartyServices/axis/applianceAssociation returned no "
+        "'.enabled' envelope list — refusing to POST blind (the merge "
+        "needs the fresh rows and their lastUpdateTime)"
+    )
+
+
+def _appexpress_rows(payload: Any) -> list[dict[str, Any]]:
+    """``GET …/appExpressGroup/association`` -> the exact list shape the
+    POST body uses (verified) — anything else is a loud refusal."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    raise ValueError(
+        "GET /applicationDefinition/appExpressGroup/association is not "
+        "the list shape the POST body uses — refusing to POST blind"
+    )
+
+
+def _reconciled_rows(rows: list[dict[str, Any]],
+                     by_build_time: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Swap build-time nePk guesses for the reconciled nePks; rows whose
+    nePk is not a build-time guess (baseline rows) pass untouched."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        new = dict(row)
+        pk = by_build_time.get(str(new.get("nePk")))
+        if pk is not None:
+            new["nePk"] = pk
+        out.append(new)
+    return out
+
+
+def _license_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /license/portal/appliance`` to a list of row dicts
+    (route verified 200; wrapper shape [U] — a map keyed by nePk is
+    normalized into rows carrying their nePk)."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in _LICENSE_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        return [
+            dict(row, nePk=key)
+            for key, row in payload.items()
+            if isinstance(row, dict) and _NE_PK_RE.match(str(key))
+        ]
+    return []
+
+
+def _match_license_row(rows: list[dict[str, Any]],
+                        ne_pk: str) -> dict[str, Any] | None:
+    """The license row for *ne_pk* (``nePk`` or ``id`` key tolerated)."""
+    for row in rows:
+        for key in ("nePk", "id"):
+            if str(row.get(key)) == ne_pk:
+                return row
+    return None
+
+
+def _license_staged(row: Mapping[str, Any] | None,
+                    request: Mapping[str, Any]) -> bool:
+    """True when the appliance row's ``licenseRequest`` already mirrors
+    the desired request — the verification/idempotency gate.  The plan's
+    pinned check is ``adv_sec_unlimited.reqValue == 1`` when the
+    manifest asks for advanced security; the tier display/bandwidth must
+    mirror in every case.  True => the grant is NEVER re-issued."""
+    if not isinstance(row, dict):
+        return False
+    current = row.get("licenseRequest")
+    if not isinstance(current, dict):
+        return False
+    fx: Mapping[str, Any] = current
+    inner_fx = current.get("fx")
+    if isinstance(inner_fx, dict):
+        fx = inner_fx
+    tier: Mapping[str, Any] = {}
+    inner_tier = fx.get("tier")
+    if isinstance(inner_tier, dict):
+        tier = inner_tier
+    want = request["fx"]["tier"]
+    if (str(tier.get("display")) != str(want.get("display"))
+            or int(tier.get("bandwidth") or 0) != int(want.get("bandwidth") or 0)):
+        return False
+    feature: Mapping[str, Any] = {}
+    inner_feature = fx.get("feature")
+    if isinstance(inner_feature, dict):
+        feature = inner_feature
+    if "adv_sec_unlimited" not in request["fx"]["feature"]:
+        return True  # tier-only license: tier mirror is the whole gate
+    adv = feature.get("adv_sec_unlimited")
+    return isinstance(adv, dict) and int(adv.get("reqValue") or 0) == 1
+
+
+def _group_names(payload: Any) -> set[str]:
+    """``GET /template/templateGroups`` -> the known group names
+    (route verified 200; row shape [U] — bare strings and the common
+    ``name`` spellings tolerated)."""
+    rows: Any
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict):
+        rows = None
+        for key in _GROUP_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                rows = inner
+                break
+        if rows is None:
+            return set()
+    else:
+        return set()
+    names: set[str] = set()
+    for row in rows:
+        if isinstance(row, str):
+            if row.strip():
+                names.add(row.strip())
+            continue
+        if isinstance(row, dict):
+            for key in ("name", "groupName", "templateGroupName"):
+                if row.get(key):
+                    names.add(str(row[key]).strip())
+    return names
+
+
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 6); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible gate failure).  Call
+    order: ``GET /appliance/approved`` (nePk reconciliation) ->
+    overlays (readback-gated POST) -> ids (read-merge-write PUT) ->
+    hpe-sse (merge POST) -> appexpress (gated full-replacement POST) ->
+    per appliance: license gate GET -> stage POST -> grant POST ->
+    verify GET -> template groups (gated POST).
+    """
+    # ---- nePk reconciliation (before any per-artifact write) ----------
+    ne_pks, sources, ne_pk_detail = _reconcile_ne_pks(io, ctx)
+    site_pks = [ne_pks[app] for app in ctx.appliances]
+    aggregate = _aggregate_source(sources)
+    by_build_time = {ctx.ne_pk(app): ne_pks[app] for app in ctx.appliances}
+    detail: dict[str, Any] = {
+        "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+    }
+
+    # ---- 1. overlay association (readback-gated) -----------------------
+    overlay_map = _overlay_map(
+        _call(io, aggregate, "GET", "/gms/overlays/association"))
+    site_pairs = [(pk, oid) for oid in OVERLAY_IDS for pk in site_pks]
+    present = sum(1 for pk, oid in site_pairs
+                  if pk in overlay_map.get(oid, []))
+    rows_before = sum(len(pks) for pks in overlay_map.values())
+    if present == len(site_pairs):
+        detail["overlays"] = {
+            "path": "/gms/overlays/association", "mode": "association",
+            "rows_before": rows_before, "rows_after": rows_before,
+            "posted": False,
+            "reason": "site nePks already associated on every overlay",
+            "nePk_source": aggregate,
+        }
+    else:
+        body = [{"nePk": pk, "overlayId": oid}
+                for oid in OVERLAY_IDS for pk in site_pks]
+        _call(io, aggregate, "POST", "/gms/overlays/association", json=body)
+        detail["overlays"] = {
+            "path": "/gms/overlays/association", "mode": "association",
+            "rows_before": rows_before,
+            "rows_after": rows_before + (len(site_pairs) - present),
+            "posted": True, "posted_pairs": len(site_pairs),
+            "nePk_source": aggregate,
+        }
+
+    # ---- 2. ids state (read-merge-write, never blind) -----------------
+    current = _ids_current(_call(io, aggregate, "GET", "/ids/state"))
+    merged, target, added = _merge_ids(
+        current, site_pks, ctx.manifest.get("ids_mode"))
+    changed = any(merged[name] != current[name] for name in _IDS_BUCKETS)
+    union_before = _ids_union(current)
+    if changed:
+        body = {"nePks": _ids_union(merged),
+                **{name: merged[name] for name in _IDS_BUCKETS}}
+        _call(io, aggregate, "PUT", "/ids/state", json=body)
+        detail["ids_state"] = {
+            "path": "/ids/state", "mode": "merge", "target_bucket": target,
+            "rows_before": len(union_before),
+            "rows_after": len(_ids_union(merged)),
+            "added": added, "put": True, "nePk_source": aggregate,
+        }
+    else:
+        detail["ids_state"] = {
+            "path": "/ids/state", "mode": "merge", "target_bucket": target,
+            "rows_before": len(union_before), "rows_after": len(union_before),
+            "added": [], "put": False,
+            "reason": "fresh read already merged (site nePks bucketed)",
+            "nePk_source": aggregate,
+        }
+
+    # ---- 3. hpe sse (merge: keep rows + lastUpdateTime) ---------------
+    enabled = _sse_enabled(
+        _call(io, aggregate, "GET",
+              "/thirdPartyServices/axis/applianceAssociation"))
+    known = {str(row.get("nePk")) for row in enabled
+             if isinstance(row, dict)}
+    appended = [{"nePk": pk} for pk in site_pks if pk not in known]
+    if appended:
+        # the provenance envelope key ("applianceAssociation") — the
+        # verified GET reads .enabled, the artifact body shape stands.
+        body = {"applianceAssociation": list(enabled) + appended}
+        _call(io, aggregate, "POST",
+              "/thirdPartyServices/axis/applianceAssociation", json=body)
+        detail["hpe_sse"] = {
+            "path": "/thirdPartyServices/axis/applianceAssociation",
+            "mode": "merge", "rows_before": len(enabled),
+            "rows_after": len(enabled) + len(appended), "posted": True,
+            "preserved_lastUpdateTime": True, "nePk_source": aggregate,
+        }
+    else:
+        detail["hpe_sse"] = {
+            "path": "/thirdPartyServices/axis/applianceAssociation",
+            "mode": "merge", "rows_before": len(enabled),
+            "rows_after": len(enabled), "posted": False,
+            "preserved_lastUpdateTime": True,
+            "reason": "site rows already present (no POST)",
+            "nePk_source": aggregate,
+        }
+
+    # ---- 4. appexpress (gated full-replacement) -----------------------
+    rows = _appexpress_rows(
+        _call(io, aggregate, "GET",
+              "/applicationDefinition/appExpressGroup/association"))
+    desired = _reconciled_rows(build_appexpress(ctx)["body"], by_build_time)
+    want_pairs = {(pk, group) for pk in site_pks for group in APPEXPRESS_GROUPS}
+    have_pairs = {(str(row.get("nePk")), str(row.get("appExpressGroupName")))
+                  for row in rows}
+    if want_pairs <= have_pairs:
+        detail["appexpress"] = {
+            "path": "/applicationDefinition/appExpressGroup/association",
+            "mode": "full-replacement", "rows_before": len(rows),
+            "rows_after": len(rows), "posted": False,
+            "reason": "every site (nePk, group) pair already present "
+                      "(GET-then-POST gate)",
+            "nePk_source": aggregate,
+        }
+    else:
+        _call(io, aggregate, "POST",
+              "/applicationDefinition/appExpressGroup/association",
+              json=desired)
+        detail["appexpress"] = {
+            "path": "/applicationDefinition/appExpressGroup/association",
+            "mode": "full-replacement", "rows_before": len(rows),
+            "rows_after": len(desired), "posted": True,
+            "nePk_source": aggregate,
+        }
+
+    # ---- 5. license two-step per appliance ----------------------------
+    license_entries: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        ne_pk = ne_pks[appliance]
+        source = sources[appliance]
+        request = build_license_grant(ctx, appliance)["body"]["licenseRequest"]
+        rows = _license_rows(
+            _call(io, source, "GET", "/license/portal/appliance"))
+        if _license_staged(_match_license_row(rows, ne_pk), request):
+            license_entries.append({
+                "appliance": appliance, "nePk": ne_pk, "action": "skipped",
+                "reason": "licenseRequest already staged/granted "
+                          "(verification gate — grant never re-issued)",
+                "nePk_source": source,
+            })
+            continue
+        _call(io, source, "POST", _LICENSE_STAGE_PATH,
+              params={"nePk": ne_pk}, json={"licenseRequest": request})
+        _call(io, source, "POST", _LICENSE_STAGE_PATH,
+              params={"nePk": ne_pk}, json={"action": "grant"})
+        verify = _license_rows(
+            _call(io, source, "GET", "/license/portal/appliance"))
+        if not _license_staged(_match_license_row(verify, ne_pk), request):
+            raise ValueError(
+                f"license grant for {appliance} ({ne_pk}) did not verify — "
+                f"GET /license/portal/appliance shows no "
+                f"licenseRequest.adv_sec_unlimited.reqValue == 1 for it "
+                f"(portal licenses.fx is UI-only and never flips through "
+                f"the API — the licenseRequest readback still must)"
+            )
+        license_entries.append({
+            "appliance": appliance, "nePk": ne_pk,
+            "action": "staged+granted", "verified": True,
+            "nePk_source": source,
+        })
+    detail["license"] = {
+        "path": _LICENSE_STAGE_PATH, "mode": "two-step",
+        "route_note": "corrected route includes the /appliance/ segment "
+                      "(plan §2b); the dry-run artifact keeps the "
+                      "historical path",
+        "appliances": license_entries,
+        # never a re-grant reason: the portal-side fx flip is UI-only.
+        "portal_licenses_fx": "UI-only known open item",
+    }
+
+    # ---- 6. template groups (gate on the live group list) -------------
+    wanted = [str(name) for name in (ctx.manifest.get("template_groups") or [])]
+    names = _group_names(
+        _call(io, aggregate, "GET", "/template/templateGroups"))
+    missing = [name for name in wanted if name not in names]
+    if not wanted:
+        detail["template_groups"] = {
+            "path": "/template/templateGroups", "mode": "gated-create",
+            "rows_before": len(names), "rows_after": len(names),
+            "wanted": wanted, "posted": [],
+            "reason": "no template_groups in manifest",
+            "nePk_source": aggregate,
+        }
+    elif not missing:
+        detail["template_groups"] = {
+            "path": "/template/templateGroups", "mode": "gated-create",
+            "rows_before": len(names), "rows_after": len(names),
+            "wanted": wanted, "posted": [],
+            "reason": "every group name exists (gate — a re-run POST is "
+                      "a duplicate error)",
+            "nePk_source": aggregate,
+        }
+    else:
+        # only the MISSING names — a name that already exists must never
+        # ride a POST again (duplicate error).
+        _call(io, aggregate, "POST", "/template/templateGroups",
+              json={"templates": missing})
+        detail["template_groups"] = {
+            "path": "/template/templateGroups", "mode": "gated-create",
+            "rows_before": len(names),
+            "rows_after": len(names) + len(missing),
+            "wanted": wanted, "posted": missing,
+            "nePk_source": aggregate,
+        }
+    return detail
+
+
+def _execute_summary(detail: Mapping[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    entries = detail["ne_pk"]["appliances"]
+    sources = {str(entry["nePk_source"]) for entry in entries}
+    source_note = sources.pop() if len(sources) == 1 else "mixed"
+    pks = ", ".join(str(entry["nePk"]) for entry in entries)
+    parts = [
+        f"extras for {pks} (hostname-matched, nePk_source {source_note})"
+    ]
+    overlays = detail["overlays"]
+    if overlays["posted"]:
+        parts.append(f"overlays: {overlays['rows_after'] - overlays['rows_before']}"
+                     f" association(s) posted")
+    else:
+        parts.append("overlays: already associated (no POST)")
+    ids = detail["ids_state"]
+    if ids["put"]:
+        parts.append(f"ids: merge PUT {ids['rows_before']}->{ids['rows_after']} "
+                      f"nePks (bucket '{ids['target_bucket']}')")
+    else:
+        parts.append("ids: fresh read already merged (no PUT)")
+    sse = detail["hpe_sse"]
+    if sse["posted"]:
+        parts.append(f"hpe-sse: {sse['rows_after'] - sse['rows_before']} row(s) "
+                     f"appended, lastUpdateTime preserved")
+    else:
+        parts.append("hpe-sse: rows already present (no POST)")
+    app = detail["appexpress"]
+    if app["posted"]:
+        parts.append(f"appexpress: full replacement "
+                     f"{app['rows_before']}->{app['rows_after']} rows")
+    else:
+        parts.append("appexpress: site pairs already present (no POST)")
+    license_entries = detail["license"]["appliances"]
+    granted = sum(1 for entry in license_entries
+                  if entry["action"] == "staged+granted")
+    skipped = sum(1 for entry in license_entries
+                  if entry["action"] == "skipped")
+    if granted:
+        parts.append(f"license: {granted} staged+granted (verified)")
+    if skipped:
+        parts.append(f"license: {skipped} already staged "
+                     f"(grant never re-issued)")
+    groups = detail["template_groups"]
+    if groups["posted"]:
+        parts.append(f"template groups: {len(groups['posted'])} posted")
+    else:
+        parts.append("template groups: gate hit (no POST)")
+    return "; ".join(parts)
