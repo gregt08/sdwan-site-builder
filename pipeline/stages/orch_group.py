@@ -13,12 +13,18 @@ Provenance:
   ``{"id": "<group-id>", "latitude": …, "longitude": …, "networkRole": 0}``
   (proven recipe: eve-edgeconnect-lab-build pipeline.md phase 8 + pitfalls
   #24; the dry-run artifact's ``/discovered/approve`` + ``{"nePks": […]}``
-  shape is wrong live).  The discovery id is matched BY SERIAL from
-  ``GET /appliance/discovered`` — never by order alone.  Expected serials
-  are an execute-only manifest input: the optional ``appliance_serials``
-  mapping ``{"ec01": "SER…", "ec02": "SER…"}`` (the schema validator is
-  deliberately untouched — unknown manifest keys pass through, and the
-  dry-run artifacts never mention serials).
+  shape is wrong live).  The discovery id is matched BY TAG from
+  ``GET /appliance/discovered`` — never by order alone, and never by
+  serial: a virtual EC-V has no knowable serial before Cloud Portal
+  registration (fresh EC-Vs report ``000000000000`` until the portal
+  assigns one, so serial-matching would collapse every appliance onto the
+  first discovered row).  The builder sets each appliance's tag during
+  provisioning; expected tags are an execute-only manifest input: the
+  optional ``appliance_tags`` mapping ``{"ec01": "<tag>", …}`` (the
+  schema validator is deliberately untouched — unknown manifest keys pass
+  through, and the dry-run artifacts never mention tags).
+  Physical-appliance serial matching is out of scope: this pipeline
+  builds virtual EC-V labs only, and tags work there too.
 - Region assign: execute correction — ``POST /regions/appliances`` takes an
   ARRAY ``[{"nePk": …, "regionId": …}, …]`` (proven recipe, pipeline.md
   phase 9.7), one row per appliance, carrying the nePk each approve RETURNED
@@ -64,10 +70,11 @@ GROUP_PARENT_ID: int = 6
 #: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
 
-#: Serial keys a discovered row may carry (shape [U] — the route is
-#: verified 200 but the live list was empty at probe time; pyedgeconnect
-#: uses ``serialNumber``).
-_SERIAL_KEYS: tuple[str, ...] = ("serialNumber", "serialNum", "serial")
+#: Tag keys a discovered row may carry (shape [U] — the route is verified
+#: 200 but the live list was empty at probe time).  The tolerant multi-key
+#: read keeps an unexpected live field name from silently matching
+#: nothing.
+_TAG_KEYS: tuple[str, ...] = ("tag", "tagName", "deviceTag", "applianceTag")
 
 
 def _location(site: dict[str, Any]) -> dict[str, str]:
@@ -168,9 +175,9 @@ def _discovered_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _serial_of(row: Mapping[str, Any]) -> str:
-    """Row serial under any of the known keys, normalized for matching."""
-    for key in _SERIAL_KEYS:
+def _tag_of(row: Mapping[str, Any]) -> str:
+    """Row tag under any of the known keys, normalized for matching."""
+    for key in _TAG_KEYS:
         value = row.get(key)
         if value is not None and str(value).strip():
             return str(value).strip().upper()
@@ -178,11 +185,16 @@ def _serial_of(row: Mapping[str, Any]) -> str:
 
 
 def _match_discovered(rows: list[dict[str, Any]],
-                      serial: str) -> dict[str, Any] | None:
-    """The row whose serial equals *serial* (case-insensitive), else None."""
-    want = serial.strip().upper()
+                      tag: str) -> dict[str, Any] | None:
+    """The row whose TAG equals *tag* (case-insensitive), else None.
+
+    Never serial, never order: a virtual EC-V's serial is portal-assigned
+    at registration (``000000000000`` until then), so serial-matching
+    would collapse every appliance onto the first discovered row.
+    """
+    want = tag.strip().upper()
     for row in rows:
-        if want and _serial_of(row) == want:
+        if want and _tag_of(row) == want:
             return row
     return None
 
@@ -226,9 +238,9 @@ def _region_map(payload: Any) -> dict[str, dict[str, Any]]:
     return {}
 
 
-def _expected_serials(ctx: BuildContext) -> dict[str, str]:
-    """Per-appliance expected serial from the optional manifest mapping."""
-    raw = ctx.manifest.get("appliance_serials") or {}
+def _expected_tags(ctx: BuildContext) -> dict[str, str]:
+    """Per-appliance expected TAG from the optional manifest mapping."""
+    raw = ctx.manifest.get("appliance_tags") or {}
     return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
 
 
@@ -249,13 +261,15 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
     longitude = site.get("lng")
 
     # ---- pre-call validation: fail BEFORE any live write, never partial --
-    serials = _expected_serials(ctx)
-    missing = [app for app, serial in serials.items() if not serial]
+    tags = _expected_tags(ctx)
+    missing = [app for app, tag in tags.items() if not tag]
     if missing:
         raise ValueError(
-            f"execute needs manifest 'appliance_serials' for "
-            f"{', '.join(missing)} — discovered appliances are matched by "
-            f"serial, never by order (see docs/execute-plan.md stage 2)"
+            f"execute needs manifest 'appliance_tags' for "
+            f"{', '.join(missing)} — virtual EC-Vs are matched by TAG "
+            f"(serials are portal-assigned at registration and unknowable "
+            f"ahead of time), never by order (see docs/execute-plan.md "
+            f"stage 2)"
         )
     if latitude is None or longitude is None:
         raise ValueError(
@@ -292,12 +306,12 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
             group_id = str(node.get("id"))
         existing = False
 
-    # ---- appliance approval, matched by serial ---------------------------
+    # ---- appliance approval, matched by tag -------------------------------
     rows = _discovered_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered"))
     approvals: list[dict[str, Any]] = []
     not_discovered: list[str] = []
     for appliance in ctx.appliances:
-        row = _match_discovered(rows, serials[appliance])
+        row = _match_discovered(rows, tags[appliance])
         if row is None:
             # Absent from discovered == already approved (it leaves the
             # list on approval) or not yet registered.  Recorded, not
@@ -308,8 +322,8 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
         discovery_id = row.get("id")
         if discovery_id is None:
             raise ValueError(
-                f"discovered row for {appliance} (serial "
-                f"{serials[appliance]}) carries no discovery id"
+                f"discovered row for {appliance} (tag "
+                f"{tags[appliance]}) carries no discovery id"
             )
         response = io.call(
             STAGE, "orch", "POST", "/appliance/discovered/approve",
@@ -321,14 +335,14 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
         ne_pk = _ne_pk_from_response(response)
         if ne_pk is None:
             raise ValueError(
-                f"approve for {appliance} (serial {serials[appliance]}, "
+                f"approve for {appliance} (tag {tags[appliance]}, "
                 f"discovery id {discovery_id!r}) returned no nePk — "
                 f"refusing to region-assign a guessed nePk; reconcile via "
                 f"GET /appliance/approved (chunk 4)"
             )
         approvals.append({
             "appliance": appliance,
-            "serial": serials[appliance],
+            "tag": tags[appliance],
             "discovery_id": discovery_id,
             "nePk": ne_pk,
             "nePk_source": "approve-response",
@@ -341,9 +355,9 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
         reread_rows = _discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         leftover = [
-            f"{entry['appliance']} (serial {entry['serial']})"
+            f"{entry['appliance']} (tag {entry['tag']})"
             for entry in approvals
-            if _match_discovered(reread_rows, entry["serial"])
+            if _match_discovered(reread_rows, entry["tag"])
         ]
         if leftover:
             raise ValueError(

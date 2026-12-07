@@ -52,10 +52,10 @@ STAGES_AFTER_ORCH_GROUP = [
 
 
 # ------------------------------------------------------------- fixtures
-def spring_manifest(*, with_serials: bool = True,
+def spring_manifest(*, with_tags: bool = True,
                     with_coords: bool = True) -> dict[str, Any]:
     """Spring-Taylor shaped manifest (same as the chunk-2 spec) plus the
-    execute-only ``appliance_serials`` mapping this stage consumes."""
+    execute-only ``appliance_tags`` mapping this stage consumes."""
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "generated_utc": "2026-12-05T20:00:00Z",
@@ -100,9 +100,9 @@ def spring_manifest(*, with_serials: bool = True,
         "hpe_sse": True,
         "mist_onboarding": True,
     }
-    if with_serials:
-        manifest["appliance_serials"] = {"ec01": "SEREC01X",
-                                         "ec02": "SEREC02X"}
+    if with_tags:
+        manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
+                                      "ec02": "SPR1-EC02"}
     return manifest
 
 
@@ -175,9 +175,11 @@ GROUP_TREE: list[dict[str, Any]] = [
     {"id": "13.Network", "name": "Orlando", "parentId": "6.Network"},
 ]
 
+#: Discovered rows carry TAGS, not serials — a fresh EC-V has no serial
+#: until the Cloud Portal assigns one at registration.
 DISCOVERED_ROWS: list[dict[str, Any]] = [
-    {"id": 91, "serialNumber": "SEREC01X", "model": "ECV"},
-    {"id": 92, "serialNumber": "SEREC02X", "model": "ECV"},
+    {"id": 91, "tag": "SPR1-EC01", "model": "ECV"},
+    {"id": 92, "tag": "SPR1-EC02", "model": "ECV"},
 ]
 
 REGION_MAP: dict[str, Any] = {
@@ -251,9 +253,9 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert detail["group"] == {"name": "Spring", "parentId": 6,
                                "id": "16.Network", "existing": False}
     assert detail["approvals"] == [
-        {"appliance": "ec01", "serial": "SEREC01X", "discovery_id": 91,
+        {"appliance": "ec01", "tag": "SPR1-EC01", "discovery_id": 91,
          "nePk": "19.NE", "nePk_source": "approve-response"},
-        {"appliance": "ec02", "serial": "SEREC02X", "discovery_id": 92,
+        {"appliance": "ec02", "tag": "SPR1-EC02", "discovery_id": 92,
          "nePk": "20.NE", "nePk_source": "approve-response"},
     ]
     assert detail["not_discovered"] == []
@@ -362,9 +364,9 @@ def test_execute_failure_mid_approve_via_run_build(
     assert ENV["ORCH_API_KEY"] not in text
 
 
-def test_execute_missing_serials_fails_before_any_call(
+def test_execute_missing_tags_fails_before_any_call(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No expected serials in the manifest -> legible failure BEFORE any
+    """No expected tags in the manifest -> legible failure BEFORE any
     live call (never approve by order alone)."""
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
@@ -372,7 +374,7 @@ def test_execute_missing_serials_fails_before_any_call(
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
     exit_code, report = build_site.run_build(
-        write_manifest(tmp_path, with_serials=False), tmp_path / "out",
+        write_manifest(tmp_path, with_tags=False), tmp_path / "out",
         dry_run=False, seed_path="none", echo=False,
     )
 
@@ -381,7 +383,7 @@ def test_execute_missing_serials_fails_before_any_call(
     orch = by_name["orch_group"]
     assert orch["ok"] is False
     assert orch["summary"].startswith("ValueError:")
-    assert "appliance_serials" in orch["summary"]
+    assert "appliance_tags" in orch["summary"]
     assert fake.seen == []          # zero dispatches, zero sockets
     assert report["calls"] == []     # nothing landed, nothing failed
     assert report["landed_calls"] == 0
@@ -441,7 +443,7 @@ def test_execute_approve_readback_gate(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "approve readback gate" in result.summary
-    assert "SEREC01X" in result.summary
+    assert "SPR1-EC01" in result.summary
     assert len(fake.outcomes) == 1
 
 
