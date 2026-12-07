@@ -522,7 +522,9 @@ def _license_staged(row: Mapping[str, Any] | None,
 def _group_names(payload: Any) -> set[str]:
     """``GET /template/templateGroups`` -> the known group names
     (route verified 200; row shape [U] — bare strings and the common
-    ``name`` spellings tolerated)."""
+    ``name`` spellings tolerated).  An UNRECOGNIZED envelope refuses
+    loudly: silently reading it as "no groups exist" would gate-create
+    duplicates on a live orchestrator."""
     rows: Any
     if isinstance(payload, list):
         rows = payload
@@ -534,9 +536,17 @@ def _group_names(payload: Any) -> set[str]:
                 rows = inner
                 break
         if rows is None:
-            return set()
+            raise ValueError(
+                f"unrecognized GET /template/templateGroups envelope "
+                f"(dict keys {sorted(map(str, payload.keys()))}) — refusing "
+                f"to gate-create blind; inspect the readback and re-run"
+            )
     else:
-        return set()
+        raise ValueError(
+            f"unrecognized GET /template/templateGroups payload "
+            f"({type(payload).__name__}) — refusing to gate-create blind; "
+            f"inspect the readback and re-run"
+        )
     names: set[str] = set()
     for row in rows:
         if isinstance(row, str):
@@ -687,9 +697,32 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
         request = build_license_grant(ctx, appliance)["body"]["licenseRequest"]
-        rows = _license_rows(
-            _call(io, source, "GET", "/license/portal/appliance"))
-        if _license_staged(_match_license_row(rows, ne_pk), request):
+        raw = _call(io, source, "GET", "/license/portal/appliance")
+        rows = _license_rows(raw)
+        if not rows and raw not in ([], {}):
+            # e.g. a 200 error envelope or an unknown wrapper: reading it
+            # as "nothing staged" would blindly re-issue the paid grant.
+            raise ValueError(
+                f"unrecognized GET /license/portal/appliance payload "
+                f"({type(raw).__name__}) normalized to zero rows — "
+                f"refusing to re-issue the grant blind; inspect the "
+                f"readback and re-run"
+            )
+        matched = _match_license_row(rows, ne_pk)
+        if matched is not None:
+            current = matched.get("licenseRequest")
+            if current is not None and not isinstance(current, dict):
+                # A row exists but its licenseRequest is unparseable:
+                # it may already be staged under an unexpected shape, so
+                # re-issuing the grant is a duplicate-license hazard.
+                raise ValueError(
+                    f"license row for {appliance} ({ne_pk}) carries an "
+                    f"unrecognized licenseRequest shape "
+                    f"({type(current).__name__}) — refusing to re-issue "
+                    f"the grant blind; inspect GET /license/portal/"
+                    f"appliance and re-run"
+                )
+        if _license_staged(matched, request):
             license_entries.append({
                 "appliance": appliance, "nePk": ne_pk, "action": "skipped",
                 "reason": "licenseRequest already staged/granted "

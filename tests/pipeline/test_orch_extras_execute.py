@@ -787,6 +787,76 @@ def test_execute_sse_missing_enabled_envelope_never_posts(
     assert len(fake.outcomes) == 1
 
 
+def test_execute_license_unrecognized_readback_never_grants(
+        tmp_path: Path) -> None:
+    """A license readback that normalizes to ZERO rows without being a
+    plainly-empty list/dict is NOT "nothing staged" — reading it that
+    way would blindly re-issue the paid grant.  Refuse before any POST."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:9],      # approved .. appexpress POST
+        ok({"error": "boom"}),          # license gate GET — 200 envelope
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_extras.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "normalized to zero rows" in result.summary
+    assert "refusing to re-issue the grant blind" in result.summary
+    assert len(fake.seen) == 10        # nothing after the gate GET
+    assert fake.seen[-1]["method"] == "GET"
+    assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
+
+
+def test_execute_license_unparseable_request_never_grants(
+        tmp_path: Path) -> None:
+    """A row MATCHED by nePk whose licenseRequest is present but not a
+    dict may already be staged under an unexpected shape — re-issuing
+    the grant there is a duplicate-license hazard.  Refuse loudly."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:9],      # approved .. appexpress POST
+        ok([{"nePk": "19.NE",
+             "licenseRequest": "garbage"}]),   # matched, unparseable
+        ok(True),                      # the stage POST — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_extras.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "unrecognized licenseRequest shape" in result.summary
+    assert "refusing to re-issue the grant blind" in result.summary
+    assert len(fake.seen) == 10
+    assert len(fake.outcomes) == 1    # the stage POST never consumed
+    assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
+
+
+def test_execute_template_groups_unrecognized_readback_never_posts(
+        tmp_path: Path) -> None:
+    """An unrecognized templateGroups readback is not "no groups exist"
+    — gate-creating from it would duplicate existing groups.  Refuse."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:9],                  # .. appexpress POST
+        ok([staged_row("19.NE", ctx, "ec01")]),    # license gate: staged
+        ok([staged_row("20.NE", ctx, "ec02")]),    # license gate: staged
+        ok({"weird": 1}),        # templateGroups GET — unknown envelope
+        ok(True),                # the POST — must never be reached
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_extras.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "templateGroups envelope" in result.summary
+    assert "refusing to gate-create blind" in result.summary
+    assert len(fake.seen) == 12
+    assert len(fake.outcomes) == 1
+    assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
+
+
 # -------------------------------------------------------- dry-run parity
 def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     """AC7: dry-run keeps the exact historical artifacts and summary —
@@ -872,15 +942,19 @@ def test_license_staged_semantics() -> None:
 
 def test_group_names_shapes() -> None:
     """[U] group list shape — bare strings, name spellings and envelope
-    keys all normalize; unknown shapes degrade to an empty set."""
+    keys all normalize; UNKNOWN shapes refuse loudly (silently reading
+    them as "no groups exist" would gate-create duplicates)."""
     assert orch_extras._group_names(["Default", {"name": "SEC"}]) == \
         {"Default", "SEC"}
     assert orch_extras._group_names({"templates": [{"name": "SEC"}]}) == \
         {"SEC"}
     assert orch_extras._group_names({"templateGroups": ["PEER"]}) == \
         {"PEER"}
-    assert orch_extras._group_names(None) == set()
-    assert orch_extras._group_names({"weird": 1}) == set()
+    assert orch_extras._group_names([]) == set()
+    with pytest.raises(ValueError, match="templateGroups envelope"):
+        orch_extras._group_names({"weird": 1})
+    with pytest.raises(ValueError, match="templateGroups payload"):
+        orch_extras._group_names(None)
 
 
 def test_license_rows_shapes() -> None:
