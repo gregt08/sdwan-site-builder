@@ -18,9 +18,12 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 from ..manifest import LANES
+
+if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-free
+    from ..http import ExecuteHttp
 
 #: Canonical execution order (also the ``--stages`` vocabulary).  The two
 #: declarative-path stages (#19 preconfig ZTP, #20 Mist switch template) sit
@@ -70,14 +73,24 @@ class StageResult:
     ok: bool
     artifacts: list[str]
     summary: str
+    #: Execute-mode call records made by this stage (issue #33 chunk 2).
+    #: Dry-run stages never call, so the list stays empty there and
+    #: :meth:`as_dict` omits the key entirely — dry-run reports stay
+    #: byte-identical to the pre-execute era.  ``run_build`` auto-fills
+    #: this from ``io.calls`` when the stage itself does not.
+    calls: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "ok": self.ok,
             "artifacts": list(self.artifacts),
             "summary": self.summary,
         }
+        if self.calls:
+            # Execute-only key: absent when no calls landed (dry-run parity).
+            out["calls"] = list(self.calls)
+        return out
 
 
 class HttpShim:
@@ -129,16 +142,71 @@ class HttpShim:
 
 @dataclass
 class StageIO:
-    """Per-run output helpers handed to every stage."""
+    """Per-run output helpers handed to every stage.
+
+    Execute contract (issue #33 chunk 2): in execute mode ``run_build``
+    injects an :class:`~pipeline.http.ExecuteHttp` once via ``http=`` —
+    stages never read env themselves — and stages reach the network
+    ONLY through :meth:`call`, which records every attempt in
+    :attr:`calls`.  In dry-run the default :class:`HttpShim` still raises
+    before any socket, and :meth:`call` refuses first.
+    """
 
     dry_run: bool
     out_dir: Path
-    http: HttpShim = field(init=False)
+    #: HTTP front-door.  ``None`` (the default) keeps the dry-run shim;
+    #: execute mode injects an ExecuteHttp built once from env by
+    #: ``run_build``.  Tests inject a fake at this seam.
+    http: "HttpShim | ExecuteHttp | None" = None
+    #: Every call record this run has adopted, in order — the flattened
+    #: source for ``report["calls"]``.  Empty (and untouched) in dry-run.
+    calls: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.out_dir = Path(self.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.http = HttpShim(dry_run=self.dry_run)
+        if self.http is None:
+            self.http = HttpShim(dry_run=self.dry_run)
+
+    def call(self, stage: str, provider: str, method: str, path: str, *,
+             params: Mapping[str, Any] | None = None,
+             json: Any = None,
+             form: Mapping[str, Any] | None = None,
+             timeout: float | None = None,
+             id_field: str | None = None) -> Any:
+        """One provider-addressed execute call, recorded in the ledger.
+
+        Passthrough to the injected ``ExecuteHttp`` (same signature as
+        ``io.http.call``); the ledger record(s) the call created are
+        adopted into :attr:`calls` whether it succeeded or raised a
+        typed error, so a failed call still leaves its evidence.  The
+        mapped error propagates — turning it into a stage failure is
+        stage logic (``required=True`` semantics land in chunks 3-9).
+
+        Dry-run refuses before touching the injected transport at all.
+        """
+        if self.dry_run:
+            raise NetworkDisabled(
+                f"dry-run: refusing {method.upper()} {provider}:{path} "
+                f"(no network in dry-run)"
+            )
+        dispatch = getattr(self.http, "call", None)
+        ledger = getattr(self.http, "ledger", None)
+        if dispatch is None or ledger is None:
+            raise RuntimeError(
+                "execute transport not injected: StageIO(dry_run=False) "
+                "needs http= (an ExecuteHttp from pipeline.http); "
+                "run_build injects it once per run"
+            )
+        before = len(ledger.records)
+        try:
+            return dispatch(stage, provider, method, path, params=params,
+                            json=json, form=form, timeout=timeout,
+                            id_field=id_field)
+        finally:
+            # Adopt whatever records the call created (success or typed
+            # error) — the ledger is the evidence, io.calls the mirror.
+            self.calls.extend(ledger.records[before:])
 
     def write_json(self, name: str, payload: Any) -> str:
         """Write ``out/<name>`` as pretty JSON; returns the artifact name."""
