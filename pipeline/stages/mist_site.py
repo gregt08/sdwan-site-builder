@@ -51,7 +51,13 @@ verified in the probe log, ``docs/execute-plan.md`` §2b; no re-probing):
   true/false`` booleans only.  The apply's ``{"code": …}`` body transits
   the injected transport (it must, to be sent) but the call LEDGER never
   stores request bodies (``CallLedger.begin`` records path+params only,
-  both scrubbed), so the value cannot leak into ``report.json``.
+  both scrubbed).  The one place the value could still reach the report
+  is a FAILED apply whose 4xx/5xx body ECHOES the request — the shim's
+  error snippet would embed it in the ledger record's ``error`` and the
+  stage summary.  ``_scrub_apply_error`` therefore redacts the code from
+  every record the apply created and re-raises a same-type exception with
+  the substituted text, so the value cannot leak into ``report.json``
+  even on the failure path.
 - **nePk reconciliation:** broadcastCli and the registration apply need
   the REAL nePks — ``GET /appliance/approved`` hostname-matched, the
   exact orch_deploy/orch_extras pattern (build-time ``19.NE/20.NE`` are
@@ -77,11 +83,14 @@ JSON steps.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
 from .console_plan import mist_blob_sessions, mist_blob_steps
+
+if TYPE_CHECKING:  # annotations only — dry-run never loads pipeline.http
+    from ..http import HttpCallError
 
 STAGE = "mist_site"
 
@@ -281,6 +290,20 @@ def _mac12(value: Any) -> str | None:
     return compact.lower() if len(compact) == 12 else None
 
 
+def _require_dict_rows(rows: list[Any], what: str) -> None:
+    """Refuse a recognized envelope holding non-dict rows: silently
+    dropping them would read 'unreadable' as 'empty' and gate-create /
+    gate-PUT blind — the exact failure the loud-refusal comments guard
+    against."""
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(
+                f"{what} readback contains a non-dict row "
+                f"({type(row).__name__}) — refusing to read an unreadable "
+                f"gate as empty; inspect the readback and re-run"
+            )
+
+
 def _site_rows(payload: Any) -> list[dict[str, Any]]:
     """Normalize ``GET /orgs/{org}/sites`` to a list of row dicts.
 
@@ -289,12 +312,14 @@ def _site_rows(payload: Any) -> list[dict[str, Any]]:
     as "no sites exist" would gate-create a duplicate site.
     """
     if isinstance(payload, list):
-        return [row for row in payload if isinstance(row, dict)]
+        _require_dict_rows(payload, "GET /orgs/{org}/sites")
+        return list(payload)
     if isinstance(payload, dict):
         for key in _SITES_ENVELOPE_KEYS:
             inner = payload.get(key)
             if isinstance(inner, list):
-                return [row for row in inner if isinstance(row, dict)]
+                _require_dict_rows(inner, "GET /orgs/{org}/sites")
+                return list(inner)
         raise ValueError(
             f"unrecognized GET /orgs/{{org}}/sites payload shape "
             f"(dict keys {sorted(payload)}) — refusing to create blind: "
@@ -365,12 +390,14 @@ def _inventory_rows(payload: Any) -> list[dict[str, Any]]:
     PUT-assigning against an unreadable gate could clobber rows.
     """
     if isinstance(payload, list):
-        return [row for row in payload if isinstance(row, dict)]
+        _require_dict_rows(payload, "GET /orgs/{org}/inventory")
+        return list(payload)
     if isinstance(payload, dict):
         for key in _INVENTORY_ENVELOPE_KEYS:
             inner = payload.get(key)
             if isinstance(inner, list):
-                return [row for row in inner if isinstance(row, dict)]
+                _require_dict_rows(inner, "GET /orgs/{org}/inventory")
+                return list(inner)
     raise ValueError(
         "unrecognized GET /orgs/{org}/inventory payload shape "
         f"({type(payload).__name__}"
@@ -444,6 +471,35 @@ def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
     distinct = set(sources.values())
     aggregate = distinct.pop() if len(distinct) == 1 else "mixed"
     return ne_pks, sources, aggregate, detail
+
+
+def _scrub_apply_error(exc: HttpCallError, code: str, io: StageIO,
+                        before: int) -> HttpCallError:
+    """Redact a live registration code out of a FAILED apply's error text.
+
+    A 4xx/5xx response body can ECHO the request (including the code);
+    without this the still-unconsumed JWT would land verbatim in
+    ``report.json`` via the ledger record's ``error`` field and the
+    stage summary (issue #33 chunk 7 review finding).  Ledger records
+    are scrubbed in place; a same-type exception with the substituted
+    text is returned for the summary.
+    """
+    from ..http import HttpError, TransportError  # lazy: dry-run never loads it
+
+    for record in io.calls[before:]:
+        error = record.get("error")
+        if isinstance(error, str) and code in error:
+            record["error"] = error.replace(code, "***")
+    text = str(exc)
+    if code not in text:
+        return exc
+    if isinstance(exc, HttpError):
+        return type(exc)(exc.status, exc.method, exc.url,
+                         str(exc.snippet).replace(code, "***"))
+    if isinstance(exc, TransportError):
+        return type(exc)(exc.method, exc.url,
+                         str(exc.reason).replace(code, "***"))
+    return type(exc)(text.replace(code, "***"))
 
 
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
@@ -567,9 +623,17 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             )
         # The code transits ONLY the injected transport (the ledger records
         # path+params, never request bodies) and is discarded right after.
-        _call(io, source, "orch", "POST", "/appliance/rest",
-              params={"nePk": ne_pk, "url": "mist/registration"},
-              json={"code": code})
+        # A 4xx/5xx body that ECHOES the request would otherwise write the
+        # still-live code into report.json via the error snippet — redact.
+        from ..http import HttpCallError  # lazy: dry-run never loads it
+
+        before = len(io.calls)
+        try:
+            _call(io, source, "orch", "POST", "/appliance/rest",
+                  params={"nePk": ne_pk, "url": "mist/registration"},
+                  json={"code": code})
+        except HttpCallError as exc:
+            raise _scrub_apply_error(exc, code, io, before) from None
         registration_detail.append({
             "appliance": appliance, "nePk": ne_pk,
             "code_received": True, "applied": True,

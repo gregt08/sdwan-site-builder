@@ -326,6 +326,77 @@ def assert_no_jwt_leak(*texts: str) -> None:
             assert jwt not in text, "registration code leaked into output"
 
 
+# ------------------------------------------------- review regression (gate)
+def test_execute_apply_failure_echoing_code_is_redacted(
+        tmp_path: Path) -> None:
+    """Review regression (PR #44 gate): a FAILED apply whose 4xx body
+    ECHOES the request would otherwise write the still-live JWT
+    verbatim into the ledger record's ``error`` (-> report.json twice)
+    and the stage summary.  ``_scrub_apply_error`` redacts all three."""
+    ctx = make_ctx()
+    echo_body = json.dumps(
+        {"error": "bad request", "code": JWT_EC01}).encode("utf-8")
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:6],       # approved .. code ec01
+        http_error(400, echo_body),    # apply ec01 — echoes the code
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("HttpError:")
+    assert "HTTP 400" in result.summary
+    assert '"code":"***"' in result.summary.replace(" ", "")
+    # the live value appears NOWHERE: summary, ledger records, artifacts
+    assert_no_jwt_leak(result.summary, json.dumps(io.calls))
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    # ec02 was never dispatched (stop-on-failure)
+    assert len(fake.seen) == 7
+    assert fake.outcomes == []
+
+
+def test_execute_sites_mixed_rows_refuse_before_create(
+        tmp_path: Path) -> None:
+    """A sites gate list holding a non-dict row refuses instead of
+    silently dropping it — 'unreadable' is never read as 'empty'
+    (that would gate-create a duplicate site blind)."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([YODER_ROW, "garbage"]),    # sites gate — unreadable row
+        ok({"id": SITE_ID}),           # the create POST — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "non-dict row" in result.summary
+    assert "sites" in result.summary
+    assert len(fake.seen) == 2         # nothing after the gate GET
+    assert len(fake.outcomes) == 1
+
+
+def test_execute_inventory_mixed_rows_refuse_before_put(
+        tmp_path: Path) -> None:
+    """Same rule for the inventory gate: a non-dict row refuses before
+    any PUT (silently dropping it could clobber assignment state)."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:9],      # approved .. apply ec02
+        ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
+        ok(True),                      # the assign PUT — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "non-dict row" in result.summary
+    assert "inventory" in result.summary
+    assert len(fake.seen) == 10        # nothing after the gate GET
+    assert len(fake.outcomes) == 1
+
+
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     """AC1: exact call sequence, exact bodies, provider routing,
