@@ -2,21 +2,44 @@
 
 Provenance:
 - Group create: ``spr1/plan.json::orchestrator_writes.group`` ("create spoke
-  group 'Spring' with parentId 6.Network") + Orchestrator bundle endpoint
-  ``createGroup`` = ``POST /group/new`` (sdk-BHGJJUkx.js).
-- Appliance approval: bundle ``discovery`` = ``/discovered`` with
-  ``approve`` = ``POST /approve`` (sdk-BHGJJUkx.js); body shape flagged for
-  confirmation at execution because no apply-file captured it.
-- Site code: per-appliance wizard identity — hostname/location/coordinates/
-  templates straight from ``sunnyvale-lab/build_wizard_payloads.py`` (wx 500
-  primary / 650 secondary) and ``17.NE.wizard.json``.
-- Region assign: ``POST /regions/appliances`` (bundle ``postApplianceAssociation``)
-  with ``regionId 1 = NorthAmerica`` verified in ``spr1/plan.json``; other IDs
-  follow the bundle's region ordering and are marked derived.
+  group 'Spring' with parentId 6.Network").  Execute correction (issue #33
+  chunk 3, live probe 2026-12-06): the route is ``POST /gms/group/new`` —
+  the dry-run artifact's ``/group/new`` is 404 live while
+  ``GET /gms/group/new`` = 405 proves the ``/gms/`` route exists.  Gated by
+  a ``GET /gms/group`` tree readback (verified 200): skip the create when a
+  node with ``name == <title>`` already exists under parent 6.
+- Appliance approval: execute correction — ``POST
+  /appliance/discovered/approve?id=<discoveryId>`` with body
+  ``{"id": "<group-id>", "latitude": …, "longitude": …, "networkRole": 0}``
+  (proven recipe: eve-edgeconnect-lab-build pipeline.md phase 8 + pitfalls
+  #24; the dry-run artifact's ``/discovered/approve`` + ``{"nePks": […]}``
+  shape is wrong live).  The discovery id is matched BY SERIAL from
+  ``GET /appliance/discovered`` — never by order alone.  Expected serials
+  are an execute-only manifest input: the optional ``appliance_serials``
+  mapping ``{"ec01": "SER…", "ec02": "SER…"}`` (the schema validator is
+  deliberately untouched — unknown manifest keys pass through, and the
+  dry-run artifacts never mention serials).
+- Region assign: execute correction — ``POST /regions/appliances`` takes an
+  ARRAY ``[{"nePk": …, "regionId": …}, …]`` (proven recipe, pipeline.md
+  phase 9.7), one row per appliance, carrying the nePk each approve RETURNED
+  (build-time ``19.NE/20.NE`` are pre-allocated guesses).  Verified by the
+  ``GET /regions/appliances`` readback map ``{nePk: {regionId, regionName}}``.
+
+nePk caveat (issue #33 cross-cutting note): approve assigns the real nePk.
+This stage records discovery-id -> returned-nePk per appliance in the
+ledger (``response_id``) and in ``group-execute.json``
+(``nePk_source: "approve-response"``); full reconciliation against
+``GET /appliance/approved`` is chunk 4 (orch_deploy).
+
+Dry-run parity: the four artifacts below stay byte-identical to the
+pre-execute era — every live correction above lives ONLY in the execute
+block (``dry_run=False``), which additionally writes
+``group-execute.json`` (groupId, approvals, region readback).
 """
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import Any, Iterator, Mapping
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -37,6 +60,14 @@ REGION_IDS: dict[str, int] = {
 #: Parent spoke group: 6.Network with siblings Orlando 13 / Yoder 14 /
 #: Sunnyvale 15 (spr1/plan.json) — new sites hang under 6.
 GROUP_PARENT_ID: int = 6
+
+#: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
+_NE_PK_RE = re.compile(r"^\d+\.NE$")
+
+#: Serial keys a discovered row may carry (shape [U] — the route is
+#: verified 200 but the live list was empty at probe time; pyedgeconnect
+#: uses ``serialNumber``).
+_SERIAL_KEYS: tuple[str, ...] = ("serialNumber", "serialNum", "serial")
 
 
 def _location(site: dict[str, Any]) -> dict[str, str]:
@@ -64,6 +95,306 @@ def _site_code_entry(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "templates": list(ctx.manifest.get("template_groups") or []),
         "geocode_needed": bool(site.get("geocode_needed")),
     }
+
+
+# ------------------------------------------------------- execute helpers
+def _iter_group_nodes(payload: Any) -> Iterator[dict[str, Any]]:
+    """Yield every ``{id, name, parentId}`` dict in a group-tree payload.
+
+    The tree shape is only half-verified ([V] route + sample node; nesting
+    unverified), so this walks lists, nested dicts and ``children`` alike —
+    each object is visited exactly once.
+    """
+    stack: list[Any] = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            if "id" in item and "name" in item:
+                yield item
+            stack.extend(value for value in item.values()
+                         if isinstance(value, (list, dict)))
+
+
+def _find_group(payload: Any, title: str,
+                parent_id: int) -> dict[str, Any] | None:
+    """Node with ``name == title`` under parent ``parent_id`` (tree ids are
+    ``"<n>.Network"``, so the parent match is on the id's numeric head —
+    covers both ``"6.Network"`` and a bare ``6``)."""
+    want = str(parent_id)
+    for node in _iter_group_nodes(payload):
+        if str(node.get("name")) != title:
+            continue
+        head = str(node.get("parentId", "")).strip().split(".", 1)[0]
+        if head == want:
+            return node
+    return None
+
+
+def _group_id_from_create(response: Any) -> str | None:
+    """Group id from a create reply — ``"<n>.Network"`` tree format.
+
+    Accepts the id under ``id``/``groupId``; a bare number is normalized to
+    the tree format (the approve body needs ``"<group>.Network"``).  Returns
+    ``None`` when the reply carries nothing usable — the caller then
+    resolves the id from a fresh tree readback instead of guessing.
+    """
+    if isinstance(response, dict):
+        for key in ("id", "groupId"):
+            value = response.get(key)
+            if isinstance(value, (int, str)) and str(value).strip():
+                text = str(value).strip()
+                return f"{text}.Network" if text.isdigit() else text
+    return None
+
+
+def _discovered_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /appliance/discovered`` to a list of row dicts.
+
+    Verified shape is "200, currently ``[]``" — the row list is the obvious
+    reading; envelope keys and a map keyed by discovery id are tolerated so
+    an unexpected live shape degrades legibly instead of crashing.
+    """
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("appliances", "discovered", "data", "rows"):
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        return [dict(row, id=key) for key, row in payload.items()
+                if isinstance(row, dict)]
+    return []
+
+
+def _serial_of(row: Mapping[str, Any]) -> str:
+    """Row serial under any of the known keys, normalized for matching."""
+    for key in _SERIAL_KEYS:
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip().upper()
+    return ""
+
+
+def _match_discovered(rows: list[dict[str, Any]],
+                      serial: str) -> dict[str, Any] | None:
+    """The row whose serial equals *serial* (case-insensitive), else None."""
+    want = serial.strip().upper()
+    for row in rows:
+        if want and _serial_of(row) == want:
+            return row
+    return None
+
+
+def _ne_pk_from_response(payload: Any) -> str | None:
+    """First ``nePk``-keyed ``"<n>.NE"`` value anywhere in a reply.
+
+    The approve response shape is unverified [U] — search defensively rather
+    than trust one nesting, but only accept values that look like real
+    nePks so a wrong shape cannot smuggle in a bogus id.
+    """
+    stack: list[Any] = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            value = item.get("nePk")
+            if isinstance(value, str) and _NE_PK_RE.match(value):
+                return value
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return None
+
+
+def _region_map(payload: Any) -> dict[str, dict[str, Any]]:
+    """``GET /regions/appliances`` readback — verified map shape
+    ``{nePk: {regionId, regionName}}``; a row list is tolerated."""
+    if isinstance(payload, dict):
+        return {str(key): (value if isinstance(value, dict)
+                            else {"regionId": value})
+                for key, value in payload.items()}
+    if isinstance(payload, list):
+        out: dict[str, dict[str, Any]] = {}
+        for row in payload:
+            if isinstance(row, dict) and row.get("nePk") is not None:
+                out[str(row["nePk"])] = {
+                    "regionId": row.get("regionId"),
+                    "regionName": row.get("regionName"),
+                }
+        return out
+    return {}
+
+
+def _expected_serials(ctx: BuildContext) -> dict[str, str]:
+    """Per-appliance expected serial from the optional manifest mapping."""
+    raw = ctx.manifest.get("appliance_serials") or {}
+    return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
+
+
+def _execute(ctx: BuildContext, io: StageIO, region: str,
+             region_id: int) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 3); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible input/gate failure).
+    Call order: group-tree gate -> create (or skip) -> discovered read ->
+    approve per matched appliance -> discovered re-read gate -> region
+    array -> region readback.
+    """
+    site = ctx.manifest.get("site") or {}
+    latitude = site.get("lat")
+    longitude = site.get("lng")
+
+    # ---- pre-call validation: fail BEFORE any live write, never partial --
+    serials = _expected_serials(ctx)
+    missing = [app for app, serial in serials.items() if not serial]
+    if missing:
+        raise ValueError(
+            f"execute needs manifest 'appliance_serials' for "
+            f"{', '.join(missing)} — discovered appliances are matched by "
+            f"serial, never by order (see docs/execute-plan.md stage 2)"
+        )
+    if latitude is None or longitude is None:
+        raise ValueError(
+            "execute needs site.lat/site.lng — resolve geocode_needed "
+            "before approval (the approve body carries coordinates)"
+        )
+
+    # ---- group create, gated by the tree readback -----------------------
+    tree = io.call(STAGE, "orch", "GET", "/gms/group")
+    node = _find_group(tree, ctx.title, GROUP_PARENT_ID)
+    if node is not None:
+        group_id: str | None = str(node.get("id"))
+        existing = True
+    else:
+        response = io.call(
+            STAGE, "orch", "POST", "/gms/group/new",
+            json={"name": ctx.title, "parentId": GROUP_PARENT_ID},
+            id_field="id",
+        )
+        group_id = _group_id_from_create(response)
+        if group_id is None:
+            # Create reply carried no usable id — resolve from the tree
+            # readback rather than trust an unverified response shape.
+            node = _find_group(
+                io.call(STAGE, "orch", "GET", "/gms/group"),
+                ctx.title, GROUP_PARENT_ID,
+            )
+            if node is None:
+                raise ValueError(
+                    f"group create returned no id and '{ctx.title}' is "
+                    f"absent from the tree readback — refusing to approve "
+                    f"into an unknown group"
+                )
+            group_id = str(node.get("id"))
+        existing = False
+
+    # ---- appliance approval, matched by serial ---------------------------
+    rows = _discovered_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+    approvals: list[dict[str, Any]] = []
+    not_discovered: list[str] = []
+    for appliance in ctx.appliances:
+        row = _match_discovered(rows, serials[appliance])
+        if row is None:
+            # Absent from discovered == already approved (it leaves the
+            # list on approval) or not yet registered.  Recorded, not
+            # fatal: chunk 4's GET /appliance/approved reconciliation is
+            # the authority for "really approved".
+            not_discovered.append(appliance)
+            continue
+        discovery_id = row.get("id")
+        if discovery_id is None:
+            raise ValueError(
+                f"discovered row for {appliance} (serial "
+                f"{serials[appliance]}) carries no discovery id"
+            )
+        response = io.call(
+            STAGE, "orch", "POST", "/appliance/discovered/approve",
+            params={"id": discovery_id},
+            json={"id": group_id, "latitude": latitude,
+                  "longitude": longitude, "networkRole": 0},
+            id_field="nePk",
+        )
+        ne_pk = _ne_pk_from_response(response)
+        if ne_pk is None:
+            raise ValueError(
+                f"approve for {appliance} (serial {serials[appliance]}, "
+                f"discovery id {discovery_id!r}) returned no nePk — "
+                f"refusing to region-assign a guessed nePk; reconcile via "
+                f"GET /appliance/approved (chunk 4)"
+            )
+        approvals.append({
+            "appliance": appliance,
+            "serial": serials[appliance],
+            "discovery_id": discovery_id,
+            "nePk": ne_pk,
+            "nePk_source": "approve-response",
+        })
+
+    # ---- region assign + readback, only for appliances approved now -----
+    region_readback: dict[str, Any] | None = None
+    if approvals:
+        # Re-read gate: an approved appliance must have left the list.
+        reread_rows = _discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        leftover = [
+            f"{entry['appliance']} (serial {entry['serial']})"
+            for entry in approvals
+            if _match_discovered(reread_rows, entry["serial"])
+        ]
+        if leftover:
+            raise ValueError(
+                "approve readback gate — still in discovered: "
+                + ", ".join(leftover)
+            )
+        io.call(
+            STAGE, "orch", "POST", "/regions/appliances",
+            json=[{"nePk": entry["nePk"], "regionId": region_id}
+                  for entry in approvals],
+        )
+        readback = _region_map(
+            io.call(STAGE, "orch", "GET", "/regions/appliances"))
+        region_readback = {}
+        for entry in approvals:
+            observed = readback.get(entry["nePk"]) or {}
+            if observed.get("regionId") != region_id:
+                raise ValueError(
+                    f"region readback gate — {entry['nePk']} shows "
+                    f"{observed!r}, expected regionId {region_id} "
+                    f"({region})"
+                )
+            region_readback[entry["nePk"]] = observed
+
+    return {
+        "group": {"name": ctx.title, "parentId": GROUP_PARENT_ID,
+                  "id": group_id, "existing": existing},
+        "approvals": approvals,
+        "not_discovered": not_discovered,
+        "region": {"name": region, "regionId": region_id,
+                   "readback": region_readback,
+                   "skipped": not approvals},
+    }
+
+
+def _execute_summary(detail: Mapping[str, Any]) -> str:
+    group = detail["group"]
+    status = "existing" if group["existing"] else "created"
+    parts = [f"group '{group['name']}' {status} ({group['id']})"]
+    if detail["approvals"]:
+        parts.append(f"approved {len(detail['approvals'])} appliance(s) "
+                     f"-> region {detail['region']['name']} (readback "
+                     f"verified)")
+    else:
+        parts.append("0 new approvals (idempotent re-run) — region assign "
+                     "skipped")
+    if detail["not_discovered"]:
+        parts.append("not in discovered (assumed approved or not yet "
+                     "registered): "
+                     + ", ".join(detail["not_discovered"]))
+    return "; ".join(parts)
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
@@ -105,8 +436,25 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
             STAGE, False, artifacts,
             f"region {region!r} has no known regionId — resolve before write",
         )
-    return StageResult(
-        STAGE, True, artifacts,
-        f"group '{ctx.title}' (parent {GROUP_PARENT_ID}) + {len(ctx.ne_pks)} "
-        f"appliance(s) -> region {region}",
-    )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live corrections live only
+        # in the execute block below (issue #33 chunk 3, AC "dry-run
+        # parity").
+        return StageResult(
+            STAGE, True, artifacts,
+            f"group '{ctx.title}' (parent {GROUP_PARENT_ID}) + {len(ctx.ne_pks)} "
+            f"appliance(s) -> region {region}",
+        )
+
+    # ---- execute (issue #33 chunk 3) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, region, region_id)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger; the
+        # mapped error text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("group-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
