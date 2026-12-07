@@ -143,7 +143,22 @@
   .st-live{color:var(--accent);font-weight:650}
   .st-skip{color:var(--muted)}
   footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
-  @media (max-width:760px){.grid2{grid-template-columns:1fr}.defaults .row{flex-direction:column;align-items:stretch}.actions{white-space:normal}.actions button{margin:2px 4px 2px 0}}
+  @media (max-width:760px){
+    .grid2{grid-template-columns:1fr}
+    .defaults .row{flex-direction:column;align-items:stretch}
+    /* saved sites table -> stacked cards: a 7-column desktop table is
+       unreadable on a phone; each row becomes a labelled card so no
+       column (or action button) ever overflows the viewport. */
+    .saved table,.saved thead,.saved tbody,.saved tr,.saved td{display:block;width:100%;box-sizing:border-box}
+    .saved thead{display:none}
+    .saved tr{border:1px solid var(--line);border-radius:10px;margin:10px 0;padding:8px 12px;background:var(--card)}
+    .saved td{border:0;padding:5px 0;white-space:normal}
+    .saved td::before{content:attr(data-label);display:inline-block;min-width:88px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+    .saved td[colspan]::before,.saved td.actions::before{display:none}
+    .saved td.actions{margin-top:4px}
+    .saved td.actions button{margin:2px 4px 2px 0}
+    .saved td .pill{margin-right:4px}
+  }
 </style>
 </head>
 <body>
@@ -1722,13 +1737,13 @@ async function refreshSaved(){
   }
   body.innerHTML = rows.map(r => `
     <tr>
-      <td><code>${esc(r.code)}</code></td>
-      <td>${esc(r.name)}</td>
-      <td>${esc(r.lan)}</td>
-      <td>${esc(r.vlan)}</td>
-      <td>${depPill(r)}</td>
-      <td>${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
-      <td class="actions">
+      <td data-label="Code"><code>${esc(r.code)}</code></td>
+      <td data-label="Name">${esc(r.name)}</td>
+      <td data-label="LAN">${esc(r.lan)}</td>
+      <td data-label="VLAN">${esc(r.vlan)}</td>
+      <td data-label="HA">${depPill(r)}</td>
+      <td data-label="Toggles">${pill("SSE", r.hpe_sse)}${pill("Mist", r.mist_onboarding)}${pill("AdvSec", r.advanced_security_license)}${pill(r.ids_mode)}</td>
+      <td class="actions" data-label="Actions">
         <button type="button" data-act="edit" data-code="${esc(r.code)}">Edit</button>
         <button type="button" data-act="build" data-code="${esc(r.code)}">Build (dry run)</button>
         <button type="button" data-act="build-exec" data-code="${esc(r.code)}" class="danger">Build &amp; execute</button>
