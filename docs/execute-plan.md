@@ -18,6 +18,10 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
 - `pipeline/stages/__init__.py`:
   - `STAGE_ORDER = (eve_lab, orch_group, orch_deploy, preconfig_ztp, orch_extras, mist_site,
     mist_switch_template, console_plan, verify)`; `wizard` lane drops `preconfig_ztp` + `mist_switch_template`.
+    **[Amended 2026-12-07, issue #33 follow-up: `eve_start` (scripted lab boot via the EVE web API)
+    and `ecv_register` (scripted EC-V console registration + discovery poll) joined BOTH lanes —
+    the order is now `eve_lab → eve_start → ecv_register → orch_group → …` (11 stages; see the
+    ecv-activation spec §1 and the `ecv_register` section below).]**
   - `HttpShim.request(method, url, headers, body, timeout=30)` — dry-run raises `NetworkDisabled`;
     live path is `urllib` with JSON body only (no query params, no form-urlencoded). **Error mapping gap:**
     `urllib.error.HTTPError` is a subclass of `URLError`, so today a 4xx/5xx collapses into
@@ -73,6 +77,34 @@ Base notes (verified live):
   skipped (zero writes; a running lab is never overwritten), `skipped: "running"` +
   `running_check: {live_process_lines: N}` ride the detail, and the chain proceeds against the live lab
   (the natural resume path once EC-Vs are registered).**
+
+### Stage 1b — `ecv_register` (issue #33 follow-up, EC-V activation 2/2)
+
+Runs in BOTH lanes right after `eve_start`, before `orch_group` — approval needs discovery, and
+discovery needs registration. Authoritative spec: `ecv-activation-spec.md` §1.2 (calls R1-R10).
+
+| # | call | status |
+|---|---|---|
+| R1 | `GET {base}/spPortal/config` → `registration.key` + `registration.account` (+ `registration.group`) | **[V]** route + field shapes (probe 2). In-process ONLY: the response body is never recorded/printed/written; the key is immediately set into `os.environ["CLOUD_PORTAL_ACCOUNT_KEY"]` so the existing `scrub()` blanks it in every downstream string. |
+| R2 | expected tags | shared `BuildContext.expected_tags` (manifest `appliance_tags` override > `CODE-EC0n` default) — ONE derivation shared with orch_group + preconfig_ztp. |
+| R3-R4 | console port via ssh `ps -eo args \| grep qemu_wrapper` (re-read every run — ports change per start, probe 16); telnet console via the shared IAC client; factory `admin`/`admin`, 2 attempts max then a LOUD refusal (pitfalls #21 — no guessing) | **[V]** ps/console shapes; factory credential per pitfalls #21. |
+| R5-R7 | `configure terminal` → `system registration <KEY> "<Account Name>" <group> <TAG>` (key FIRST, quoted account second, tag LAST — pitfalls #21) → `write memory` | **[U]** exact ECOS reply shapes; echo suppression MANDATORY: every echoed line containing `system registration` is dropped (whitespace-normalized, pitfalls #18) and >=16-char alnum tokens redacted before anything is logged. Empty-string args are rejected by ECOS — trailing empty tokens are omitted, and an empty portal group refuses loudly (the tag rides positionally after it). |
+| R8 | `show system registration` verify | echoes the KEY — redacted on capture, booleans only. **[U]** exact output shape; first live run calibrates. |
+| R9 | poll `GET {base}/appliance/discovered` (15 s, 10 min shared budget) until `applianceInfo.site == TAG` | **[V]** the tag carrier: `applianceInfo.site` (probes 4+5; approved rows carry `Pittsgrove2`/`Orlando1`/`yoder`). NEVER a `000000000000` serial as success. **SIDE EFFECT: every GET triggers a server-side discovery refresh before returning** — a documented read with a side effect, acceptable at 15 s cadence. |
+| R10 | artifact `ecv-register-execute.json` | per appliance: console port, tag, `registered`, `tag_matches`, `discovery_id`, `serial`, `poll_attempts`, `elapsed_s`, `already_registered`. |
+
+Idempotency: discovery already shows the tag → ZERO console writes; the console pre-check
+(`show system registration`) already shows the tag → the registration line is never sent; a
+DIFFERENT tag on the console → `no system registration` then re-set (the documented clear path).
+
+**Calibration caveat (the first live run):** the tag mechanism — the registration Site argument
+becoming `applianceInfo.site` — is the operator-confirmed hypothesis (Greg 2026-12-07: "The tag
+is set on the appliance"). The FIRST LIVE RUN is the end-to-end calibration: if a discovered
+row's `applianceInfo.site` does not equal the derived tag, the stage STOPS and reports the
+observed non-secret fields (site/hostname/serial/model) instead of approving. Never approve
+through a calibration mismatch. Note also: `orch_group._tag_of` reads the same
+`applianceInfo.site` carrier (after the historical top-level spellings), so what ecv_register
+waits for is exactly what orch_group approves by.
 
 ### Stage 2 — `orch_group`
 | artifact | real endpoint | status |
@@ -218,8 +250,10 @@ New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
 
 ### (3) Ordering / dependencies
 - Dry-run order: unchanged (`STAGE_ORDER`) — golden tests must stay byte-identical.
-- Execute order: `eve_lab → orch_group(create,region) → [preconfig_ztp if lane] → orch_group(approve)
-  → orch_deploy → orch_extras → mist_site → mist_switch_template → console_plan → verify`.
+- Execute order: `eve_lab → eve_start → ecv_register → orch_group(create,region) → [preconfig_ztp if lane] → orch_group(approve)`
+  → orch_deploy → orch_extras → mist_site → mist_switch_template → console_plan → verify`. **[Amended
+  2026-12-07: eve_start (lab boot) and ecv_register (console registration + discovery poll) precede
+  orch_group in both lanes — approval matches by the tag ecv_register assigns.]**
   Dependencies: group before approve; approve (real nePk) before deploy; deploy before extras;
   mist_site (site_id) before mist_switch_template vars; mist chain independent of the orch chain
   except ECV registration needs nePks → run mist_site after orch approve.
