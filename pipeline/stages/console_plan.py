@@ -299,14 +299,20 @@ def build_runbook(ctx: BuildContext) -> dict[str, Any]:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write ``console-runbook.json``."""
+    """Write ``console-runbook.json`` (execute mode: runbook only)."""
     runbook = build_runbook(ctx)
     artifact = io.write_json("console-runbook.json", runbook)
     long_sessions = sum(
         1 for session in runbook["sessions"] if session.get("separate_session")
     )
-    return StageResult(
-        STAGE, True, [artifact],
+    summary = (
         f"{len(runbook['sessions'])} console session(s); "
-        f"{long_sessions} long-line session(s) staged last",
+        f"{long_sessions} long-line session(s) staged last"
     )
+    if not io.dry_run:
+        # Plan stage 8 (issue #33): execute mode still runs, records
+        # calls: [] (the chunk-2 plumbing leaves the stage call-less and
+        # as_dict omits an empty list) and the summary says so — console
+        # sessions are never HTTP-dispatchable.
+        summary += "; runbook only — no live calls"
+    return StageResult(STAGE, True, [artifact], summary)

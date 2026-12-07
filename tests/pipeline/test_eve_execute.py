@@ -36,9 +36,10 @@ from typing import Any
 import pytest
 
 from pipeline import build_site
+from pipeline import http as http_module
 from pipeline.ctx import BuildContext
 from pipeline.stages import StageIO
-from pipeline.stages import eve_lab
+from pipeline.stages import eve_lab, orch_deploy, orch_extras
 
 #: Obviously-fake credentials — never real values, never printed.
 EVE_ENV: dict[str, str] = {
@@ -518,12 +519,64 @@ def test_execute_failure_at_call_n_records_prior_interactions(
 def test_execute_build_happy_path_report(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Build level: run_build execute with the seam faked -> report ok,
-    8 landed eve calls, no skipped stages, no EVE secret VALUE anywhere."""
+    the 8 landed eve ssh calls + chunk-11's read-only verify GETs, no
+    skipped stages, no EVE secret VALUE anywhere."""
     set_eve_env(monkeypatch, tmp_path)
     for key, value in PROVIDER_ENV.items():
         monkeypatch.setenv(key, value)
     fake = FakeEve()
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+
+    # chunk 11: verify now dispatches its read-only GETs — script the
+    # post-build world (the transport seam is faked at pipeline.http).
+    ctx = BuildContext.from_manifest(spring_manifest())
+    site = ctx.manifest.get("site") or {}
+    site_match: dict[str, Any] = {
+        "id": "site-spr1", "name": ctx.name,
+        "address": site.get("address") or "",
+        "country_code": site.get("country_code") or "",
+        "timezone": site.get("timezone") or "",
+        "latlng": {"lat": site.get("lat"), "lng": site.get("lng")},
+        "notes": ctx.site_notes,
+    }
+    payloads = {app: orch_deploy.build_deployment(ctx, app)
+                for app in ctx.appliances}
+
+    def ok(payload: Any) -> Any:
+        return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+    outcomes: list[Any] = [
+        ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
+             "applianceInfo": {"hostname": ctx.hostnames[app]}}
+            for app in ctx.appliances]),                       # approved
+        ok([{"id": "6.Network", "name": "Network", "parentId": "0.Network"},
+            {"id": "16.Network", "name": ctx.title,
+             "parentId": "6.Network"}]),                       # group tree
+        ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
+            for pk in ctx.ne_pks}),                            # regions
+        ok({"clusterName": ctx.code, "inSync": True,
+            "members": list(ctx.ne_pks)}),                     # cluster
+        *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
+          for app in ctx.appliances),                          # vrrp x2
+        ok({oid: list(ctx.ne_pks)
+            for oid in orch_extras.OVERLAY_IDS}),              # overlays
+        ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
+            "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
+            "ips_inline": []}),                                # ids
+        ok([{"nePk": ctx.ne_pk(app),
+             "licenseRequest": orch_extras.build_license_grant(
+                 ctx, app)["body"]["licenseRequest"]}
+            for app in ctx.appliances]),                       # license
+        ok([{"id": "site-yoder", "name": "Yoder-Taylor"}, site_match]),  # sites
+        ok([{"name": ctx.vex_hostname, "site_id": "site-spr1",
+             "mac": "02:00:04:aa:bb:cc"}]),                    # inventory
+    ]
+
+    def fake_transport(request: Any, timeout: float) -> Any:
+        _tag, status, body = outcomes.pop(0)
+        return status, body
+
+    monkeypatch.setattr(http_module, "urllib_transport", fake_transport)
 
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(spring_manifest()),
@@ -539,16 +592,24 @@ def test_execute_build_happy_path_report(
     assert report["stages_run"] == ["eve_lab"] + STAGES_AFTER_EVE
     assert report["stages_skipped"] == []
     assert report["dry_run"] is False
-    assert report["landed_calls"] == 8
+    # 8 eve ssh interactions + 11 read-only verify GETs (the ecv check
+    # skips: the chunk-9 manifest carries no appliance_macs)
+    assert report["landed_calls"] == 19
     assert report["failed_calls"] == 0
-    assert all(call["stage"] == "eve_lab" for call in report["calls"])
+    assert [call["stage"] for call in report["calls"]] == \
+        ["eve_lab"] * 8 + ["verify"] * 11
+    assert all(call["method"] == "GET" for call in report["calls"][8:])
     stage = report["stages"][0]
     assert stage["ok"] is True
     assert stage["artifacts"] == ["SPR1.unl", "identity-map.json",
                                   "eve-lab-execute.json"]
     assert "sha256 verified" in stage["summary"]
     assert "eve-lab-execute.json" in report["artifacts"]
-    # console_plan/verify are runbook-only: no calls of their own
+    verify_stage = report["stages"][2]
+    assert verify_stage["ok"] is True
+    assert "11 check(s): 9 pass, 0 fail, 2 skipped" in verify_stage["summary"]
+    assert "verify-execute.json" in report["artifacts"]
+    # console_plan stays runbook-only: no calls of its own
     assert len(fake.execs) == 7 and len(fake.puts) == 1
     # AC8: no EVE host VALUE, no key CONTENT in the report
     report_text = json.dumps(report)

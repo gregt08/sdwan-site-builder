@@ -1,10 +1,43 @@
-"""Stage 7 — verification checklist (JSON artifact; live probes out of scope).
+"""Stage 7 — verification checklist (dry-run) + read-only GET execute.
 
-Emits the ordered post-build checks used by the proven gate: Orchestrator
-state, cluster, VRRP, regions, tunnels, licensing/IDS, lab identity, and
-Mist connectivity.  Each item names the endpoint or readback to query and the
-expected value — executing them against a live Orchestrator/Mist is out of
-scope for this pipeline (dry-run only).
+Dry run: emits the ordered post-build checks used by the proven gate —
+Orchestrator state, cluster, VRRP, regions, tunnels, licensing/IDS, lab
+identity, and Mist connectivity.  Each item names the endpoint or
+readback to query and the expected value.
+
+Execute mode (issue #33 chunk 11, ``docs/execute-plan.md`` stage 9 v1.1 —
+every live route below is in the §2b probe log, all GETs):
+
+* **READ-ONLY, hard rule:** verify dispatches GET and NOTHING else —
+  never a POST/PUT/PATCH.  ``tests/pipeline/test_verify_execute.py``
+  asserts this at source level (AST over this module: every method
+  literal passed to a call is ``"GET"``) and at transport level (the
+  exact dispatch list).
+* **nePk reconciliation FIRST** — the landed chunk-4/6/7 pattern via the
+  ``orch_deploy`` helpers: build-time ``19.NE/20.NE`` are guesses, so
+  execute reads ``GET /appliance/approved`` and hostname-matches each
+  manifest appliance; a missing row refuses legibly (the appliance-state
+  check IS this read — the checklist's "how" text maps to it).
+* **Each check records pass/fail/skip in the execute detail**
+  (``verify-execute.json``): ``expected`` comes verbatim from the
+  checklist item, ``observed`` from the live readback — no guessed
+  values.  A legible-but-wrong readback is a per-check FAIL, never a
+  stage crash; the stage collects every check before reporting, and a
+  failing check makes the stage ``ok: False`` (execute stops at the
+  first failed stage — the last stage failing is how the report says
+  "the site does not match the plan").
+* **Unreadable readbacks refuse loudly** (the chunk 6-8 pattern): an
+  ids state without the four bucket lists, a Mist sites/inventory
+  payload outside the verified shapes, or a scalar where the probe log
+  proves a map raises ``ValueError`` — verify never reports a check
+  from a shape it cannot read.
+* **console/file items that do not map to a GET stay out of the live
+  lane**: ``lab-identity`` (file inspection) is recorded ``skipped``
+  with its runbook reason, not silently dropped.
+
+Dry-run parity: ``verify-checklist.json`` and the summary stay
+byte-identical to the pre-execute era — every live addition lives ONLY
+in the execute block (plus ``verify-execute.json``).
 
 Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 ``execution_order`` Phase 7 (VERIFY) + the Mist readback gate in
@@ -12,10 +45,47 @@ Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
+# Execute helpers reused, not duplicated (the landed chunk-6/7 pattern:
+# pure helpers imported from the stages that proved them — no stage is
+# modified by importing from it).
+from .mist_site import (
+    _APPLIANCE_MACS_KEY,
+    _SITE_READBACK_KEYS,
+    _find_site,
+    _inventory_rows,
+    _mac12,
+    _org_path,
+    _site_readback_mismatches,
+    _site_rows,
+    build_site_create,
+)
+from .orch_deploy import (
+    SourcePayloadMissing,
+    _approved_rows,
+    _cluster_members_present,
+    _match_approved,
+    _row_hostname,
+    _row_ne_pk,
+    _vrrp_identical,
+    _vrrp_readback_rows,
+    build_deployment,
+    build_vrrp,
+)
+from .orch_extras import (
+    OVERLAY_IDS,
+    _IDS_BUCKETS,
+    _ids_current,
+    _license_rows,
+    _license_staged,
+    _match_license_row,
+    _overlay_map,
+    build_license_grant,
+)
+from .orch_group import GROUP_PARENT_ID, _find_group, _region_map
 
 STAGE = "verify"
 
@@ -149,11 +219,428 @@ def build_checklist(ctx: BuildContext) -> dict[str, Any]:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write ``verify-checklist.json``."""
+    """Write ``verify-checklist.json`` (+ ``verify-execute.json`` live)."""
     checklist = build_checklist(ctx)
     artifact = io.write_json("verify-checklist.json", checklist)
-    return StageResult(
-        STAGE, True, [artifact],
-        f"{len(checklist['checks'])} verification item(s) across "
-        "orchestrator/cluster/vrrp/regions/tunnels/mist",
+    if io.dry_run:
+        # Byte-identical dry-run output: the read-only live checks live
+        # only in the execute block below (issue #33 chunk 11, AC
+        # "dry-run parity").
+        return StageResult(
+            STAGE, True, [artifact],
+            f"{len(checklist['checks'])} verification item(s) across "
+            "orchestrator/cluster/vrrp/regions/tunnels/mist",
+        )
+
+    # ---- execute (issue #33 chunk 11) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, checklist)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger (or
+        # nothing was dispatched at all — a pre-read refusal); the error
+        # text rides the summary, the checklist artifact stays on disk.
+        return StageResult(STAGE, False, [artifact],
+                           f"{type(exc).__name__}: {exc}")
+    artifacts = [artifact, io.write_json("verify-execute.json", detail)]
+    # Plan semantics: a legible-but-wrong readback is a per-check FAIL
+    # recorded in the detail; a failed check makes the stage ok: False
+    # (execute stops at the first failed stage — verify is last, so the
+    # exit code carries the "site does not match the plan" signal).
+    failed = [c for c in detail["checks"] if c["status"] == "fail"]
+    return StageResult(STAGE, not failed, artifacts,
+                       _execute_summary(detail))
+
+
+# ------------------------------------------------------- execute helpers
+def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
+          **kwargs: Any) -> Any:
+    """``io.call`` with every record the call creates stamped
+    ``nePk_source`` — success or typed error, the ledger is the evidence
+    and the stamp rides it into ``report["calls"]`` (the chunk-4/6
+    pattern: every post-reconciliation record carries the source —
+    aggregate for site-level checks, per-appliance for the VRRP reads;
+    only the reconciliation read itself stays unstamped)."""
+    before = len(io.calls)
+    # Runtime read-only guard: this stage is GET-only by design (plan
+    # Stage 9). The AST test additionally pins the SOURCE to "GET"
+    # literals; this guard holds even if a future edit routes a
+    # non-literal or keyword method through here — nothing write-capable
+    # can reach the wire from verify, whatever the call shape.
+    if str(method).upper() != "GET":
+        raise ValueError(
+            f"verify stage is read-only: refusing to dispatch "
+            f"{str(method).upper()} {path} (only GET is allowed here)"
+        )
+    try:
+        return io.call(STAGE, "orch", method, path, **kwargs)
+    finally:
+        for record in io.calls[before:]:
+            record["nePk_source"] = ne_pk_source
+
+
+def _readable(payload: Any, route: str) -> Any:
+    """Loud refusal for a readback whose TYPE cannot be read at all.
+
+    The probe log (``docs/execute-plan.md`` §2b) proves every verify
+    route returns a map or a list — a ``None``/scalar body is NOT a
+    legitimate empty state any check could be reported from.  A
+    structured-but-wrong payload is NOT refused here: it is legible
+    enough to compare against, so it becomes a per-check fail instead.
+    """
+    if not isinstance(payload, (list, dict)):
+        raise ValueError(
+            f"GET {route} returned an unreadable shape "
+            f"({type(payload).__name__}) — refusing to verify blind"
+        )
+    return payload
+
+
+def _reconcile(io: StageIO, ctx: BuildContext
+               ) -> tuple[dict[str, str], dict[str, str], str,
+                          list[dict[str, Any]]]:
+    """nePk reconciliation from ``GET /appliance/approved`` — the landed
+    chunk-4/6/7 pattern via the ``orch_deploy`` helpers: each manifest
+    appliance is matched by HOSTNAME (never by order, never by the
+    build-time guess); a missing/shapeless row refuses legibly."""
+    rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    ne_pks: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        hostname = ctx.hostnames[appliance]
+        row = _match_approved(rows, hostname)
+        if row is None:
+            seen = ", ".join(sorted(
+                {_row_hostname(other) or "<no hostname>" for other in rows}
+            )) or "<empty>"
+            raise ValueError(
+                f"appliance {appliance} (hostname {hostname!r}) not found "
+                f"in GET /appliance/approved — matched by HOSTNAME never "
+                f"by order; the verify checks cannot run against a guessed "
+                f"nePk; approved rows show: {seen}"
+            )
+        ne_pk = _row_ne_pk(row)
+        if ne_pk is None:
+            raise ValueError(
+                f"approved row for {appliance} (hostname {hostname!r}) "
+                f"carries no nePk-looking id — refusing to verify against "
+                f"a guessed nePk"
+            )
+        build_time = ctx.ne_pk(appliance)
+        source = "allocated" if ne_pk == build_time else "reconciled"
+        ne_pks[appliance] = ne_pk
+        sources[appliance] = source
+        detail.append({
+            "appliance": appliance,
+            "hostname": hostname,
+            "nePk": ne_pk,
+            "build_time_nePk": build_time,
+            "nePk_source": source,
+        })
+    distinct = set(sources.values())
+    aggregate = distinct.pop() if len(distinct) == 1 else "mixed"
+    return ne_pks, sources, aggregate, detail
+
+
+def _execute(ctx: BuildContext, io: StageIO,
+             checklist: dict[str, Any]) -> dict[str, Any]:
+    """The read-only live checks (issue #33 chunk 11); every request is a
+    GET through :meth:`StageIO.call` — the stage never reads env and
+    never constructs a URL itself, and never dispatches a write.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (loud refusal on an unreadable
+    readback / unmatched appliance).  A legible-but-wrong readback is a
+    per-check FAIL, not a raise — every check is collected before the
+    stage reports.
+    """
+    items = {check["id"]: check for check in checklist["checks"]}
+    results: list[dict[str, Any]] = []
+
+    def record(check_id: str, status: str, observed: Any,
+               **extra: Any) -> None:
+        item = items.get(check_id, {})
+        results.append({
+            "id": check_id,
+            "area": item.get("area"),
+            "status": status,               # pass | fail | skipped
+            "expected": item.get("expected"),
+            "observed": observed,
+            **extra,
+        })
+
+    # ---- nePk reconciliation (the appliance-state read itself) ---------
+    ne_pks, sources, aggregate, ne_pk_detail = _reconcile(io, ctx)
+    site_pks = [ne_pks[app] for app in ctx.appliances]
+    record(
+        "orch-appliance-state", "pass",
+        f"every appliance hostname-matched in GET /appliance/approved: "
+        + ", ".join(
+            f"{app}={ne_pks[app]} ({sources[app]})" for app in ctx.appliances
+        ),
     )
+
+    # ---- 2. group + region (the checklist's orch-group-region) ---------
+    tree = _readable(_call(io, aggregate, "GET", "/gms/group"),
+                     "/gms/group")
+    node = _find_group(tree, ctx.title, GROUP_PARENT_ID)
+    region_rows = _readable(_call(io, aggregate, "GET",
+                                  "/regions/appliances"),
+                            "/regions/appliances")
+    region_map = _region_map(region_rows)
+    want_region = str(ctx.manifest.get("region") or "NorthAmerica")
+    observed_regions = {
+        pk: (region_map.get(pk) or {}).get("regionName") for pk in site_pks
+    }
+    region_ok = (node is not None
+                 and all(name == want_region
+                         for name in observed_regions.values()))
+    record(
+        "orch-group-region", "pass" if region_ok else "fail",
+        {"group": node.get("id") if node is not None else "<missing>",
+         "group_parent": GROUP_PARENT_ID,
+         "regions": observed_regions},
+    )
+
+    # ---- 3. cluster (edge_ha only; the checklist adds the item there) --
+    if ctx.is_edge_ha:
+        # GET /cluster?clusterName=<code>&cached=false — 404 (NotFound)
+        # is tolerated as "cluster absent" (a not-yet-initialized site's
+        # most natural REST reading; same rule as orch_deploy's gate).
+        # NOT orch_deploy._cluster_read: that helper stamps its ledger
+        # records with the orch_deploy stage name, and a verify check
+        # must attribute its own reads.
+        from ..http import NotFound  # lazy: dry-run never loads it
+
+        try:
+            read = _call(io, aggregate, "GET", "/cluster",
+                         params={"clusterName": ctx.code,
+                                 "cached": "false"})
+        except NotFound:
+            read = None
+        members = _cluster_members_present(read)
+        record(
+            "orch-cluster", "pass" if members else "fail",
+            (f"GET /cluster?clusterName={ctx.code} shows cluster members"
+             if members else
+             f"GET /cluster?clusterName={ctx.code} shows NO cluster members"),
+            inSync=(read.get("inSync") if isinstance(read, dict) else None),
+        )
+
+    # ---- 4. VRRP readback vs the manifest-derived desired rows ---------
+    has_vrrp = bool((ctx.manifest.get("vrrp") or {}).get("instances"))
+    if not has_vrrp:
+        record("orch-vrrp", "skipped", "no VRRP instances in the manifest",
+               reason="nothing to compare (standalone)")
+    else:
+        observed_vrrp: dict[str, Any] = {}
+        vrrp_ok = True
+        for appliance in ctx.appliances:
+            try:
+                payload = build_deployment(ctx, appliance)
+                if payload is None:  # pragma: no cover - guarded by appliances
+                    observed_vrrp[appliance] = "appliance not in this build"
+                    continue
+                desired = build_vrrp(ctx, appliance, payload)
+            except (ValueError, SourcePayloadMissing) as exc:
+                observed_vrrp[appliance] = f"cannot compute expected rows: {exc}"
+                vrrp_ok = False
+                continue
+            if not desired:
+                observed_vrrp[appliance] = "no instances for this appliance"
+                continue
+            readback = _vrrp_readback_rows(_call(
+                io, sources[appliance], "GET", "/appliance/rest",
+                params={"nePk": ne_pks[appliance], "url": "vrrp"}))
+            identical = _vrrp_identical(desired, readback)
+            observed_vrrp[appliance] = {
+                "nePk": ne_pks[appliance],
+                "desired_instances": len(desired),
+                "readback_instances": len(readback),
+                "config_identical": identical,
+            }
+            vrrp_ok = vrrp_ok and identical
+        record("orch-vrrp", "pass" if vrrp_ok else "fail", observed_vrrp)
+
+    # ---- 5. overlay association (tunnels gate) -------------------------
+    overlay_raw = _readable(_call(io, aggregate, "GET",
+                                  "/gms/overlays/association"),
+                            "/gms/overlays/association")
+    overlay_map = _overlay_map(overlay_raw)
+    overlay_observed = {
+        oid: sum(1 for pk in site_pks if pk in overlay_map.get(oid, []))
+        for oid in OVERLAY_IDS
+    }
+    overlays_ok = all(count == len(site_pks)
+                      for count in overlay_observed.values())
+    record(
+        "orch-tunnels", "pass" if overlays_ok else "fail",
+        {"site_pks_associated_per_overlay": overlay_observed,
+         "site_pks": len(site_pks)},
+    )
+
+    # ---- 6. ids state (bucket + union gate) ----------------------------
+    ids_raw = _readable(_call(io, aggregate, "GET", "/ids/state"),
+                        "/ids/state")
+    buckets = _ids_current(ids_raw)
+    mode = str(ctx.manifest.get("ids_mode") or "off")
+    target = mode if mode in _IDS_BUCKETS else "disabled"
+    union: list[str] = []
+    for name in _IDS_BUCKETS:
+        for pk in buckets[name]:
+            if pk not in union:
+                union.append(pk)
+    payload_ne_pks = [str(pk) for pk in ids_raw.get("nePks") or []
+                      ] if isinstance(ids_raw, dict) else []
+    union_ok = sorted(payload_ne_pks) == sorted(union)
+    bucket_of = {pk: next((name for name in _IDS_BUCKETS
+                           if pk in buckets[name]), None)
+                 for pk in site_pks}
+    ids_ok = union_ok and all(
+        bucket_of[pk] == target for pk in site_pks)
+    record(
+        "orch-ids-state", "pass" if ids_ok else "fail",
+        {"nePks_union_matches": union_ok,
+         "target_bucket": target,
+         "site_pks_buckets": bucket_of},
+    )
+
+    # ---- 7. license (tier + adv_sec readback gate) ---------------------
+    license_raw = _readable(_call(io, aggregate, "GET",
+                                  "/license/portal/appliance"),
+                            "/license/portal/appliance")
+    license_rows = _license_rows(license_raw)
+    license_observed: dict[str, str] = {}
+    license_ok = True
+    for appliance in ctx.appliances:
+        request = build_license_grant(ctx, appliance)["body"]["licenseRequest"]
+        matched = _match_license_row(license_rows, ne_pks[appliance])
+        staged = _license_staged(matched, request)
+        license_observed[ne_pks[appliance]] = (
+            "staged (tier + adv_sec mirror the manifest)" if staged
+            else "not staged")
+        license_ok = license_ok and staged
+    record("orch-license", "pass" if license_ok else "fail",
+           license_observed)
+
+    # ---- 8-10. Mist checks (mist_onboarding gates the whole group) -----
+    if ctx.manifest.get("mist_onboarding", True):
+        site_rows = _site_rows(_readable(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")),
+            "/orgs/{org}/sites"))
+        row = _find_site(site_rows, ctx.name)
+        site_id: Any = None
+        if row is None:
+            record(
+                "mist-site-readback", "fail",
+                f"no site named {ctx.name!r}; sites readback shows: "
+                + (", ".join(sorted(
+                    {str(r.get("name") or "<no name>") for r in site_rows}
+                )) or "<empty>"),
+            )
+        else:
+            site_id = row.get("id")
+            mismatches = _site_readback_mismatches(
+                row, build_site_create(ctx)["body"])
+            if not site_id:
+                record(
+                    "mist-site-readback", "fail",
+                    f"site {ctx.name!r} matched by name but carries no id "
+                    f"— cannot verify the inventory site_id against it",
+                )
+            elif mismatches:
+                record(
+                    "mist-site-readback", "fail",
+                    f"site_id {site_id} readback differs on "
+                    f"{', '.join(mismatches)}",
+                )
+            else:
+                record(
+                    "mist-site-readback", "pass",
+                    f"site_id {site_id}; "
+                    f"{len(_SITE_READBACK_KEYS) + 2} requested field(s) "
+                    f"match the create body",
+                )
+        if site_id is None:
+            record("mist-ecv-connected", "skipped", None,
+                   reason="site not found (see mist-site-readback)")
+            record("mist-vex-connected", "skipped", None,
+                   reason="site not found (see mist-site-readback)")
+        else:
+            inv_rows = _inventory_rows(_readable(
+                io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")),
+                "/orgs/{org}/inventory"))
+            # ---- ECV rows: site_id match by MAC (never guessed) -------
+            macs_raw = ctx.manifest.get(_APPLIANCE_MACS_KEY) or {}
+            macs = {app: _mac12(macs_raw.get(app)) for app in ctx.appliances}
+            if not all(macs.values()):
+                record(
+                    "mist-ecv-connected", "skipped", None,
+                    reason="manifest 'appliance_macs' missing/incomplete — "
+                           "the gate matches rows BY MAC and the builder "
+                           "never guesses one",
+                )
+            else:
+                ecv_observed: dict[str, str] = {}
+                ecv_ok = True
+                for appliance in ctx.appliances:
+                    inv_row = next(
+                        (r for r in inv_rows
+                         if _mac12(r.get("mac")) == macs[appliance]),
+                        None)
+                    row_site = str((inv_row or {}).get("site_id") or "")
+                    ecv_observed[appliance] = (
+                        f"site_id {row_site}" if inv_row is not None
+                        else f"no inventory row for MAC {macs[appliance]}")
+                    ecv_ok = ecv_ok and row_site == str(site_id)
+                record("mist-ecv-connected",
+                       "pass" if ecv_ok else "fail", ecv_observed)
+            # ---- vEX row: by NAME (the checklist's readback) ----------
+            vex_row = next(
+                (r for r in inv_rows
+                 if str(r.get("name") or "").strip().casefold()
+                 == ctx.vex_hostname.strip().casefold()),
+                None)
+            vex_site = str((vex_row or {}).get("site_id") or "")
+            vex_ok = vex_row is not None and vex_site == str(site_id)
+            record(
+                "mist-vex-connected", "pass" if vex_ok else "fail",
+                (f"row '{ctx.vex_hostname}' found, site_id {vex_site}"
+                 if vex_row is not None else
+                 f"no inventory row named {ctx.vex_hostname!r}; names: "
+                 + (", ".join(sorted(
+                     {str(r.get("name") or "<no name>") for r in inv_rows}
+                 )) or "<empty>")),
+            )
+
+    # ---- lab identity: file inspection, not a GET ----------------------
+    if "lab-identity" in items:
+        record(
+            "lab-identity", "skipped", None,
+            reason="file inspection (out/*.unl + identity-map.json), not a "
+                   "read-only GET — stays a manual/runbook item",
+        )
+
+    return {
+        "site": ctx.code,
+        "get_only": True,
+        "checks": results,
+        "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+    }
+
+
+def _execute_summary(detail: Mapping[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    checks = detail["checks"]
+    passed = sum(1 for c in checks if c["status"] == "pass")
+    failed_ids = [c["id"] for c in checks if c["status"] == "fail"]
+    skipped = sum(1 for c in checks if c["status"] == "skipped")
+    parts = [
+        f"{len(checks)} check(s): {passed} pass, {len(failed_ids)} fail, "
+        f"{skipped} skipped (read-only GETs only)"
+    ]
+    if failed_ids:
+        parts.append("FAILED: " + ", ".join(failed_ids))
+    return "; ".join(parts)

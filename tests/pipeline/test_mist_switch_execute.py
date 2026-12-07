@@ -44,7 +44,7 @@ from pipeline import http as http_module
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import StageIO
-from pipeline.stages import mist_switch_template
+from pipeline.stages import mist_switch_template, orch_deploy, orch_extras
 
 #: Obviously-fake credentials — never real values, never printed.
 ENV: dict[str, str] = {
@@ -263,6 +263,41 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok([YODER_ROW, site_row(ctx)]),           # 2 sites lookup GET
         ok(current_site_row(ctx, site_vlan=str(ctx.lan_vlan))),  # 3 fresh
     )
+
+
+def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
+    """Chunk-11 verify: the post-build read-only world (every check
+    passes; the ecv check skips — this manifest carries no
+    ``appliance_macs``, the builder never guesses a MAC)."""
+    payloads = {app: orch_deploy.build_deployment(ctx, app)
+                for app in ctx.appliances}
+    return [
+        ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
+             "applianceInfo": {"hostname": ctx.hostnames[app]}}
+            for app in ctx.appliances]),                    # approved
+        ok([{"id": "6.Network", "name": "Network",
+             "parentId": "0.Network"},
+            {"id": "16.Network", "name": ctx.title,
+             "parentId": "6.Network"}]),                    # group tree
+        ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
+            for pk in ctx.ne_pks}),                         # regions
+        ok({"clusterName": ctx.code, "inSync": True,
+            "members": list(ctx.ne_pks)}),                  # cluster
+        *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
+          for app in ctx.appliances),                       # vrrp x2
+        ok({oid: list(ctx.ne_pks)
+            for oid in orch_extras.OVERLAY_IDS}),           # overlays
+        ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
+            "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
+            "ips_inline": []}),                             # ids state
+        ok([{"nePk": ctx.ne_pk(app),
+             "licenseRequest": orch_extras.build_license_grant(
+                 ctx, app)["body"]["licenseRequest"]}
+            for app in ctx.appliances]),                    # license
+        ok([YODER_ROW, current_site_row(ctx)]),             # sites
+        ok([{"name": ctx.vex_hostname, "site_id": SITE_ID,
+             "mac": "02:00:04:aa:bb:cc"}]),                 # inventory (vEX)
+    ]
 
 
 def execute_detail(tmp_path: Path) -> dict[str, Any]:
@@ -674,7 +709,8 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     ctx = make_ctx()
-    fake = FakeTransport().add(*happy_outcomes(ctx))
+    fake = FakeTransport().add(*happy_outcomes(ctx),
+                               *_verify_read_only_outcomes(ctx))
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
     exit_code, report = build_site.run_build(
@@ -687,15 +723,23 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert report["stages_run"] == ["mist_switch_template", "console_plan",
                                     "verify"]
     assert report["stages_skipped"] == []
-    assert report["landed_calls"] == 5
+    # 5 mist_switch_template calls + chunk-11's 11 read-only verify GETs
+    # (the ecv check skips: the chunk-8 manifest carries no
+    # appliance_macs — the vEX row check still runs)
+    assert report["landed_calls"] == 16
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
     assert stage["ok"] is True
     assert f"id {TEMPLATE_ID}" in stage["summary"]
     assert "site vars merged into 'Spring-Taylor'" in stage["summary"]
-    # console_plan/verify are runbook-only: no calls of their own
-    assert len(fake.seen) == 5
+    verify_stage = by_name["verify"]
+    assert verify_stage["ok"] is True
+    assert "11 check(s): 9 pass, 0 fail, 2 skipped" \
+        in verify_stage["summary"]
+    assert "verify-execute.json" in report["artifacts"]
+    # console_plan stays runbook-only: no calls of its own
+    assert len(fake.seen) == 16
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

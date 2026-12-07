@@ -1,0 +1,868 @@
+"""Issue #33 chunk 11 — verify execute: READ-ONLY GET checks with
+per-check pass/fail detail, loud refusals on unreadable readbacks, the
+stages_skipped semantics for the preconfig_ztp lane ordering, and the
+console_plan runbook-only note.  Mocked transport only: the autouse
+socket fence stays untouched — every HTTP attempt is faked at the
+pipeline.http transport seam, so no test constructs a real socket.
+
+Covers the chunk-11 acceptance criteria:
+
+1. happy path — the EXACT read-only dispatch list (GET and nothing
+   else) with per-check observed/expected in ``verify-execute.json``;
+   a source-level AST gate asserts the stage source dispatches no
+   method other than GET;
+2. a failing check (live state != expected) is RECORDED per-check and
+   the stage collects every check before reporting (not a crash);
+   an unreadable readback is a loud refusal (chunk 6-8 pattern) with
+   no execute artifact;
+3. ``stages_skipped`` semantics across both lanes AND both modes:
+   wizard lane excludes preconfig_ztp/mist_switch_template,
+   preconfig_ztp lane runs every stage in canonical order (preconfig
+   between orch_deploy and orch_extras, mist_switch_template before
+   console_plan) — skipped lists carry exactly the remaining stages of
+   the lane's own set;
+4. console_plan execute keeps ``calls: []`` (no calls key) and its
+   summary says "runbook only";
+5. dry-run parity — checklist artifact + summary byte-identical to the
+   pre-execute era, zero calls, no verify-execute.json.
+
+No env VALUE is ever printed; fake tokens are obvious placeholders.
+"""
+from __future__ import annotations
+
+import ast
+import email.message
+import io as _io
+import json
+import pathlib
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipeline import build_site
+from pipeline import http as http_module
+from pipeline.ctx import BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import StageIO, stages_for_lane, STAGE_ORDER
+from pipeline.stages import console_plan, eve_lab, orch_deploy, orch_extras
+from pipeline.stages import verify
+from test_eve_execute import FakeEve, set_eve_env  # the chunk-9 ssh seam
+
+#: Obviously-fake credentials — never real values, never printed.
+ENV: dict[str, str] = {
+    "ORCH_HOST": "https://orch.example/",
+    "ORCH_API_KEY": "fake-orch-key-chunk11",
+    "MIST_TOKEN": "fake-mist-token-chunk11",
+    "MIST_ORG_ID": "org-uuid-chunk11",
+}
+
+ORCH_BASE = "https://orch.example/gms/rest"
+MIST_BASE = "https://api.mistsys.com/api/v1"
+MIST_ORG = "org-uuid-chunk11"
+
+APPROVED_URL = ORCH_BASE + "/appliance/approved"
+GROUP_TREE_URL = ORCH_BASE + "/gms/group"
+REGIONS_URL = ORCH_BASE + "/regions/appliances"
+CLUSTER_URL = ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
+VRRP_URL = ORCH_BASE + "/appliance/rest"
+OVERLAY_URL = ORCH_BASE + "/gms/overlays/association"
+IDS_URL = ORCH_BASE + "/ids/state"
+LICENSE_URL = ORCH_BASE + "/license/portal/appliance"
+SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
+INVENTORY_URL = MIST_BASE + f"/orgs/{MIST_ORG}/inventory"
+
+SITE_ID = "f21a1c72-0000-4000-8000-00000000c701"
+MAC01, MAC02 = "5c5c45dd0001", "5c5c45dd0002"
+
+
+def vrrp_url(ne_pk: str) -> str:
+    return VRRP_URL + f"?nePk={ne_pk}&url=vrrp"
+
+
+# ------------------------------------------------------------- fixtures
+def spring_manifest(**overrides: Any) -> dict[str, Any]:
+    """Spring-Taylor shaped manifest (the chunk-4/6/7 spec) + the
+    execute-only mappings verify's Mist checks consume."""
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": True,
+        "deployment_type": "edge_ha",
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited",
+                              "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+        "appliance_tags": {"ec01": "SPR1-EC01", "ec02": "SPR1-EC02"},
+        "appliance_mgmt_ips": {"ec01": "192.168.254.11",
+                               "ec02": "192.168.254.12"},
+        "appliance_macs": {"ec01": MAC01, "ec02": MAC02.upper()},
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def write_manifest(tmp_path: pathlib.Path, manifest: dict[str, Any]
+                   ) -> pathlib.Path:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+class FakeTransport:
+    """Records (method, url, headers, body, timeout); replays scripted
+    outcomes — the same seam every chunk-3..9 suite fakes."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+        self.outcomes: list[Any] = []
+
+    def add(self, *outcomes: Any) -> "FakeTransport":
+        self.outcomes.extend(outcomes)
+        return self
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.seen.append({
+            "method": request.get_method(),
+            "url": request.full_url,
+            "headers": headers,
+            "body": request.data,
+            "timeout": timeout,
+        })
+        if not self.outcomes:
+            return 200, b"{}"
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        _tag, status, body = outcome
+        return status, body
+
+
+def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://orch.example/gms/rest/x", code, f"HTTP {code}",
+        email.message.Message(), _io.BytesIO(body),
+    )
+
+
+def ok(payload: Any) -> tuple[str, int, bytes]:
+    return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+
+def make_io(tmp_path: pathlib.Path, fake: FakeTransport) -> StageIO:
+    """Direct StageIO seam: BOTH providers registered (verify reads
+    orchestrator state and Mist sites/inventory)."""
+    ledger = CallLedger()
+    providers = {
+        "orch": Provider(name="orch", base=ORCH_BASE,
+                         headers={"X-Auth-Token": ENV["ORCH_API_KEY"]}),
+        "mist": Provider(name="mist", base=MIST_BASE,
+                         headers={"Authorization":
+                                  f"Token {ENV['MIST_TOKEN']}"},
+                         org_id=MIST_ORG),
+    }
+    return StageIO(dry_run=False, out_dir=tmp_path / "out",
+                   http=ExecuteHttp(providers, ledger, transport=fake))
+
+
+def make_ctx(**overrides: Any) -> BuildContext:
+    ctx = BuildContext.from_manifest(spring_manifest(**overrides))
+    # org id rides in ctx (execute env is injected once by run_build);
+    # stage tests pin it directly so no env coupling is needed.
+    ctx.mist_org_id = MIST_ORG
+    return ctx
+
+
+# ------------------------------------------------------- scripted worlds
+def approved_rows(ec01_pk: str = "19.NE",
+                  ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
+    """Verified shape: rows nest applianceInfo with the hostname."""
+    return [
+        {"nePk": ec01_pk, "uuid": "uuid-ec01", "publicIp": "203.0.113.10",
+         "applianceInfo": {"hostname": "Spring-Taylor-EC01"}},
+        {"nePk": ec02_pk, "uuid": "uuid-ec02", "publicIp": "203.0.113.11",
+         "applianceInfo": {"hostname": "Spring-Taylor-EC02"}},
+    ]
+
+
+GROUP_TREE: list[dict[str, Any]] = [
+    {"id": "0.Network", "name": "Root", "parentId": ""},
+    {"id": "6.Network", "name": "Network", "parentId": "0.Network"},
+    {"id": "13.Network", "name": "Orlando", "parentId": "6.Network"},
+    {"id": "16.Network", "name": "Spring", "parentId": "6.Network"},
+]
+
+YODER_ROW: dict[str, Any] = {
+    "id": "site-yoder", "name": "Yoder-Taylor",
+    "address": "500 Yoder Rd", "country_code": "US",
+    "timezone": "America/New_York",
+    "latlng": {"lat": 39.9, "lng": -75.3},
+}
+
+
+def site_row(ctx: BuildContext, **overrides: Any) -> dict[str, Any]:
+    """A site row matching EVERY requested create field (the readback
+    gate's happy world)."""
+    site = ctx.manifest.get("site") or {}
+    row: dict[str, Any] = {
+        "id": SITE_ID,
+        "name": ctx.name,
+        "address": site.get("address") or "",
+        "country_code": site.get("country_code") or "",
+        "timezone": site.get("timezone") or "",
+        "latlng": {"lat": site.get("lat"), "lng": site.get("lng")},
+        "notes": ctx.site_notes,
+        "org_id": MIST_ORG,
+    }
+    row.update(overrides)
+    return row
+
+
+def staged_license_rows(ctx: BuildContext) -> list[dict[str, Any]]:
+    """License readback rows whose licenseRequest mirrors the manifest
+    (tier + adv_sec) — the staged/granted world."""
+    return [
+        {"nePk": ctx.ne_pk(appliance),
+         "licenseRequest": orch_extras.build_license_grant(
+             ctx, appliance)["body"]["licenseRequest"]}
+        for appliance in ctx.appliances
+    ]
+
+
+def inventory_rows(ctx: BuildContext) -> list[dict[str, Any]]:
+    """Live inventory: both site MACs assigned to the site + the vEX row
+    by name (plus a foreign row the checks must ignore)."""
+    macs = ctx.manifest.get("appliance_macs") or {}
+    rows: list[dict[str, Any]] = [
+        {"mac": "5C5C45DD0099", "site_id": "site-yoder", "model": "ECV"},
+        {"name": ctx.vex_hostname, "mac": "02:00:04:5c:5c:45:dd:aa",
+         "site_id": SITE_ID, "model": "vJUNOS"},
+    ]
+    for appliance in ctx.appliances:
+        rows.append({"mac": str(macs.get(appliance) or ""),
+                     "site_id": SITE_ID, "model": "ECV"})
+    return rows
+
+
+def verify_outcomes(ctx: BuildContext) -> list[Any]:
+    """The full post-build world every check passes against — the same
+    ordering the execute block dispatches (exact list asserted)."""
+    payloads = {app: orch_deploy.build_deployment(ctx, app)
+                for app in ctx.appliances}
+    outcomes = [
+        ok(approved_rows()),                     # 1 reconcile + appliance-state
+        ok(GROUP_TREE),                          # 2 group tree
+        ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
+            for pk in ctx.ne_pks}),              # 3 regions readback
+    ]
+    if ctx.is_edge_ha:
+        outcomes.append(ok({"clusterName": ctx.code, "inSync": True,
+                            "members": list(ctx.ne_pks)}))  # 4 cluster
+    for appliance in ctx.appliances:
+        rows = orch_deploy.build_vrrp(ctx, appliance, payloads[appliance])
+        if rows:
+            outcomes.append(ok(rows))            # vrrp readback per appliance
+    outcomes.extend([
+        ok({oid: list(ctx.ne_pks) + ["10.NE"]
+            for oid in orch_extras.OVERLAY_IDS}),             # overlays
+        ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
+            "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
+            "ips_inline": []}),                                # ids state
+        ok(staged_license_rows(ctx)),                          # license
+    ])
+    if ctx.manifest.get("mist_onboarding", True):
+        outcomes.append(ok([YODER_ROW, site_row(ctx)]))        # sites
+        outcomes.append(ok(inventory_rows(ctx)))               # inventory
+    return outcomes
+
+
+def verify_detail(tmp_path: pathlib.Path) -> dict[str, Any]:
+    return json.loads((tmp_path / "out" / "verify-execute.json")
+                      .read_text(encoding="utf-8"))
+
+
+def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
+    """The exact expected dispatch list (edge_ha + mist onboarding)."""
+    return [
+        APPROVED_URL,
+        GROUP_TREE_URL,
+        REGIONS_URL,
+        CLUSTER_URL,
+        vrrp_url(ctx.ne_pk("ec01")),
+        vrrp_url(ctx.ne_pk("ec02")),
+        OVERLAY_URL,
+        IDS_URL,
+        LICENSE_URL,
+        SITES_URL,
+        INVENTORY_URL,
+    ]
+
+
+# ------------------------------------------------------------ happy path
+def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
+    """AC1: the EXACT read-only dispatch list (every call a GET, in
+    check order), all checks pass, per-check detail with expected from
+    the checklist and observed from the live readback."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", url) for url in edge_ha_dispatch(ctx)
+    ]
+
+    # ---- ledger: 11 GETs, reconciliation read unstamped, rest stamped
+    calls = io.calls
+    assert [call["seq"] for call in calls] == list(range(1, 12))
+    assert all(call["ok"] for call in calls)
+    assert all(call["method"] == "GET" for call in calls)
+    assert "nePk_source" not in calls[0]          # the reconciliation read
+    # orch records carry the stamp: aggregate for site-level checks,
+    # per-appliance for the VRRP reads; the Mist calls carry no nePk.
+    assert all(call["nePk_source"] == "allocated" for call in calls[1:5])
+    assert calls[4]["nePk_source"] == "allocated"   # vrrp ec01
+    assert calls[5]["nePk_source"] == "allocated"   # vrrp ec02
+    assert all(call["nePk_source"] == "allocated"
+               for call in calls[6:9])              # site-level aggregate
+    assert "nePk_source" not in calls[9]            # mist sites
+    assert "nePk_source" not in calls[10]           # mist inventory
+
+    # ---- per-check detail --------------------------------------------
+    detail = verify_detail(tmp_path)
+    assert detail["get_only"] is True
+    assert detail["site"] == "SPR1"
+    assert detail["ne_pk"]["match_field"] == "hostname"
+    assert [entry["nePk_source"] for entry in detail["ne_pk"]["appliances"]] \
+        == ["allocated", "allocated"]
+    checks = detail["checks"]
+    assert [c["id"] for c in checks] == [
+        "orch-appliance-state", "orch-group-region", "orch-cluster",
+        "orch-vrrp", "orch-tunnels", "orch-ids-state", "orch-license",
+        "mist-site-readback", "mist-ecv-connected", "mist-vex-connected",
+        "lab-identity",
+    ]
+    assert all(c["status"] == "pass" for c in checks[:-1])
+    assert checks[-1]["status"] == "skipped"
+    assert "read-only GET" in checks[-1]["reason"]
+    # expected rides verbatim from the checklist item
+    checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
+                           .read_text(encoding="utf-8"))
+    by_id = {c["id"]: c for c in checklist["checks"]}
+    for check in checks:
+        assert check["expected"] == by_id[check["id"]]["expected"]
+    # observed values are the live readbacks, never guesses
+    assert checks[2]["observed"] == \
+        "GET /cluster?clusterName=SPR1 shows cluster members"
+    assert checks[2]["inSync"] is True
+    assert checks[3]["observed"]["ec01"]["config_identical"] is True
+    assert checks[4]["observed"]["site_pks_associated_per_overlay"] == \
+        {oid: 2 for oid in ("1", "2", "3", "4", "5")}
+    assert checks[5]["observed"]["nePks_union_matches"] is True
+    assert checks[5]["observed"]["site_pks_buckets"] == \
+        {"19.NE": "ips_lookaside", "20.NE": "ips_lookaside"}
+    assert checks[6]["observed"] == {
+        "19.NE": "staged (tier + adv_sec mirror the manifest)",
+        "20.NE": "staged (tier + adv_sec mirror the manifest)",
+    }
+    assert f"site_id {SITE_ID}" in checks[7]["observed"]
+    assert checks[8]["observed"] == {
+        "ec01": f"site_id {SITE_ID}", "ec02": f"site_id {SITE_ID}"}
+    assert checks[9]["observed"] == \
+        f"row 'Spring-Taylor-vEX' found, site_id {SITE_ID}"
+
+    assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
+    assert result.summary == (
+        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
+    # no secret VALUE anywhere in the artifacts
+    for path in (tmp_path / "out").glob("*.json"):
+        text = path.read_text(encoding="utf-8")
+        assert ENV["ORCH_API_KEY"] not in text
+        assert ENV["MIST_TOKEN"] not in text
+
+
+# ------------------------------------------------- failing check (legible)
+def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
+    """AC2: live state != expected -> the check is RECORDED as fail with
+    observed vs expected, the stage keeps collecting every remaining
+    check (not a crash), and the stage outcome is ok: False."""
+    ctx = make_ctx()
+    outcomes = verify_outcomes(ctx)
+    # regions readback (index 2): ec01 drifted to EMEA
+    outcomes[2] = ok({"19.NE": {"regionId": 2, "regionName": "EMEA"},
+                      "20.NE": {"regionId": 1,
+                                "regionName": "NorthAmerica"}})
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok is False
+    assert fake.outcomes == []          # EVERY check still ran
+    assert len(fake.seen) == 11         # no early exit after the failure
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert result.summary == (
+        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "FAILED: orch-group-region")
+
+    detail = verify_detail(tmp_path)
+    checks = {c["id"]: c for c in detail["checks"]}
+    failed = checks["orch-group-region"]
+    assert failed["status"] == "fail"
+    assert failed["observed"]["regions"]["19.NE"] == "EMEA"
+    assert "NorthAmerica" in failed["expected"]
+    # the other checks were still collected and still pass
+    assert checks["orch-tunnels"]["status"] == "pass"
+    assert checks["mist-site-readback"]["status"] == "pass"
+
+
+def test_execute_unmatched_region_pk_is_a_fail(tmp_path: Path) -> None:
+    """A site nePk missing from the regions readback entirely is a fail
+    with observed None — never silently read as matching."""
+    ctx = make_ctx()
+    outcomes = verify_outcomes(ctx)
+    outcomes[2] = ok({"20.NE": {"regionId": 1, "regionName": "NorthAmerica"}})
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok is False
+    detail = verify_detail(tmp_path)
+    failed = next(c for c in detail["checks"]
+                  if c["id"] == "orch-group-region")
+    assert failed["observed"]["regions"]["19.NE"] is None
+
+
+# -------------------------------------------------- loud refusal pattern
+def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
+    """AC2: an ids readback without the four bucket lists -> the chunk
+    6-8 loud refusal; no execute artifact is written."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(GROUP_TREE),
+        ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
+            for pk in ("19.NE", "20.NE")}),
+        ok({"clusterName": "SPR1", "inSync": True,
+            "members": ["19.NE", "20.NE"]}),
+        ok([]),   # vrrp ec01 readback
+        ok([]),   # vrrp ec02 readback
+        ok({oid: ["19.NE", "20.NE"] for oid in ("1", "2", "3", "4", "5")}),
+        ok({"unexpected": "shape"}),    # ids state — not the union shape
+        ok(True),                       # never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = verify.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "refusing to PUT blind" in result.summary
+    assert len(fake.seen) == 8
+    assert len(fake.outcomes) == 1     # the license read never consumed
+    assert not (tmp_path / "out" / "verify-execute.json").exists()
+
+
+def test_execute_scalar_readback_refuses_loudly(tmp_path: Path) -> None:
+    """A scalar body (e.g. a 200 with an empty body -> None, or a bare
+    string) is NOT a legitimate readback any check could be reported
+    from — loud refusal before the next dispatch."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ("return", 200, b'"just a string"'),   # /gms/group — scalar-ish
+        ok(True),                      # never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = verify.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "unreadable shape" in result.summary
+    assert len(fake.seen) == 2
+    assert not (tmp_path / "out" / "verify-execute.json").exists()
+
+
+def test_execute_hostname_not_approved_refuses_before_checks(
+        tmp_path: Path) -> None:
+    """The landed chunk-4/6/7 reconciliation refusal: no approved row
+    matches a hostname -> legible failure before ANY check dispatch."""
+    fake = FakeTransport().add(
+        ok([{"nePk": "19.NE",
+             "applianceInfo": {"hostname": "Other-EC01"}}]),
+    )
+    io = make_io(tmp_path, fake)
+    result = verify.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "Spring-Taylor-EC01" in result.summary
+    assert "matched by HOSTNAME" in result.summary
+    assert len(fake.seen) == 1
+    assert not (tmp_path / "out" / "verify-execute.json").exists()
+
+
+# ------------------------------------------------------- lane / mode gates
+def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
+    """mist_onboarding false -> no Mist GET at all; the three mist
+    checks are absent from the detail (the checklist omits them too)."""
+    ctx = make_ctx(mist_onboarding=False)
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    urls = [call["url"] for call in fake.seen]
+    assert SITES_URL not in urls and INVENTORY_URL not in urls
+    assert len(fake.seen) == 9
+    detail = verify_detail(tmp_path)
+    ids = [c["id"] for c in detail["checks"]]
+    assert "mist-site-readback" not in ids
+    assert "mist-ecv-connected" not in ids
+    assert "mist-vex-connected" not in ids
+    assert result.summary == (
+        "8 check(s): 7 pass, 0 fail, 1 skipped (read-only GETs only)")
+
+
+def test_execute_standalone_manifest(tmp_path: Path) -> None:
+    """standalone: no cluster check (not in the checklist), no VRRP
+    instances (check skipped, no vrrp GET), one appliance only."""
+    ctx = make_ctx(edge_ha=False, deployment_type="standalone",
+                   vrrp={"instances": [], "ec01_priority": 200})
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    urls = [call["url"] for call in fake.seen]
+    assert CLUSTER_URL not in urls
+    assert all("url=vrrp" not in url for url in urls)
+    assert len(fake.seen) == 8
+    detail = verify_detail(tmp_path)
+    statuses = {c["id"]: c["status"] for c in detail["checks"]}
+    assert "orch-cluster" not in statuses
+    assert statuses["orch-vrrp"] == "skipped"
+    assert statuses["mist-ecv-connected"] == "pass"
+    assert result.summary == (
+        "10 check(s): 8 pass, 0 fail, 2 skipped (read-only GETs only)")
+
+
+def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
+    """No appliance_macs mapping -> the ECV check is skipped with the
+    operator-supplied reason (the builder never guesses a MAC)."""
+    ctx = make_ctx()
+    del ctx.manifest["appliance_macs"]
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    detail = verify_detail(tmp_path)
+    ecv = next(c for c in detail["checks"] if c["id"] == "mist-ecv-connected")
+    assert ecv["status"] == "skipped"
+    assert "appliance_macs" in ecv["reason"]
+    assert "never guesses" in ecv["reason"]
+    # the vEX check (name-based) still ran and passed
+    vex = next(c for c in detail["checks"] if c["id"] == "mist-vex-connected")
+    assert vex["status"] == "pass"
+
+
+# --------------------------------------------------- GET-only source gate
+def test_execute_source_dispatches_get_only() -> None:
+    """AC1 (grep-level gate): every HTTP-method literal the stage source
+    passes to a call — positional OR keyword — is GET, and `_call`'s
+    method parameter is only ever bound to a "GET" literal: verify can
+    never grow a write by accident, in any call shape (the runtime guard
+    below catches anything the AST cannot express)."""
+    source = pathlib.Path(verify.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    method_literals: set[str] = set()
+    non_literal_method_bindings: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for arg in list(node.args) + [
+                    kw.value for kw in node.keywords]:
+                if (isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                        and arg.value.upper() in {
+                            "GET", "POST", "PUT", "PATCH", "DELETE"}):
+                    method_literals.add(arg.value.upper())
+            # _call(io, src, method, path, ...): the 4th positional (index
+            # 2 after the three fixed names, matched by param name) must
+            # be a "GET" literal, never a variable or computed value.
+            func_name = getattr(node.func, "id", None)
+            if func_name == "_call":
+                for kw in node.keywords:
+                    if kw.arg == "method" and not (
+                            isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value.upper() == "GET"):
+                        non_literal_method_bindings.append(
+                            ast.dump(kw.value))
+                pos = [a for a in node.args
+                       if not isinstance(a, ast.Starred)]
+                if len(pos) >= 3 and not (
+                        isinstance(pos[2], ast.Constant)
+                        and isinstance(pos[2].value, str)
+                        and pos[2].value.upper() == "GET"):
+                    non_literal_method_bindings.append(ast.dump(pos[2]))
+    assert "GET" in method_literals
+    assert method_literals == {"GET"}
+    assert non_literal_method_bindings == []
+
+
+def test_call_runtime_guard_blocks_non_get(tmp_path: Path) -> None:
+    """The runtime guard holds for shapes the AST cannot express: a
+    keyword or computed non-GET method raises before ANY dispatch —
+    the read-only guarantee never rests on source shape alone."""
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    with pytest.raises(ValueError, match="read-only.*PUT"):
+        verify._call(io, "test-ne", "PUT", "/gms/anything")
+    assert io.calls == []  # nothing reached the ledger, let alone the wire
+
+
+# ------------------------------------------------------------ dry-run parity
+def test_dry_run_output_unchanged(tmp_path: Path) -> None:
+    """AC4: dry-run keeps the exact historical artifact + summary — no
+    calls, no verify-execute.json, execute wiring invisible."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = verify.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert result.artifacts == ["verify-checklist.json"]
+    assert result.summary == (
+        "11 verification item(s) across "
+        "orchestrator/cluster/vrrp/regions/tunnels/mist")
+    assert io.calls == []
+    assert not (tmp_path / "out" / "verify-execute.json").exists()
+    checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
+                           .read_text(encoding="utf-8"))
+    assert checklist["live_probes"] == "out of scope — dry-run artifact only"
+    assert len(checklist["checks"]) == 11
+
+
+def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
+    """The dry-run stage never reaches io.call (which would raise
+    NetworkDisabled) — execute wiring is invisible on this path."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    verify.run(make_ctx(), io)
+    assert io.calls == []
+
+
+# ------------------------------------------- console_plan runbook-only note
+def test_console_plan_execute_runbook_only(tmp_path: Path) -> None:
+    """Plan stage 8: execute mode still runs, records calls: [] (no calls
+    key — chunk-2 plumbing) and the summary says runbook only."""
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = console_plan.run(make_ctx(), io)
+
+    assert result.ok
+    assert result.calls == []
+    assert result.summary.endswith("; runbook only — no live calls")
+
+
+def test_console_plan_dry_run_summary_unchanged(tmp_path: Path) -> None:
+    """Dry-run parity: the runbook-only suffix is execute-only."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = console_plan.run(make_ctx(), io)
+    assert result.ok
+    assert "runbook only" not in result.summary
+    assert result.summary.endswith("long-line session(s) staged last")
+
+
+# ============================ stages_skipped semantics (plan §0 + lane defs)
+WIZARD_STAGES = [
+    "eve_lab", "orch_group", "orch_deploy", "orch_extras",
+    "mist_site", "console_plan", "verify",
+]
+PRECONFIG_STAGES = list(STAGE_ORDER)
+
+
+def test_lane_stage_sets() -> None:
+    """The lane definition: preconfig_ztp lane runs EVERY stage in
+    canonical order (incl. mist_switch_template); wizard lane excludes
+    BOTH declarative stages."""
+    assert list(stages_for_lane("preconfig_ztp")) == PRECONFIG_STAGES
+    assert stages_for_lane("wizard") == tuple(
+        name for name in STAGE_ORDER
+        if name not in ("preconfig_ztp", "mist_switch_template"))
+    assert stages_for_lane(None) == stages_for_lane("wizard")
+    # canonical order pins preconfig between orch_deploy and orch_extras,
+    # mist_switch_template between mist_site and console_plan.
+    assert PRECONFIG_STAGES.index("preconfig_ztp") \
+        == PRECONFIG_STAGES.index("orch_deploy") + 1
+    assert PRECONFIG_STAGES.index("mist_switch_template") \
+        == PRECONFIG_STAGES.index("console_plan") - 1
+
+
+def test_dry_run_lane_selection_and_no_false_skips(
+        tmp_path: Path) -> None:
+    """Both modes, happy run: the lane's own stage set runs and
+    stages_skipped stays EMPTY — lane-excluded stages are unscheduled,
+    never reported as skipped."""
+    for lane, expected_stages in (("wizard", WIZARD_STAGES),
+                                  ("preconfig_ztp", PRECONFIG_STAGES)):
+        exit_code, report = build_site.run_build(
+            write_manifest(tmp_path, spring_manifest()), tmp_path / lane,
+            lane=lane, seed_path="none", echo=False, stop_on_failure=True)
+        assert exit_code == 0 and report["ok"] is True, lane
+        assert report["dry_run"] is True
+        assert report["stages_run"] == expected_stages
+        assert report["stages_skipped"] == []
+        assert lane == "preconfig_ztp" or \
+            "preconfig_ztp" not in report["stages_run"]
+
+
+def test_dry_run_stop_on_failure_wizard_lane_skips(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """wizard lane, dry-run mode: a failing stage skips exactly the
+    remaining stages OF THE LANE'S SET — preconfig_ztp and
+    mist_switch_template are never listed as skipped."""
+    def boom(ctx: Any, io: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(orch_deploy, "run", boom)
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, spring_manifest()), tmp_path / "out",
+        seed_path="none", echo=False, stop_on_failure=True)
+
+    assert exit_code == 1 and report["ok"] is False
+    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy"]
+    assert report["stages_skipped"] == \
+        ["orch_extras", "mist_site", "console_plan", "verify"]
+    assert "preconfig_ztp" not in report["stages_skipped"]
+    assert "mist_switch_template" not in report["stages_skipped"]
+
+
+def test_dry_run_stop_on_failure_preconfig_lane_skips(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """preconfig_ztp lane, dry-run mode: the skipped list carries the
+    canonical remainder INCLUDING mist_switch_template — the lane's
+    ordering semantics (preconfig right after orch_deploy)."""
+    def boom(ctx: Any, io: Any) -> None:
+        raise RuntimeError("boom")
+
+    from pipeline.stages import preconfig_ztp
+    monkeypatch.setattr(preconfig_ztp, "run", boom)
+    manifest = spring_manifest()
+    manifest["deployment_lane"] = "preconfig_ztp"
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, manifest), tmp_path / "out",
+        seed_path="none", echo=False, stop_on_failure=True)
+
+    assert exit_code == 1 and report["ok"] is False
+    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy",
+                                    "preconfig_ztp"]
+    assert report["stages_skipped"] == [
+        "orch_extras", "mist_site", "mist_switch_template",
+        "console_plan", "verify",
+    ]
+
+
+def test_execute_preconfig_lane_failure_skips_canonical_remainder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """preconfig_ztp lane, EXECUTE mode: the lane runs to preconfig_ztp
+    (after orch_group/orch_deploy), the stage fails, and the skipped
+    list is exactly the canonical remainder of the full lane set —
+    preconfig_ztp itself never in it, mist_switch_template in it."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    set_eve_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(eve_lab, "ssh_connect", FakeEve())
+    manifest = spring_manifest()
+    manifest["deployment_lane"] = "preconfig_ztp"
+    fake = FakeTransport().add(
+        # ---- orch_group (chunk 3): 8 calls ----
+        ok([{"id": "0.Network", "name": "Root", "parentId": ""},
+            {"id": "6.Network", "name": "Network", "parentId": "0.Network"},
+            {"id": "13.Network", "name": "Orlando", "parentId": "6.Network"}]),
+        ok({"id": "16.Network"}),
+        ok([{"id": 91, "tag": "SPR1-EC01", "model": "ECV"},
+            {"id": 92, "tag": "SPR1-EC02", "model": "ECV"}]),
+        ok({"nePk": "19.NE"}),
+        ok({"nePk": "20.NE"}),
+        ok([]),
+        ok({"result": True}),
+        ok({"19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
+            "20.NE": {"regionId": 1, "regionName": "NorthAmerica"}}),
+        # ---- orch_deploy (chunk 4), preconfig lane: NO wizard calls ----
+        ok(approved_rows()),
+        ok({"err": None}), ok({"result": True}),          # ec01 validate/apply
+        ok([]), ok({"result": True}),                     # ec01 vrrp read/post
+        ok({"err": None}), ok({"result": True}),          # ec02 validate/apply
+        ok([]), ok({"result": True}),                     # ec02 vrrp read/post
+        ok({}),                                           # cluster gate
+        ok(True),                                         # cluster init
+        ok({"clusterName": "SPR1", "inSync": True,
+            "members": ["19.NE", "20.NE"]}),              # cluster verify
+        ok({"result": True}),                             # saveChanges
+        # ---- preconfig_ztp (chunk 5): list-gate ok, validate fails ----
+        ok([]),
+        http_error(500, b"orch exploded"),
+    )
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, manifest), tmp_path / "out",
+        dry_run=False, seed_path="none", echo=False)
+
+    assert exit_code == 1 and report["ok"] is False
+    assert report["stages_run"] == ["eve_lab", "orch_group", "orch_deploy",
+                                    "preconfig_ztp"]
+    assert report["stages_skipped"] == [
+        "orch_extras", "mist_site", "mist_switch_template",
+        "console_plan", "verify",
+    ]
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    assert by_name["preconfig_ztp"]["ok"] is False
+    assert by_name["preconfig_ztp"]["summary"].startswith("ServerError:")
+    # 8 eve ssh interactions + 8 orch_group + 13 preconfig-lane
+    # orch_deploy + the preconfig gate GET landed; the validate POST
+    # failed
+    assert report["landed_calls"] == 30
+    assert report["failed_calls"] == 1
+    calls = report["calls"]
+    # eve's own ledger numbers its ssh records 1-8; the HTTP ledger
+    # restarts at 1 per run_build — the flatten keeps the evidence, not
+    # a globally contiguous seq.
+    assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
+    assert [call["seq"] for call in calls[8:]] == list(range(1, 24))
+    assert calls[30]["stage"] == "preconfig_ztp"
+    assert calls[30]["ok"] is False
+    # wizard envelopes were NEVER dispatched in this lane
+    assert all("applianceWizard" not in call["path"] for call in calls)
+    assert len(fake.seen) == 23
