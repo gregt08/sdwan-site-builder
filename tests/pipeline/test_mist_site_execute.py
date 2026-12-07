@@ -48,7 +48,7 @@ from pipeline import http as http_module
 from pipeline.ctx import Appliance, BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import StageIO
-from pipeline.stages import mist_site, orch_extras
+from pipeline.stages import mist_site, orch_deploy, orch_extras
 
 #: Obviously-fake credentials — never real values, never printed.
 ENV: dict[str, str] = {
@@ -929,6 +929,42 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
     ]
 
 
+def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
+    """Chunk-11 verify: the post-build read-only world (every check
+    passes; the mist_stage outcomes above are the state verify re-reads
+    — site assigned MACs, staged license rows, merged ids/overlays)."""
+    payloads = {app: orch_deploy.build_deployment(ctx, app)
+                for app in ctx.appliances}
+    return [
+        ok(approved_rows()),                                # approved
+        ok([{"id": "0.Network", "name": "Root", "parentId": ""},
+            {"id": "6.Network", "name": "Network",
+             "parentId": "0.Network"},
+            {"id": "16.Network", "name": "Spring",
+             "parentId": "6.Network"}]),                    # group tree
+        ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
+            for pk in ctx.ne_pks}),                         # regions
+        ok({"clusterName": "SPR1", "inSync": True,
+            "members": list(ctx.ne_pks)}),                  # cluster
+        *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
+          for app in ctx.appliances),                       # vrrp x2
+        ok({oid: list(ctx.ne_pks) + ["10.NE"]
+            for oid in orch_extras.OVERLAY_IDS}),           # overlays
+        ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
+            "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
+            "ips_inline": []}),                             # ids state
+        ok([{"nePk": ctx.ne_pk(app),
+             "licenseRequest": orch_extras.build_license_grant(
+                 ctx, app)["body"]["licenseRequest"]}
+            for app in ctx.appliances]),                    # license
+        ok([YODER_ROW, site_row(ctx)]),                     # sites
+        ok([{"mac": MAC01, "site_id": SITE_ID, "model": "ECV"},
+            {"mac": MAC02, "site_id": SITE_ID, "model": "ECV"},
+            {"name": ctx.vex_hostname, "site_id": SITE_ID,
+             "mac": "02:00:04:aa:bb:cc"}]),                 # inventory
+    ]
+
+
 def test_execute_full_build_happy_path_report_has_no_jwt(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Build level, happy path END-TO-END through mist_site: the whole
@@ -939,7 +975,9 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         monkeypatch.setenv(key, value)
     ctx = BuildContext.from_manifest(spring_manifest())
     fake = FakeTransport().add(
-        *_orch_chain_outcomes(ctx), *happy_outcomes(ctx))
+        *_orch_chain_outcomes(ctx), *happy_outcomes(ctx),
+        # ---- chunk 11: verify's read-only GETs re-read the landed state
+        *_verify_read_only_outcomes(ctx))
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
     exit_code, report = build_site.run_build(
@@ -953,15 +991,22 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     )
 
     assert exit_code == 0 and report["ok"] is True
-    assert report["landed_calls"] == 53
+    # 53 landed calls through mist_site + chunk-11's 11 read-only verify
+    # GETs against the post-build state
+    assert report["landed_calls"] == 64
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
     assert mist["ok"] is True
     assert "site_id " + SITE_ID in mist["summary"]
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
+    verify_stage = by_name["verify"]
+    assert verify_stage["ok"] is True
+    assert "11 check(s): 10 pass, 0 fail, 1 skipped" \
+        in verify_stage["summary"]
+    assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 53
+    assert len(fake.seen) == 64
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))

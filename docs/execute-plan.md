@@ -28,8 +28,14 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
   `on_stage` per-stage status, `scrub()` on every summary/error, `public_view()` whitelist.
 - `app/main.py`: `POST /api/build {code|index, lane}` + `GET /api/build/{id}`; separately
   `POST /api/sites/{code}/testrun` queues a dispatch-job file (legacy lane-D mechanism, `dispatch_dir()`).
+  **[Amended 2026-12-07] superseded by chunk 10 (PR #47): the Test-run button, the
+  `POST /api/sites/{code}/testrun` endpoint and the `GET /api/testruns*` routes were REMOVED after
+  the documented consumer check (no consumer reads `dispatch/`, repo or deployed CT) — a real Build
+  (now with the `execute` flag end-to-end) is the only dispatch path.**
 - UI (`app/static/index.html` ~L1665): row buttons **Build (dry run)** (`data-act=build`) and
-  **Test run** (`data-act=testrun`) — Greg's note: the two effectively duplicate.
+  **Test run** (`data-act=testrun`) — Greg's note: the two effectively duplicate. *(Amended
+  2026-12-07, chunk 10: replaced by the single mode-aware **Build** confirm — "Build (dry run)"
+  default vs "Build & execute" with a second confirm naming the live providers.)*
 - `tests/conftest.py` autouse fixture blocks ALL AF_INET/AF_INET6 sockets + DNS for the whole suite
   (network fence). Any execute-path test must stub at the HttpShim layer.
 - `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` only —
@@ -60,6 +66,11 @@ Base notes (verified live):
   overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).
 - **report.json:** one call record `{op: "eve.upload", dest: "/opt/unetlab/labs/Lab/<CODE>.unl", sha256,
   bytes, status: uploaded|skipped-running|failed, error}`.
+  **[Amended 2026-12-07] superseded by chunk 9 (PR #46): the shipped implementation is the chunk-2
+  call ledger (shared record shape) plus an `eve-lab-execute.json` detail artifact
+  (`dest/bytes/sha256/sha256_verified/backup/running_check/upload/owner/mode`), and `skipped-running`
+  no longer exists — a lab that is currently running is a HARD REFUSAL (`ValueError`, stage fails,
+  nothing is uploaded); there is no skip-instead-of-upload path.**
 
 ### Stage 2 — `orch_group`
 | artifact | real endpoint | status |
