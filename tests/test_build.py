@@ -464,6 +464,8 @@ FAKE_EXECUTE_ENV = {
     "EVE_HOST": "eve.example.invalid",
     "EVE_SSH_USER": "root",
     "EVE_SSH_KEY": "/keys/fake-ed25519",
+    "EVE_API_USER": "eve-api-user-fake-4471",
+    "EVE_API_PASS": "eve-api-pass-fake-4471",
 }
 
 #: Every execute-shaped env var the pre-flight can name (EVE_USER/EVE_PASS
@@ -588,8 +590,19 @@ def test_execute_missing_env_is_422_before_any_dispatch(
     assert "config-missing" in detail and "'eve'" in detail, detail
     for name in ("EVE_HOST", "EVE_SSH_USER", "EVE_SSH_KEY"):
         assert name in detail, detail
+    # then the EVE web-API gate (eve_start, the lab-boot stage)
+    monkeypatch.setenv("EVE_HOST", "eve.example.invalid")
+    monkeypatch.setenv("EVE_SSH_USER", "root")
+    monkeypatch.setenv("EVE_SSH_KEY", "/keys/fake-ed25519")
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "config-missing" in detail and "'eve_api'" in detail, detail
+    for name in ("EVE_API_USER", "EVE_API_PASS"):
+        assert name in detail, detail
+    assert "EVE_HOST" not in detail  # already satisfied above
 
-    # zero dispatches across all three refusals
+    # zero dispatches across all four refusals
     assert loaded == []
     assert builds._BUILDS == {}
     assert [p for p in builds.builds_dir().iterdir() if p.is_dir()] == []

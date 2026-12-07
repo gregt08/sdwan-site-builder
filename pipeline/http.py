@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping
 SECRET_ENV: tuple[str, ...] = (
     "ORCH_HOST", "ORCH_API_KEY", "MIST_TOKEN", "MIST_ORG_ID",
     "UNIFI_HOST", "UNIFI_API_KEY", "EVE_HOST", "EVE_USER", "EVE_PASS",
-    "EVE_SSH_USER",
+    "EVE_API_USER", "EVE_API_PASS", "EVE_SSH_USER",
     "CLOUD_PORTAL_ACCOUNT_KEY",
 )
 
