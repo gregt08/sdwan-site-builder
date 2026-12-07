@@ -27,14 +27,71 @@ Provenance (field-by-field):
   (POST /gms/applianceWizard/apply?nePk=, wx 500 primary / 650 secondary).
 - Cluster init — ``sunnyvale-lab/edge-ha-init.result.json``
   (POST /cluster/initForEdgeHA, body = list of nePks).
+
+Execute-mode corrections (issue #33 chunk 4 — every live route below is
+verified in the probe log, ``docs/execute-plan.md`` §2b; no re-probing):
+
+- **nePk reconciliation FIRST** (the plan's single biggest first-execute
+  risk): build-time ``19.NE/20.NE`` are pre-allocated guesses — the live
+  Orchestrator already had 10-20.NE in use, and approve assigns the real
+  nePk.  Execute reads ``GET /appliance/approved`` and matches each
+  manifest appliance to its row by **HOSTNAME**
+  (``applianceInfo.hostname``) — the identity the builder controls —
+  never by order and never by the build-time nePk guess.  Every record
+  the stage dispatches after that read is stamped
+  ``nePk_source: "allocated" | "reconciled"`` (allocated == the approved
+  nePk equals the build-time guess); the reconciliation read itself is
+  the origin and stays unstamped.  Multi-appliance site-level calls
+  (cluster / saveChanges) carry the aggregate: the shared source, or
+  ``"mixed"`` when the pair disagrees.
+- **Deployment apply (proven path):** ``POST /deployment/validate?nePk=``
+  until ``err`` is null (bounded retries), then ``POST
+  /appliance/rest?nePk=&url=deployment`` — one appliance at a time, in
+  manifest order.  Validate is the authoritative gate: an ``err`` that
+  never clears (or an unrecognized response shape) stops BEFORE the
+  apply lands.
+- **Wizard envelope:** ``POST /gms/applianceWizard/apply?nePk=<pk>`` with
+  the stage's existing ``wizardData`` body — wizard lane only (the
+  ``preconfig_ztp`` lane stages YAML instead, issue #19).
+- **VRRP:** read-gated — ``GET /appliance/rest?nePk=&url=vrrp`` first;
+  the POST (one-element ARRAY body) only fires when the readback differs
+  from the desired rows on any CONFIG field.  Runtime-state keys
+  (uptime/masterip/master_transitions/vmac/vipowner/priorityState) are
+  ignored by the compare — a live readback always drifts on those.
+- **Cluster init:** ``POST /cluster/initForEdgeHA`` with the pair's
+  **management IP addresses** — NOT the nePks the dry-run artifact
+  records (a nePk body returns ``true`` but leaves the pair Stand-alone;
+  skill pipeline.md phase 9.9 step 4 / pitfalls #24).  The IPs are an
+  execute-only manifest mapping, ``appliance_mgmt_ips: {"ec01": …,
+  "ec02": …}`` — mgmt0 is DHCP in the lab, so the addresses are
+  operator-supplied the same way ``appliance_tags`` are (chunk 3).  Gated
+  by ``GET /cluster?clusterName=<code>&cached=false`` — members present
+  → skip; after an init the same read must show members, else the stage
+  fails loudly (a ``false`` reply is NOT failure; the readback is the
+  gate).
+- **saveChanges:** ``POST /appliance/saveChanges`` ``{"nePks": […]}``
+  — the push for the cluster init (proven phase 9.5 step 5, "to push
+  it"; the wizard/deployment/VRRP writes are direct appliance REST and
+  need no separate save).  Defined re-run semantics: it fires ONLY when
+  a cluster init actually landed this run — an idempotent re-run
+  (members present, init skipped) issues no saveChanges.
+- All calls go through :meth:`StageIO.call` — the stage never reads env
+  and never constructs a URL itself.
+
+Dry-run parity: the seven artifacts below stay byte-identical to the
+pre-execute era — every live correction above lives ONLY in the execute
+block (``dry_run=False``), which additionally writes
+``deploy-execute.json`` (nePk reconciliation + per-call outcomes).
 """
 from __future__ import annotations
 
 import copy
 import ipaddress
 import json
+import re
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ..ctx import LAN_DNS, Appliance, BuildContext, WanLink
 from . import StageIO, StageResult
@@ -44,6 +101,39 @@ STAGE = "orch_deploy"
 _SOURCE_KEYS = ("sysConfig", "modeIfs", "dpRoutes", "dhcpFailover")
 #: WAN shaping copied from the proven payloads (maxBW on every wan address).
 _WAN_MAX_BW = {"inbound": 500000, "outbound": 100000}
+
+#: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
+_NE_PK_RE = re.compile(r"^\d+\.NE$")
+
+#: Envelope keys a ``GET /appliance/approved`` payload may wrap its row
+#: list in (shape half-verified [U] — the row list is the obvious
+#: reading; tolerant so an unexpected live shape degrades legibly).
+_APPROVED_ENVELOPE_KEYS: tuple[str, ...] = ("appliances", "approved", "data", "rows")
+
+#: Envelope keys a ``GET /appliance/rest?…url=vrrp`` readback may wrap its
+#: row list in (plus a per-interface map ``{"lan0.248": [row, …]}``).
+_VRRP_ENVELOPE_KEYS: tuple[str, ...] = ("vrrp", "data", "rows", "instances")
+
+#: VRRP row keys that carry live RUNTIME state, not config — always
+#: ignored by the re-run compare (a live readback drifts on these even
+#: when the instance is exactly as desired).
+_VRRP_RUNTIME_KEYS: frozenset[str] = frozenset({
+    "uptime", "masterip", "master_transitions", "vmac", "vipowner",
+    "priorityState", "masterState",
+})
+
+#: Keys a ``GET /cluster?clusterName=`` readback may carry its members
+#: under (shape [U]; the probe verified SPR1 exists, ``inSync:true``).
+_CLUSTER_MEMBER_KEYS: tuple[str, ...] = (
+    "members", "siteApplianceInterfaceIps", "appliances", "clusterMembers",
+    "data",
+)
+
+#: ``POST /deployment/validate`` retries before the stage gives up —
+#: "until err is null" per the plan; a deterministic config error fails
+#: on the first pass, a still-activating appliance may clear on a retry.
+_VALIDATE_ATTEMPTS = 3
+_VALIDATE_RETRY_SECONDS = 2.0
 
 
 class SourcePayloadMissing(FileNotFoundError):
@@ -568,6 +658,425 @@ def build_cluster_init(ctx: BuildContext) -> dict[str, Any] | None:
     }
 
 
+# ------------------------------------------------------- execute helpers
+def _approved_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /appliance/approved`` to a list of row dicts.
+
+    Verified 200 with rows nesting ``applianceInfo``; envelope keys and a
+    map keyed by nePk are tolerated so an unexpected live shape degrades
+    legibly instead of crashing.
+    """
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in _APPROVED_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        return [
+            dict(row, nePk=key)
+            for key, row in payload.items()
+            if isinstance(row, dict) and _NE_PK_RE.match(str(key))
+        ]
+    return []
+
+
+def _row_hostname(row: Mapping[str, Any]) -> str:
+    """Approved-row hostname — nested ``applianceInfo.hostname`` first
+    (the verified shape), a bare row ``hostname`` tolerated."""
+    info = row.get("applianceInfo")
+    if isinstance(info, dict):
+        hostname = str(info.get("hostname") or "").strip()
+        if hostname:
+            return hostname
+    return str(row.get("hostname") or "").strip()
+
+
+def _row_ne_pk(row: Mapping[str, Any]) -> str | None:
+    """Row nePk — only values that look like real ``<n>.NE`` ids; the
+    ``id`` key is accepted too (Orchestrator appliance ids are nePks on
+    several routes) but a wrong shape never smuggles a bogus id in."""
+    for key in ("nePk", "id"):
+        value = row.get(key)
+        if isinstance(value, str) and _NE_PK_RE.match(value):
+            return value
+    return None
+
+
+def _match_approved(rows: list[dict[str, Any]],
+                    hostname: str) -> dict[str, Any] | None:
+    """The approved row whose HOSTNAME equals *hostname* (case-insensitive).
+
+    Match strategy (plan cross-cutting note): the HOSTNAME is the
+    identity the builder controls — never match by list order and never
+    by the build-time nePk guess (the live Orchestrator's 10-20.NE are
+    already in use, so the guesses can collide with foreign rows).
+    """
+    want = hostname.strip().upper()
+    for row in rows:
+        if want and _row_hostname(row).upper() == want:
+            return row
+    return None
+
+
+def _expected_mgmt_ips(ctx: BuildContext) -> dict[str, str]:
+    """Per-appliance management IP from the optional execute-only manifest
+    mapping ``appliance_mgmt_ips`` (mgmt0 is DHCP in the lab, so the
+    addresses are operator-supplied exactly like ``appliance_tags``)."""
+    raw = ctx.manifest.get("appliance_mgmt_ips") or {}
+    return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
+
+
+def _err_clear(err: Any) -> bool:
+    """Validate ``err`` is null/empty — the plan's "until err is null"."""
+    if err is None:
+        return True
+    if isinstance(err, (list, dict)):
+        return not err
+    return isinstance(err, str) and not err.strip()
+
+
+def _vrrp_readback_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize a ``GET …url=vrrp`` readback to a list of row dicts
+    (bare list, envelope key, or per-interface map all tolerated)."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in _VRRP_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        if payload and all(isinstance(value, list)
+                           for value in payload.values()):
+            rows: list[dict[str, Any]] = []
+            for value in payload.values():
+                rows.extend(row for row in value if isinstance(row, dict))
+            return rows
+    return []
+
+
+def _vrrp_identical(desired: list[dict[str, Any]],
+                    readback: list[dict[str, Any]]) -> bool:
+    """True when the readback already carries every desired row's CONFIG.
+
+    Rows are keyed by ``(interface, groupId)``; every desired key except
+    the runtime-state set must be present and equal — runtime keys
+    (uptime/masterip/…) always drift on a live readback and are ignored.
+    Extra readback keys are not a mismatch (the live row legitimately
+    carries more state).
+    """
+    if len(desired) != len(readback):
+        return False
+    by_key = {
+        (str(row.get("interface")), str(row.get("groupId"))): row
+        for row in readback
+    }
+    for row in desired:
+        current = by_key.get((str(row.get("interface")), str(row.get("groupId"))))
+        if current is None:
+            return False
+        for key, value in row.items():
+            if key in _VRRP_RUNTIME_KEYS:
+                continue
+            current_value = current.get(key)
+            if key == "groupId":
+                # the live readback may key the group as an int while the
+                # desired row carries the string form — same group.
+                if str(current_value) != str(value):
+                    return False
+            elif current_value != value:
+                return False
+    return True
+
+
+def _cluster_members_present(payload: Any) -> bool:
+    """True when a ``GET /cluster`` readback shows cluster members.
+
+    Shape [U] (the probe verified an existing cluster: SPR1,
+    ``inSync:true``) — any non-empty member-ish key counts; a list
+    payload is walked per element.
+    """
+    if isinstance(payload, list):
+        return any(_cluster_members_present(item) for item in payload)
+    if not isinstance(payload, dict):
+        return False
+    for key in _CLUSTER_MEMBER_KEYS:
+        value = payload.get(key)
+        if isinstance(value, (list, dict)) and value:
+            return True
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
+          **kwargs: Any) -> Any:
+    """``io.call`` with every record the call creates stamped
+    ``nePk_source`` — success or typed error, the ledger is the evidence
+    and the stamp rides it into ``report["calls"]``."""
+    before = len(io.calls)
+    try:
+        return io.call(STAGE, "orch", method, path, **kwargs)
+    finally:
+        for record in io.calls[before:]:
+            record["nePk_source"] = ne_pk_source
+
+
+def _validate_deployment(io: StageIO, ne_pk_source: str, appliance: Appliance,
+                         ne_pk: str, payload: dict[str, Any]) -> int:
+    """``POST /deployment/validate`` until ``err`` is null; returns the
+    attempt count.  A never-clearing ``err`` (or an unrecognized response
+    shape) raises BEFORE the apply can land — validate is the
+    authoritative gate for the payload being field-correct."""
+    from ..http import scrub  # lazy: dry-run never loads pipeline.http
+
+    for attempt in range(1, _VALIDATE_ATTEMPTS + 1):
+        response = _call(io, ne_pk_source, "POST", "/deployment/validate",
+                         params={"nePk": ne_pk}, json=payload, id_field="err")
+        if not isinstance(response, dict):
+            raise ValueError(
+                f"deployment validate for {appliance} ({ne_pk}) returned "
+                f"an unrecognized shape {scrub(response)!r} — refusing to "
+                f"apply blind"
+            )
+        err = response.get("err")
+        if _err_clear(err):
+            return attempt
+        if attempt >= _VALIDATE_ATTEMPTS:
+            raise ValueError(
+                f"deployment validate for {appliance} ({ne_pk}) still "
+                f"reports err after {_VALIDATE_ATTEMPTS} attempt(s): "
+                f"{scrub(err)!r}"
+            )
+        time.sleep(_VALIDATE_RETRY_SECONDS)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _cluster_read(io: StageIO, ne_pk_source: str, code: str) -> Any:
+    """``GET /cluster?clusterName=<code>&cached=false`` — 404 (NotFound)
+    is tolerated as "cluster absent" (a not-yet-initialized site's most
+    natural REST reading); every other failure propagates."""
+    from ..http import NotFound  # lazy: dry-run never loads pipeline.http
+
+    try:
+        return _call(io, ne_pk_source, "GET", "/cluster",
+                     params={"clusterName": code, "cached": "false"})
+    except NotFound:
+        return None
+
+
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 4); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible input/gate failure).
+    Call order: ``GET /appliance/approved`` (nePk reconciliation) ->
+    per appliance: validate -> apply -> wizard (wizard lane) ->
+    VRRP read-gate -> POST; then edge_ha: ``GET /cluster`` gate ->
+    ``POST /cluster/initForEdgeHA`` (IP body) -> verify readback ->
+    ``POST /appliance/saveChanges``.
+    """
+    # ---- pre-call validation: fail BEFORE any live write, never partial
+    mgmt_ips = _expected_mgmt_ips(ctx)
+    if ctx.is_edge_ha:
+        missing = [app for app, ip in mgmt_ips.items() if not ip]
+        if missing:
+            raise ValueError(
+                f"execute needs manifest 'appliance_mgmt_ips' for "
+                f"{', '.join(missing)} — cluster init takes the pair's "
+                f"MANAGEMENT IP addresses (a nePk body returns true but "
+                f"leaves the pair Stand-alone; mgmt0 is DHCP in the lab, "
+                f"so the addresses are operator-supplied, see "
+                f"docs/execute-plan.md stage 3)"
+            )
+
+    # ---- nePk reconciliation (biggest first-execute risk) --------------
+    rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    ne_pks: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    ne_pk_detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        hostname = ctx.hostnames[appliance]
+        row = _match_approved(rows, hostname)
+        if row is None:
+            seen = ", ".join(sorted(
+                {_row_hostname(other) or "<no hostname>" for other in rows}
+            )) or "<empty>"
+            raise ValueError(
+                f"appliance {appliance} (hostname {hostname!r}) not found "
+                f"in GET /appliance/approved — matched by HOSTNAME never "
+                f"by order; approved rows show: {seen}"
+            )
+        ne_pk = _row_ne_pk(row)
+        if ne_pk is None:
+            raise ValueError(
+                f"approved row for {appliance} (hostname {hostname!r}) "
+                f"carries no nePk-looking id — refusing to deploy onto a "
+                f"guessed nePk"
+            )
+        build_time = ctx.ne_pk(appliance)
+        source = "allocated" if ne_pk == build_time else "reconciled"
+        ne_pks[appliance] = ne_pk
+        sources[appliance] = source
+        ne_pk_detail.append({
+            "appliance": appliance,
+            "hostname": hostname,
+            "nePk": ne_pk,
+            "build_time_nePk": build_time,
+            "nePk_source": source,
+        })
+    distinct = set(sources.values())
+    aggregate_source = distinct.pop() if len(distinct) == 1 else "mixed"
+
+    # ---- per appliance: validate -> apply -> wizard -> VRRP gate --------
+    deployment_detail: list[dict[str, Any]] = []
+    wizard_detail: list[dict[str, Any]] = []
+    vrrp_detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        ne_pk = ne_pks[appliance]
+        source = sources[appliance]
+        payload = build_deployment(ctx, appliance)
+        if payload is None:  # pragma: no cover - guarded by appliances
+            continue
+        attempts = _validate_deployment(io, source, appliance, ne_pk, payload)
+        _call(io, source, "POST", "/appliance/rest",
+              params={"nePk": ne_pk, "url": "deployment"}, json=payload)
+        deployment_detail.append({
+            "appliance": appliance, "nePk": ne_pk,
+            "validate_attempts": attempts, "applied": True,
+        })
+        if ctx.lane != "preconfig_ztp":
+            wizard = build_wizard(ctx, appliance, payload)
+            response = _call(io, source, "POST", "/gms/applianceWizard/apply",
+                             params={"nePk": ne_pk}, json=wizard["body"],
+                             id_field="actionGroupId")
+            action_group_id = None
+            if isinstance(response, dict):
+                action_group_id = response.get("actionGroupId")
+            wizard_detail.append({
+                "appliance": appliance, "applied": True,
+                "actionGroupId": action_group_id,
+            })
+        vrrp_rows = build_vrrp(ctx, appliance, payload)
+        if not vrrp_rows:
+            vrrp_detail.append(
+                {"appliance": appliance, "skipped": "no vrrp instances"})
+            continue
+        readback = _call(io, source, "GET", "/appliance/rest",
+                         params={"nePk": ne_pk, "url": "vrrp"})
+        identical = _vrrp_identical(vrrp_rows, _vrrp_readback_rows(readback))
+        if identical:
+            vrrp_detail.append({
+                "appliance": appliance, "readback_identical": True,
+                "posted": False,
+            })
+        else:
+            _call(io, source, "POST", "/appliance/rest",
+                  params={"nePk": ne_pk, "url": "vrrp"}, json=vrrp_rows)
+            vrrp_detail.append({
+                "appliance": appliance, "readback_identical": False,
+                "posted": True,
+            })
+
+    # ---- cluster init (edge_ha) + saveChanges --------------------------
+    cluster_detail: dict[str, Any] | None = None
+    save_detail: dict[str, Any] = {
+        "fired": False,
+        "reason": "not edge_ha — no cluster init, nothing to push",
+    }
+    if ctx.is_edge_ha:
+        read = _cluster_read(io, aggregate_source, ctx.code)
+        members_before = _cluster_members_present(read)
+        cluster_detail = {
+            "clusterName": ctx.code,
+            "members_present_before": members_before,
+            "initialized": False,
+        }
+        if members_before:
+            cluster_detail["skipped"] = "members present"
+            save_detail = {
+                "fired": False,
+                "reason": "cluster members present — init skipped, "
+                          "nothing to push",
+            }
+        else:
+            # NOTE: management IPs, NOT the dry-run artifact's nePk list —
+            # a nePk body returns true but leaves the pair Stand-alone.
+            _call(io, aggregate_source, "POST", "/cluster/initForEdgeHA",
+                  json=[mgmt_ips[app] for app in ctx.appliances])
+            verify = _cluster_read(io, aggregate_source, ctx.code)
+            members_after = _cluster_members_present(verify)
+            cluster_detail.update({
+                "initialized": True,
+                "members_present_after": members_after,
+                "inSync": (verify.get("inSync")
+                           if isinstance(verify, dict) else None),
+            })
+            if not members_after:
+                raise ValueError(
+                    f"cluster init for {ctx.code} did not populate members "
+                    f"— GET /cluster?clusterName={ctx.code} still shows "
+                    f"none (a false/true reply is not the gate; the "
+                    f"readback is)"
+                )
+            # saveChanges pushes the init (proven phase 9.5 step 5).
+            _call(io, aggregate_source, "POST", "/appliance/saveChanges",
+                  json={"nePks": [ne_pks[app] for app in ctx.appliances]})
+            save_detail = {
+                "fired": True,
+                "reason": "cluster init landed — pushed",
+            }
+
+    return {
+        "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+        "deployment": deployment_detail,
+        "wizard": (wizard_detail if wizard_detail
+                   else {"skipped": "preconfig_ztp lane"}),
+        "vrrp": vrrp_detail,
+        "cluster": cluster_detail,
+        "saveChanges": save_detail,
+    }
+
+
+def _execute_summary(detail: Mapping[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    entries = detail["ne_pk"]["appliances"]
+    pks = ", ".join(str(entry["nePk"]) for entry in entries)
+    sources = {str(entry["nePk_source"]) for entry in entries}
+    source_note = sources.pop() if len(sources) == 1 else "mixed"
+    parts = [
+        f"deployed {len(entries)} appliance(s) ({pks}; hostname-matched, "
+        f"nePk_source {source_note})"
+    ]
+    wizard = detail["wizard"]
+    if isinstance(wizard, list):
+        parts.append(f"wizard applied x{len(wizard)}")
+    else:
+        parts.append("wizard skipped (preconfig_ztp lane)")
+    vrrp = detail["vrrp"]
+    posted = sum(1 for row in vrrp if row.get("posted"))
+    identical = sum(1 for row in vrrp if row.get("readback_identical"))
+    skipped = sum(1 for row in vrrp if "skipped" in row)
+    if posted:
+        parts.append(f"vrrp: {posted} posted")
+    if identical:
+        parts.append(f"vrrp: {identical} identical (no POST)")
+    if skipped:
+        parts.append(f"vrrp: {skipped} appliance(s) without instances")
+    cluster = detail["cluster"]
+    if cluster is None:
+        parts.append("no cluster lane (not edge_ha)")
+    elif cluster.get("initialized"):
+        parts.append(f"cluster {cluster['clusterName']} initialized, "
+                     f"saveChanges pushed")
+    else:
+        parts.append(f"cluster {cluster['clusterName']} members present — "
+                      f"init + saveChanges skipped")
+    return "; ".join(parts)
+
+
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write deploy/wizard/vrrp (+ cluster-init) artifacts.
 
@@ -602,4 +1111,21 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     )
     if ctx.lane == "preconfig_ztp":
         summary += "; wizard-*.json omitted (preconfig_ztp lane)"
-    return StageResult(STAGE, True, artifacts, summary)
+    if io.dry_run:
+        # Byte-identical dry-run output: the live corrections live only
+        # in the execute block below (issue #33 chunk 4, AC "dry-run
+        # parity").
+        return StageResult(STAGE, True, artifacts, summary)
+
+    # ---- execute (issue #33 chunk 4) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io)
+    except (HttpCallError, ValueError, SourcePayloadMissing) as exc:
+        # io.call already recorded the failed attempt in the ledger; the
+        # mapped error text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("deploy-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
