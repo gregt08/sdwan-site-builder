@@ -907,7 +907,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             raise ValueError(
                 f"appliance {appliance} (hostname {hostname!r}) not found "
                 f"in GET /appliance/approved — matched by HOSTNAME never "
-                f"by order; approved rows show: {seen}"
+                f"by order; approved rows show: {seen}. If the EC-Vs are "
+                "not yet registered: the scripted registration stage "
+                "(follow-up work) boot/tags them; until it lands, boot "
+                "the lab, register the EC-Vs in the Aruba Cloud Portal "
+                "(they are tagged CODE-EC01/CODE-EC02 by default), let "
+                "the Orchestrator discover them, then re-run execute — "
+                "earlier stages are idempotent."
             )
         ne_pk = _row_ne_pk(row)
         if ne_pk is None:

@@ -1,8 +1,10 @@
 """Issue #33 chunk 9 — eve_lab execute: paramiko upload with
-running-refusal, server-side backup, tmp+atomic-mv install, and sha256
-readback.  Mocked seam only: the module-level ``ssh_connect`` is
-monkeypatched, so NO test ever opens a socket and the autouse conftest
-fence stays untouched and untripped.
+skip-when-running (amended 2026-12-07 per Greg: a running lab is never
+overwritten and never refuses — the upload is skipped so the chain can
+proceed against the live lab), server-side backup, tmp+atomic-mv
+install, and sha256 readback.  Mocked seam only: the module-level
+``ssh_connect`` is monkeypatched, so NO test ever opens a socket and the
+autouse conftest fence stays untouched and untripped.
 
 Covers the chunk-9 acceptance criteria:
 
@@ -10,8 +12,8 @@ Covers the chunk-9 acceptance criteria:
    atomic mv -> chown/chmod -> sha256 readback; EXACT server-command /
    sftp sequence asserted; detail carries the backup path + verified
    sha256;
-2. refuse-when-running — stage ``ok: False``, zero writes, legible
-   summary naming the lab;
+2. running lab — upload SKIPPED (stage ok True, zero writes, the skip
+   recorded in the execute artifact);
 3. backup ordering — ``cp`` happens before ANY upload command; absent
    file -> no backup attempt, skip reason recorded;
 4. readback mismatch — stage fails, summary names the mismatch, no
@@ -317,30 +319,38 @@ def test_execute_happy_path_exact_sequence(
         assert FAKE_KEY_TEXT not in path.read_text(encoding="utf-8")
 
 
-# ------------------------------------------------------ refuse-when-running
-def test_execute_refuse_when_running_zero_writes(
+# ------------------------------------------------- running-lab = skip
+def test_execute_running_lab_skips_upload_zero_writes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC2: the running-check reports live -> stage ok False, ZERO
-    writes (no sftp, no cp/mv/chown/chmod), legible summary naming the
-    lab, no execute artifact."""
+    """AC2 (amended 2026-12-07 per Greg: skip, never refuse): the
+    running-check reports live -> stage ok True, the upload is SKIPPED
+    (a running lab is never overwritten), zero writes, the summary says
+    skipped, the execute artifact records the skip — and the chain
+    proceeds against the live lab."""
     set_eve_env(monkeypatch, tmp_path)
     fake = FakeEve(running=3)
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
 
-    assert result.ok is False
-    assert result.summary.startswith("ValueError:")
-    assert "SPR1.unl" in result.summary
+    assert result.ok is True, result.summary
+    assert "upload SKIPPED" in result.summary
     assert "RUNNING" in result.summary
     assert "3 live process line" in result.summary
+    assert "never overwritten" in result.summary
     # zero writes: only the read-only running check ever ran
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
         "ps aux | grep -F -- SPR1 | grep -v grep | wc -l",
     ]
     assert fake.puts == []
+    assert fake.closed == 1
     assert len(io.calls) == 1 and io.calls[0]["ok"] is True
-    assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
+    # the skip is recorded in the execute artifact
+    detail = execute_detail(tmp_path)
+    assert detail["skipped"] == "running"
+    assert detail["running_check"] == {"live_process_lines": 3}
+    assert "upload skipped, a running lab is never overwritten" \
+        in detail["reason"]
     # dry-run-style artifacts stay on disk
     assert (tmp_path / "out" / "SPR1.unl").exists()
     assert (tmp_path / "out" / "identity-map.json").exists()
