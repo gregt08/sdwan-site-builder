@@ -1,0 +1,599 @@
+"""Issue #33 chunk 5 — preconfig_ztp execute: form validate/create with
+tag-based EC-V staging and the preconfiguration list-gate.  Mocked
+transport only: the autouse socket fence stays untouched — every HTTP
+attempt is faked at the pipeline.http transport seam, so no test
+constructs a real socket.
+
+Covers the chunk-5 acceptance criteria:
+
+1. happy path — exact call sequence (list-gate GET -> validate POST ->
+   create POST per appliance), the create FORM asserting
+   ``tag == appliance_tags[appliance]`` and ``serialNum == ""``;
+2. list-gate — a pre-seeded same-name preconfig -> validate/create
+   skipped, stage ``ok: True``, skip reason recorded, zero POSTs
+   (dispatch list asserted EXACTLY, not just success);
+3. missing ``appliance_tags`` (or one appliance) in execute mode ->
+   ``ok: False``, legible summary naming the key, zero dispatches;
+4. validate failure (err payload) -> create never dispatched, the
+   validate reason surfaced;
+5. dry-run parity — byte-identical artifacts + summary, no
+   ``preconfig-execute.json``, no calls.
+
+No env VALUE is ever printed; fake tokens are obvious placeholders.  No
+serial value appears anywhere: a virtual EC-V's serial is
+portal-assigned at registration and can never be staged (Greg's
+correction, 2026-12-07).
+"""
+from __future__ import annotations
+
+import base64
+import email.message
+import io
+import json
+import urllib.error
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipeline import build_site
+from pipeline import http as http_module
+from pipeline.ctx import BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import StageIO
+from pipeline.stages import preconfig_ztp
+
+#: Obviously-fake credentials — never real values, never printed.
+ENV: dict[str, str] = {
+    "ORCH_HOST": "https://orch.example/",
+    "ORCH_API_KEY": "fake-orch-key-chunk5",
+    "MIST_TOKEN": "fake-mist-token-chunk5",
+    "MIST_ORG_ID": "org-uuid-chunk5",
+}
+
+ORCH_BASE = "https://orch.example/gms/rest"
+
+LIST_URL = ORCH_BASE + "/gms/appliance/preconfiguration"
+VALIDATE_URL = LIST_URL + "/validate"
+CREATE_URL = LIST_URL
+
+
+# ------------------------------------------------------------- fixtures
+def spring_manifest(*, with_tags: bool = True,
+                    partial_tags: bool = False) -> dict[str, Any]:
+    """Spring-Taylor shaped manifest on the ``preconfig_ztp`` lane plus
+    the execute-only ``appliance_tags`` mapping this stage consumes."""
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "deployment_lane": "preconfig_ztp",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": True,
+        "deployment_type": "edge_ha",
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited",
+                              "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+    }
+    if with_tags:
+        if partial_tags:
+            # Only ec01 tagged — ec02 must be named as missing.
+            manifest["appliance_tags"] = {"ec01": "SPR1-EC01"}
+        else:
+            manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
+                                          "ec02": "SPR1-EC02"}
+    return manifest
+
+
+def write_manifest(tmp_path: Path, **kwargs: Any) -> Path:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(spring_manifest(**kwargs)), encoding="utf-8")
+    return path
+
+
+class FakeTransport:
+    """Records (method, url, headers, body, timeout); replays scripted
+    outcomes — the same seam the chunk-1/2/3/4 suites fake."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+        self.outcomes: list[Any] = []
+
+    def add(self, *outcomes: Any) -> "FakeTransport":
+        self.outcomes.extend(outcomes)
+        return self
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.seen.append({
+            "method": request.get_method(),
+            "url": request.full_url,
+            "headers": headers,
+            "body": request.data,
+            "timeout": timeout,
+        })
+        if not self.outcomes:
+            return 200, b"{}"
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        _tag, status, body = outcome
+        return status, body
+
+
+def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
+    """A REAL HTTPError (fp-backed) — the type ExecuteHttp must map."""
+    return urllib.error.HTTPError(
+        "https://orch.example/gms/rest/x", code, f"HTTP {code}",
+        email.message.Message(), io.BytesIO(body),
+    )
+
+
+def ok(payload: Any) -> tuple[str, int, bytes]:
+    return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+
+def make_io(tmp_path: Path, fake: FakeTransport) -> StageIO:
+    """Direct StageIO seam: injected ExecuteHttp + fake transport."""
+    ledger = CallLedger()
+    provider = Provider(name="orch", base=ORCH_BASE,
+                        headers={"X-Auth-Token": "fake-orch-key-chunk5"})
+    return StageIO(dry_run=False, out_dir=tmp_path / "out",
+                   http=ExecuteHttp({"orch": provider}, ledger,
+                                    transport=fake))
+
+
+def make_ctx(**kwargs: Any) -> BuildContext:
+    return BuildContext.from_manifest(spring_manifest(**kwargs))
+
+
+def form_of(seen_entry: dict[str, Any]) -> dict[str, list[str]]:
+    """The urlencoded FORM body a dispatched POST carried, parsed."""
+    assert seen_entry["headers"]["content-type"] == (
+        "application/x-www-form-urlencoded")
+    return urllib.parse.parse_qs(seen_entry["body"].decode("utf-8"),
+                                 keep_blank_values=True)
+
+
+def detail_of(tmp_path: Path) -> dict[str, Any]:
+    return json.loads((tmp_path / "out" / "preconfig-execute.json")
+                     .read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------- scripted worlds
+#: The list-gate rows carry names (the probe saw only an empty list, so
+#: the row shape is [U] — dicts with a name key is the pyedgeconnect
+#: reading).  No serial values anywhere: matching is by NAME here and
+#: by TAG in the create form.
+PRECONFIG_ROWS: list[dict[str, Any]] = [
+    {"id": 71, "name": "Spring-Taylor-EC01"},
+    {"id": 72, "name": "Spring-Taylor-EC02"},
+]
+
+
+def happy_outcomes() -> tuple[Any, ...]:
+    """Empty preconfig list, both appliances staged: the full 5-call run."""
+    return (
+        ok([]),                    # 1 GET  list-gate
+        ok({"err": None}),         # 2 POST validate ec01
+        ok({"id": 501}),           # 3 POST create  ec01
+        ok({"err": None}),         # 4 POST validate ec02
+        ok({"id": 502}),           # 5 POST create  ec02
+    )
+
+
+# ------------------------------------------------------------ happy path
+def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
+    """AC1: exact call sequence per appliance (list-gate GET -> validate
+    POST -> create POST), create FORM asserting the manifest tag and an
+    EMPTY serialNum, configData round-tripping the rendered YAML."""
+    fake = FakeTransport().add(*happy_outcomes())
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    seen = fake.seen
+    assert [call["method"] for call in seen] == [
+        "GET", "POST", "POST", "POST", "POST",
+    ]
+    assert [call["url"] for call in seen] == [
+        LIST_URL, VALIDATE_URL, CREATE_URL, VALIDATE_URL, CREATE_URL,
+    ]
+
+    # the stage's existing naming: preconfigs are named after hostnames
+    assert (tmp_path / "out" / "preconfig-ec01.yaml").exists()
+
+    for index, (appliance, tag, preconfig_id) in enumerate(
+            (("ec01", "SPR1-EC01", 501), ("ec02", "SPR1-EC02", 502)), start=1):
+        validate_form = form_of(seen[index * 2 - 1])
+        create_form = form_of(seen[index * 2])
+        for form in (validate_form, create_form):
+            # the pyedgeconnect 0.16.0a1 FORM contract, field for field
+            assert set(form) == set(preconfig_ztp.FORM_FIELDS)
+            assert form["name"] == [f"Spring-Taylor-{appliance.upper()}"]
+            # TAG-BASED STAGING: the manifest tag, never the empty
+            # dry-run placeholder, and NEVER a serial (portal-assigned
+            # at registration — serialNum stays empty).
+            assert form["tag"] == [tag]
+            assert form["serialNum"] == [""]
+            assert form["autoApply"] == [str(preconfig_ztp.AUTO_APPLY)]
+            yaml_text = (tmp_path / "out" / f"preconfig-{appliance}.yaml"
+                         ).read_text(encoding="utf-8")
+            assert base64.b64decode(form["configData"][0]) \
+                .decode("utf-8") == yaml_text
+            assert form["comment"] == [
+                f"SPR1 {appliance} preconfig "
+                f"(sdwan-site-builder lane=preconfig_ztp)"
+            ]
+
+    # ledger: 5 calls, all ok, validate response ids lifted from "err"
+    calls = io.calls
+    assert [call["seq"] for call in calls] == list(range(1, 6))
+    assert all(call["ok"] for call in calls)
+    assert calls[1]["path"] == "/gms/appliance/preconfiguration/validate"
+    assert calls[2]["path"] == "/gms/appliance/preconfiguration"
+
+    # execute-only artifact records the tag-based staging
+    detail = detail_of(tmp_path)
+    assert detail["list_gate"] == {"preconfigs": 0,
+                                   "route": "/gms/appliance/preconfiguration"}
+    assert detail["appliances"] == [
+        {"appliance": "ec01", "name": "Spring-Taylor-EC01",
+         "tag": "SPR1-EC01", "action": "created", "preconfig_id": 501},
+        {"appliance": "ec02", "name": "Spring-Taylor-EC02",
+         "tag": "SPR1-EC02", "action": "created", "preconfig_id": 502},
+    ]
+    assert result.summary == (
+        "execute: 2 preconfig(s) staged by tag, 0 skipped (list-gate)"
+    )
+    # the dry-run artifacts stay first, the execute detail last
+    assert result.artifacts[0] == "preconfig-ec01.yaml"
+    assert result.artifacts[-1] == "preconfig-execute.json"
+    # no serial value ever recorded
+    assert "serialNum" not in json.dumps(detail)
+
+
+# --------------------------------------------------------- idempotency
+def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
+    """AC2 + AC5: pre-seeded same-name preconfigs -> validate/create
+    skipped, stage ok, skip reason recorded — and the dispatch list is
+    asserted EXACTLY (zero POSTs, not just success)."""
+    fake = FakeTransport().add(ok(PRECONFIG_ROWS))
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    # exact dispatch list: one GET, nothing else
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", LIST_URL),
+    ]
+    assert fake.outcomes == []
+    assert len(io.calls) == 1 and io.calls[0]["ok"]
+    detail = detail_of(tmp_path)
+    assert detail["list_gate"]["preconfigs"] == 2
+    assert detail["appliances"] == [
+        {"appliance": "ec01", "name": "Spring-Taylor-EC01",
+         "tag": "SPR1-EC01", "action": "skipped",
+         "reason": "preconfig with the same name exists (list-gate)"},
+        {"appliance": "ec02", "name": "Spring-Taylor-EC02",
+         "tag": "SPR1-EC02", "action": "skipped",
+         "reason": "preconfig with the same name exists (list-gate)"},
+    ]
+    assert result.summary == (
+        "idempotent re-run: 2 preconfig(s) already staged (list-gate), 0 POSTs"
+    )
+
+
+def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
+    """One preconfig already staged, one not -> exactly one validate +
+    create pair, the existing one skipped with its reason."""
+    fake = FakeTransport().add(
+        ok(PRECONFIG_ROWS[:1]),   # only ec01's preconfig exists
+        ok({"err": None}),        # validate ec02
+        ok({"id": 502}),          # create  ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert [call["method"] for call in fake.seen] == [
+        "GET", "POST", "POST",
+    ]
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0]["action"] == "skipped"
+    assert "list-gate" in detail["appliances"][0]["reason"]
+    assert detail["appliances"][1] == {
+        "appliance": "ec02", "name": "Spring-Taylor-EC02",
+        "tag": "SPR1-EC02", "action": "created", "preconfig_id": 502,
+    }
+    assert result.summary == (
+        "execute: 1 preconfig(s) staged by tag, 1 skipped (list-gate)"
+    )
+
+
+def test_execute_list_gate_matches_case_insensitive(tmp_path: Path) -> None:
+    """A differently-cased preconfig name still gates ([U] row shape —
+    Orchestrator names are matched like chunk 3 matched tags)."""
+    fake = FakeTransport().add(ok([
+        {"name": "spring-taylor-ec01"},
+        {"name": "SPRING-TAYLOR-EC02"},
+    ]))
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert [call["method"] for call in fake.seen] == ["GET"]
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0]["action"] == "skipped"
+
+
+# ------------------------------------------------- missing tags (gate)
+def test_execute_missing_tags_fails_before_any_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC3 via the full run: no ``appliance_tags`` in execute mode ->
+    ok False, legible summary naming the key and citing the plan, zero
+    dispatches, nothing in the ledger."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    fake = FakeTransport()  # nothing scripted: any call would 200 b"{}"
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, with_tags=False), tmp_path / "out",
+        stages="preconfig_ztp", dry_run=False, seed_path="none", echo=False,
+    )
+
+    assert exit_code == 1 and report["ok"] is False
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    stage = by_name["preconfig_ztp"]
+    assert stage["ok"] is False
+    assert stage["summary"].startswith("ValueError:")
+    assert "appliance_tags" in stage["summary"]
+    assert "docs/execute-plan.md" in stage["summary"]
+    assert fake.seen == []          # zero dispatches, zero sockets
+    assert report["calls"] == []    # nothing landed, nothing failed
+    assert report["landed_calls"] == 0
+
+
+def test_execute_missing_one_appliance_tag_fails_before_any_call(
+        tmp_path: Path) -> None:
+    """AC3, direct seam: ec02 missing from the mapping -> the summary
+    names ec02 specifically; nothing is dispatched for ec01 either."""
+    fake = FakeTransport()
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(partial_tags=True), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "appliance_tags" in result.summary
+    assert "ec02" in result.summary
+    assert "serial" in result.summary.lower()
+    assert fake.seen == []
+    assert io.calls == []
+
+
+# ------------------------------------------------------------ validate
+def test_execute_validate_failure_stops_before_create(
+        tmp_path: Path) -> None:
+    """AC4: validate reports err (the invalid content is named) -> the
+    create POST is never dispatched and the stage fails with the
+    validate reason surfaced."""
+    fake = FakeTransport().add(
+        ok([]),
+        ok({"err": ["Template Group 'SEC' does not exist on Orchestrator"]}),
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "SEC" in result.summary               # the reason surfaced
+    assert "create POST was not sent" in result.summary
+    # only the list-gate + the failing validate ever left the building
+    assert [call["method"] for call in fake.seen] == ["GET", "POST"]
+    assert fake.outcomes == []  # ec02's validate was never dispatched
+    assert not (tmp_path / "out" / "preconfig-execute.json").exists()
+
+
+def test_execute_validate_err_dict_shape(tmp_path: Path) -> None:
+    """A dict-shaped err (another [U] spelling) also stops the create."""
+    fake = FakeTransport().add(
+        ok([]),
+        ok({"err": {"templateGroups": "unknown group 'PEER-PRIORITY'"}}),
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "PEER-PRIORITY" in result.summary
+    assert len(fake.seen) == 2
+
+
+def test_execute_validate_unrecognized_shape_stops_before_create(
+        tmp_path: Path) -> None:
+    """A non-dict validate reply is refused — never create blind."""
+    fake = FakeTransport().add(
+        ok([]),
+        ok("OK"),   # a bare string: not a shape the contract names
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "unrecognized shape" in result.summary
+    assert len(fake.seen) == 2
+
+
+# ------------------------------------------------ transport-level failure
+def test_execute_failure_mid_validate_via_run_build(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failure at the validate POST (HTTP 500) -> stage ok False, the
+    list-gate call landed, mapped error in the summary, create never
+    dispatched, no secret VALUE reaches the report."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    fake = FakeTransport().add(
+        ok([]),                        # 1 landed (list-gate)
+        http_error(500, b"orch exploded"),   # 2 fails
+        ok({"id": 501}),               # create — never reached
+    )
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path), tmp_path / "out",
+        stages="preconfig_ztp", dry_run=False, seed_path="none", echo=False,
+    )
+
+    assert exit_code == 1 and report["ok"] is False
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    stage = by_name["preconfig_ztp"]
+    assert stage["ok"] is False
+    assert stage["summary"].startswith("ServerError:")
+    assert "HTTP 500" in stage["summary"]
+    # the in-stage catch keeps the artifact list in the failing result
+    assert "preconfig-ec01.yaml" in stage["artifacts"]
+    assert report["landed_calls"] == 1
+    assert report["failed_calls"] == 1
+    calls = report["calls"]
+    assert [call["seq"] for call in calls] == [1, 2]
+    assert [call["ok"] for call in calls] == [True, False]
+    assert calls[1]["status"] == "500"
+    assert "orch exploded" in str(calls[1]["error"])
+    # the create POST was never dispatched
+    assert len(fake.outcomes) == 1
+    # no secret VALUE ever reaches the report
+    assert ENV["ORCH_API_KEY"] not in json.dumps(report)
+
+
+def test_execute_happy_path_via_run_build(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end execute smoke through run_build's env->provider
+    injection (stage selected explicitly, earlier stages not needed):
+    exit 0, all five calls landed ok, report carries the detail."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    fake = FakeTransport().add(*happy_outcomes())
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path), tmp_path / "out",
+        stages="preconfig_ztp", dry_run=False, seed_path="none", echo=False,
+    )
+
+    assert exit_code == 0 and report["ok"] is True
+    assert report["dry_run"] is False
+    assert report["landed_calls"] == 5
+    assert report["failed_calls"] == 0
+    assert all(call["ok"] for call in report["calls"])
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    stage = by_name["preconfig_ztp"]
+    assert stage["ok"] is True
+    assert "2 preconfig(s) staged by tag" in stage["summary"]
+    assert "preconfig-execute.json" in stage["artifacts"]
+    # form bodies never reach the ledger/report (only the report's own
+    # fields do) — and no secret value is in there either
+    text = json.dumps(report)
+    assert ENV["ORCH_API_KEY"] not in text
+    assert "configData" not in text
+
+
+# -------------------------------------------------------- dry-run parity
+def test_dry_run_output_unchanged(tmp_path: Path) -> None:
+    """AC6: dry-run keeps the exact historical artifacts and summary —
+    no calls, no preconfig-execute.json, the forms still carry the
+    empty tag placeholder (corrections live only in execute)."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert result.artifacts == [
+        "preconfig-ec01.yaml", "preconfig-validate-ec01.json",
+        "preconfig-create-ec01.json", "preconfig-ec02.yaml",
+        "preconfig-validate-ec02.json", "preconfig-create-ec02.json",
+    ]
+    # the exact pre-execute summary string
+    assert result.summary == (
+        "preconfig_ztp: 2 preconfig YAML(s) + validate/create form-data "
+        "(autoApply=false)"
+    )
+    assert io.calls == []
+    assert not (tmp_path / "out" / "preconfig-execute.json").exists()
+    # dry-run artifact bytes unchanged: tag/serialNum stay the empty
+    # placeholders (the manifest tag is execute-only)
+    create = json.loads((tmp_path / "out" / "preconfig-create-ec01.json")
+                        .read_text(encoding="utf-8"))
+    assert create["data"]["tag"] == ""
+    assert create["data"]["serialNum"] == ""
+    assert "appliance_tags" not in json.dumps(create)
+
+
+def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
+    """The dry-run stage never reaches io.call (which would raise
+    NetworkDisabled) — execute wiring is invisible on this path."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    preconfig_ztp.run(make_ctx(with_tags=False), io)
+    assert io.calls == []
+    assert not (tmp_path / "out" / "preconfig-execute.json").exists()
+
+
+# ------------------------------------------------------------ helpers
+def test_row_name_shapes() -> None:
+    """The list row shape is [U] (probe saw an empty list) — extraction
+    is defensive across the known spellings."""
+    assert preconfig_ztp._row_name({"name": "X-EC01"}) == "X-EC01"
+    assert preconfig_ztp._row_name({"preconfigName": "Y-EC02"}) == "Y-EC02"
+    assert preconfig_ztp._row_name(" Z-EC01 ") == "Z-EC01"
+    assert preconfig_ztp._row_name({"id": 5}) == ""
+    assert preconfig_ztp._row_name(None) == ""
+
+
+def test_err_clear_shapes() -> None:
+    assert preconfig_ztp._err_clear(None) is True
+    assert preconfig_ztp._err_clear("") is True
+    assert preconfig_ztp._err_clear([]) is True
+    assert preconfig_ztp._err_clear({}) is True
+    assert preconfig_ztp._err_clear(["bad group"]) is False
+    assert preconfig_ztp._err_clear("bad group") is False
+
+
+def test_preconfig_id_shapes() -> None:
+    assert preconfig_ztp._preconfig_id({"id": 501}) == 501
+    assert preconfig_ztp._preconfig_id({"preconfigId": "x9"}) == "x9"
+    assert preconfig_ztp._preconfig_id({"result": True}) is None
+    assert preconfig_ztp._preconfig_id("ok") is None
+    assert preconfig_ztp._preconfig_id(None) is None
