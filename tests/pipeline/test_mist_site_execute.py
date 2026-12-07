@@ -1,0 +1,1148 @@
+"""Issue #33 chunk 7 — mist_site execute: guarded site create with a
+field-by-field readback gate, broadcastCli, fresh-code registration
+(code VALUE never recorded), inventory assign gate.  Mocked transport
+only: the autouse socket fence stays untouched — every HTTP attempt is
+faked at the pipeline.http transport seam, so no test constructs a real
+socket.
+
+Covers the chunk-7 acceptance criteria:
+
+1. happy path — exact call sequence (approved reconcile -> sites gate
+   GET -> create POST -> readback GET -> broadcastCli -> per appliance
+   fresh code + apply -> inventory gate GET -> assign PUT), exact
+   bodies, ``site_id`` in the execute detail, provider routing (mist
+   for sites/inventory, ORCH for broadcastCli/registration — the
+   Orchestrator proxies the ECV's Mist onboarding);
+2. SECRET RULE — the registration JWT fixture VALUES appear in NO
+   ledger record, NO artifact, NO summary, NO report.json; only
+   ``code_received: true`` is recorded; a grep test walks the literal
+   JWT strings through every ``out/*.json`` file;
+3. idempotent re-run — site exists (create skipped, site_id kept),
+   MACs already assigned (no inventory PUT), and registration applies
+   with a FRESH code each run (never a reused one);
+4. readback failure — a created site missing a requested field fails
+   the stage naming the field, before broadcastCli dispatches;
+5. nePk reconciliation — divergent approved nePks ride every
+   broadcastCli/registration URL+body; a hostname missing from approved
+   fails legibly BEFORE any write;
+6. failure at call N — prior calls in ``report["landed_calls"]``,
+   stage ``ok: False``, later stages skipped;
+7. dry-run parity — byte-identical artifacts + summary, no calls, no
+   ``mist-site-execute.json``.
+
+No env VALUE is ever printed; fake tokens are obvious placeholders.
+"""
+from __future__ import annotations
+
+import email.message
+import io as _io
+import json
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipeline import build_site
+from pipeline import http as http_module
+from pipeline.ctx import Appliance, BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import StageIO
+from pipeline.stages import mist_site, orch_extras
+
+#: Obviously-fake credentials — never real values, never printed.
+ENV: dict[str, str] = {
+    "ORCH_HOST": "https://orch.example/",
+    "ORCH_API_KEY": "fake-orch-key-chunk7",
+    "MIST_TOKEN": "fake-mist-token-chunk7",
+    "MIST_ORG_ID": "org-uuid-chunk7",
+}
+
+MIST_ORG = "org-uuid-chunk7"
+ORCH_BASE = "https://orch.example/gms/rest"
+MIST_BASE = "https://api.mistsys.com/api/v1"
+
+SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
+INVENTORY_URL = MIST_BASE + f"/orgs/{MIST_ORG}/inventory"
+APPROVED_URL = ORCH_BASE + "/appliance/approved"
+BROADCAST_URL = ORCH_BASE + "/broadcastCli"
+REG_CODE_URL = ORCH_BASE + "/mist/registration-code"
+
+
+def apply_url(ne_pk: str) -> str:
+    return ORCH_BASE + f"/appliance/rest?nePk={ne_pk}&url=mist%2Fregistration"
+
+
+#: Registration-code fixtures — JWT-SHAPED on purpose: the whole point
+#: of the secret-rule tests is that these literal strings never appear
+#: in any ledger record, artifact or report.
+JWT_EC01 = "eyJhbGciOiJIUzI1NiJ9.eyJhcHBJZCI6IkVDMDEifQ.chunk7sig01"
+JWT_EC02 = "eyJhbGciOiJIUzI1NiJ9.eyJhcHBJZCI6IkVDMDIifQ.chunk7sig02"
+#: FRESH pair a re-run would mint — never the run-1 values.
+JWT_EC01_R2 = "eyJhbGciOiJIUzI1NiJ9.eyJycnVuIjoxfQ.chunk7sigR2A"
+JWT_EC02_R2 = "eyJhbGciOiJIUzI1NiJ9.eyJycnVuIjoyfQ.chunk7sigR2B"
+ALL_JWTS = (JWT_EC01, JWT_EC02, JWT_EC01_R2, JWT_EC02_R2)
+
+SITE_ID = "f21a1c72-0000-4000-8000-00000000c701"
+
+#: Appliance MACs — mixed spellings (colonated / bare) on purpose: the
+#: stage compacts to MAC12 for the inventory-row matching.
+MAC01, MAC02 = "5c5c45dd0001", "5c5c45dd0002"
+
+#: wizard lane: the stages that must be skipped when mist_site fails.
+STAGES_AFTER_MIST_SITE = ["console_plan", "verify"]
+
+
+# ------------------------------------------------------------- fixtures
+def spring_manifest(*, with_tags: bool = True,
+                    with_mgmt: bool = True,
+                    with_macs: bool = True) -> dict[str, Any]:
+    """Spring-Taylor shaped manifest (chunk-4/6 spec) + the chunk-7
+    execute-only ``appliance_macs`` mapping."""
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": True,
+        "deployment_type": "edge_ha",
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited",
+                              "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+    }
+    if with_tags:
+        manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
+                                       "ec02": "SPR1-EC02"}
+    if with_mgmt:
+        manifest["appliance_mgmt_ips"] = {"ec01": "192.168.254.11",
+                                          "ec02": "192.168.254.12"}
+    if with_macs:
+        manifest["appliance_macs"] = {"ec01": "5C:5C:45:DD:00:01",
+                                       "ec02": "5C5C45DD0002"}
+    return manifest
+
+
+def write_manifest(tmp_path: Path, manifest: dict[str, Any]) -> Path:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+class FakeTransport:
+    """Records (method, url, headers, body, timeout); replays scripted
+    outcomes — the same seam the chunk-1..6 suites fake."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+        self.outcomes: list[Any] = []
+
+    def add(self, *outcomes: Any) -> "FakeTransport":
+        self.outcomes.extend(outcomes)
+        return self
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.seen.append({
+            "method": request.get_method(),
+            "url": request.full_url,
+            "headers": headers,
+            "body": request.data,
+            "timeout": timeout,
+        })
+        if not self.outcomes:
+            return 200, b"{}"
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        _tag, status, body = outcome
+        return status, body
+
+
+def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
+    """A REAL HTTPError (fp-backed) — the type ExecuteHttp must map."""
+    return urllib.error.HTTPError(
+        "https://orch.example/gms/rest/x", code, f"HTTP {code}",
+        email.message.Message(), _io.BytesIO(body),
+    )
+
+
+def ok(payload: Any) -> tuple[str, int, bytes]:
+    return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+
+def make_io(tmp_path: Path, fake: FakeTransport) -> StageIO:
+    """Direct StageIO seam: BOTH providers registered (mist_site routes
+    sites/inventory to mist, broadcastCli/registration to orch)."""
+    ledger = CallLedger()
+    providers = {
+        "orch": Provider(name="orch", base=ORCH_BASE,
+                         headers={"X-Auth-Token": ENV["ORCH_API_KEY"]}),
+        "mist": Provider(name="mist", base=MIST_BASE,
+                         headers={"Authorization":
+                                  f"Token {ENV['MIST_TOKEN']}"},
+                         org_id=MIST_ORG),
+    }
+    return StageIO(dry_run=False, out_dir=tmp_path / "out",
+                   http=ExecuteHttp(providers, ledger, transport=fake))
+
+
+def make_ctx(**kwargs: Any) -> BuildContext:
+    ctx = BuildContext.from_manifest(spring_manifest(**kwargs))
+    # org id rides in ctx (execute env is injected once by run_build);
+    # stage tests pin it directly so no env coupling is needed.
+    ctx.mist_org_id = MIST_ORG
+    return ctx
+
+
+# ------------------------------------------------------- scripted worlds
+def approved_rows(ec01_pk: str = "19.NE",
+                  ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
+    """Verified shape: rows nest applianceInfo with the hostname."""
+    return [
+        {"nePk": ec01_pk, "uuid": "uuid-ec01", "publicIp": "203.0.113.10",
+         "applianceInfo": {"hostname": "Spring-Taylor-EC01"}},
+        {"nePk": ec02_pk, "uuid": "uuid-ec02", "publicIp": "203.0.113.11",
+         "applianceInfo": {"hostname": "Spring-Taylor-EC02"}},
+    ]
+
+
+def site_row(ctx: BuildContext, **overrides: Any) -> dict[str, Any]:
+    """A site row that matches EVERY requested create field (the
+    readback-compare gate's happy world)."""
+    site = ctx.manifest.get("site") or {}
+    row: dict[str, Any] = {
+        "id": SITE_ID,
+        "name": ctx.name,
+        "address": site.get("address") or "",
+        "country_code": site.get("country_code") or "",
+        "timezone": site.get("timezone") or "",
+        "latlng": {"lat": site.get("lat"), "lng": site.get("lng")},
+        "notes": ctx.site_notes,
+        "org_id": MIST_ORG,
+    }
+    row.update(overrides)
+    return row
+
+
+YODER_ROW: dict[str, Any] = {
+    "id": "site-yoder", "name": "Yoder-Taylor",
+    "address": "500 Yoder Rd", "country_code": "US",
+    "timezone": "America/New_York",
+    "latlng": {"lat": 39.9, "lng": -75.3},
+}
+
+SITES_CURRENT: list[dict[str, Any]] = [YODER_ROW]
+
+#: Live inventory: a foreign assigned ECV + both site MACs present but
+#: unassigned (one row with site_id null, one without the key at all).
+INVENTORY_CURRENT: list[dict[str, Any]] = [
+    {"mac": "5C5C45DD0099", "site_id": "site-yoder", "model": "ECV"},
+    {"mac": MAC01.upper(), "site_id": None, "model": "ECV"},
+    {"mac": MAC02, "model": "ECV"},
+]
+
+#: Inventory on the idempotent re-run: both MACs already ours.
+INVENTORY_ASSIGNED: list[dict[str, Any]] = [
+    {"mac": MAC01, "site_id": SITE_ID, "model": "ECV"},
+    {"mac": MAC02, "site_id": SITE_ID, "model": "ECV"},
+]
+
+
+def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
+    """Full first-run world: site absent, MACs unassigned -> create +
+    readback + broadcastCli + fresh code/apply per appliance + assign."""
+    return (
+        ok(approved_rows()),               # 1 GET /appliance/approved
+        ok(SITES_CURRENT),                 # 2 sites gate GET
+        ok({"id": SITE_ID, "name": ctx.name}),   # 3 create POST
+        ok([YODER_ROW, site_row(ctx)]),    # 4 readback GET
+        ok(True),                          # 5 broadcastCli
+        ok({"registrationCode": JWT_EC01}),   # 6 code ec01
+        ok(True),                          # 7 apply ec01
+        ok({"registrationCode": JWT_EC02}),   # 8 code ec02
+        ok(True),                          # 9 apply ec02
+        ok(INVENTORY_CURRENT),             # 10 inventory gate GET
+        ok(True),                          # 11 assign PUT
+    )
+
+
+def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
+    """Idempotent re-run world: site exists, MACs assigned; the
+    registration pair mints FRESH codes (never the run-1 values)."""
+    return (
+        ok(approved_rows()),               # 1 GET /appliance/approved
+        ok([YODER_ROW, site_row(ctx)]),    # 2 sites gate — found
+        ok(True),                          # 3 broadcastCli ([U] re-dispatch)
+        ok({"registrationCode": JWT_EC01_R2}),   # 4 fresh code ec01
+        ok(True),                          # 5 apply ec01
+        ok({"registrationCode": JWT_EC02_R2}),   # 6 fresh code ec02
+        ok(True),                          # 7 apply ec02
+        ok(INVENTORY_ASSIGNED),            # 8 inventory — all assigned
+    )
+
+
+def mist_detail(tmp_path: Path) -> dict[str, Any]:
+    return json.loads((tmp_path / "out" / "mist-site-execute.json")
+                      .read_text(encoding="utf-8"))
+
+
+def assert_no_jwt_leak(*texts: str) -> None:
+    """The SECRET RULE: no registration JWT VALUE in any text."""
+    for text in texts:
+        for jwt in ALL_JWTS:
+            assert jwt not in text, "registration code leaked into output"
+
+
+# ------------------------------------------------- review regression (gate)
+def test_execute_apply_failure_echoing_code_is_redacted(
+        tmp_path: Path) -> None:
+    """Review regression (PR #44 gate): a FAILED apply whose 4xx body
+    ECHOES the request would otherwise write the still-live JWT
+    verbatim into the ledger record's ``error`` (-> report.json twice)
+    and the stage summary.  ``_scrub_apply_error`` redacts all three."""
+    ctx = make_ctx()
+    echo_body = json.dumps(
+        {"error": "bad request", "code": JWT_EC01}).encode("utf-8")
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:6],       # approved .. code ec01
+        http_error(400, echo_body),    # apply ec01 — echoes the code
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("HttpError:")
+    assert "HTTP 400" in result.summary
+    assert '"code":"***"' in result.summary.replace(" ", "")
+    # the live value appears NOWHERE: summary, ledger records, artifacts
+    assert_no_jwt_leak(result.summary, json.dumps(io.calls))
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    # ec02 was never dispatched (stop-on-failure)
+    assert len(fake.seen) == 7
+    assert fake.outcomes == []
+
+
+def test_execute_sites_mixed_rows_refuse_before_create(
+        tmp_path: Path) -> None:
+    """A sites gate list holding a non-dict row refuses instead of
+    silently dropping it — 'unreadable' is never read as 'empty'
+    (that would gate-create a duplicate site blind)."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([YODER_ROW, "garbage"]),    # sites gate — unreadable row
+        ok({"id": SITE_ID}),           # the create POST — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "non-dict row" in result.summary
+    assert "sites" in result.summary
+    assert len(fake.seen) == 2         # nothing after the gate GET
+    assert len(fake.outcomes) == 1
+
+
+def test_execute_inventory_mixed_rows_refuse_before_put(
+        tmp_path: Path) -> None:
+    """Same rule for the inventory gate: a non-dict row refuses before
+    any PUT (silently dropping it could clobber assignment state)."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:9],      # approved .. apply ec02
+        ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
+        ok(True),                      # the assign PUT — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "non-dict row" in result.summary
+    assert "inventory" in result.summary
+    assert len(fake.seen) == 10        # nothing after the gate GET
+    assert len(fake.outcomes) == 1
+
+
+# ------------------------------------------------------------ happy path
+def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
+    """AC1: exact call sequence, exact bodies, provider routing,
+    site_id in the detail, nePk_source stamps, secret rule."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(*happy_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    seen = fake.seen
+    assert [(call["method"], call["url"]) for call in seen] == [
+        ("GET", APPROVED_URL),
+        ("GET", SITES_URL),            # guarded-create gate
+        ("POST", SITES_URL),           # create
+        ("GET", SITES_URL),            # readback (proven Phase 5 recipe)
+        ("POST", BROADCAST_URL),
+        ("POST", REG_CODE_URL),
+        ("POST", apply_url("19.NE")),
+        ("POST", REG_CODE_URL),
+        ("POST", apply_url("20.NE")),
+        ("GET", INVENTORY_URL),
+        ("PUT", INVENTORY_URL),
+    ]
+    # provider routing: mist calls carry the Mist token header, the
+    # orch-routed onboarding calls the X-Auth-Token header
+    assert seen[1]["headers"]["authorization"] == \
+        f"Token {ENV['MIST_TOKEN']}"
+    assert seen[4]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
+
+    # ---- bodies: the site-create body is exactly the artifact's ------
+    assert json.loads(seen[2]["body"]) == \
+        mist_site.build_site_create(ctx)["body"]
+    # broadcastCli: reconciled nePks + the single managed-CLI command
+    assert json.loads(seen[4]["body"]) == {
+        "nePks": ["19.NE", "20.NE"], "cmdList": ["hpe-integration mist enable"]}
+    # registration apply: the FRESH JWT value (transits the transport
+    # only — the ledger never records request bodies)
+    assert json.loads(seen[6]["body"]) == {"code": JWT_EC01}
+    assert json.loads(seen[8]["body"]) == {"code": JWT_EC02}
+    # inventory assign: op/site_id/mac12s, only the unassigned pair
+    assert json.loads(seen[10]["body"]) == {
+        "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
+
+    # ---- ledger: contiguous seqs, all ok, selective nePk_source ------
+    calls = io.calls
+    assert [call["seq"] for call in calls] == list(range(1, 12))
+    assert all(call["ok"] for call in calls)
+    assert "nePk_source" not in calls[0]    # the reconciliation read
+    for index in (1, 2, 3, 9, 10):          # mist-site/inventory calls
+        assert "nePk_source" not in calls[index]
+    assert calls[4]["nePk_source"] == "allocated"    # broadcastCli
+    assert calls[6]["nePk_source"] == "allocated"   # apply ec01
+    assert calls[8]["nePk_source"] == "allocated"    # apply ec02
+    assert calls[2]["response_id"] == SITE_ID       # id_field lift
+    # the ledger stores NO request bodies at all — the apply JWT never
+    # had a place to leak into
+    for call in calls:
+        assert "json" not in call and "body" not in call and "form" not in call
+
+    # ---- execute-only artifact ---------------------------------------
+    detail = mist_detail(tmp_path)
+    assert detail["ne_pk"]["appliances"][0] == {
+        "appliance": "ec01", "hostname": "Spring-Taylor-EC01",
+        "nePk": "19.NE", "build_time_nePk": "19.NE",
+        "nePk_source": "allocated",
+    }
+    assert detail["site"] == {
+        "name": "Spring-Taylor", "site_id": SITE_ID, "created": True,
+        "readback": "compared 7 requested field(s) — all match",
+    }
+    assert detail["ecv_enable"]["nePks"] == ["19.NE", "20.NE"]
+    assert detail["ecv_enable"]["idempotency"].startswith("[U]")
+    assert detail["registration"] == [
+        {"appliance": "ec01", "nePk": "19.NE", "code_received": True,
+         "applied": True,
+         "re_run": "fresh code + apply every run — never reused",
+         "nePk_source": "allocated"},
+        {"appliance": "ec02", "nePk": "20.NE", "code_received": True,
+         "applied": True,
+         "re_run": "fresh code + apply every run — never reused",
+         "nePk_source": "allocated"},
+    ]
+    assert detail["inventory"] == {
+        "site_id": SITE_ID, "assigned": [], "unassigned": [MAC01, MAC02],
+        "put": True, "assigned_macs": [MAC01, MAC02],
+    }
+    assert detail["vex"]["outbound_fetch"]["runbook_only"] is True
+    assert detail["vex"]["console_apply_rename"]["runbook_only"] is True
+
+    assert "site_id " + SITE_ID in result.summary
+    assert "nePk_source allocated" in result.summary
+    assert "fresh code each, value never recorded" in result.summary
+    assert "inventory: assigned 2 mac(s)" in result.summary
+    assert result.artifacts[-1] == "mist-site-execute.json"
+
+    # ---- SECRET RULE: the JWT VALUE appears nowhere ------------------
+    assert_no_jwt_leak(json.dumps(io.calls), result.summary,
+                       json.dumps(detail),
+                       *(p.read_text(encoding="utf-8")
+                         for p in (tmp_path / "out").glob("*.json")))
+
+
+# -------------------------------------------------------- secret rule
+def test_registration_code_value_never_recorded(tmp_path: Path) -> None:
+    """AC2: code_received booleans ONLY — a response carrying an
+    UNEXPECTED extra key with a secret-shaped value also stays out of
+    the stage's summary/detail (nothing str(payload)s its way out)."""
+    ctx = make_ctx()
+    sneaky = "sneaky-secret-shaped-value-never-to-be-recorded"
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        # code ec01 arrives under the verified key, plus a foreign
+        # secret-shaped value the stage must not echo anywhere
+        ok({"registrationCode": JWT_EC01, "sessionToken": sneaky}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok(INVENTORY_CURRENT),
+        ok(True),
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert_no_jwt_leak(json.dumps(io.calls), result.summary,
+                       (tmp_path / "out" / "mist-site-execute.json")
+                       .read_text(encoding="utf-8"))
+    assert sneaky not in json.dumps(io.calls)
+    assert sneaky not in result.summary
+    detail = mist_detail(tmp_path)
+    assert all(entry["code_received"] is True
+               for entry in detail["registration"])
+    detail_text = json.dumps(detail)
+    assert '"code"' not in detail_text   # no code KEY, only code_received
+    assert_no_jwt_leak(detail_text)
+
+
+def test_registration_code_missing_fails_without_echoing_payload(
+        tmp_path: Path) -> None:
+    """No code in the response -> legible failure listing KEY NAMES only
+    (a value under an unexpected key must never ride the error text)."""
+    ctx = make_ctx()
+    secret_shaped = "eyJhbGciOi.very-secret-shaped-unexpected-value"
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok({"authBlob": secret_shaped}),   # no code-shaped key present
+        ok(True),                           # apply — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "no registration code" in result.summary
+    assert "authBlob" in result.summary       # key NAME, never the value
+    assert secret_shaped not in result.summary
+    assert secret_shaped not in json.dumps(io.calls)
+    assert len(fake.seen) == 6
+    assert fake.outcomes == [ok(True)]        # apply never consumed
+
+
+# --------------------------------------------------------- idempotency
+def test_execute_idempotent_re_run(tmp_path: Path) -> None:
+    """AC3: site exists (create skipped, site_id kept), MACs assigned
+    (no PUT), broadcastCli re-dispatched ([U] managed CLI), and the
+    registration pair applied with FRESH codes — never run-1's."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(*rerun_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    seen = fake.seen
+    # EXACT dispatch list: no site POST, no readback GET, no inventory PUT
+    assert [(call["method"], call["url"]) for call in seen] == [
+        ("GET", APPROVED_URL),
+        ("GET", SITES_URL),
+        ("POST", BROADCAST_URL),
+        ("POST", REG_CODE_URL),
+        ("POST", apply_url("19.NE")),
+        ("POST", REG_CODE_URL),
+        ("POST", apply_url("20.NE")),
+        ("GET", INVENTORY_URL),
+    ]
+    # fresh codes: the R2 JWTs (never the run-1 pair)
+    assert json.loads(seen[4]["body"]) == {"code": JWT_EC01_R2}
+    assert json.loads(seen[6]["body"]) == {"code": JWT_EC02_R2}
+    seen_text = json.dumps([str(call["body"]) for call in seen])
+    assert JWT_EC01 not in seen_text and JWT_EC02 not in seen_text
+
+    detail = mist_detail(tmp_path)
+    assert detail["site"]["created"] is False
+    assert detail["site"]["site_id"] == SITE_ID
+    assert detail["site"]["skip_reason"] == \
+        "same-name site exists (guarded create)"
+    assert all(entry["code_received"] is True
+               for entry in detail["registration"])
+    assert detail["inventory"]["put"] is False
+    assert detail["inventory"]["skip_reason"] == \
+        "all MACs already assigned to this site (no PUT)"
+    assert "exists (create skipped)" in result.summary
+    assert "already assigned (no PUT)" in result.summary
+    assert_no_jwt_leak(json.dumps(io.calls), result.summary,
+                       json.dumps(detail))
+
+
+# ------------------------------------------------- readback gate failure
+def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
+    """AC4: created site missing a requested field -> legible failure
+    naming the field, BEFORE broadcastCli dispatches."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx, timezone="Europe/Paris",
+                                latlng={"lat": 1.0, "lng": 2.0})]),
+        ok(True),   # broadcastCli — must never be reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "readback-compare FAILED" in result.summary
+    assert "timezone" in result.summary
+    assert "latlng.lat" in result.summary
+    assert "expected 'America/Chicago'" in result.summary
+    assert len(fake.seen) == 4
+    assert fake.outcomes == [ok(True)]
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+def test_execute_existing_site_mismatch_fails_naming_field(
+        tmp_path: Path) -> None:
+    """AC4 (existing-row half): the readback-compare applies to the
+    EXISTING row too — an old site with a drifted address fails."""
+    ctx = make_ctx()
+    stale = site_row(ctx, address="500 Old Address Ln")
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([YODER_ROW, stale]),
+        ok(True),   # broadcastCli — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert "address" in result.summary
+    assert len(fake.seen) == 2
+
+
+# ------------------------------------------------------- reconciliation
+def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
+    """AC5: divergent approved nePks ride broadcastCli and every
+    registration apply URL — never the build-time guesses."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows(ec01_pk="31.NE", ec02_pk="32.NE")),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok(INVENTORY_CURRENT),
+        ok(True),
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    seen = fake.seen
+    all_text = json.dumps([call["url"] for call in seen])
+    assert "19.NE" not in all_text and "20.NE" not in all_text
+    assert seen[6]["url"] == apply_url("31.NE")
+    assert seen[8]["url"] == apply_url("32.NE")
+    assert json.loads(seen[4]["body"])["nePks"] == ["31.NE", "32.NE"]
+    calls = io.calls
+    assert all(call["nePk_source"] == "reconciled"
+               for call in (calls[4], calls[6], calls[8]))
+    detail = mist_detail(tmp_path)
+    assert detail["ne_pk"]["appliances"][0]["nePk_source"] == "reconciled"
+    assert detail["registration"][1]["nePk"] == "32.NE"
+    assert "nePk_source reconciled" in result.summary
+
+
+def test_execute_missing_hostname_fails_before_any_write(
+        tmp_path: Path) -> None:
+    """AC5: no approved row matches -> legible failure BEFORE any
+    per-artifact dispatch; never match by order or guessed nePk."""
+    fake = FakeTransport().add(
+        ok([{"nePk": "19.NE",
+             "applianceInfo": {"hostname": "Other-EC01"}}]),
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "Spring-Taylor-EC01" in result.summary
+    assert "Other-EC01" in result.summary
+    assert "hostname" in result.summary
+    assert len(fake.seen) == 1  # only the approved read
+    assert len(io.calls) == 1
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+# ----------------------------------------------------- MAC gate refusals
+def test_execute_missing_manifest_macs_fails_before_any_call(
+        tmp_path: Path) -> None:
+    """The inventory gate matches BY MAC — a manifest without
+    ``appliance_macs`` fails BEFORE any live call."""
+    fake = FakeTransport()
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(make_ctx(with_macs=False), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "appliance_macs" in result.summary
+    assert "never guesses" in result.summary
+    assert fake.seen == []          # not even the approved read
+    assert io.calls == []
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
+    """A MAC Mist does not know yet -> wait for the registration to land
+    (re-run later); never PUT a MAC that is not in inventory."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok([{"mac": MAC01, "site_id": None, "model": "ECV"}]),  # no ec02
+        ok(True),   # the PUT — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "not in GET /orgs/{org}/inventory yet" in result.summary
+    assert MAC02 in result.summary
+    assert len(fake.seen) == 10
+    assert fake.outcomes == [ok(True)]
+
+
+def test_execute_mac_assigned_elsewhere_refuses_to_steal(
+        tmp_path: Path) -> None:
+    """A MAC already assigned to a DIFFERENT site is never stolen
+    blindly — the operator must unassign or confirm."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok([{"mac": MAC01, "site_id": "site-yoder", "model": "ECV"}]),
+        ok(True),   # the PUT — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert "refusing to steal" in result.summary
+    assert "site-yoder" in result.summary
+    assert len(fake.seen) == 10
+
+
+# ------------------------------------------------- shape refusals (gates)
+def test_execute_unrecognized_sites_shape_never_creates(
+        tmp_path: Path) -> None:
+    """An unreadable sites gate is NOT 'no sites exist' — creating from
+    it would duplicate a site.  Refuse loudly."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok({"weird": 1}),   # sites GET — unknown envelope
+        ok(True),           # the POST — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "refusing to create blind" in result.summary
+    assert len(fake.seen) == 2
+    assert fake.outcomes == [ok(True)]
+
+
+def test_execute_unrecognized_inventory_shape_never_puts(
+        tmp_path: Path) -> None:
+    """An unreadable inventory gate never PUT-assigns against it."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok({"unexpected": "shape"}),   # inventory GET
+        ok(True),                      # the PUT — never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert "refusing to PUT blind" in result.summary
+    assert len(fake.seen) == 10
+    assert fake.outcomes == [ok(True)]
+
+
+# ------------------------------------------------------------- failures
+def test_execute_failure_at_call_n_skips_rest_of_stage(
+        tmp_path: Path) -> None:
+    """AC6 (stage level): broadcastCli 500 -> ok False, prior calls
+    landed, registration/inventory never dispatched, artifacts on
+    disk, no execute artifact."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        http_error(500, b"orch exploded"),
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ServerError:")
+    assert "HTTP 500" in result.summary
+    assert "orch exploded" in result.summary
+    assert len(fake.seen) == 5
+    calls = io.calls
+    assert [call["ok"] for call in calls] == [True, True, True, True, False]
+    assert calls[4]["stage"] == "mist_site"
+    assert calls[4]["nePk_source"] == "allocated"
+    # dry-run-style artifacts stay on disk; the execute one does not
+    assert (tmp_path / "out" / "mist-site-create.json").exists()
+    assert (tmp_path / "out" / "ecv-mist-enable.json").exists()
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+# ------------------------------------------------- build-level (run_build)
+def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
+    """The proven orch_group (8) + orch_deploy (15) + orch_extras (19)
+    happy sequences — the scripted world every chunk-7 build-level test
+    walks through before mist_site dispatches (same fixtures as the
+    chunk-6 suite)."""
+    overlay_current = {"1": ["10.NE"], "2": [], "3": [], "4": [], "5": []}
+    ids_current = {"nePks": ["3.NE"], "ids": [], "disabled": ["3.NE"],
+                   "ips_lookaside": [], "ips_inline": []}
+    sse_current = {"enabled": [{"nePk": "5.NE", "priority": 1,
+                                "lastUpdateTime": 1700000000000}]}
+    appexpress_current = [{"nePk": "7.NE", "appExpressGroupName": "common"}]
+    license_current = [{"nePk": "17.NE", "licenses": {"fx": {
+        "tier": {"display": "Unlimited", "bandwidth": 1000000000}}}}]
+    groups_current = [{"name": "Baseline Group"}]
+
+    def staged_row(ne_pk: str, appliance: Appliance) -> dict[str, Any]:
+        request = orch_extras.build_license_grant(ctx, appliance)["body"][
+            "licenseRequest"]
+        return {"nePk": ne_pk, "licenseRequest": request}
+
+    return [
+        # ---- orch_group (chunk 3): 8 calls ----
+        ok([{"id": "0.Network", "name": "Root", "parentId": ""},
+            {"id": "6.Network", "name": "Network", "parentId": "0.Network"},
+            {"id": "13.Network", "name": "Orlando",
+             "parentId": "6.Network"}]),
+        ok({"id": "16.Network"}),
+        ok([{"id": 91, "tag": "SPR1-EC01", "model": "ECV"},
+            {"id": 92, "tag": "SPR1-EC02", "model": "ECV"}]),
+        ok({"nePk": "19.NE"}),
+        ok({"nePk": "20.NE"}),
+        ok([]),
+        ok({"result": True}),
+        ok({"19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
+            "20.NE": {"regionId": 1, "regionName": "NorthAmerica"}}),
+        # ---- orch_deploy (chunk 4): 15 calls ----
+        ok(approved_rows()),
+        ok({"err": None}), ok({"result": True}),
+        ok({"actionGroupId": "ag-1"}), ok([]), ok({"result": True}),
+        ok({"err": None}), ok({"result": True}),
+        ok({"actionGroupId": "ag-2"}), ok([]), ok({"result": True}),
+        ok({}), ok(True),
+        ok({"clusterName": "SPR1", "inSync": True,
+            "members": ["19.NE", "20.NE"]}),
+        ok({"result": True}),
+        # ---- orch_extras (chunk 6): 19 calls ----
+        ok(approved_rows()),
+        ok(overlay_current), ok(True),
+        ok(ids_current), ok(True),
+        ok(sse_current), ok(True),
+        ok(appexpress_current), ok(True),
+        ok(license_current), ok(True), ok(True),
+        ok([staged_row("19.NE", "ec01")]),
+        ok(license_current), ok(True), ok(True),
+        ok([staged_row("20.NE", "ec02")]),
+        ok(groups_current), ok(True),
+    ]
+
+
+def test_execute_full_build_happy_path_report_has_no_jwt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build level, happy path END-TO-END through mist_site: the whole
+    wizard lane lands 53 calls, the stage summary carries site_id, and
+    the SECRET RULE holds at report scope — the literal JWT fixture
+    values appear in NO file under out/, report.json included."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = BuildContext.from_manifest(spring_manifest())
+    fake = FakeTransport().add(
+        *_orch_chain_outcomes(ctx), *happy_outcomes(ctx))
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, spring_manifest()), tmp_path / "out",
+        dry_run=False, seed_path="none", echo=False,
+    )
+
+    assert exit_code == 0 and report["ok"] is True
+    assert report["landed_calls"] == 53
+    assert report["failed_calls"] == 0
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    mist = by_name["mist_site"]
+    assert mist["ok"] is True
+    assert "site_id " + SITE_ID in mist["summary"]
+    assert "inventory: assigned 2 mac(s)" in mist["summary"]
+    assert report["stages_skipped"] == []
+    assert len(fake.seen) == 53
+
+    # AC2, report scope: grep every output JSON for the JWT VALUES
+    out_files = list((tmp_path / "out").glob("*.json"))
+    assert out_files, "build must have produced output files"
+    for path in out_files:
+        assert_no_jwt_leak(path.read_text(encoding="utf-8"))
+    # and the in-memory report the API would serialize
+    assert_no_jwt_leak(json.dumps(report))
+    # registration codes are booleans in the detail, never values
+    detail = json.loads((tmp_path / "out" / "mist-site-execute.json")
+                        .read_text(encoding="utf-8"))
+    assert all(entry["code_received"] is True
+               for entry in detail["registration"])
+    # no provider token VALUE reaches the report either
+    report_text = json.dumps(report)
+    assert ENV["ORCH_API_KEY"] not in report_text
+    assert ENV["MIST_TOKEN"] not in report_text
+
+
+def test_execute_failure_mid_run_via_run_build(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC6 (build level): the broadcastCli POST fails -> stage ok False
+    in report.json, prior calls in ``report["landed_calls"]``, later
+    stages skipped, no secret VALUE in the report."""
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = BuildContext.from_manifest(spring_manifest())
+    fake = FakeTransport().add(
+        *_orch_chain_outcomes(ctx),
+        # ---- mist_site: approved + sites gate + create + readback ----
+        ok(approved_rows()),
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        http_error(500, b"orch exploded"),   # broadcastCli fails
+    )
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    exit_code, report = build_site.run_build(
+        write_manifest(tmp_path, spring_manifest()), tmp_path / "out",
+        dry_run=False, seed_path="none", echo=False,
+    )
+
+    assert exit_code == 1 and report["ok"] is False
+    by_name = {stage["name"]: stage for stage in report["stages"]}
+    mist = by_name["mist_site"]
+    assert mist["ok"] is False
+    assert mist["summary"].startswith("ServerError:")
+    assert "HTTP 500" in mist["summary"]
+    # 8 + 15 + 19 orch-chain calls + approved + sites gate + create +
+    # readback landed; broadcastCli failed
+    assert report["landed_calls"] == 46
+    assert report["failed_calls"] == 1
+    calls = report["calls"]
+    assert [call["seq"] for call in calls] == list(range(1, 48))
+    assert calls[46]["stage"] == "mist_site"
+    assert calls[46]["ok"] is False
+    assert calls[46]["nePk_source"] == "allocated"
+    # execute implies stop-on-failure: the rest of the lane is skipped
+    assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
+    assert len(fake.seen) == 47
+    # no secret VALUE ever reaches the report
+    report_text = json.dumps(report)
+    assert ENV["ORCH_API_KEY"] not in report_text
+    assert ENV["MIST_TOKEN"] not in report_text
+    assert_no_jwt_leak(report_text)   # no code was ever fetched
+
+
+# -------------------------------------------------------- dry-run parity
+def test_dry_run_output_unchanged(tmp_path: Path) -> None:
+    """AC7: dry-run keeps the exact historical artifacts and summary —
+    no calls, no mist-site-execute.json, execute wiring invisible."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = mist_site.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert result.artifacts == [
+        "mist-site-create.json", "ecv-mist-enable.json",
+        "ecv-registration-fetch.json", "ecv-registration-apply.json",
+        "inventory-assign.json", "vex-outbound-fetch.json",
+        "vex-console-apply.json", "vex-inventory-assign.json",
+        "vex-device-rename.json", "vex-blob-lines.json",
+    ]
+    # the exact pre-execute summary string
+    assert result.summary == (
+        "site create + 2 ECV registration(s) + vEX adoption "
+        "(3 purge deletes, fresh blob)"
+    )
+    assert io.calls == []
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
+    """The dry-run stage never reaches io.call (which would raise
+    NetworkDisabled) — execute wiring is invisible on this path."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    mist_site.run(make_ctx(), io)
+    assert io.calls == []
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+def test_mist_onboarding_false_skips_execute(tmp_path: Path) -> None:
+    """The stage gate short-circuits identically in execute mode."""
+    manifest = spring_manifest()
+    manifest["mist_onboarding"] = False
+    ctx = BuildContext.from_manifest(manifest)
+    ctx.mist_org_id = MIST_ORG
+    io = make_io(tmp_path, FakeTransport())
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is True
+    assert result.summary == "mist_onboarding=false — stage skipped"
+    assert result.artifacts == []
+    assert io.calls == []
+
+
+# ------------------------------------------------------------ helpers
+def test_mac12_shapes() -> None:
+    """Any MAC spelling compacts to bare lowercase 12-hex; anything
+    else is None (never a guessed normalization)."""
+    assert mist_site._mac12("5C:5C:45:DD:00:01") == MAC01
+    assert mist_site._mac12("5c5c45dd0002") == MAC02
+    assert mist_site._mac12("  5C5C-45DD-0001 ") == MAC01
+    assert mist_site._mac12("not-a-mac") is None
+    assert mist_site._mac12(None) is None
+    assert mist_site._mac12("") is None
+    assert mist_site._mac12("5C5C45DD000") is None   # 11 hex — refused
+
+
+def test_site_readback_mismatches_semantics() -> None:
+    """Empty==empty tolerated; every requested field compared; the
+    returned NAMES name the field (never the value)."""
+    body = {"name": "Spring-Taylor", "address": "1701 E Mossy Oaks Rd",
+            "country_code": "US", "timezone": "America/Chicago",
+            "notes": "Site code: SPR1\nLab LAN: x", "latlng":
+                {"lat": 30.0927438, "lng": -95.4546079}}
+    good = dict(body)
+    assert mist_site._site_readback_mismatches(good, body) == []
+    # requested EMPTY tolerates a missing/empty readback
+    sparse = {"name": "Spring-Taylor"}
+    empty_body = dict(body, address="", country_code="", timezone="",
+                     notes="", latlng={})
+    assert mist_site._site_readback_mismatches(sparse, empty_body) == []
+    # a single drifted field names exactly that field
+    assert mist_site._site_readback_mismatches(
+        dict(body, timezone="Europe/Paris"), body) == ["timezone"]
+    assert mist_site._site_readback_mismatches(
+        dict(body, latlng={"lat": 1.0, "lng": -95.4546079}),
+        body) == ["latlng.lat"]
+    # a row that LACKS a requested non-empty field is a mismatch
+    assert mist_site._site_readback_mismatches({}, body) == [
+        "name", "address", "country_code", "timezone", "notes",
+        "latlng.lat", "latlng.lng",
+    ]
+
+
+def test_registration_code_shapes() -> None:
+    """[U] response spellings tolerate; the value never leaves the
+    return and NO error path echoes the payload itself."""
+    pick = mist_site._registration_code
+    assert pick({"registrationCode": " jwt-value "}) == "jwt-value"
+    assert pick({"registration_code": "x"}) == "x"
+    assert pick({"code": "y"}) == "y"
+    assert pick({"registrationCode": ""}) is None
+    assert pick({"registrationCode": None}) is None
+    assert pick({"other": "z"}) is None
+    assert pick("not-a-dict") is None
+    assert pick([{"registrationCode": "z"}]) is None
+
+
+def test_site_and_inventory_row_shapes() -> None:
+    """[U] envelope shapes tolerate where a misread would be dangerous,
+    and refuse loudly otherwise."""
+    rows = [{"id": "s1"}, {"id": "s2"}]
+    assert mist_site._site_rows(rows) == rows
+    assert mist_site._site_rows({"sites": rows}) == rows
+    assert mist_site._site_rows({"data": rows}) == rows
+    assert mist_site._site_rows([]) == []
+    with pytest.raises(ValueError, match="refusing to create blind"):
+        mist_site._site_rows({"weird": 1})
+    with pytest.raises(ValueError, match="refusing to create blind"):
+        mist_site._site_rows(None)
+    inv = [{"mac": "5C5C45DD0001"}]
+    assert mist_site._inventory_rows(inv) == inv
+    assert mist_site._inventory_rows({"inventory": inv}) == inv
+    with pytest.raises(ValueError, match="refusing to PUT blind"):
+        mist_site._inventory_rows({"unexpected": "shape"})
+    with pytest.raises(ValueError, match="refusing to PUT blind"):
+        mist_site._inventory_rows({})
