@@ -1,10 +1,13 @@
 """Issue #31 — Build button backend: /api/build wiring, status, scrubbing.
+Issue #33 chunk 10 — execute mode: same endpoint, dry_run=False.
 
 Stage functions are mocked (monkeypatched ``build_site.load_stage``) so
 endpoint wiring, stop-on-failure propagation, the status shape and the
 secret-free response contract are proven deterministically; one test
 runs the REAL dry-run pipeline end to end through the endpoint.  The
-app hard-codes ``dry_run=True``, so nothing here can reach the network.
+default request is the dry run (nothing here can reach the network);
+execute tests fake the provider env and keep the stage seams mocked, so
+no live call is ever dispatched.
 """
 from __future__ import annotations
 
@@ -449,6 +452,166 @@ def test_build_status_survives_restart(client: TestClient,
     assert client.get("/api/build/deadbeef").status_code == 404
 
 
+# ------------------------------------------- execute mode (#33 chunk 10)
+#: Faked provider env — the pre-flight accepts it (names only, no values
+#: ever leave), and the mocked stages below never dispatch a call.
+FAKE_EXECUTE_ENV = {
+    "ORCH_HOST": "https://orch.example.invalid",
+    "ORCH_API_KEY": "orch-key-fake-4471",
+    "MIST_TOKEN": "mist-token-fake-4471",
+    "MIST_ORG_ID": "mist-org-fake-4471",
+    "EVE_HOST": "eve.example.invalid",
+    "EVE_SSH_USER": "root",
+    "EVE_SSH_KEY": "/keys/fake-ed25519",
+}
+
+#: Every execute-shaped env var the pre-flight can name (EVE_USER/EVE_PASS
+#: are legacy names kept in SECRET_ENV — clearing them too is harmless).
+_EXECUTE_ENV_NAMES = tuple(FAKE_EXECUTE_ENV) + ("EVE_USER", "EVE_PASS")
+
+
+def _fake_execute_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in FAKE_EXECUTE_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+def _clear_execute_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _EXECUTE_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_execute_build_runs_pipeline_with_mocked_stages(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """{execute:true} + faked env + mocked stages -> dry_run False end to end.
+
+    The report gains the execute-only ledger keys (chunk 2); the response
+    keeps the exact dry-run whitelist shape with ``dry_run: false``.
+    """
+    _fake_execute_env(monkeypatch)
+    save(client, site())
+    loaded = install_stages(monkeypatch)
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    started = resp.json()
+    assert started["status"] == "running"
+    assert started["dry_run"] is False
+
+    final = wait_build(client, started["build_id"])
+    assert final["status"] == "ok", final
+    assert final["dry_run"] is False
+    assert set(final) == STATUS_KEYS
+    assert all(s["status"] == "ok" for s in final["stages"])
+    # every stage really loaded, in the dry-run order
+    assert loaded == WIZARD_STAGES
+
+    out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
+    assert len(out_dirs) == 1, out_dirs
+    report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
+    assert report["dry_run"] is False
+    assert report["ok"] is True
+    # execute-only report keys exist; mocked stages dispatch nothing,
+    # so the ledger is empty-but-present with zero landed calls
+    assert report["calls"] == []
+    assert report["landed_calls"] == 0
+    assert report["failed_calls"] == 0
+    assert "plan.json" in report["artifacts"]
+
+
+def test_execute_stop_on_failure_skips_later_stages(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Execute stops at the first failed stage; later stages never load."""
+    _fake_execute_env(monkeypatch)
+    save(client, site())
+
+    def boom(ctx: Any, io: Any) -> Any:
+        raise RuntimeError("kaput in orch_group")
+
+    loaded = install_stages(monkeypatch, {"orch_group": boom})
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 200, resp.text
+    final = wait_build(client, resp.json()["build_id"])
+
+    assert final["status"] == "failed"
+    assert final["dry_run"] is False
+    by_name = {s["name"]: s for s in final["stages"]}
+    assert by_name["eve_lab"]["status"] == "ok"
+    assert by_name["orch_group"]["status"] == "failed"
+    assert "kaput in orch_group" in final["error"]
+    # the failure stops the run: later stages reported, never dispatched
+    assert by_name["orch_deploy"]["status"] == "skipped"
+    assert by_name["verify"]["status"] == "skipped"
+    assert loaded == ["eve_lab", "orch_group"]
+
+    out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
+    report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
+    assert report["dry_run"] is False
+    assert report["ok"] is False
+    assert report["stages_skipped"] == ["orch_deploy", "orch_extras",
+                                        "mist_site", "console_plan", "verify"]
+    assert report["failed_calls"] == 0
+
+
+def test_execute_missing_env_is_422_before_any_dispatch(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """{execute:true} with missing env -> legible 422 per provider, in the
+    same order run_build would have failed, and NOTHING dispatches: no
+    build record, no artifact dir, no stage ever loaded."""
+    _clear_execute_env(monkeypatch)
+    save(client, site())
+    loaded = install_stages(monkeypatch)
+
+    # orch first: its two vars are named, legibly, with no values
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "config-missing" in detail and "'orch'" in detail, detail
+    for name in ("ORCH_HOST", "ORCH_API_KEY"):
+        assert name in detail, detail
+    # then mist
+    monkeypatch.setenv("ORCH_HOST", "https://orch.example.invalid")
+    monkeypatch.setenv("ORCH_API_KEY", "orch-key-fake-4471")
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "config-missing" in detail and "'mist'" in detail, detail
+    for name in ("MIST_TOKEN", "MIST_ORG_ID"):
+        assert name in detail, detail
+    # then the eve SSH gate (first stage in both lanes)
+    monkeypatch.setenv("MIST_TOKEN", "mist-token-fake-4471")
+    monkeypatch.setenv("MIST_ORG_ID", "mist-org-fake-4471")
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "config-missing" in detail and "'eve'" in detail, detail
+    for name in ("EVE_HOST", "EVE_SSH_USER", "EVE_SSH_KEY"):
+        assert name in detail, detail
+
+    # zero dispatches across all three refusals
+    assert loaded == []
+    assert builds._BUILDS == {}
+    assert [p for p in builds.builds_dir().iterdir() if p.is_dir()] == []
+    assert list(builds.builds_dir().glob("*.json")) == []
+
+    # mode-awareness: the SAME request without execute never touches env
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
+
+
+def test_execute_env_values_never_reach_the_422_detail(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A configured value can never ride along in the missing-env detail
+    (the detail is scrubbed on its way out, same as every other field)."""
+    monkeypatch.setenv("ORCH_HOST", "https://orch.example.invalid")
+    monkeypatch.setenv("ORCH_API_KEY", "orch-key-fake-4471")
+    save(client, site())
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert resp.status_code == 422, resp.text
+    text = resp.text
+    assert "orch.example.invalid" not in text
+    assert "orch-key-fake-4471" not in text
+
+
 def _script_source() -> str:
     """The page's single inline <script> block (the whole app)."""
     html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
@@ -539,7 +702,7 @@ def _interpolations(src: str) -> list[str]:
 #: Locals buildPanelHTML composes from already-escaped leaves.  Anything
 #: else interpolated without esc() is an injection risk and fails below.
 _SAFE_LOCALS = {"head", "rows", "stagesBlock", "artifactList", "errorBlock",
-                "statusCls", "dryNote", "cls", "summary", "stageArts"}
+                "statusCls", "modeNote", "cls", "summary", "stageArts"}
 
 
 def test_build_panel_escapes_all_dynamic_values() -> None:
@@ -563,14 +726,18 @@ def test_build_panel_escapes_all_dynamic_values() -> None:
         name = expr.strip()
         assert name in _SAFE_LOCALS, f"unescaped interpolation: ${{{expr}}}"
 
-    # the page ships a dry-run button, a confirm before starting, and the
-    # 1s / 120-try poll contract the panel relies on
+    # the page ships both mode-aware buttons, the execute-only confirm,
+    # and the 1s / 120-try poll contract the panel relies on
     assert "Build (dry run)" in script
+    assert 'data-act="build-exec"' in script
+    assert "Build &amp; execute" in script
     assert "window.confirm(" in script
     assert "BUILD_POLL_MS = 1000" in script
     assert "BUILD_POLL_MAX = 120" in script
-    for fn in ("function doBuild(", "async function pollBuild(",
-               "function stopBuildPolling(", "function buildPanelHTML("):
+    for fn in ("async function doBuild(code, execute)",
+               "async function pollBuild(code, buildId, tries, execute)",
+               "function stopBuildPolling(", "function buildPanelHTML(",
+               "function buildTitle(code, execute)"):
         assert fn in script, fn
 
     # behavioural proof when node is on PATH (it is: node --check gates CI)
@@ -617,6 +784,51 @@ console.log(JSON.stringify({ bad: bad, html: html }));
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout)
     assert result["bad"] == [], result["bad"]
+
+
+def test_execute_confirm_and_mode_labels() -> None:
+    """Chunk 10 UI contract: an execute-only confirm naming every live
+    target, mode-aware titles/notes, and the Test-run flow fully gone."""
+    script = _script_source()
+
+    # the confirm lives INSIDE the execute branch and names every target
+    do_build = _function_source(script, "doBuild")
+    assert "window.confirm(" in do_build
+    assert "EXECUTE build for " in do_build
+    assert "REAL changes" in do_build
+    assert "NOT a dry run" in do_build
+    for target in ("Orchestrator", "Mist", "EVE-NG"):
+        assert target in do_build, target
+    assert do_build.index("if (execute){") < do_build.index("window.confirm(")
+
+    # the dry-run branch dispatches with NO confirm (mode-aware)
+    exec_block_end = do_build.index("stopBuildPolling();")
+    confirm_block = do_build[do_build.index("if (execute){"):exec_block_end]
+    assert "window.confirm(" in confirm_block
+    assert do_build.count("window.confirm(") == 1
+
+    # mode-aware panel titles: both literals, chosen by the execute flag
+    title = _function_source(script, "buildTitle")
+    assert '"execute"' in title and '"dry run"' in title
+
+    # mode-aware panel note: dry_run:false -> execute note, else dry-run
+    panel = _function_source(script, "buildPanelHTML")
+    assert "b.dry_run === false" in panel
+    assert "execute</strong> (live API calls" in panel
+    assert "dry run</strong> (artifacts only" in panel
+
+    # the button POSTs the flag
+    assert "{ code: code, execute: !!execute }" in do_build
+
+    # the Test-run flow is gone everywhere: button, handlers, endpoints
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+    for gone in ("Test run", "doTestRun", "pollTestRun", "checksPanelHTML",
+                 "checkStatusClass", "/api/testruns", "/testrun",
+                 "testRunTimer", "stopTestRunPolling"):
+        assert gone not in html, f"test-run remnant: {gone}"
+    # both build buttons ship
+    assert 'data-act="build"' in html and 'data-act="build-exec"' in html
 
 
 def test_scrub_replaces_absolute_server_paths(tmp_path: Path,

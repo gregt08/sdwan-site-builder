@@ -9,9 +9,14 @@ a status lookup survives a restart.
 
 Hard rules (ratified design, do not relax):
 
-* **dry-run only.**  No pipeline stage performs HTTP today (issue #6
-  review note), so ``dry_run=True`` is passed explicitly and the UI
-  labels the button "dry run" — claiming live execution would be a lie.
+* **Mode-aware (issue #33 chunk 10).**  ``start_build(code, lane,
+  execute=...)``: the default is still the dry run (artifacts only, no
+  live API calls — ``dry_run=True``); ``execute=True`` runs the very same
+  manifest through ``run_build(..., dry_run=False)``, which performs the
+  live stage wiring of chunks 1-9.  Execute mode is pre-flighted by the
+  endpoint (``app.main``) so missing env answers 422 before a thread is
+  spawned; a config that goes missing between pre-flight and thread start
+  still surfaces as a scrubbed, var-naming failure here.
 * **Responses never carry env values or API payloads** — only stage
   names, statuses, artifact FILENAMES, timestamps and scrubbed error
   text.  :func:`scrub` blanks the configured env values plus
@@ -230,8 +235,16 @@ def fail_interrupted_runs() -> int:
 
 
 # ------------------------------------------------------------- launching
-def start_build(code: str, lane: str) -> dict[str, Any]:
+def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
+
+    ``execute=False`` (the default) is the dry run — artifacts only, no
+    live calls.  ``execute=True`` records ``dry_run: False`` and the
+    thread runs ``run_build(..., dry_run=False)``: live API calls to
+    Orchestrator/Mist and the SSH upload to EVE, stage by stage, stopping
+    at the first failure.  The caller (``app.main``) pre-flights the
+    execute env contract BEFORE calling this, so a missing-credential
+    request never reaches a thread.
 
     Returns the response-safe snapshot (status ``running``, every stage
     ``pending``) taken BEFORE the thread starts, so ``POST`` responses
@@ -250,7 +263,7 @@ def start_build(code: str, lane: str) -> dict[str, Any]:
         "code": code,
         "lane": lane,
         "status": "running",
-        "dry_run": True,
+        "dry_run": not execute,
         "started_utc": _now(),
         "finished_utc": None,
         "stages": [
@@ -291,6 +304,9 @@ def _run_build(build_id: str) -> None:
         out_dir = Path(record["out_dir"])
         code = record["code"]
         lane = record["lane"]
+        # Mode comes from the record, not the caller: execute builds
+        # carry dry_run=False end to end (chunk 10).
+        dry_run = bool(record.get("dry_run", True))
         if record["stages"]:
             record["stages"][0]["status"] = "running"
             _persist(record)
@@ -322,7 +338,9 @@ def _run_build(build_id: str) -> None:
             sites_dir() / f"{code}.json",
             out_dir,
             lane=lane,
-            dry_run=True,  # ratified: artifacts only — see module docstring
+            # chunk 10: record-driven mode — execute builds run the live
+            # stage wiring of chunks 1-9; the dry run stays artifacts-only.
+            dry_run=dry_run,
             seed_path=str(seed) if seed.is_file() else None,
             on_stage=on_stage,
             stop_on_failure=True,
