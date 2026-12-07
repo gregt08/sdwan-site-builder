@@ -21,11 +21,17 @@ Examples::
     python -m pipeline.build_site --manifest site.json --out out \
         --stages orch_deploy,verify
 
-Dry-run is the default (and the only mode exercised by the test suite): the
-stage HTTP shim raises ``NetworkDisabled`` on any attempt to reach the
-network.  ``--execute`` flips the flag for future live stages — no stage
-performs HTTP today, so it is currently a no-op (issue #6 review note);
-dry-run safety additionally rests on stages staying pure, which the
+Dry-run is the default (and the only mode exercised by the test suite):
+the stage HTTP shim raises ``NetworkDisabled`` on any attempt to reach
+the network.  ``--execute`` flips the flag for live stages (issue #33
+chunks 2+): the provider registry is built once from env (missing
+credentials abort pre-flight with a named ``config-missing`` error),
+execute implies stop-on-failure, and every dispatched call is recorded
+in the per-stage call ledger, flattened into ``report.json`` after
+EVERY stage (so a hard crash still leaves an exact record).
+``run_build(dry_run=False)`` is the in-process core for that too; the
+app wires its Build button through it (execute flag lands in chunk 10).
+Dry-run safety additionally rests on stages staying pure, which the
 autouse socket-block fixture in tests/pipeline/conftest.py enforces.
 
 ``--seed PATH`` (default: the repo's ``data/seed.json``; ``none``
@@ -111,8 +117,10 @@ def build_parser() -> argparse.ArgumentParser:
                         default=True,
                         help="refuse all network I/O (default)")
     parser.add_argument("--execute", dest="dry_run", action="store_false",
-                        help="flip dry_run off for future live stages "
-                             "(no stage performs HTTP yet)")
+                        help="flip dry_run off for live stages (execute "
+                             "implies stop-on-failure and requires the "
+                             "ORCH_*/MIST_* env; every call is recorded "
+                             "in report.json)")
     parser.add_argument("--seed", default=str(DEFAULT_SEED),
                         help="seed file for taken-codes/occupied-subnets "
                              "guard (default: repo data/seed.json; "
@@ -186,6 +194,20 @@ def run_build(
     ``on_stage(result)`` fires after every executed stage — the app turns
     that into live per-stage status.  ``echo=False`` silences the
     per-stage CLI lines (the server gets the status endpoint instead).
+
+    Execute mode (``dry_run=False``, issue #33 chunk 2):
+
+    * The provider registry is built ONCE from env before any stage runs
+      (:meth:`pipeline.http.ExecuteHttp.from_env`); missing credentials
+      raise a pre-flight :class:`pipeline.http.ConfigMissingError` before
+      a single byte is written.  Stages never read env themselves.
+    * ``stop_on_failure`` is forced True — execute never continues past
+      a failed stage, whatever the caller passed.
+    * Every dispatched call is recorded in the ledger and flattened into
+      ``report["calls"]`` with ``landed_calls`` / ``failed_calls`` counts
+      (execute-only keys; dry-run reports stay byte-identical).
+    * ``report.json`` is re-written after EVERY stage, so a hard crash
+      mid-site still leaves an exact record of the calls that landed.
     """
     manifest = load_manifest(manifest_path)
 
@@ -203,57 +225,100 @@ def run_build(
     manifest["deployment_lane"] = effective_lane
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab)
+
+    # Execute mode (issue #33 chunk 2): build the provider registry ONCE,
+    # up front, from env — stages never read env themselves.  Missing
+    # credentials are a pre-flight :class:`ConfigMissingError` raised
+    # before anything is written.  The import is lazy so a dry run never
+    # even loads ``pipeline.http``.
+    execute_http = None
+    if not dry_run:
+        from .http import CallLedger, ExecuteHttp
+
+        execute_http = ExecuteHttp.from_env(CallLedger())
+        # Execute always stops at the first failed stage: half-applied
+        # live changes must never continue blindly (plan §4 — the app
+        # already passes stop_on_failure=True; the CLI gets it here).
+        stop_on_failure = True
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    io = StageIO(dry_run=dry_run, out_dir=out_path)
+    io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
 
     plan_artifact = io.write_json("plan.json", ctx.to_plan())
 
     results: list[StageResult] = []
     skipped: list[str] = []
     stopped = False
+
+    def _write_report() -> dict[str, Any]:
+        """Snapshot the run so far as report.json (incremental, §4).
+
+        Re-written after EVERY stage so a hard crash mid-site still leaves
+        an exact record of which calls landed.  Dry-run reports keep the
+        historical key set byte-identically; the flattened call ledger and
+        its counts are execute-only keys.
+        """
+        report: dict[str, Any] = {
+            "site": ctx.code,
+            "name": ctx.name,
+            "deployment_type": ctx.deployment_type,
+            "deployment_lane": ctx.lane,
+            "dry_run": dry_run,
+            "stages_run": [result.name for result in results],
+            "stages": [result.as_dict() for result in results],
+            "stages_skipped": skipped,
+            "artifacts": [plan_artifact] + [
+                artifact
+                for result in results
+                for artifact in result.artifacts
+            ],
+            "ok": all(result.ok for result in results) and not skipped,
+        }
+        if not dry_run:
+            calls = list(io.calls)
+            report["calls"] = calls
+            report["landed_calls"] = sum(
+                1 for record in calls if record.get("ok") is True)
+            report["failed_calls"] = sum(
+                1 for record in calls if record.get("ok") is False)
+        io.write_json("report.json", report)
+        return report
+
     for name in _select_stages(stages, ctx.lane):
         if stopped:
             # stop_on_failure: remaining stages are reported, never executed
             skipped.append(name)
-            continue
-        try:
-            module = load_stage(name)
-            result = module.run(ctx, io)
-        except Exception as exc:  # stage bugs must not abort the report
-            result = StageResult(name, False, [],
-                                 f"{type(exc).__name__}: {exc}")
-        results.append(result)
-        if echo:
-            status = "ok" if result.ok else "FAILED"
-            print(f"[{status}] {result.name}: {result.summary}")
-        if on_stage is not None:
-            on_stage(result)
-        if not result.ok and stop_on_failure:
-            stopped = True
+        else:
+            calls_before = len(io.calls)
+            try:
+                module = load_stage(name)
+                result = module.run(ctx, io)
+            except Exception as exc:  # stage bugs must not abort the report
+                result = StageResult(name, False, [],
+                                     f"{type(exc).__name__}: {exc}")
+            if not result.calls:
+                # Attribute this stage's calls to its result (execute mode;
+                # in dry-run io.calls never grows, so this is always []).
+                result.calls = io.calls[calls_before:]
+            results.append(result)
+            if echo:
+                status = "ok" if result.ok else "FAILED"
+                print(f"[{status}] {result.name}: {result.summary}")
+            if on_stage is not None:
+                on_stage(result)
+            if not result.ok and stop_on_failure:
+                stopped = True
+        _write_report()
 
-    report: dict[str, Any] = {
-        "site": ctx.code,
-        "name": ctx.name,
-        "deployment_type": ctx.deployment_type,
-        "deployment_lane": ctx.lane,
-        "dry_run": dry_run,
-        "stages_run": [result.name for result in results],
-        "stages": [result.as_dict() for result in results],
-        "stages_skipped": skipped,
-        "artifacts": [plan_artifact] + [
-            artifact
-            for result in results
-            for artifact in result.artifacts
-        ],
-        "ok": all(result.ok for result in results) and not skipped,
-    }
-    io.write_json("report.json", report)
+    report = _write_report()
     return (0 if report["ok"] else 1), report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Lazy: the dry-run CLI path never loads pipeline.http at all.
+    from .http import ConfigMissingError
     try:
         exit_code, report = run_build(
             args.manifest,
@@ -269,6 +334,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         for field, messages in sorted(exc.errors.items()):
             for message in messages:
                 print(f"  {field}: {message}", file=sys.stderr)
+        return 2
+    except ConfigMissingError as exc:
+        # names the missing env VARS only — never a value
+        print(f"execute mode unavailable: {exc}", file=sys.stderr)
         return 2
     except SeedGuardError as exc:
         print("manifest rejected by seed guard "
