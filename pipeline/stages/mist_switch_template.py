@@ -20,6 +20,31 @@ Provenance:
 The console runbook keeps its 19-command ``vex-base`` session as the
 explicitly labelled fallback path (``console_plan.py``) — this stage only
 adds the API path, it never removes the console one.
+
+Execute-mode additions (issue #33 chunk 8 — every live route below is
+verified in the probe log, ``docs/execute-plan.md`` §2b; no re-probing):
+
+- **Template create gate:** ``GET /orgs/{org}/networktemplates`` first;
+  a same-name row (case-insensitive) is reused — its id becomes the
+  recorded ``template_id`` and no POST fires.  A fresh create takes the
+  id from the POST response (``id_field="id"``) or, when the response
+  carries none, from a GET readback that must show the template.
+- **Site vars merge (GET-merge-PUT):** the site is looked up BY NAME via
+  ``GET /orgs/{org}/sites`` (self-contained — no mist_site run needed in
+  the same build; the plan allows either), then a FRESH
+  ``GET /orgs/{org}/sites/{site_id}`` is fetched and the stage's ``vars``
+  are MERGED into the row's existing map (foreign keys preserved — the
+  site-code/vlan variable pattern is live in the org) before the one
+  ``PUT``.  Never PUT without the fresh GET (the only safe shape per the
+  mist-api skill).  A merged body identical to the current one skips the
+  PUT (idempotent re-run).
+- **Site row absent:** legible failure naming the site — mist_site owns
+  creation, this stage never creates it.
+- **Loud refusals:** an unrecognized list shape (or a recognized envelope
+  holding non-dict rows) on the template list, the site list or the site
+  row is never read as "empty" — that would create/PUT blind.
+- All calls go through :meth:`StageIO.call` — the stage never reads env
+  and never constructs a URL itself.  No secrets in records.
 """
 from __future__ import annotations
 
@@ -27,6 +52,12 @@ from typing import Any
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
+from .mist_site import (
+    _SITES_ENVELOPE_KEYS,
+    _find_site,
+    _org_path,
+    _require_dict_rows,
+)
 
 STAGE = "mist_switch_template"
 
@@ -149,6 +180,235 @@ def build_assign_note(ctx: BuildContext) -> dict[str, Any]:
     }
 
 
+# ------------------------------------------------------- execute helpers
+#: Envelope keys a ``GET /orgs/{org}/networktemplates`` payload may wrap
+#: its row list in (verified live: a bare list of template dicts).  An
+#: UNKNOWN shape is a loud refusal — reading it as "no template exists"
+#: would gate-create a duplicate template.
+_TEMPLATES_ENVELOPE_KEYS: tuple[str, ...] = (
+    "networktemplates", "templates", "data", "rows",
+)
+
+
+def _list_rows(payload: Any, envelope_keys: tuple[str, ...], what: str,
+               why: str) -> list[dict[str, Any]]:
+    """Normalize a list-shaped GET readback to a list of row dicts.
+
+    Verified live shapes are bare lists; envelope keys are tolerated.
+    An UNKNOWN shape — or a recognized envelope holding non-dict rows
+    (:func:`mist_site._require_dict_rows`, the chunk-7 pattern) — is a
+    loud refusal: silently reading "unreadable" as "empty" would
+    create/PUT blind.
+    """
+    if isinstance(payload, list):
+        _require_dict_rows(payload, what)
+        return list(payload)
+    if isinstance(payload, dict):
+        for key in envelope_keys:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                _require_dict_rows(inner, what)
+                return list(inner)
+        raise ValueError(
+            f"unrecognized {what} payload shape (dict keys "
+            f"{sorted(payload)}) — {why}"
+        )
+    raise ValueError(
+        f"unrecognized {what} payload shape "
+        f"({type(payload).__name__}) — {why}"
+    )
+
+
+def _template_id_from(payload: Any) -> str | None:
+    """The id a create/list response carries for the template (or None).
+
+    The VALUE is an opaque Mist id — never a secret, but only a truthy
+    string (or int) is accepted; ``None``/``""`` is treated as absent so
+    the caller falls back to the GET readback.
+    """
+    if isinstance(payload, dict):
+        value = payload.get("id")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+    return None
+
+
+def _require_site_row(payload: Any, site_id: str) -> dict[str, Any]:
+    """The live site row from ``GET /orgs/{org}/sites/{site_id}``.
+
+    Anything but a dict is a loud refusal — the GET-merge-PUT contract
+    needs the live row, and PUTting against an unreadable one could
+    clobber site fields.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"unrecognized GET /orgs/{{org}}/sites/{site_id} payload "
+            f"shape ({type(payload).__name__}) — refusing to PUT blind: "
+            "the GET-merge-PUT contract needs the live site row"
+        )
+    return payload
+
+
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 8); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible input/gate failure).
+
+    Call order: ``GET /orgs/{org}/networktemplates`` (template create
+    gate) -> ``POST /orgs/{org}/networktemplates`` when absent (with a
+    GET readback fallback when the response carries no id) ->
+    ``GET /orgs/{org}/sites`` (site lookup BY NAME — mist_site owns
+    creation) -> ``GET /orgs/{org}/sites/{site_id}`` (fresh row) ->
+    merge ``vars`` -> ``PUT /orgs/{org}/sites/{site_id}`` unless the
+    merged body is identical to the fresh GET (idempotent skip).
+    """
+    # ---- template create gate ------------------------------------------
+    name = template_name(ctx)
+    template_rows = _list_rows(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, "/networktemplates")),
+        _TEMPLATES_ENVELOPE_KEYS, "GET /orgs/{org}/networktemplates",
+        "refusing to create blind: a silent 'no template' reading would "
+        "duplicate an existing one",
+    )
+    # ``_find_site`` is the shared case-insensitive name-match rule —
+    # template rows carry ``name`` exactly like site rows.
+    existing = _find_site(template_rows, name)
+    if existing is not None:
+        template_id = _template_id_from(existing)
+        if template_id is None:
+            raise ValueError(
+                f"template {name!r} matched by name carries no id — "
+                "cannot record the template id for the assign step"
+            )
+        template_detail: dict[str, Any] = {
+            "name": name, "template_id": template_id,
+            "created": False,
+            "skip_reason": "same-name template exists (guarded create)",
+        }
+    else:
+        payload = io.call(STAGE, "mist", "POST",
+                           _org_path(ctx, "/networktemplates"),
+                           json=build_switch_template(ctx)["body"],
+                           id_field="id")
+        template_id = _template_id_from(payload)
+        if template_id is not None:
+            template_detail = {
+                "name": name, "template_id": template_id, "created": True,
+            }
+        else:
+            # The POST response carried no id — take it from a GET readback.
+            rows = _list_rows(
+                io.call(STAGE, "mist", "GET",
+                        _org_path(ctx, "/networktemplates")),
+                _TEMPLATES_ENVELOPE_KEYS,
+                "GET /orgs/{org}/networktemplates",
+                "refusing to continue with an unverified template",
+            )
+            row = _find_site(rows, name)
+            if row is None:
+                raise ValueError(
+                    f"the template-create POST landed but the readback GET "
+                    f"shows no template named {name!r} — refusing to "
+                    "continue with an unverified template"
+                )
+            template_id = _template_id_from(row)
+            if template_id is None:
+                raise ValueError(
+                    f"template {name!r} matched by name in the readback "
+                    "carries no id — cannot record the template id for "
+                    "the assign step"
+                )
+            template_detail = {
+                "name": name, "template_id": template_id, "created": True,
+                "id_source": "GET readback",
+            }
+
+    # ---- site lookup BY NAME (mist_site owns creation) -----------------
+    site_rows = _list_rows(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")),
+        _SITES_ENVELOPE_KEYS, "GET /orgs/{org}/sites",
+        "refusing to merge site vars blind: a silent 'no sites' reading "
+        "could hide the target site",
+    )
+    row = _find_site(site_rows, ctx.name)
+    if row is None:
+        raise ValueError(
+            f"site {ctx.name!r} not found in GET /orgs/{ctx.mist_org_id}"
+            "/sites — mist_site owns site creation; run that stage first "
+            "and re-run (refusing to PUT vars for a site the org does "
+            "not have)"
+        )
+    site_id = row.get("id")
+    if not site_id:
+        raise ValueError(
+            f"site {ctx.name!r} matched by name carries no id — cannot "
+            "address the site-vars PUT"
+        )
+
+    # ---- GET-merge-PUT of the site vars (never PUT without fresh GET) -
+    current = _require_site_row(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, f"/sites/{site_id}")),
+        str(site_id))
+    current_vars = current.get("vars")
+    if current_vars is None:
+        current_vars = {}
+    if not isinstance(current_vars, dict):
+        raise ValueError(
+            f"site {ctx.name!r} readback carries a non-dict vars map "
+            f"({type(current_vars).__name__}) — refusing to merge/PUT "
+            "blind: a misread here could clobber the live variable map"
+        )
+    wanted = {SITE_VLAN_VAR: str(ctx.lan_vlan)}
+    merged_vars = dict(current_vars)
+    merged_vars.update(wanted)
+    foreign = sorted(key for key in current_vars if key not in wanted)
+    merged = dict(current)
+    merged["vars"] = merged_vars
+    site_detail: dict[str, Any] = {
+        "name": ctx.name, "site_id": str(site_id),
+        "merged_vars": sorted(merged_vars),
+        "preserved_foreign_vars": foreign,
+    }
+    if merged == current:
+        site_detail["put"] = False
+        site_detail["skip_reason"] = (
+            "vars already merged — PUT body identical to the fresh GET "
+            "(no PUT)"
+        )
+    else:
+        io.call(STAGE, "mist", "PUT", _org_path(ctx, f"/sites/{site_id}"),
+                json=merged)
+        site_detail["put"] = True
+
+    return {"template": template_detail, "site_vars": site_detail}
+
+
+def _execute_summary(detail: dict[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    template = detail["template"]
+    outcome = "created" if template["created"] else "exists (create skipped)"
+    parts = [f"template {template['name']!r} {outcome}, id "
+             f"{template['template_id']}"]
+    site = detail["site_vars"]
+    if site["put"]:
+        parts.append(
+            f"site vars merged into {site['name']!r} (site_id "
+            f"{site['site_id']}) — {len(site['merged_vars'])} var(s) "
+            f"incl {SITE_VLAN_VAR}, {len(site['preserved_foreign_vars'])} "
+            "foreign preserved"
+        )
+    else:
+        parts.append(
+            f"site vars already merged in {site['name']!r} (no PUT)"
+        )
+    return "; ".join(parts)
+
+
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write template create, site vars and the assign note."""
     if not ctx.manifest.get("mist_onboarding", True):
@@ -159,9 +419,26 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         io.write_json("mist-site-vars.json", build_site_vars(ctx)),
         io.write_json("mist-switch-template-assign.json", build_assign_note(ctx)),
     ]
-    return StageResult(
-        STAGE, True, artifacts,
+    summary = (
         f"org template '{template_name(ctx)}' (LAB-CORE {LAB_CORE_VLAN} + "
         f"{{{{{SITE_VLAN_VAR}}}}} site var) + {len(PORT_BINDINGS)} port "
-        "binding(s); console 19-command base kept as fallback",
+        "binding(s); console 19-command base kept as fallback"
     )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live wiring lives only in
+        # the execute block below (issue #33 chunk 8, AC "dry-run parity").
+        return StageResult(STAGE, True, artifacts, summary)
+
+    # ---- execute (issue #33 chunk 8) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger; the
+        # mapped error text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("mist-switch-template-execute.json",
+                                   detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
