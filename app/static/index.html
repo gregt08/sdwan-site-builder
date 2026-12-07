@@ -1435,9 +1435,10 @@ function showBody(title, html){
 /* MODE-AWARE (issue #33 chunk 10): dry run (default) writes artifacts
  * only — no confirm needed, it cannot change anything outside
  * $DATA_DIR/builds/.  Execute performs REAL changes: live API calls to
- * the Aruba Orchestrator and Mist clouds plus an SSH upload to the
- * EVE-NG server — so doBuild(code, true) refuses to dispatch until the
- * user confirms a dialog that names every one of those targets. */
+ * the Aruba Orchestrator and Mist clouds, an SSH upload to the EVE-NG
+ * server, and a scripted boot of that lab via the EVE web API — so
+ * doBuild(code, true) refuses to dispatch until the user confirms a
+ * dialog that names every one of those targets. */
 let buildTimer = null;
 const BUILD_POLL_MS = 1000;   // 1s cadence
 const BUILD_POLL_MAX = 120;   // ~2 minutes of tries, then report honestly
@@ -1478,7 +1479,7 @@ function buildPanelHTML(build){
   // mode note: execute records carry dry_run:false (chunk 10); an absent
   // or true field is the artifacts-only dry run
   const modeNote = b.dry_run === false
-    ? " &middot; <strong>execute</strong> (live API calls dispatched to Orchestrator/Mist + SSH upload to EVE)"
+    ? " &middot; <strong>execute</strong> (live API calls dispatched to Orchestrator/Mist + SSH upload &amp; scripted lab boot on EVE)"
     : " &middot; <strong>dry run</strong> (artifacts only &mdash; no live API calls)";
   const head = `<div class="run-summary ${statusCls}">`
     + `Status: <strong>${esc(b.status || "unknown")}</strong>`
@@ -1567,7 +1568,10 @@ async function doBuild(code, execute){
       + "  preconfigs, licensing)\n"
       + "- Live API calls to the Mist cloud (site create, ECV\n"
       + "  registration, switch template + site vars)\n"
-      + "- SSH upload of the transformed lab to the EVE-NG server\n\n"
+      + "- SSH upload of the transformed lab to the EVE-NG server,\n"
+      + "  then a scripted boot of that lab via the EVE web API\n"
+      + "  (staggered node starts; EC-V + vEX consoles must reach a\n"
+      + "  login prompt before the run proceeds)\n\n"
       + "This is NOT a dry run: real configuration will land on live\n"
       + "systems. The run stops at the first failed stage. Continue?");
     if (!sure) return;
