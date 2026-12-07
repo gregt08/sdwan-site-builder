@@ -14,9 +14,47 @@ Provenance:
   (``spr1/plan.json`` lab.networks.remap = "NONE - keep ids 1-8 as-is";
   sunnyvale's 3-8 -> 10-15 remap proved unnecessary and is not ported).
   ``LAB-CORE`` (pnet2, id 1) is left untouched — it carries VLAN 254.
+
+Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
+
+- **Transport:** paramiko ssh to the EVE host (bare metal, verified lab
+  facts in ``docs/execute-plan.md`` §1 — never re-probed from code).  The
+  ONE live seam is the module-level :func:`ssh_connect`, monkeypatched by
+  the test suite — no test ever opens a socket, and the conftest fence
+  stays untouched.
+- **Env (the one deviation from the injected-registry pattern):** the
+  provider registry is HTTP-only, so the SSH transport config is read
+  here, execute block only — ``EVE_HOST`` / ``EVE_SSH_USER`` /
+  ``EVE_SSH_KEY``.  Missing env raises the shared
+  :class:`~pipeline.http.ConfigMissingError` naming the vars BEFORE any
+  connection attempt.  ``EVE_SSH_KEY`` carries a PATH; the key VALUE is
+  read only by paramiko at live connect and never reaches a record,
+  summary, or log line.
+- **Refuse-when-running:** a read-only ``ps aux`` line-count against the
+  target lab path runs before ANY write — a live count means the lab is
+  running and the stage refuses (never stops nodes, never overwrites a
+  running lab: 'file vanished' panics / running-lab corruption).
+- **Backup:** an existing remote lab is copied aside server-side
+  (``cp -p <CODE>.unl <CODE>.unl.bak-<UTCstamp>``) before writing; the
+  backup path rides the stage detail.
+- **Upload:** SFTP to a tmp name, then a server-side atomic ``mv``, then
+  ``chown www-data:www-data`` + ``chmod 644`` (the proven install shape).
+- **Readback:** server-side ``sha256sum`` must equal the local
+  artifact's hash — mismatch is a loud stage failure, never silent.
+- Every server interaction is ledger-recorded through the shared
+  :class:`~pipeline.http.CallLedger` (same record shape as the HTTP
+  stages, ``provider: "eve"``, ``method: "ssh-exec"``/``"sftp-put"``);
+  ``eve_lab`` is first in ``STAGE_ORDER``, so its seq numbers stay
+  globally consistent with the run's ledger.
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+import shlex
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from xml.etree.ElementTree import ElementTree
@@ -26,6 +64,13 @@ from ..eve_xml import parse_lab, write_lab
 from . import StageIO, StageResult
 
 STAGE = "eve_lab"
+
+#: EVE labs directory on the bare-metal host (verified plan §1 fact).
+LABS_DIR = "/opt/unetlab/labs/Lab"
+
+#: SSH transport env (execute block only; dry-run never touches env).
+#: ``EVE_SSH_KEY`` is a PATH — the key VALUE is never read into a record.
+EVE_ENV_VARS: tuple[str, ...] = ("EVE_HOST", "EVE_SSH_USER", "EVE_SSH_KEY")
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
@@ -157,9 +202,266 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         "bridge_networks_added": 0,
         "changes": changes,
     })
-    return StageResult(
-        STAGE, True,
-        [lab_artifact, identity_artifact],
+    artifacts = [lab_artifact, identity_artifact]
+    summary = (
         f"transformed {len(plan['nodes'])} nodes / {len(plan['networks'])} networks "
-        f"-> {lab_artifact} (no bridge adds, no id remap)",
+        f"-> {lab_artifact} (no bridge adds, no id remap)"
     )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live SSH wiring lives only in
+        # the execute block below (issue #33 chunk 9, dry-run parity AC).
+        return StageResult(STAGE, True, artifacts, summary)
+
+    # ---- execute (issue #33 chunk 9) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, io.out_dir / lab_artifact)
+    except (HttpCallError, ValueError) as exc:
+        # Every server interaction up to the failure is already recorded
+        # in io.calls; the mapped error text rides the summary, the
+        # dry-run artifacts stay on disk, no execute artifact is written.
+        return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("eve-lab-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(summary, detail))
+
+
+# --------------------------------------------------------- execute seam
+def ssh_connect(host: str, user: str, key_path: str, *, timeout: float = 30.0):
+    """Open the EVE ssh session — the ONE live seam (tests monkeypatch it).
+
+    Key auth only (the hermes ed25519 key); the key VALUE is read directly
+    by paramiko at connect and never appears in a command, record, or log.
+    """
+    import paramiko  # lazy: dry-run and the test suite never load it
+
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(hostname=host, username=user, key_filename=key_path,
+                   timeout=timeout, look_for_keys=False, allow_agent=False)
+    return _ParamikoSession(client)
+
+
+class _ParamikoSession:
+    """The three remote ops the stage needs (exec / sftp_put / close)."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def exec(self, command: str, *, timeout: float = 90.0
+             ) -> tuple[int, str, str]:
+        _stdin, stdout, stderr = self._client.exec_command(
+            command, timeout=timeout)
+        status = stdout.channel.recv_exit_status()
+        return (status,
+                stdout.read().decode("utf-8", errors="replace"),
+                stderr.read().decode("utf-8", errors="replace"))
+
+    def sftp_put(self, local_path: Path, remote_tmp: str) -> None:
+        sftp = self._client.open_sftp()
+        try:
+            sftp.put(str(local_path), remote_tmp)
+        finally:
+            sftp.close()
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def _ssh_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
+    """EVE ssh transport config from env — execute block only.
+
+    Raises the shared :class:`~pipeline.http.ConfigMissingError` naming
+    every missing var BEFORE any connection is attempted.  Dry-run never
+    calls this (the dry-run block returns above).
+    """
+    from ..http import ConfigMissingError
+
+    source = os.environ if env is None else env
+    missing = [name for name in EVE_ENV_VARS
+               if not source.get(name, "").strip()]
+    if missing:
+        raise ConfigMissingError("eve", missing)
+    return tuple(source[name].strip() for name in EVE_ENV_VARS)  # type: ignore[return-value]
+
+
+def _running_count(out: str) -> int:
+    """Live process lines from the ``ps aux | grep -F | wc -l`` check.
+
+    An unreadable check is NEVER read as "not running" — that would write
+    into a live lab (the 'file vanished' corruption the plan forbids).
+    """
+    match = re.search(r"\d+", out or "")
+    if match is None:
+        raise ValueError(
+            f"unrecognized running-check output {out!r} — an unreadable "
+            "check is never read as 'not running': refusing to write"
+        )
+    return int(match.group())
+
+
+_SHA_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s", re.MULTILINE)
+
+
+def _sha256_from(out: str) -> str:
+    """The digest from a ``sha256sum`` line — unreadable output refuses."""
+    match = _SHA_LINE_RE.search(out or "")
+    if match is None:
+        raise ValueError(
+            f"unrecognized sha256sum output {out!r} — refusing to verify "
+            "the upload from an unreadable readback"
+        )
+    return match.group(1).lower()
+
+
+def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
+    """Live ssh upload for this stage (issue #33 chunk 9).
+
+    Call order (every step ledger-recorded, shared record shape):
+    env check -> connect -> running-check (refuse if live) -> backup when
+    an existing lab is present -> SFTP tmp + server-side atomic ``mv`` ->
+    ``chown www-data:www-data`` + ``chmod 644`` -> ``sha256sum`` readback
+    (mismatch refuses).
+
+    Raises :class:`~pipeline.http.ConfigMissingError` (missing env, before
+    any connection), or :class:`ValueError` (legible refusal / command
+    failure / readback mismatch).  The key VALUE is never read here — only
+    its PATH rides env into :func:`ssh_connect`.
+    """
+    from ..http import CallLedger, scrub
+
+    host, user, key_path = _ssh_env()
+    if not Path(key_path).is_file():
+        raise ValueError(
+            f"EVE_SSH_KEY points at {key_path!r} which does not exist — "
+            "refusing to connect (set EVE_SSH_KEY to the ssh private key "
+            "PATH, readable by the app container)"
+        )
+    remote_path = f"{LABS_DIR}/{ctx.code}.unl"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    try:
+        client = ssh_connect(host, user, key_path)
+    except Exception as exc:  # paramiko/socket errors — scrubbed, typed
+        raise ValueError(
+            f"ssh connect to the EVE host failed: {scrub(exc)}") from exc
+
+    ledger = CallLedger()
+
+    def _adopt(before: int) -> None:
+        """Mirror the ledger into io.calls (same adoption StageIO.call uses)."""
+        io.calls.extend(ledger.records[before:])
+
+    def _exec(command: str, *, ok_when: Any = None,
+              timeout: float = 90.0) -> tuple[int, str]:
+        """One ledger-recorded remote command; returns ``(exit, stdout)``.
+
+        ``ok_when(status)`` decides success (default ``status == 0``);
+        an unacceptable status raises a legible ValueError carrying the
+        scrubbed stderr snippet — never a silent continue.
+        """
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+        _adopt(before)
+        try:
+            status, out, err = client.exec(command, timeout=timeout)
+        except Exception as exc:
+            ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+            raise ValueError(f"ssh exec failed: {scrub(exc)}") from exc
+        ok = ok_when(status) if ok_when is not None else status == 0
+        ledger.finish(seq, status=f"exit {status}", ok=ok,
+                      error=None if ok else scrub(err or out))
+        if not ok:
+            raise ValueError(
+                f"ssh command failed (exit {status}) on the EVE host: "
+                f"{command} :: {scrub((err or out)[:300])}"
+            )
+        return status, out
+
+    backup: dict[str, Any]
+    try:
+        # 1 ---- refuse-when-running (read-only; NOTHING may write before it)
+        _, out = _exec(
+            f"ps aux | grep -F -- {shlex.quote(remote_path)} "
+            f"| grep -v grep | wc -l"
+        )
+        running = _running_count(out)
+        if running:
+            raise ValueError(
+                f"lab {ctx.code}.unl appears to be RUNNING on the EVE host "
+                f"({running} live process line(s) reference {remote_path}) "
+                "— refusing to overwrite it; stop the lab manually (EVE UI) "
+                "and re-run. This stage never stops nodes and never writes "
+                "to a running lab"
+            )
+
+        # 2 ---- backup the existing lab BEFORE any write (AC ordering)
+        status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
+                          ok_when=lambda code: code in (0, 1))
+        if status == 0:
+            backup_path = f"{remote_path}.bak-{stamp}"
+            _exec(f"cp -p {shlex.quote(remote_path)} "
+                  f"{shlex.quote(backup_path)}")
+            backup = {"performed": True, "path": backup_path}
+        else:
+            backup = {
+                "performed": False,
+                "skip_reason": f"no existing lab at {remote_path} — first "
+                               "upload, no backup taken",
+            }
+
+        # 3 ---- upload: SFTP to a tmp name, then server-side atomic mv
+        tmp_path = f"{remote_path}.tmp-{stamp}"
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", "sftp-put", tmp_path)
+        _adopt(before)
+        try:
+            client.sftp_put(local_lab, tmp_path)
+        except Exception as exc:
+            ledger.finish(seq, status="sftp-error", ok=False,
+                          error=scrub(exc))
+            raise ValueError(f"sftp upload failed: {scrub(exc)}") from exc
+        ledger.finish(seq, status="uploaded", ok=True)
+        _exec(f"mv {shlex.quote(tmp_path)} {shlex.quote(remote_path)}")
+
+        # 4 ---- install perms (EVE serves the lab as www-data, mode 644)
+        _exec(f"chown www-data:www-data {shlex.quote(remote_path)}")
+        _exec(f"chmod 644 {shlex.quote(remote_path)}")
+
+        # 5 ---- sha256 readback: mismatch is a loud failure, never silent
+        _, out = _exec(f"sha256sum {shlex.quote(remote_path)}")
+        remote_sha = _sha256_from(out)
+        local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
+        if remote_sha != local_sha:
+            raise ValueError(
+                f"sha256 readback MISMATCH for {remote_path}: uploaded "
+                f"{local_sha} but the server now holds {remote_sha} — the "
+                "lab file on the EVE host is NOT what this build rendered; "
+                "refusing to mark verified (the pre-upload backup, if "
+                "any, is untouched)"
+            )
+    finally:
+        client.close()
+
+    return {
+        "code": ctx.code,
+        "dest": remote_path,
+        "bytes": local_lab.stat().st_size,
+        "sha256": local_sha,
+        "sha256_verified": True,
+        "backup": backup,
+        "running_check": {"live_process_lines": running},
+        "upload": {"via": "sftp tmp + server-side atomic mv",
+                   "tmp_name": tmp_path},
+        "owner": "www-data:www-data",
+        "mode": "644",
+    }
+
+
+def _execute_summary(base: str, detail: dict[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    backup = detail["backup"]
+    note = (f"backup {backup['path']}" if backup["performed"]
+            else "no prior lab file (no backup)")
+    return (f"{base}; uploaded {detail['bytes']} B to {detail['dest']} "
+            f"(sftp tmp + atomic mv, www-data 644, sha256 verified, {note})")

@@ -520,6 +520,11 @@ def test_execute_failure_mid_apply_via_run_build(
     exit_code, report = build_site.run_build(
         write_manifest(tmp_path, spring_manifest()), tmp_path / "out",
         dry_run=False, seed_path="none", echo=False,
+        # chunk 9: eve_lab execute now needs EVE_* env (unset in this
+        # HTTP-only world) — pin the lane minus eve_lab; it made zero
+        # HTTP calls before, so every count below is unchanged.
+        stages="orch_group,orch_deploy,orch_extras,mist_site,"
+               "console_plan,verify",
     )
 
     assert exit_code == 1 and report["ok"] is False
