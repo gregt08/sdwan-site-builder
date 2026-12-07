@@ -70,10 +70,12 @@ GROUP_PARENT_ID: int = 6
 #: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
 
-#: Tag keys a discovered row may carry (shape [U] — the route is verified
-#: 200 but the live list was empty at probe time).  The tolerant multi-key
-#: read keeps an unexpected live field name from silently matching
-#: nothing.
+#: Tag keys a discovered row may carry.  The LIVE-VERIFIED carrier is
+#: ``applianceInfo.site`` (spec §0 probes 4+5: the DiscoveredAppliance
+#: schema has NO top-level tag property, and approved rows carry their
+#: per-appliance tag-like values — Pittsgrove2 / Orlando1 / yoder — in
+#: ``applianceInfo.site``); the top-level spellings stay first as the
+#: historical tolerance for an unexpected live shape.
 _TAG_KEYS: tuple[str, ...] = ("tag", "tagName", "deviceTag", "applianceTag")
 
 
@@ -176,9 +178,21 @@ def _discovered_rows(payload: Any) -> list[dict[str, Any]]:
 
 
 def _tag_of(row: Mapping[str, Any]) -> str:
-    """Row tag under any of the known keys, normalized for matching."""
+    """Row tag under any of the known keys, normalized for matching.
+
+    The LIVE-VERIFIED carrier is ``applianceInfo.site`` (spec §0.1,
+    probes 4+5) — the same field ``ecv_register`` polls and the same tag
+    the console registration's Site argument assigns — so it is read
+    after the historical top-level spellings.  One shared shape: what
+    ecv_register waits for is exactly what orch_group approves by.
+    """
     for key in _TAG_KEYS:
         value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip().upper()
+    info = row.get("applianceInfo")
+    if isinstance(info, Mapping):
+        value = info.get("site")
         if value is not None and str(value).strip():
             return str(value).strip().upper()
     return ""

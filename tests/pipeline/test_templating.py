@@ -398,8 +398,8 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
     assert report["ok"] is True
     assert report["dry_run"] is True
     assert report["stages_run"] == [
-        "eve_lab", "eve_start", "orch_group", "orch_deploy", "orch_extras",
-        "mist_site", "console_plan", "verify",
+        "eve_lab", "eve_start", "ecv_register", "orch_group", "orch_deploy",
+        "orch_extras", "mist_site", "console_plan", "verify",
     ]
     expected = {
         "plan.json",
@@ -407,6 +407,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
         "SPR1.unl",
         "identity-map.json",
         "eve-start-plan.json",
+        "ecv-register-plan.json",
         "group-create.json",
         "appliance-approve.json",
         "site-code.json",

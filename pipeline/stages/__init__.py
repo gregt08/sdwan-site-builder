@@ -31,13 +31,15 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: in the order here but are NOT part of the proven ``wizard`` default run —
 #: see :func:`stages_for_lane`.  ``eve_start`` (#33 real-world follow-up,
 #: spec ``ecv-activation-spec.md`` §1) boots the uploaded lab via the EVE
-#: web API right after ``eve_lab`` in BOTH lanes — appliance approval needs
-#: discovery, and discovery needs the lab running.  The ``ecv_register``
-#: slot (registration + discovery poll) lands right after ``eve_start`` as
-#: its own stage; it is deliberately NOT added yet (separate chunk).
+#: web API right after ``eve_lab`` in BOTH lanes, and ``ecv_register``
+#: follows it: each EC-V is registered on its console with the Cloud
+#: Portal account key/name plus the derived ``CODE-EC0n`` site TAG, then
+#: discovery is polled until rows carrying the tags appear — appliance
+#: approval needs those tags, so both lanes run it.
 STAGE_ORDER: tuple[str, ...] = (
     "eve_lab",
     "eve_start",
+    "ecv_register",
     "orch_group",
     "orch_deploy",
     "preconfig_ztp",
@@ -58,7 +60,8 @@ def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """Default stage set for a deployment lane.
 
     ``wizard`` (default) = the proven run order plus ``eve_start`` (the
-    scripted lab boot); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
+    scripted lab boot) and ``ecv_register`` (console registration +
+    discovery poll); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
     (adds the declarative EC preconfig + Mist switch template).  An
     unknown/absent lane falls back to the wizard set, so historical
     manifests keep building exactly as before.
