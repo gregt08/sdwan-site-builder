@@ -239,22 +239,15 @@ def _region_map(payload: Any) -> dict[str, dict[str, Any]]:
 
 
 def _expected_tags(ctx: BuildContext) -> dict[str, str]:
-    """Per-appliance expected TAG from the optional manifest mapping.
+    """Per-appliance expected TAG — the SHARED implementation.
 
-    [Amended 2026-12-07 per Greg: no manual tag entry — an appliance
-    with no explicit tag DEFAULTS to the site-code convention
-    ``<CODE>-EC0n`` (the tag the scripted EC-V registration assigns,
-    e.g. ORO1-EC01); an explicit ``appliance_tags`` value overrides.
-    Matching stays TAG-based, never serial (fresh EC-Vs report
-    000000000000 until the portal registers them).]
+    Moved to :attr:`pipeline.ctx.BuildContext.expected_tags` (2026-12-07,
+    issue #33 ecv_register) so orch_group, preconfig_ztp and ecv_register
+    share ONE derivation (manifest ``appliance_tags`` override >
+    ``<CODE>-EC0n`` default).  This wrapper keeps the stage's historical
+    call shape; the derivation lives in exactly one place.
     """
-    raw = ctx.manifest.get("appliance_tags") or {}
-    tags = {app: str(raw.get(app) or "").strip()
-            for app in ctx.appliances}
-    for app in ctx.appliances:
-        if not tags[app] and ctx.code:
-            tags[app] = f"{ctx.code}-{app.upper()}"
-    return tags
+    return ctx.expected_tags
 
 
 def _execute(ctx: BuildContext, io: StageIO, region: str,
