@@ -22,7 +22,7 @@ HTTP 422
 {"detail": "config-missing: provider 'orch' needs ORCH_HOST, ORCH_API_KEY set in the environment before execute mode can run"}
 ```
 
-The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces itself (`pipeline.http.build_providers` for orch/mist, plus the `EVE_*` gate of the first stage), so the 422 is the same failure the thread would have raised, just earlier and legibly. (For EVE the pre-flight is strictly earlier: an unset `EVE_*` there makes the build thread fail the `eve_lab` stage itself rather than raising pre-flight — the 422 pre-empts it before any stage runs.)
+The detail names the missing vars and never carries a value. Zero stages are dispatched in that case — no build record exists at all. The pre-flight mirrors exactly what `run_build(dry_run=False)` enforces (the same var sets: `pipeline.http.build_providers` for orch/mist, plus the `EVE_*` gate). The two paths fail differently, though: called directly (a bare `run_build(dry_run=False)` inside the app), an unset `EVE_*` surfaces as a failed `eve_lab` stage in the build record with the later stages skipped — while this endpoint's 422 pre-empts that before any stage runs. Either way nothing live is dispatched without the env.
 
 ### `GET /api/build/{build_id}`
 

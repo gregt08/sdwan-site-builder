@@ -604,20 +604,55 @@ def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
 # --------------------------------------------------- GET-only source gate
 def test_execute_source_dispatches_get_only() -> None:
     """AC1 (grep-level gate): every HTTP-method literal the stage source
-    passes to a call is GET — verify can never grow a write by accident."""
+    passes to a call — positional OR keyword — is GET, and `_call`'s
+    method parameter is only ever bound to a "GET" literal: verify can
+    never grow a write by accident, in any call shape (the runtime guard
+    below catches anything the AST cannot express)."""
     source = pathlib.Path(verify.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     method_literals: set[str] = set()
+    non_literal_method_bindings: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            for arg in node.args:
+            for arg in list(node.args) + [
+                    kw.value for kw in node.keywords]:
                 if (isinstance(arg, ast.Constant)
                         and isinstance(arg.value, str)
                         and arg.value.upper() in {
                             "GET", "POST", "PUT", "PATCH", "DELETE"}):
                     method_literals.add(arg.value.upper())
+            # _call(io, src, method, path, ...): the 4th positional (index
+            # 2 after the three fixed names, matched by param name) must
+            # be a "GET" literal, never a variable or computed value.
+            func_name = getattr(node.func, "id", None)
+            if func_name == "_call":
+                for kw in node.keywords:
+                    if kw.arg == "method" and not (
+                            isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value.upper() == "GET"):
+                        non_literal_method_bindings.append(
+                            ast.dump(kw.value))
+                pos = [a for a in node.args
+                       if not isinstance(a, ast.Starred)]
+                if len(pos) >= 3 and not (
+                        isinstance(pos[2], ast.Constant)
+                        and isinstance(pos[2].value, str)
+                        and pos[2].value.upper() == "GET"):
+                    non_literal_method_bindings.append(ast.dump(pos[2]))
     assert "GET" in method_literals
     assert method_literals == {"GET"}
+    assert non_literal_method_bindings == []
+
+
+def test_call_runtime_guard_blocks_non_get(tmp_path: Path) -> None:
+    """The runtime guard holds for shapes the AST cannot express: a
+    keyword or computed non-GET method raises before ANY dispatch —
+    the read-only guarantee never rests on source shape alone."""
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    with pytest.raises(ValueError, match="read-only.*PUT"):
+        verify._call(io, "test-ne", "PUT", "/gms/anything")
+    assert io.calls == []  # nothing reached the ledger, let alone the wire
 
 
 # ------------------------------------------------------------ dry-run parity

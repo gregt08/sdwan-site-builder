@@ -263,6 +263,16 @@ def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
     aggregate for site-level checks, per-appliance for the VRRP reads;
     only the reconciliation read itself stays unstamped)."""
     before = len(io.calls)
+    # Runtime read-only guard: this stage is GET-only by design (plan
+    # Stage 9). The AST test additionally pins the SOURCE to "GET"
+    # literals; this guard holds even if a future edit routes a
+    # non-literal or keyword method through here — nothing write-capable
+    # can reach the wire from verify, whatever the call shape.
+    if str(method).upper() != "GET":
+        raise ValueError(
+            f"verify stage is read-only: refusing to dispatch "
+            f"{str(method).upper()} {path} (only GET is allowed here)"
+        )
     try:
         return io.call(STAGE, "orch", method, path, **kwargs)
     finally:
