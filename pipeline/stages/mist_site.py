@@ -25,13 +25,58 @@ Provenance:
   Post-adoption: poll inventory for a new unassigned VJUNOS row with the
   cloud-assigned ``02:00:04…`` MAC, assign with ``disable_auto_config: true``,
   then GET-merge-PUT the device name (id pattern
-  ``00000000-0000-0000-1000-<mac12>``).  ``connected`` dips false for one
+  ``00000000-0000-0000-1000-<mac12>``.  ``connected`` dips false for one
   redial cycle then returns true.
 
-No network call happens here: everything is emitted as ordered JSON steps.
+Execute-mode additions (issue #33 chunk 7 — every live route below is
+verified in the probe log, ``docs/execute-plan.md`` §2b; no re-probing):
+
+- **Provider routing:** the site create/readback and the inventory gate
+  go through the ``mist`` provider (``/orgs/{org}/sites``,
+  ``/orgs/{org}/inventory`` — org id from ctx, never env read here).
+  ``broadcastCli``, ``/mist/registration-code`` and the
+  ``/appliance/rest?…url=mist/registration`` apply are **ORCHestrator**
+  routes (the Orchestrator proxies the ECV's Mist onboarding) — probe
+  log lists all three under the ``…/gms/rest`` base.
+- **Guarded site create:** ``GET /orgs/{org}/sites`` first; a same-name
+  row (matched by name, case-insensitive) is reused — its id becomes
+  ``site_id`` and no POST fires.  A fresh create is verified by a second
+  GET readback, and EVERY requested field is compared against the
+  created/existing row (the ``create_mist_site.py`` field-by-field
+  rule) — a mismatch fails the stage naming the field.  ``site_id`` is
+  recorded in the stage detail (chunk 8's site-vars merge depends on it).
+- **Registration code secrecy (hard rule):** the JWT returned by
+  ``POST /mist/registration-code`` is a fresh per-appliance secret, NEVER
+  reused and NEVER recorded — the report carries ``code_received:
+  true/false`` booleans only.  The apply's ``{"code": …}`` body transits
+  the injected transport (it must, to be sent) but the call LEDGER never
+  stores request bodies (``CallLedger.begin`` records path+params only,
+  both scrubbed), so the value cannot leak into ``report.json``.
+- **nePk reconciliation:** broadcastCli and the registration apply need
+  the REAL nePks — ``GET /appliance/approved`` hostname-matched, the
+  exact orch_deploy/orch_extras pattern (build-time ``19.NE/20.NE`` are
+  guesses); nePk-carrying ledger records are stamped ``nePk_source``.
+- **Inventory MACs:** the assign gate matches rows BY MAC, and the
+  builder never guesses a MAC — they are operator-supplied through the
+  execute-only manifest mapping ``appliance_macs`` (``{"ec01": "…",
+  "ec02": "…"}``, colonated or bare 12-hex), the same pattern as
+  ``appliance_tags`` / ``appliance_mgmt_ips``.  Missing → legible
+  pre-call failure before ANY live write.  A MAC assigned to a
+  DIFFERENT site is never stolen; a MAC not yet in inventory waits for
+  a re-run (registration must land first).
+- **vEX stays runbook:** the outbound-ssh fetch is never executed (each
+  GET mints a fresh per-generation secret) and the console
+  apply/rename is not HTTP-automatable in v1 — both are recorded as
+  ``runbook_only: true`` in the execute detail.
+- All calls go through :meth:`StageIO.call` — the stage never reads env
+  and never constructs a URL itself.
+
+No network call happens in dry run: everything is emitted as ordered
+JSON steps.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..ctx import BuildContext
@@ -194,6 +239,441 @@ def build_vex_device_rename(ctx: BuildContext) -> dict[str, Any]:
     }
 
 
+# ------------------------------------------------------- execute helpers
+#: Manifest key for the execute-only, operator-supplied appliance MAC map
+#: (the inventory gate matches rows BY MAC and the builder never guesses
+#: one — same operator-supplied pattern as ``appliance_tags`` /
+#: ``appliance_mgmt_ips``).
+_APPLIANCE_MACS_KEY = "appliance_macs"
+
+#: Requested site-create fields the readback gate compares one by one
+#: (the ``create_mist_site.py`` field-by-field rule; ``latlng`` nests).
+_SITE_READBACK_KEYS: tuple[str, ...] = (
+    "name", "address", "country_code", "timezone", "notes",
+)
+
+#: Envelope keys a ``GET /orgs/{org}/sites`` payload may wrap its row list
+#: in (verified live: a bare LIST of site dicts).  An UNKNOWN shape is a
+#: loud refusal — reading it as "no sites exist" would gate-create a
+#: duplicate site.
+_SITES_ENVELOPE_KEYS: tuple[str, ...] = ("sites", "data", "rows")
+
+#: Envelope keys a ``GET /orgs/{org}/inventory`` payload may wrap its row
+#: list in (same refusal rule: never PUT against an unreadable gate).
+_INVENTORY_ENVELOPE_KEYS: tuple[str, ...] = (
+    "inventory", "devices", "data", "rows",
+)
+
+#: Response keys a ``POST /mist/registration-code`` payload may carry the
+#: fresh JWT under (verified live: ``registrationCode``).  The VALUE is a
+#: per-appliance secret: it is applied and then discarded — never stored.
+_REGISTRATION_CODE_KEYS: tuple[str, ...] = (
+    "registrationCode", "registration_code", "code",
+)
+
+#: MAC compacting — Mist inventory rows key their mac as bare 12-hex.
+_MAC_STRIP_RE = re.compile(r"[^0-9a-fA-F]")
+
+
+def _mac12(value: Any) -> str | None:
+    """Compact any MAC spelling to bare lowercase 12-hex (or None)."""
+    compact = _MAC_STRIP_RE.sub("", str(value or ""))
+    return compact.lower() if len(compact) == 12 else None
+
+
+def _site_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /orgs/{org}/sites`` to a list of row dicts.
+
+    Verified live shape: a bare list of site dicts.  Envelope keys are
+    tolerated; an UNKNOWN shape is a loud refusal — silently reading it
+    as "no sites exist" would gate-create a duplicate site.
+    """
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in _SITES_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        raise ValueError(
+            f"unrecognized GET /orgs/{{org}}/sites payload shape "
+            f"(dict keys {sorted(payload)}) — refusing to create blind: "
+            f"a silent 'no sites' reading would duplicate an existing one"
+        )
+    raise ValueError(
+        "unrecognized GET /orgs/{org}/sites payload shape "
+        f"({type(payload).__name__}) — refusing to create blind"
+    )
+
+
+def _find_site(rows: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    """The site row whose name equals *name* (case-insensitive)."""
+    want = str(name).strip().casefold()
+    for row in rows:
+        if want and str(row.get("name") or "").strip().casefold() == want:
+            return row
+    return None
+
+
+def _site_readback_mismatches(row: dict[str, Any],
+                              body: dict[str, Any]) -> list[str]:
+    """Requested fields the readback row disagrees with (never values).
+
+    Every field in :data:`_SITE_READBACK_KEYS` plus ``latlng.lat`` /
+    ``latlng.lng`` is compared.  A requested EMPTY value tolerates a
+    missing/empty readback (empty == empty); anything else must match
+    exactly.  Returns the mismatched field NAMES for a legible failure.
+    """
+    bad: list[str] = []
+    for key in _SITE_READBACK_KEYS:
+        want, have = body.get(key), row.get(key)
+        if want in (None, "") and have in (None, ""):
+            continue
+        if have != want:
+            bad.append(key)
+    want_latlng = body.get("latlng")
+    want_latlng = want_latlng if isinstance(want_latlng, dict) else {}
+    have_latlng = row.get("latlng")
+    have_latlng = have_latlng if isinstance(have_latlng, dict) else {}
+    for label, key in (("latlng.lat", "lat"), ("latlng.lng", "lng")):
+        want, have = want_latlng.get(key), have_latlng.get(key)
+        if want is None and have is None:
+            continue
+        if have != want:
+            bad.append(label)
+    return bad
+
+
+def _registration_code(payload: Any) -> str | None:
+    """The fresh JWT from a ``POST /mist/registration-code`` response.
+
+    The VALUE never leaves this function's return: callers apply it once
+    and record ``code_received`` booleans only.
+    """
+    if isinstance(payload, dict):
+        for key in _REGISTRATION_CODE_KEYS:
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _inventory_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /orgs/{org}/inventory`` to a list of row dicts.
+
+    Verified live shape: a bare list; unknown shapes refuse loudly —
+    PUT-assigning against an unreadable gate could clobber rows.
+    """
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in _INVENTORY_ENVELOPE_KEYS:
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+    raise ValueError(
+        "unrecognized GET /orgs/{org}/inventory payload shape "
+        f"({type(payload).__name__}"
+        + (f" keys {sorted(payload)}" if isinstance(payload, dict) else "")
+        + ") — refusing to PUT blind"
+    )
+
+
+def _call(io: StageIO, ne_pk_source: str, provider: str, method: str,
+          path: str, **kwargs: Any) -> Any:
+    """``io.call`` with every record the call creates stamped
+    ``nePk_source`` — success or typed error, the ledger is the evidence
+    and the stamp rides it into ``report["calls"]``.  Used for the
+    nePk-carrying dispatches only (broadcastCli + registration apply);
+    the reconciliation read and the Mist-site calls carry no nePk."""
+    before = len(io.calls)
+    try:
+        return io.call(STAGE, provider, method, path, **kwargs)
+    finally:
+        for record in io.calls[before:]:
+            record["nePk_source"] = ne_pk_source
+
+
+def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
+                     ) -> tuple[dict[str, str], dict[str, str], str,
+                                list[dict[str, Any]]]:
+    """nePk reconciliation from ``GET /appliance/approved`` — the same
+    hostname-matched pattern as orch_deploy/orch_extras: build-time
+    ``19.NE/20.NE`` are guesses, and broadcastCli/registration must be
+    addressed to the REAL nePks.  Returns per-appliance nePks, sources,
+    the aggregate source ("mixed" on disagreement) and the detail rows."""
+    from .orch_deploy import (  # lazy: dry-run never loads it
+        _approved_rows, _match_approved, _row_hostname, _row_ne_pk,
+    )
+
+    rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    ne_pks: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        hostname = ctx.hostnames[appliance]
+        row = _match_approved(rows, hostname)
+        if row is None:
+            seen = ", ".join(sorted(
+                {_row_hostname(other) or "<no hostname>" for other in rows}
+            )) or "<empty>"
+            raise ValueError(
+                f"appliance {appliance} (hostname {hostname!r}) not found "
+                f"in GET /appliance/approved — matched by HOSTNAME never "
+                f"by order; broadcastCli/registration cannot be addressed "
+                f"to a guessed nePk; approved rows show: {seen}"
+            )
+        ne_pk = _row_ne_pk(row)
+        if ne_pk is None:
+            raise ValueError(
+                f"approved row for {appliance} (hostname {hostname!r}) "
+                f"carries no nePk-looking id — refusing to address "
+                f"broadcastCli/registration with a guessed nePk"
+            )
+        build_time = ctx.ne_pk(appliance)
+        source = "allocated" if ne_pk == build_time else "reconciled"
+        ne_pks[appliance] = ne_pk
+        sources[appliance] = source
+        detail.append({
+            "appliance": appliance,
+            "hostname": hostname,
+            "nePk": ne_pk,
+            "build_time_nePk": build_time,
+            "nePk_source": source,
+        })
+    distinct = set(sources.values())
+    aggregate = distinct.pop() if len(distinct) == 1 else "mixed"
+    return ne_pks, sources, aggregate, detail
+
+
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Live calls for this stage (issue #33 chunk 7); every request goes
+    through :meth:`StageIO.call` — the stage never reads env and never
+    constructs a URL itself.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
+    in the ledger) or :class:`ValueError` (legible input/gate failure).
+
+    Call order: ``GET /appliance/approved`` (nePk reconciliation) ->
+    guarded site create (GET list -> POST -> GET readback when fresh) ->
+    ``POST /broadcastCli`` -> per appliance: fresh registration code ->
+    apply -> inventory gate (GET -> PUT only when unassigned MACs are
+    missing).  The vEX adoption items stay runbook (per-generation
+    secret / console-only) and are recorded ``runbook_only``.
+    """
+    # ---- pre-call validation: MACs must exist BEFORE any live write
+    raw_macs = ctx.manifest.get(_APPLIANCE_MACS_KEY) or {}
+    macs: dict[str, str] = {}
+    for appliance in ctx.appliances:
+        mac12 = _mac12(raw_macs.get(appliance))
+        if not mac12:
+            raise ValueError(
+                f"execute needs manifest {_APPLIANCE_MACS_KEY!r} for "
+                f"{appliance} — the inventory assign gate matches rows BY "
+                f"MAC and the builder never guesses one (operator-supplied "
+                f"like appliance_tags/appliance_mgmt_ips; see "
+                f"docs/execute-plan.md stage 6)"
+            )
+        macs[appliance] = mac12
+
+    # ---- nePk reconciliation (broadcastCli/registration targets) ------
+    ne_pks, sources, aggregate, ne_pk_detail = _reconcile_ne_pks(ctx, io)
+
+    # ---- guarded site create + field-by-field readback ----------------
+    body = build_site_create(ctx)["body"]
+    rows = _site_rows(io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
+    existing = _find_site(rows, ctx.name)
+    if existing is not None:
+        site_id = existing.get("id")
+        if not site_id:
+            raise ValueError(
+                f"site {ctx.name!r} matched by name carries no id — "
+                f"cannot record site_id for the downstream stages"
+            )
+        row = existing
+        site_detail: dict[str, Any] = {
+            "name": ctx.name, "site_id": site_id, "created": False,
+            "skip_reason": "same-name site exists (guarded create)",
+        }
+    else:
+        io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
+                json=body, id_field="id")
+        readback = _site_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
+        row = _find_site(readback, ctx.name)
+        if row is None:
+            raise ValueError(
+                f"the site-create POST landed but the readback GET shows "
+                f"no site named {ctx.name!r} — refusing to continue with "
+                f"an unverified site"
+            )
+        site_id = row.get("id")
+        if not site_id:
+            raise ValueError(
+                f"created site {ctx.name!r} carries no id in the readback "
+                f"— cannot record site_id for the downstream stages"
+            )
+        site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
+    mismatches = _site_readback_mismatches(row, body)
+    if mismatches:
+        from ..http import scrub  # lazy: dry-run never loads pipeline.http
+
+        parts: list[str] = []
+        for key in mismatches:
+            if key.startswith("latlng."):
+                sub = key.split(".", 1)[1]
+                want = (body.get("latlng") or {}).get(sub)
+                have = (row.get("latlng") or {}).get(sub)
+            else:
+                want, have = body.get(key), row.get(key)
+            parts.append(f"{key}: expected {scrub(want)!r}, "
+                         f"observed {scrub(have)!r}")
+        raise ValueError(
+            f"site {ctx.name!r} readback-compare FAILED on "
+            f"{', '.join(mismatches)} — {'; '.join(parts)}"
+        )
+    site_detail["readback"] = (
+        f"compared {len(_SITE_READBACK_KEYS) + 2} requested field(s) — "
+        f"all match"
+    )
+
+    # ---- ECV enable (managed CLI: [U] dispatch acceptable on re-run) --
+    ne_pk_list = [ne_pks[app] for app in ctx.appliances]
+    _call(io, aggregate, "orch", "POST", "/broadcastCli",
+          json={"nePks": ne_pk_list, "cmdList": [ECV_ENABLE_CMD]})
+    ecv_detail: dict[str, Any] = {
+        "path": "/broadcastCli", "nePks": ne_pk_list, "cmd": ECV_ENABLE_CMD,
+        "dispatched": True, "nePk_source": aggregate,
+        "idempotency": "[U] managed CLI — dispatch acceptable on re-run",
+    }
+
+    # ---- registration: FRESH code per appliance, value never recorded --
+    registration_detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        ne_pk = ne_pks[appliance]
+        source = sources[appliance]
+        payload = io.call(STAGE, "orch", "POST", "/mist/registration-code",
+                          json={})
+        code = _registration_code(payload)
+        if code is None:
+            keys = (sorted(payload) if isinstance(payload, dict)
+                    else type(payload).__name__)
+            raise ValueError(
+                f"POST /mist/registration-code for {appliance} ({ne_pk}) "
+                f"returned no registration code (payload keys: {keys}) — "
+                f"the code VALUE is never recorded, so an applied code "
+                f"cannot be recovered from the report; re-run fetches a "
+                f"FRESH code"
+            )
+        # The code transits ONLY the injected transport (the ledger records
+        # path+params, never request bodies) and is discarded right after.
+        _call(io, source, "orch", "POST", "/appliance/rest",
+              params={"nePk": ne_pk, "url": "mist/registration"},
+              json={"code": code})
+        registration_detail.append({
+            "appliance": appliance, "nePk": ne_pk,
+            "code_received": True, "applied": True,
+            "re_run": "fresh code + apply every run — never reused",
+            "nePk_source": source,
+        })
+
+    # ---- inventory assign gate ----------------------------------------
+    inv_rows = _inventory_rows(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+    by_mac: dict[str, dict[str, Any]] = {}
+    for inv_row in inv_rows:
+        row_mac = _mac12(inv_row.get("mac"))
+        if row_mac:
+            by_mac[row_mac] = inv_row
+    assigned: list[str] = []
+    unassigned: list[str] = []
+    for appliance in ctx.appliances:
+        mac = macs[appliance]
+        inv_row = by_mac.get(mac)
+        if inv_row is None:
+            raise ValueError(
+                f"appliance {appliance} MAC {mac} is not in "
+                f"GET /orgs/{{org}}/inventory yet — the registration apply "
+                f"must land and the appliance phone home first; re-run "
+                f"once it appears (refusing to PUT a MAC Mist does not know)"
+            )
+        row_site = str(inv_row.get("site_id") or "")
+        if row_site and row_site == str(site_id):
+            assigned.append(mac)
+        elif row_site:
+            raise ValueError(
+                f"appliance {appliance} MAC {mac} is already assigned to "
+                f"site {row_site!r} — refusing to steal a MAC from another "
+                f"site blindly (operator must unassign or confirm)"
+            )
+        else:
+            unassigned.append(mac)
+    inventory_detail: dict[str, Any] = {
+        "site_id": site_id, "assigned": assigned, "unassigned": unassigned,
+        "put": False,
+    }
+    if unassigned:
+        io.call(STAGE, "mist", "PUT", _org_path(ctx, "/inventory"),
+                json={"op": "assign", "site_id": site_id,
+                      "macs": unassigned})
+        inventory_detail["put"] = True
+        inventory_detail["assigned_macs"] = unassigned
+    else:
+        inventory_detail["skip_reason"] = (
+            "all MACs already assigned to this site (no PUT)"
+        )
+
+    return {
+        "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+        "site": site_detail,
+        "ecv_enable": ecv_detail,
+        "registration": registration_detail,
+        "inventory": inventory_detail,
+        "vex": {
+            "outbound_fetch": {
+                "runbook_only": True,
+                "reason": "GET /orgs/{org}/ocdevices/outbound_ssh_cmd mints "
+                          "a fresh PER-GENERATION secret per call — never "
+                          "probed, never executed; fetch at the console",
+            },
+            "console_apply_rename": {
+                "runbook_only": True,
+                "reason": "console sessions are not HTTP-automatable in v1 "
+                          "(purge-first recipe in the runbook artifacts)",
+            },
+        },
+    }
+
+
+def _execute_summary(detail: dict[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    site = detail["site"]
+    outcome = "created" if site["created"] else "exists (create skipped)"
+    parts = [f"site {site['name']!r} {outcome}, site_id {site['site_id']}"]
+    registration = detail["registration"]
+    sources = {str(entry["nePk_source"]) for entry in registration}
+    source_note = sources.pop() if len(sources) == 1 else "mixed"
+    parts.append(
+        f"ecv enable dispatched to {len(registration)} nePk(s) "
+        f"(nePk_source {source_note})"
+    )
+    parts.append(
+        f"registration: {len(registration)} applied — fresh code each, "
+        f"value never recorded"
+    )
+    inventory = detail["inventory"]
+    if inventory["put"]:
+        parts.append(
+            f"inventory: assigned {len(inventory['assigned_macs'])} mac(s)")
+    else:
+        parts.append(
+            f"inventory: {len(inventory['assigned'])} mac(s) already "
+            f"assigned (no PUT)"
+        )
+    parts.append("vEX adoption stays runbook-only")
+    return "; ".join(parts)
+
+
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write every Mist artifact (site, ECV onboarding, vEX adoption)."""
     if not ctx.manifest.get("mist_onboarding", True):
@@ -215,8 +695,25 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     ]
     # Blob line inventory (kept for the console runbook parity check).
     artifacts.append(io.write_json("vex-blob-lines.json", mist_blob_steps(ctx)))
-    return StageResult(
-        STAGE, True, artifacts,
+    summary = (
         f"site create + {len(ctx.appliances)} ECV registration(s) + "
-        f"vEX adoption ({len(PURGE_COMMANDS)} purge deletes, fresh blob)",
+        f"vEX adoption ({len(PURGE_COMMANDS)} purge deletes, fresh blob)"
     )
+    if io.dry_run:
+        # Byte-identical dry-run output: the live corrections live only
+        # in the execute block below (issue #33 chunk 7, AC "dry-run
+        # parity").
+        return StageResult(STAGE, True, artifacts, summary)
+
+    # ---- execute (issue #33 chunk 7) ------------------------------------
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger; the
+        # mapped error text rides the summary, artifacts stay on disk.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("mist-site-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
