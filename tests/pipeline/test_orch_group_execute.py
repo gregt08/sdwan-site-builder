@@ -218,7 +218,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert seen[0]["url"] == ORCH_BASE + "/gms/group"
     # corrected route: /gms/group/new (never the dry-run /group/new)
     assert seen[1]["url"] == ORCH_BASE + "/gms/group/new"
-    assert json.loads(seen[1]["body"]) == {"name": "Spring", "parentId": 6}
+    assert json.loads(seen[1]["body"]) == {"name": "Spring", "parentId": "6.Network"}
     assert seen[2]["url"] == ORCH_BASE + "/appliance/discovered"
     # corrected approve: ?id=<discoveryId>, one appliance at a time
     assert (seen[3]["url"]
@@ -250,7 +250,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     # execute-only artifact records the nePk provenance
     detail = json.loads((tmp_path / "out" / "group-execute.json")
                         .read_text(encoding="utf-8"))
-    assert detail["group"] == {"name": "Spring", "parentId": 6,
+    assert detail["group"] == {"name": "Spring", "parentId": "6.Network",
                                "id": "16.Network", "existing": False}
     assert detail["approvals"] == [
         {"appliance": "ec01", "tag": "SPR1-EC01", "discovery_id": 91,
@@ -287,7 +287,7 @@ def test_execute_re_run_zero_posts(tmp_path: Path) -> None:
     assert io.calls and all(call["ok"] for call in io.calls)
     detail = json.loads((tmp_path / "out" / "group-execute.json")
                         .read_text(encoding="utf-8"))
-    assert detail["group"] == {"name": "Spring", "parentId": 6,
+    assert detail["group"] == {"name": "Spring", "parentId": "6.Network",
                                "id": "17.Network", "existing": True}
     assert detail["approvals"] == []
     assert detail["not_discovered"] == ["ec01", "ec02"]
