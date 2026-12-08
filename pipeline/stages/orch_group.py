@@ -65,7 +65,13 @@ REGION_IDS: dict[str, int] = {
 
 #: Parent spoke group: 6.Network with siblings Orlando 13 / Yoder 14 /
 #: Sunnyvale 15 (spr1/plan.json) — new sites hang under 6.
+#: [Live calibration 2026-12-08] POST /gms/group/new rejects a bare
+#: int parentId ("Parent group doesn't exist:6") — the tree's nePk
+#: string "6.Network" is the accepted form (probe-verified: create
+#: under "6.Network" returned 200; the reply body is null, so the id
+#: resolves via the tree readback).
 GROUP_PARENT_ID: int = 6
+GROUP_PARENT_NE_PK: str = f"{GROUP_PARENT_ID}.Network"
 
 #: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
@@ -306,7 +312,7 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
     else:
         response = io.call(
             STAGE, "orch", "POST", "/gms/group/new",
-            json={"name": ctx.title, "parentId": GROUP_PARENT_ID},
+            json={"name": ctx.title, "parentId": GROUP_PARENT_NE_PK},
             id_field="id",
         )
         group_id = _group_id_from_create(response)
@@ -403,7 +409,7 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
             region_readback[entry["nePk"]] = observed
 
     return {
-        "group": {"name": ctx.title, "parentId": GROUP_PARENT_ID,
+        "group": {"name": ctx.title, "parentId": GROUP_PARENT_NE_PK,
                   "id": group_id, "existing": existing},
         "approvals": approvals,
         "not_discovered": not_discovered,
