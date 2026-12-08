@@ -287,10 +287,20 @@ def _interface_wan_address(ctx: BuildContext, appliance: Appliance,
         template,
     )
     if row.get("dhcp"):
-        # proven dhcpv4 shape (ec02's source wan0): dhcpv4 mode + version kept.
+        # [Live calibration 2026-12-08, run 556e3efe] the proven dhcpv4
+        # shape (ec02's source wan0): dhcpv4 mode + version kept, vlan as
+        # the STRING the source carried, no wanNexthop.  The residual
+        # STATIC ip MUST also be cleared — the DHCP lease lands as a
+        # wan0.92:1 alias NEXT TO the static, and on the SHARED lab
+        # bridge a residual static is exactly the Spring/Orono .30
+        # conflict (live-verified: the first DHCP apply kept .30 alive
+        # next to the .29 lease).
         address["dhcp"] = True
         address["intf_mode"] = "dhcpv4"
         address["version"] = 4
+        address["ip"] = "0.0.0.0"
+        address.pop("wanNexthop", None)
+        address["vlan"] = str(link.vlan)
     return address
 
 
