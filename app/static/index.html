@@ -1442,6 +1442,11 @@ function showBody(title, html){
 let buildTimer = null;
 const BUILD_POLL_MS = 1000;   // 1s cadence
 const BUILD_POLL_MAX = 120;   // ~2 minutes of tries, then report honestly
+// A REOPENED execute run can legitimately run for the better part of an
+// hour (cold-boot console budget alone is 30 min) — the resume path
+// polls with this budget instead of giving up after 2 minutes and
+// telling the user to come back later.
+const BUILD_POLL_RESUME_MAX = 3600;
 // Generation token: stopBuildPolling() bumps it, so a pollBuild() that
 // was already awaiting a fetch when polling stopped (modal closed, or a
 // new build superseded this one) bails after every await — no DOM write,
@@ -1514,7 +1519,7 @@ function buildPanelHTML(build){
 }
 
 /** 1s poll of GET /api/build/{id} until the build leaves `running`. */
-async function pollBuild(code, buildId, tries, execute){
+async function pollBuild(code, buildId, tries, execute, maxTries){
   const gen = buildPollGen;  // snapshot: changed token == polling stopped
   let build = null;
   try {
@@ -1540,7 +1545,7 @@ async function pollBuild(code, buildId, tries, execute){
       build.status === "ok" ? "ok" : "bad");
     return;
   }
-  if (tries >= BUILD_POLL_MAX){
+  if (tries >= (maxTries || BUILD_POLL_MAX)){
     stopBuildPolling();
     showBody(buildTitle(code, execute),
       `<div class="run-pending">Still running after ${tries} polls &mdash; `
@@ -1632,7 +1637,7 @@ async function viewBuildStatus(code, btn){
   }
   const execute = !!latest.execute;
   if (latest.status === "running"){
-    pollBuild(code, String(latest.build_id), 1, execute);
+    pollBuild(code, String(latest.build_id), 1, execute, BUILD_POLL_RESUME_MAX);
     return;
   }
   // finished: render the final report directly — no poll to fork
