@@ -254,7 +254,7 @@ class FakeSsh:
         for prefix, outcome in self.fail.items():
             if command.startswith(prefix):
                 return outcome
-        if command.startswith("ps -eo args | grep -F -- SPR1"):
+        if command.startswith("ps -eo args | grep -iF -e SPR1"):
             return 0, f"{self.stem}\n", ""
         if "qemu_wrapper" in command:
             for name, port in self.ports.items():
@@ -273,6 +273,10 @@ class _FakeSession:
     def __init__(self, line: str) -> None:
         self._line = line
         self.closed = False
+        self.sent: list[str] = []      # [2026-12-08] the console nudge
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
 
     def read_until(self, pattern: str, timeout: float) -> str:
         assert pattern in self._line
@@ -367,7 +371,8 @@ def test_execute_happy_path_exact_sequence(
     # ---- ssh evidence: one STEM check, one port grep per node ----------
     # (shlex.quote leaves these names unquoted — no shell metacharacters)
     assert ssh.calls == [
-        "ps -eo args | grep -F -- SPR1 | grep -v grep | wc -l",
+        "ps -eo args | grep -iF -e SPR1 -e Spring-Taylor "
+        "| grep -v grep | wc -l",
         "ps -eo args | grep qemu_wrapper | grep -F -- "
         "Spring-Taylor-ecv01 | grep -v grep",
         "ps -eo args | grep qemu_wrapper | grep -F -- "
@@ -468,7 +473,7 @@ def test_execute_nodes_already_up_zero_start_calls(
     assert sleeps == []          # no start -> no stagger
     # console readiness still verified for every node
     assert len(console.opens) == 3
-    assert ssh.calls[0].startswith("ps -eo args | grep -F -- SPR1")
+    assert ssh.calls[0].startswith("ps -eo args | grep -iF -e SPR1")
     assert len(ssh.calls) == 4   # STEM + one port grep per node
     detail = execute_detail(tmp_path)
     assert detail["started"] == []
@@ -605,7 +610,7 @@ def test_execute_start_504_maps_server_error_and_releases_session(
     assert [(c["method"], c["path"]) for c in io.calls] == [
         ("POST", "/api/auth/login"),
         ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
-        ("SSH-EXEC", "ps -eo args | grep -F -- SPR1 "
+        ("SSH-EXEC", "ps -eo args | grep -iF -e SPR1 -e Spring-Taylor "
                      "| grep -v grep | wc -l"),
         ("GET", "/api/labs/Lab/SPR1.unl/nodes/1/start"),
         ("GET", "/api/auth/logout"),
@@ -875,7 +880,7 @@ def test_stem_evidence_unreadable_refuses(
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     install_seams(monkeypatch, ssh=FakeSsh(
-        fail={"ps -eo args | grep -F -- SPR1": (0, "garbage\n", "")}))
+        fail={"ps -eo args | grep -iF -e SPR1": (0, "garbage\n", "")}))
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
 

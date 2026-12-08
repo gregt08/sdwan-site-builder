@@ -463,6 +463,15 @@ def _execute(ctx: BuildContext, io: StageIO,
             session = None
             try:
                 session = open_console(host, port)
+                # [2026-12-08 live evidence] an idle getty prints its
+                # prompt ONCE: a probe attaching AFTER the prompt was
+                # printed sees silence forever unless it nudges the
+                # console to reprint.  A bare newline is harmless on a
+                # mid-boot console and makes an already-ready login
+                # prompt observable on poll 1 (the 05:15 ORO1 run
+                # burned its whole budget probing consoles that were
+                # sitting at prompts the whole time).
+                session.send_line("")
                 line = session.read_until(LOGIN_PROMPT,
                                           timeout=CONSOLE_POLL_INTERVAL_S)
             except Exception as exc:
@@ -539,10 +548,12 @@ def _execute(ctx: BuildContext, io: StageIO,
             )
         targets = _resolve_targets(node_map, roles)
 
-        # E5 — STEM running evidence (same STEM grep as eve_lab: live
-        # process args carry the STEM, never the .unl path).
-        out = _ssh(f"ps -eo args | grep -F -- {shlex.quote(ctx.code)} "
-                   "| grep -v grep | wc -l")
+        # E5 — STEM running evidence (same evidence grep as eve_lab
+        # post-2026-12-08: BOTH the code and the lab-name stem,
+        # case-insensitive — live processes carry the NAME
+        # ("orono-taylor-ecv01"), not the code ("ORO1")).
+        out = _ssh(f"ps -eo args | grep -iF -e {shlex.quote(ctx.code)} "
+                   f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l")
         stem_lines = eve_lab._running_count(out)
 
         nodes: list[dict[str, Any]] = []

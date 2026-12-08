@@ -747,7 +747,7 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def ssh_exec(command: str, *, timeout: float = 90.0
                  ) -> tuple[int, str, str]:
-        if command.startswith("ps -eo args | grep -F --"):
+        if command.startswith("ps -eo args | grep -iF -e"):
             return 0, "3\n", ""
         if "qemu_wrapper" in command:
             for name, port in (("Spring-Taylor-ecv01", 51701),
@@ -760,6 +760,9 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
     class _Session:
         def read_until(self, pattern: str, timeout: float) -> str:
             return "Spring-Taylor-ecv01 login:"
+
+        def send_line(self, text: str) -> None:   # the console nudge
+            pass
 
         def close(self) -> None:
             pass
