@@ -251,6 +251,134 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     return interfaces
 
 
+def _lan_row(ctx: BuildContext) -> dict[str, Any] | None:
+    """The first LAN interfaces[] row (the DHCP server's source).
+
+    Legacy manifests carry the flat ``lan`` dict instead of
+    ``interfaces[]`` rows (docs/manifest-schema.md) — synthesize the
+    same row shape from it so the dhcpInfo stanza renders for both.
+    """
+    for row in ctx.manifest.get("interfaces") or ():
+        if str(row.get("role") or "lan") == "lan":
+            return row
+    lan = ctx.manifest.get("lan")
+    if isinstance(lan, dict) and str(lan.get("cidr") or "").strip():
+        return {"role": "lan", "name": "lan0", **lan}
+    return None
+
+
+def _dhcp_info(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
+    """The VSG ``dhcpInfo`` stanza for the LAN row's DHCP server.
+
+    Mirrors the deployment POST's proven dhcpd-server shape (same
+    pool, same gw/dns) in the doc's YAML spelling, plus the edge-HA
+    ``dhcpHA`` failover pair — primary on ec01, secondary on ec02,
+    addresses swapped, riding the appliance LAN IPs.
+    """
+    import ipaddress
+    row = _lan_row(ctx)
+    if row is None or not str(row.get("cidr") or "").strip():
+        return None
+    net = ipaddress.ip_network(str(row["cidr"]), strict=False)
+    gateway = str(row.get("gateway")
+                  or row.get("vip")
+                  or (net.network_address + 1))
+    from ..ctx import LAN_DNS
+    stanza: dict[str, Any] = {
+        "dhcp_interface_name": "lan0",
+        "dhcp_type": "server",
+        "dhcp_address_mask": str(net),
+        "start_ip_address": str(net.network_address + 10),
+        "end_ip_address": str(net.broadcast_address - 1),
+        "gateway_ip_address": gateway,
+        "dns_servers": list(LAN_DNS),
+        "maximum_lease": 24,
+        "default_lease": 24,
+    }
+    if ctx.is_standalone:
+        return {"servers": [stanza], "dhcp_ha": None}
+    mine = str(row.get("ec01_ip") or (net.network_address + 2))
+    peer = str(row.get("ec02_ip") or (net.network_address + 3))
+    if appliance == "ec02":
+        mine, peer = peer, mine
+    stanza["dhcp_ha"] = {
+        "dhcp_failover_role": "primary" if appliance == "ec01"
+                              else "secondary",
+        "ip_address": mine,
+        "ip_address_port": 647,
+        "peer_ip_address": peer,
+        "peer_ip_address_port": 647,
+        "mclt": 3600,
+        "split": 128,
+        "max_response_delay": 10,
+        "max_unacked_updates": 10,
+        "load_balance_max_seconds": 5,
+    }
+    return {"servers": [stanza], "dhcp_ha": stanza["dhcp_ha"]}
+
+
+def _vrrp_entries(ctx: BuildContext, appliance: Appliance
+                  ) -> list[dict[str, Any]]:
+    """The VSG ``vrrp.vrrpEntries`` for the manifest's vrrp instances."""
+    vrrp = ctx.manifest.get("vrrp") or {}
+    priority = int(vrrp.get(f"{appliance}_priority") or 0)
+    if not priority:
+        return []
+    entries: list[dict[str, Any]] = []
+    for instance in vrrp.get("instances") or []:
+        side = str(instance.get("side") or "lan")
+        vlan = instance.get("vlan")
+        if vlan is None:
+            continue
+        if side == "lan":
+            name = "lan0"
+        else:
+            name = str(instance.get("name") or "wan0")
+        entries.append({
+            "group_id": int(instance.get("group") or vlan),
+            "interface_name": f"{name}.{vlan}",
+            "admin": "Up",
+            "virtual_ip_address": str(instance.get("vip") or ""),
+            "advertisement_timer": 1,
+            "priority": priority,
+            "version": 2,
+            "preemption": True,
+            "holddown_timer": 60,
+        })
+    return entries
+
+
+def _ip_sla_rules(ctx: BuildContext, appliance: Appliance
+                  ) -> list[dict[str, Any]]:
+    """The VSG ``ipSlaRule.ruleEntries`` VRRP monitor for each instance."""
+    vrrp = ctx.manifest.get("vrrp") or {}
+    if not int(vrrp.get(f"{appliance}_priority") or 0):
+        return []
+    rules: list[dict[str, Any]] = []
+    for instance in vrrp.get("instances") or []:
+        side = str(instance.get("side") or "lan")
+        vlan = instance.get("vlan")
+        if vlan is None:
+            continue
+        name = "lan0" if side == "lan" else str(
+            instance.get("name") or "wan0")
+        interface_name = f"{name}.{vlan}"
+        rules.append({
+            "enable": True,
+            "sampling_interval": 30,
+            "comment": "vrrp monitor",
+            "monitor_type": "vrrp",
+            "monitor_interface": interface_name,
+            "down_action_type": "decreaseVRRPPriority",
+            "down_interface": interface_name,
+            "down_priority": 100,
+            "up_action_type": "increaseVRRPPriority",
+            "up_interface": interface_name,
+            "up_priority": 100,
+        })
+    return rules
+
+
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
     """Template variables for one appliance (pure, manifest-derived)."""
     site = ctx.manifest.get("site") or {}
@@ -305,6 +433,16 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             (ctx.manifest.get("business_intent_overlays") or [])
         ],
         "deployment_mode": DEPLOYMENT_MODE,
+        # [Aruba VSG doc, "dig deeper" 2026-12-08] the preconfig YAML
+        # carries the SAME DHCP server the deployment POST stages
+        # (dhcpInfo stanza, doc shape: server type, pool from the LAN
+        # row, gw/dns), the edge-HA dhcpHA failover pair (primary on
+        # ec01, secondary on ec02, addresses swapped), the vrrpEntries
+        # (manifest vrrp instances + per-appliance priority), and the
+        # ipSlaRule VRRP monitor the doc pairs with them.
+        "dhcp_info": _dhcp_info(ctx, appliance),
+        "vrrp_entries": _vrrp_entries(ctx, appliance),
+        "ip_sla_rules": _ip_sla_rules(ctx, appliance),
         # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN);
         # the lan-side HA cross-connect stays out of the totals (live
         # 2026-12-08: the validator accepts the spr1 totals with the

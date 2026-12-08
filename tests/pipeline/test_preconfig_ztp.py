@@ -327,9 +327,11 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
         assert (io.out_dir / name).is_file()
     text = (io.out_dir / "preconfig-ec01.yaml").read_text(encoding="utf-8")
     assert yaml.safe_load(text)["applianceInfo"]["hostname"] == "Spring-Taylor-EC01"
-    # post-approval concerns stay OUT of the YAML (documented, not emitted)
-    assert "VRRP" in text and "DHCP failover" in text  # header notes only
-    assert "vrrp:" not in text
+    # [VSG doc + Greg 2026-12-08] the doc sections are IN the YAML now:
+    # dhcpInfo (+ the edge-HA dhcpHA pair), vrrp entries, ipSla monitor.
+    assert "dhcpInfo:" in text and "dhcpHA:" in text
+    assert "vrrp:" in text and "vrrpEntries:" in text
+    assert "ipSlaRule:" in text and "ruleEntries:" in text
 
 
 # ------------------------------------------------------------------ CLI lanes

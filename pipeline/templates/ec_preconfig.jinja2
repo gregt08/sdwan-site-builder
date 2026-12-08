@@ -112,6 +112,73 @@ segmentLocalRoutes:
     filterRoutesWithLocalASN: true
     redistToSDwanFabricRouteMap: default_rtmap_to_subsh
 
+{% if dhcp_info %}
+# [Aruba VSG] DHCP server for the LAN segment (same pool/gw/dns the
+# deployment POST stages) + the edge-HA failover pair.
+dhcpInfo:
+{% for server in dhcp_info["servers"] %}
+  - dhcpInterfaceName: {{ server["dhcp_interface_name"] | quote }}
+    dhcpType: {{ server["dhcp_type"] | quote }}
+    dhcpAddressMask: {{ server["dhcp_address_mask"] | quote }}
+    startIpAddress: {{ server["start_ip_address"] | quote }}
+    endIpAddress: {{ server["end_ip_address"] | quote }}
+    gatewayIpAddress: {{ server["gateway_ip_address"] | quote }}
+    dnsServers:
+{% for dns in server["dns_servers"] %}
+      - {{ dns | quote }}
+{% endfor %}
+    maximumLease: {{ server["maximum_lease"] }}
+    defaultLease: {{ server["default_lease"] }}
+{% if dhcp_info["dhcp_ha"] %}
+    dhcpHA:
+      dhcpFailoverRole: {{ dhcp_info["dhcp_ha"]["dhcp_failover_role"] | quote }}
+      ipAddress: {{ dhcp_info["dhcp_ha"]["ip_address"] | quote }}
+      ipAddressPort: {{ dhcp_info["dhcp_ha"]["ip_address_port"] }}
+      peerIpAddress: {{ dhcp_info["dhcp_ha"]["peer_ip_address"] | quote }}
+      peerIpAddressPort: {{ dhcp_info["dhcp_ha"]["peer_ip_address_port"] }}
+      mclt: {{ dhcp_info["dhcp_ha"]["mclt"] }}
+      split: {{ dhcp_info["dhcp_ha"]["split"] }}
+      maxResponseDelay: {{ dhcp_info["dhcp_ha"]["max_response_delay"] }}
+      maxUnackedUpdates: {{ dhcp_info["dhcp_ha"]["max_unacked_updates"] }}
+      loadBalanceMaxSeconds: {{ dhcp_info["dhcp_ha"]["load_balance_max_seconds"] }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if vrrp_entries %}
+vrrp:
+  vrrpEntries:
+{% for entry in vrrp_entries %}
+    - groupId: {{ entry["group_id"] }}
+      interfaceName: {{ entry["interface_name"] | quote }}
+      admin: {{ entry["admin"] | quote }}
+      virtualIpAddress: {{ entry["virtual_ip_address"] | quote }}
+      advertisementTimer: {{ entry["advertisement_timer"] }}
+      priority: {{ entry["priority"] }}
+      version: {{ entry["version"] }}
+      preemption: {{ entry["preemption"] | lower }}
+      holddownTimer: {{ entry["holddown_timer"] }}
+{% endfor %}
+{% endif %}
+{% if ip_sla_rules %}
+ipSlaRule:
+  ruleEntries:
+{% for rule in ip_sla_rules %}
+    - enable: {{ rule["enable"] | lower }}
+      samplingInterval: {{ rule["sampling_interval"] }}
+      comment: {{ rule["comment"] | quote }}
+      ipslaMonitor:
+        monitorType: {{ rule["monitor_type"] | quote }}
+        interfaceName: {{ rule["monitor_interface"] | quote }}
+      downAction:
+        downActionType: {{ rule["down_action_type"] | quote }}
+        interfaceName: {{ rule["down_interface"] | quote }}
+        priority: {{ rule["down_priority"] }}
+      upAction:
+        upActionType: {{ rule["up_action_type"] | quote }}
+        interfaceName: {{ rule["up_interface"] | quote }}
+        priority: {{ rule["up_priority"] }}
+{% endfor %}
+{% endif %}
 ecLicensing:
   useDefaultAccount: {{ use_default_account | lower }}
   bandwidthLevel: {{ bandwidth_level }}
