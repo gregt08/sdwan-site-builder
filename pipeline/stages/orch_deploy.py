@@ -949,6 +949,94 @@ def _edge_ha_group_for(groups: Any,
     return None
 
 
+def _build_edge_ha_group_body(ctx: BuildContext,
+                              ne_pks: Mapping[str, str]) -> dict[str, Any]:
+    """The Edge HA group create body, derived from the pair's OWN
+    deployment payloads.
+
+    [Live calibration 2026-12-08, runs 84ffd496] POST /edge-ha/groups
+    with bare ``{"appliances": [{"nePk": ...}], "vlanMask": 30}`` fails
+    ``400: haSyncInfo cannot be null`` — each appliance entry needs its
+    HA-sync details.  The deployment itself provisions the pair-link
+    subinterfaces (modeIfs entries with 169.254.* addresses on a shared
+    ifName/vlan — ORO1: wan1.100 with 169.254.1.1/.2), which is exactly
+    what a working group's readback carries per appliance
+    (``haIf``/``haSyncInterface``/``localIP``/``peerIP``).  The sync
+    pair is the LOWEST 169.254.* vlan both appliances share; the group
+    subnet is that /24; ``vlanMask``/``mask`` are 30 (the write value —
+    a working group's readback shows vlanMask 0, a display artifact).
+    """
+    sync: dict[str, dict[str, Any]] = {}
+    for appliance in ctx.appliances:
+        payload = build_deployment(ctx, appliance) or {}
+        for mif in payload.get("modeIfs", []):
+            if_name = str(mif.get("ifName") or "")
+            for ip in mif.get("applianceIPs", []):
+                addr = str(ip.get("ip") or "")
+                if not addr.startswith("169.254."):
+                    continue
+                vlan = int(ip.get("vlan") or 0)
+                entry = sync.setdefault(appliance, {})
+                # keep the LOWEST vlan's entry (the primary sync pair)
+                if "vlan" not in entry or vlan < entry["vlan"]:
+                    entry.update({
+                        "haIf": if_name,
+                        "haSyncInterface": f"{if_name}.{vlan}",
+                        "localIP": addr,
+                        "vlan": vlan,
+                    })
+    if len(sync) != len(ctx.appliances) or len(sync) != 2:
+        found = ", ".join(
+            f"{app}={entry.get('haSyncInterface') or 'none'}"
+            for app, entry in sync.items()) or "none"
+        raise ValueError(
+            "cannot build the Edge HA group: the pair's deployments do "
+            "not each carry a 169.254.* pair-link subinterface "
+            f"(found: {found}) — the group create needs per-appliance "
+            "haSyncInfo (live 400: 'haSyncInfo cannot be null')"
+        )
+    first, second = list(ctx.appliances)[:2]
+    if (sync[first]["haSyncInterface"]
+            != sync[second]["haSyncInterface"]):
+        raise ValueError(
+            "the pair's HA-sync subinterfaces disagree: "
+            f"{first}={sync[first]['haSyncInterface']} vs "
+            f"{second}={sync[second]['haSyncInterface']} — refusing to "
+            "create a group across mismatched sync interfaces"
+        )
+    subnet = str(ipaddress.ip_network(
+        f"{sync[first]['localIP']}/24", strict=False))
+    vlan_start = min(sync[first]["vlan"], sync[second]["vlan"])
+    return {
+        "appliances": [
+            {
+                "nePk": ne_pks[first],
+                "haIf": sync[first]["haIf"],
+                "haSyncInfo": {
+                    "haSyncInterface": sync[first]["haSyncInterface"],
+                    "localIP": sync[first]["localIP"],
+                    "peerIP": sync[second]["localIP"],
+                    "vlanMask": 30,
+                },
+            },
+            {
+                "nePk": ne_pks[second],
+                "haIf": sync[second]["haIf"],
+                "haSyncInfo": {
+                    "haSyncInterface": sync[second]["haSyncInterface"],
+                    "localIP": sync[second]["localIP"],
+                    "peerIP": sync[first]["localIP"],
+                    "vlanMask": 30,
+                },
+            },
+        ],
+        "subnet": subnet,
+        "mask": 30,
+        "vlanMask": 30,
+        "vlanStart": vlan_start,
+    }
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 4); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -1131,10 +1219,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             cluster_detail["ha_group_present_before"] = ha_group is not None
             if ha_group is None:
                 _call(io, aggregate_source, "POST", "/edge-ha/groups",
-                      json={"appliances": [
-                          {"nePk": ne_pks[app]}
-                          for app in ctx.appliances
-                      ], "vlanMask": 30})
+                      json=_build_edge_ha_group_body(ctx, ne_pks))
                 groups = _edge_ha_groups_read(
                     io, aggregate_source, "GET", "/edge-ha/groups")
                 ha_group = _edge_ha_group_for(groups, ne_pks)
