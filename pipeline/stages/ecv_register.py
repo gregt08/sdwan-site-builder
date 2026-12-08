@@ -111,12 +111,19 @@ CONSOLE_READ_TIMEOUT_S = 20.0
 CONSOLE_PACE_S = 1.0
 
 #: Console landmarks.  A factory console presents ``login:`` /
-#: ``Password:`` (FreeBSD style, probe 11); ``#`` is the shell prompt
-#: landmark (the exact prompt spelling is unverified [U] — the first
-#: live run calibrates it, mirroring eve_start's console_evidence).
+#: ``Password:`` (FreeBSD style, probe 11).  CALIBRATED LIVE
+#: 2026-12-08 (run ORO1-20261208T153938Z + direct console probe):
+#: factory admin/admin lands at the OPERATOR prompt
+#: ``silverpeak-xxxxxx > `` — never ``#``; configure mode presents
+#: ``...(config)#``.  A console may ALSO attach already-authenticated
+#: (an earlier session's login persists on the guest tty): the login
+#: path accepts that state instead of dying on a missing ``login:``.
 LOGIN_PROMPT = "login:"
 PASSWORD_PROMPT = "Password:"
-SHELL_PROMPT = "#"
+#: The operator prompt landmark (live: "silverpeak-9dff98 > ").
+PROMPT_OP = "> "
+#: The configure-mode prompt landmark (live shape "...(config)#").
+PROMPT_CONF = "(config)#"
 
 #: Factory credentials (pitfalls #21): a fresh EC-V accepts admin/admin
 #: UNTIL enrollment.  On rejection: stop after two attempts, loudly,
@@ -720,13 +727,18 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         def _read() -> str:
             """One prompt-bounded read, echo-suppressed on capture.
 
+            Bounded by whichever prompt the console is at — operator
+            ``> `` or configure-mode ``(config)#`` (live-calibrated
+            2026-12-08: the old single ``#`` landmark never matched
+            the operator prompt a factory admin actually lands on).
+
             A read timeout/OSError carries the raw console tail in its
             message — redacted and re-raised as ValueError, never
             propagated raw (it would bypass scrub() for the NAME).
             """
             try:
-                raw = session.read_until(SHELL_PROMPT,
-                                         CONSOLE_READ_TIMEOUT_S)
+                raw = session.read_until_any(
+                    [PROMPT_OP, PROMPT_CONF], CONSOLE_READ_TIMEOUT_S)
             except (TimeoutError, OSError) as exc:
                 raise _console_failure(exc, appliance, port,
                                        account=account) from exc
@@ -795,6 +807,13 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         _pace()
         _send("write memory")
         _read()
+        # Back to the operator prompt before the verify show — never
+        # rely on show working inside configure mode (live-calibrated
+        # flow: the console a human uses is configure -> write -> exit
+        # -> show).
+        _pace()
+        _send("exit")
+        _read()
 
         # ---- R8: verify — the show output ECHOES THE KEY: redacted on
         # capture, booleans only.
@@ -854,20 +873,26 @@ def _console_login(host: str, port: int, appliance: Appliance):
         session = None
         try:
             session = open_console(host, port)
-            # [2026-12-08 live evidence, run ORO1-20261208T144711Z] an
+            # [2026-12-08 live evidence, run ORO1-20261208T153938Z] an
             # idle getty prints its prompt ONCE — a session attaching
             # after the prompt was printed sees silence until nudged
             # (last output was just the terminal title escape).  A bare
-            # newline reprints the prompt; harmless mid-boot, and it
-            # never reaches the password exchange (read_until gates it).
+            # newline reprints whatever prompt the guest tty is at.
             session.send_line("")
-            prompt_line = session.read_until(
-                LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            first = session.read_until_any(
+                [LOGIN_PROMPT, PROMPT_OP], CONSOLE_READ_TIMEOUT_S)
+            if PROMPT_OP in first:
+                # Already authenticated: an earlier session's login
+                # persists on the guest tty (live evidence: a failed
+                # attempt left the console at 'silverpeak-xxxxxx > ').
+                # That is state, not a guess — proceed from this shell.
+                return session, first.strip()[:120], first.strip()[:120]
+            prompt_line = first
             session.send_line(CONSOLE_USER)
             session.read_until(PASSWORD_PROMPT, CONSOLE_READ_TIMEOUT_S)
             session.send_line(CONSOLE_PASSWORD)
             shell_prompt = session.read_until(
-                SHELL_PROMPT, CONSOLE_READ_TIMEOUT_S)
+                PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
             return session, prompt_line.strip()[:120], shell_prompt.strip()[:120]
         except Exception as exc:
             # The raw tail may carry console bytes — redact it the same

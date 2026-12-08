@@ -102,6 +102,28 @@ class TelnetConsole:
                 )
             self._buf += self._recv_some()
 
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        """Read until ANY of *patterns* appears; return that line.
+
+        ECOS consoles alternate prompt shapes — operator ``... > `` and
+        configure-mode ``...(config)#`` — so a command reply is bounded
+        by whichever prompt follows it.  Same contract as
+        :meth:`read_until`: :class:`TimeoutError` on deadline.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            for pattern in patterns:
+                index = self._buf.find(pattern)
+                if index != -1:
+                    start = self._buf.rfind("\n", 0, index) + 1
+                    return self._buf[start:index + len(pattern)].strip()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"console never showed any of {patterns!r} within "
+                    f"{timeout:.0f}s (last output: {self._buf[-120:]!r})"
+                )
+            self._buf += self._recv_some()
+
     def send_line(self, text: str) -> None:
         """One paced console line (CRLF-terminated)."""
         self._sock.sendall(text.encode("utf-8") + b"\r\n")

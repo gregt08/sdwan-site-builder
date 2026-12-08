@@ -283,10 +283,16 @@ class FakeSession:
         self.closed = False
 
     def read_until(self, pattern: str, timeout: float) -> str:
+        return self._pop([pattern])
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        return self._pop(patterns)
+
+    def _pop(self, patterns: list[str]) -> str:
         assert self.script, "unexpected extra console read"
         text = self.script.pop(0)
-        assert pattern in text, \
-            f"console landmark {pattern!r} not scripted in {text!r}"
+        assert any(p in text for p in patterns), \
+            f"no console landmark {patterns!r} scripted in {text!r}"
         return text
 
     def send_line(self, text: str) -> None:
@@ -305,10 +311,15 @@ class RejectingSession:
         self.closed = False
 
     def read_until(self, pattern: str, timeout: float) -> str:
-        if pattern == "login:":
+        return self.read_until_any([pattern], timeout)
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        # the login alternation includes 'login:'; the operator prompt
+        # is NOT part of a rejecting console's world
+        if "login:" in patterns:
             return "Spring-Taylor-ecv01 login:"
         raise TimeoutError(
-            f"console never showed {pattern!r} (Login incorrect, fake)")
+            f"console never showed {patterns!r} (Login incorrect, fake)")
 
     def send_line(self, text: str) -> None:
         self.sent.append(text)
@@ -317,7 +328,7 @@ class RejectingSession:
         self.closed = True
 
 
-def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01#") -> str:
+def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01 > ") -> str:
     """A (worst-case) `show system registration` reply: echoes the
     command, prints the account key verbatim, names the site."""
     return ("show system registration\n"
@@ -334,7 +345,7 @@ def registration_echo(appliance: str, tag: str) -> str:
     return ("  system   registration   " + PORTAL_KEY + '  "'
             + PORTAL_ACCOUNT + '"  ' + PORTAL_GROUP + "  " + tag + "\n"
             "Registration accepted\n"
-            f"Spring-Taylor-{appliance}#")
+            f"Spring-Taylor-{appliance}(config)#")
 
 
 def fresh_console_script(appliance: str, tag: str) -> list[str]:
@@ -344,15 +355,16 @@ def fresh_console_script(appliance: str, tag: str) -> list[str]:
     return [
         f"{node} login:",
         "Password:",
-        f"{node}#",
+        f"{node} > ",
         # pre-check show: nothing registered yet
         "show system registration\n"
         "No registration configured\n"
-        f"{node}#",
+        f"{node} > ",
         "(config)#",
         registration_echo(appliance, tag),
-        "Configuration saved\n" + f"{node}#",
-        show_block(tag, prompt=f"{node}#"),
+        "Configuration saved\n(config)#",
+        f"{node} > ",            # exit back to the operator prompt
+        show_block(tag, prompt=f"{node} > "),
     ]
 
 
@@ -363,8 +375,8 @@ def already_tagged_script(appliance: str, tag: str) -> list[str]:
     return [
         f"{node} login:",
         "Password:",
-        f"{node}#",
-        show_block(tag, prompt=f"{node}#"),
+        f"{node} > ",
+        show_block(tag, prompt=f"{node} > "),
     ]
 
 
@@ -376,13 +388,14 @@ def wrong_tag_script(appliance: str, old_tag: str, tag: str) -> list[str]:
     return [
         f"{node} login:",
         "Password:",
-        f"{node}#",
-        show_block(old_tag, prompt=f"{node}#"),
+        f"{node} > ",
+        show_block(old_tag, prompt=f"{node} > "),
         "(config)#",
         "no system registration\n(config)#",
         registration_echo(appliance, tag),
-        "Configuration saved\n" + f"{node}#",
-        show_block(tag, prompt=f"{node}#"),
+        "Configuration saved\n(config)#",
+        f"{node} > ",            # exit back to the operator prompt
+        show_block(tag, prompt=f"{node} > "),
     ]
 
 
@@ -504,6 +517,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC01",
         "write memory",
+        "exit",
         "show system registration",
     ]
     assert ec02.sent == [
@@ -514,6 +528,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC02",
         "write memory",
+        "exit",
         "show system registration",
     ]
     assert all(session.closed for session in console.sessions)
@@ -571,12 +586,43 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert "<CLOUD_PORTAL_ACCOUNT_KEY>" not in json.dumps(detail)
 
     # paced writes: one pace before every console line after login
-    # (pre-check show, configure, registration, write memory, verify
-    # show — 5 per appliance), then the two 15 s poll waits
-    assert sleeps == [1.0] * 10 + [15.0, 15.0]
+    # (pre-check show, configure, registration, write memory, exit,
+    # verify show — 6 per appliance), then the two 15 s poll waits
+    assert sleeps == [1.0] * 12 + [15.0, 15.0]
 
 
 # -------------------------------------------------- idempotency flavors
+def test_console_already_authenticated_never_resends_credentials(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 live evidence, run ORO1-20261208T153938Z] A console
+    whose guest tty carries an EARLIER session's login answers the
+    connect nudge with the operator prompt '> ' instead of 'login:'.
+    That is state, not a guess: the stage adopts the shell and NEVER
+    sends admin/admin — a re-attached console is not a credential
+    puzzle (the old code died here demanding a login prompt)."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    # nudge -> operator prompt -> pre-check show already carries the tag
+    script = [f"{node} > ",
+              show_block("SPR1-EC01", prompt=f"{node} > ")]
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    console = FakeConsole({NODE_PORTS[node]: script})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    entry = detail["appliances"][0]
+    assert entry["already_registered"] is True
+    assert entry["registered"] is True
+    # the adoption sent the nudge + the pre-check show ONLY — the
+    # factory credential was never typed on an already-open session
+    assert console.sessions[0].sent == ["", "show system registration"]
+    assert "admin" not in console.sessions[0].sent
+
+
 def test_idempotent_discovery_precheck_zero_console_writes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AC3 flavor 1: the pre-check discovery read already carries both
@@ -755,6 +801,7 @@ def test_wrong_console_tag_clears_then_resets(
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC01",
         "write memory",
+        "exit",
         "show system registration",
     ]
     assert '""' not in " ".join(ec01.sent)   # no empty-string tokens
@@ -802,9 +849,9 @@ def test_console_rejects_registration_line_fails_loudly(
     patch_sleep(monkeypatch)
     node = "Spring-Taylor-ecv01"
     script = [
-        f"{node} login:", "Password:", f"{node}#",
+        f"{node} login:", "Password:", f"{node} > ",
         "show system registration\nNo registration configured\n"
-        f"{node}#",
+        f"{node} > ",
         "(config)#",
         "  system   registration  " + PORTAL_KEY + '  "'
         + PORTAL_ACCOUNT + '"\n'
@@ -837,19 +884,24 @@ class TimeoutMidRegistrationSession:
         self._step = 0
 
     def read_until(self, pattern: str, timeout: float) -> str:
+        return self.read_until_any([pattern], timeout)
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        # [2026-12-08 live calibration] operator prompt is '> ' (never
+        # '#'); the write reply stays in configure mode
         scripted = [
             (f"{self.node} login:", "login:"),
             ("Password:", "Password:"),
-            (f"{self.node}#", "#"),
+            (f"{self.node} > ", ">"),
             ("show system registration\nNo registration configured\n"
-             f"{self.node}#", "show system registration"),
+             f"{self.node} > ", "show system registration"),
             ("(config)#", "(config)"),
         ]
         if self._step < len(scripted):
-            text, landmark = scripted[self._step]
+            text = scripted[self._step][0]
             self._step += 1
-            assert landmark in text, \
-                f"console landmark {landmark!r} not scripted in {text!r}"
+            assert any(p in text for p in patterns), \
+                f"no console landmark {patterns!r} scripted in {text!r}"
             return text
         raise TimeoutError(
             "read_until timed out waiting for the post-write prompt; "
@@ -918,13 +970,14 @@ def test_verify_show_without_tag_fails_loudly(
     patch_sleep(monkeypatch)
     node = "Spring-Taylor-ecv01"
     script = [
-        f"{node} login:", "Password:", f"{node}#",
+        f"{node} login:", "Password:", f"{node} > ",
         "show system registration\nNo registration configured\n"
-        f"{node}#",
+        f"{node} > ",
         "(config)#",
         registration_echo("ecv01", "SPR1-EC01"),
-        "Configuration saved\n" + f"{node}#",
-        show_block("(unset)", prompt=f"{node}#"),   # tag did not stick
+        "Configuration saved\n(config)#",
+        f"{node} > ",                                  # exit
+        show_block("(unset)", prompt=f"{node} > "),   # tag did not stick
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]))
     console = FakeConsole({NODE_PORTS[node]: script})
