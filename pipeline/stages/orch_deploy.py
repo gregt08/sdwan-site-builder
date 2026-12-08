@@ -138,7 +138,13 @@ _CLUSTER_MEMBER_KEYS: tuple[str, ...] = (
 _VALIDATE_ATTEMPTS = 3
 _VALIDATE_RETRY_SECONDS = 2.0
 
-#: [Live calibration 2026-12-08, run 554b7cc8] cluster member
+#: MAC application is async (live 2026-12-08: a networkInterfaces write
+#: shows Unassigned on the immediate readback and lands tens of
+#: seconds later) — the verify readback retries within this budget.
+MAC_SETTLE_BUDGET_S = 90.0
+MAC_SETTLE_INTERVAL_S = 10.0
+
+#: [Live calibration 2026-12-08, run 5f64b382] cluster member
 #: formation is ASYNC — the first live init landed with every other
 #: step green and the immediate readback showed no members.  The
 #: members readback retries within this budget before refusing.
@@ -1029,26 +1035,38 @@ def _assign_interface_macs(io: StageIO, ne_pk_source: str,
     _call(io, ne_pk_source, "POST", "/appliance/rest",
           params={"nePk": ne_pk, "url": "networkInterfaces"},
           json={"ifInfo": entries, "respAfterSet": True})
-    verify = _call(io, ne_pk_source, "GET", "/interfaceState",
-                   params={"nePk": ne_pk, "cached": "false"})
-    vinfo = {
-        str(e.get("ifname")): e
-        for e in ((verify or {}).get("ifInfo") or [])
-        if isinstance(e, dict)
-    }
+    # [Live calibration 2026-12-08] the appliance applies the write
+    # ASYNC — the immediate readback still shows Unassigned (the first
+    # live attempt refused on a readback taken sub-second after the
+    # POST); a manual probe minutes later showed every interface
+    # assigned.  Retry the verify within the settle budget.
     assigned = {e["ifname"]: e["mac"] for e in entries}
-    not_landed = [
-        f"{name}: expected {mac}, readback "
-        f"{vinfo.get(name, {}).get('mac') or 'Unassigned'}"
-        for name, mac in assigned.items()
-        if not _MAC_RE.match(str(vinfo.get(name, {}).get("mac") or ""))
-        or str(vinfo[name]["mac"]).upper() != mac.upper()
-    ]
-    if not_landed:
-        raise ValueError(
-            f"ECOS interface MAC assignment for {appliance} ({ne_pk}) "
-            "did not land: " + "; ".join(not_landed)
-        )
+    deadline = time.monotonic() + MAC_SETTLE_BUDGET_S
+    vinfo: dict[str, dict[str, Any]] = {}
+    while True:
+        verify = _call(io, ne_pk_source, "GET", "/interfaceState",
+                       params={"nePk": ne_pk, "cached": "false"})
+        vinfo = {
+            str(e.get("ifname")): e
+            for e in ((verify or {}).get("ifInfo") or [])
+            if isinstance(e, dict)
+        }
+        not_landed = [
+            f"{name}: expected {mac}, readback "
+            f"{vinfo.get(name, {}).get('mac') or 'Unassigned'}"
+            for name, mac in assigned.items()
+            if not _MAC_RE.match(str(vinfo.get(name, {}).get("mac") or ""))
+            or str(vinfo[name]["mac"]).upper() != mac.upper()
+        ]
+        if not not_landed:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"ECOS interface MAC assignment for {appliance} "
+                f"({ne_pk}) did not land within "
+                f"{MAC_SETTLE_BUDGET_S:.0f}s: " + "; ".join(not_landed)
+            )
+        time.sleep(MAC_SETTLE_INTERVAL_S)
     detail.update({"assigned": True, "macs": assigned})
     return detail
 
