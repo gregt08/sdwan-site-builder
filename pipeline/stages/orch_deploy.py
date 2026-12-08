@@ -963,15 +963,33 @@ def _cluster_pair_read(io: StageIO, ne_pk_source: str,
     list beside PITT1/SPR1/ORL1.  Matching is by MEMBER IDENTITY
     (the deterministic nePks), never by name; the returned tuple
     carries the actual cluster name for the detail record.
-    """
-    from ..http import NotFound  # lazy: dry-run never loads pipeline.http
 
-    try:
-        payload = _call(io, ne_pk_source, "GET", "/cluster",
-                        params={"cached": "false"})
-    except NotFound:
-        return None
-    return _cluster_pair_in_list(payload, ne_pks)
+    [Live 2026-12-08, runs 3ef84e9d/aa4a6f6b] the UNCACHED full list
+    is a heavy call the lab orch intermittently stalls on (two
+    consecutive runs timed out at the 30s transport default while
+    direct probes seconds later returned instantly) — so this read
+    carries an explicit 90s timeout and retries transport errors
+    (only those; HTTP status errors still propagate) before reporting
+    "absent", and the caller's settle loop keeps re-reading.
+    """
+    from time import sleep  # local: keep module import surface small
+    from ..http import NotFound, TransportError
+
+    last_error: TransportError | None = None
+    for _attempt in range(3):
+        try:
+            payload = _call(io, ne_pk_source, "GET", "/cluster",
+                             params={"cached": "false"}, timeout=90.0)
+        except NotFound:
+            return None
+        except TransportError as exc:
+            last_error = exc
+            sleep(5.0)
+            continue
+        return _cluster_pair_in_list(payload, ne_pks)
+    if last_error is not None:
+        raise last_error
+    return None
 
 
 def _edge_ha_groups_read(io: StageIO, ne_pk_source: str,

@@ -564,6 +564,48 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert "init + saveChanges skipped" in result.summary
 
 
+def test_execute_cluster_read_retries_transport_errors(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-08, runs 3ef84e9d/aa4a6f6b] the lab
+    orch intermittently stalls the UNCACHED full cluster list past the
+    30s transport default (two consecutive runs died on it).  The pair
+    read now carries an explicit 90s timeout and retries transport
+    errors — a stall reads as "absent" only after three attempts, and
+    the fast-path skip still lands once the list returns."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([]),                         # GET /appliance join list
+        ok({"err": None}),              # validate ec01 (full-replace runs)
+        ok({"result": True}),           # apply ec01
+        ok({"actionGroupId": "ag-1"}),  # wizard ec01
+        ok(drifted_readback(ctx, "ec01")),  # vrrp GET: identical
+        ok({"err": None}),              # validate ec02
+        ok({"result": True}),           # apply ec02
+        ok({"actionGroupId": "ag-2"}),  # wizard ec02
+        ok(drifted_readback(ctx, "ec02")),  # vrrp GET: identical
+        ok(ASSIGNED_IFSTATE),           # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),           # MAC read ec02 (assigned)
+        TimeoutError("read stalled"),   # cluster read attempt 1
+        TimeoutError("read stalled"),   # cluster read attempt 2
+        ok(CLUSTER_PRESENT),            # attempt 3: members present
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_deploy.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted outcome consumed
+    # the three cluster reads all carried the explicit generous timeout
+    cluster_reads = [call for call in fake.seen
+                     if call["url"].endswith("/cluster?cached=false")]
+    assert len(cluster_reads) == 3
+    assert all(call["timeout"] == 90.0 for call in cluster_reads)
+
+    detail = deploy_detail(tmp_path)
+    assert detail["cluster"]["skipped"] == "members present"
+    assert "init + saveChanges skipped" in result.summary
+
+
 def test_execute_interface_mac_assignment_lands(
         tmp_path: Path) -> None:
     """[Live calibration 2026-12-08, run 589cf141] Phase 9 step 1:
