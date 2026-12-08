@@ -602,12 +602,18 @@ def test_console_already_authenticated_never_resends_credentials(
     puzzle (the old code died here demanding a login prompt)."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
-    # nudge -> operator prompt -> pre-check show already carries the tag
-    script = [f"{node} > ",
-              show_block("SPR1-EC01", prompt=f"{node} > ")]
-    fake = FakeTransport().add(ok(portal_config()), ok([]))
-    console = FakeConsole({NODE_PORTS[node]: script})
+    scripts = {}
+    for appliance, tag in (("ecv01", "SPR1-EC01"),
+                            ("ecv02", "SPR1-EC02")):
+        node = f"Spring-Taylor-{appliance}"
+        # nudge -> operator prompt -> pre-check show carries the tag
+        scripts[NODE_PORTS[node]] = [
+            f"{node} > ",
+            show_block(tag, prompt=f"{node} > "),
+        ]
+    fake = FakeTransport().add(ok(portal_config()), ok([]),
+                               ok(DISCOVERED_ROWS))
+    console = FakeConsole(scripts)
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -619,8 +625,9 @@ def test_console_already_authenticated_never_resends_credentials(
     assert entry["registered"] is True
     # the adoption sent the nudge + the pre-check show ONLY — the
     # factory credential was never typed on an already-open session
-    assert console.sessions[0].sent == ["", "show system registration"]
-    assert "admin" not in console.sessions[0].sent
+    for session in console.sessions:
+        assert session.sent == ["", "show system registration"]
+        assert "admin" not in session.sent
 
 
 def test_idempotent_discovery_precheck_zero_console_writes(
