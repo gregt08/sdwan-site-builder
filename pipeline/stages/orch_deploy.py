@@ -135,6 +135,13 @@ _CLUSTER_MEMBER_KEYS: tuple[str, ...] = (
 _VALIDATE_ATTEMPTS = 3
 _VALIDATE_RETRY_SECONDS = 2.0
 
+#: [Live calibration 2026-12-08, run 554b7cc8] cluster member
+#: formation is ASYNC — the first live init landed with every other
+#: step green and the immediate readback showed no members.  The
+#: members readback retries within this budget before refusing.
+CLUSTER_SETTLE_BUDGET_S = 300.0
+CLUSTER_SETTLE_INTERVAL_S = 15.0
+
 
 class SourcePayloadMissing(FileNotFoundError):
     """Raised when a proven reference payload is absent from scratch."""
@@ -901,6 +908,47 @@ def _cluster_read(io: StageIO, ne_pk_source: str, code: str) -> Any:
         return None
 
 
+def _edge_ha_groups_read(io: StageIO, ne_pk_source: str,
+                         method: str, path: str) -> Any:
+    """``GET /edge-ha/groups`` — 404 tolerated as "no groups yet".
+
+    [Live calibration 2026-12-08] the readback is a dict keyed by group
+    id (``{"0": {"appliances": [...nePks...], "mask": 30, ...}}``).
+    """
+    from ..http import NotFound  # lazy: dry-run never loads pipeline.http
+
+    try:
+        return _call(io, ne_pk_source, method, path)
+    except NotFound:
+        return None
+
+
+def _edge_ha_group_for(groups: Any,
+                       ne_pks: Mapping[str, str]) -> Any:
+    """The Edge HA group whose appliance list contains BOTH nePks.
+
+    Never matches on order; never on a group holding just one member
+    (a half-formed pair is not a gate pass).
+    """
+    if not isinstance(groups, dict):
+        return None
+    wanted = {str(pk) for pk in ne_pks.values()}
+    for group in list(groups.values()):
+        if not isinstance(group, dict):
+            continue
+        appliances = group.get("appliances")
+        if not isinstance(appliances, list):
+            continue
+        seen = {
+            str(row.get("nePk"))
+            for row in appliances
+            if isinstance(row, dict) and row.get("nePk")
+        }
+        if wanted and wanted.issubset(seen):
+            return group
+    return None
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 4); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -1067,12 +1115,55 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                           "nothing to push",
             }
         else:
+            # [Live calibration 2026-12-08, run 554b7cc8] initForEdgeHA
+            # populates NOTHING unless the Edge HA group exists first
+            # (skill pipeline phase 9 step 3 / pitfalls #5): every
+            # working site (PITT1 et al.) carries a group in
+            # GET /edge-ha/groups; ORO1's first init ran groupless and
+            # the members readback stayed empty with all other steps
+            # green.  Gate on the group, create it (vlanMask 30 — the
+            # HA subnet mask; a working group's GET readback shows
+            # vlanMask 0, a display artifact, never the value to
+            # write), then init.
+            groups = _edge_ha_groups_read(
+                io, aggregate_source, "GET", "/edge-ha/groups")
+            ha_group = _edge_ha_group_for(groups, ne_pks)
+            cluster_detail["ha_group_present_before"] = ha_group is not None
+            if ha_group is None:
+                _call(io, aggregate_source, "POST", "/edge-ha/groups",
+                      json={"appliances": [
+                          {"nePk": ne_pks[app]}
+                          for app in ctx.appliances
+                      ], "vlanMask": 30})
+                groups = _edge_ha_groups_read(
+                    io, aggregate_source, "GET", "/edge-ha/groups")
+                ha_group = _edge_ha_group_for(groups, ne_pks)
+                cluster_detail["ha_group_created"] = True
+                if ha_group is None:
+                    raise ValueError(
+                        f"Edge HA group for {ctx.code} did not appear "
+                        "in GET /edge-ha/groups after the create POST — "
+                        "refusing to init a cluster onto a groupless "
+                        "pair (skill pipeline phase 9 step 3)"
+                    )
             # NOTE: management IPs, NOT the dry-run artifact's nePk list —
             # a nePk body returns true but leaves the pair Stand-alone.
             _call(io, aggregate_source, "POST", "/cluster/initForEdgeHA",
                   json=[mgmt_ips[app] for app in ctx.appliances])
-            verify = _cluster_read(io, aggregate_source, ctx.code)
-            members_after = _cluster_members_present(verify)
+            # Formation is async: retry the members readback within the
+            # settle budget before refusing (live evidence: the first
+            # init's immediate readback showed none).
+            deadline = time.monotonic() + CLUSTER_SETTLE_BUDGET_S
+            verify: Any = {}
+            members_after = False
+            while True:
+                verify = _cluster_read(io, aggregate_source, ctx.code)
+                members_after = _cluster_members_present(verify)
+                if members_after:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(CLUSTER_SETTLE_INTERVAL_S)
             cluster_detail.update({
                 "initialized": True,
                 "members_present_after": members_after,
@@ -1082,9 +1173,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             if not members_after:
                 raise ValueError(
                     f"cluster init for {ctx.code} did not populate members "
-                    f"— GET /cluster?clusterName={ctx.code} still shows "
-                    f"none (a false/true reply is not the gate; the "
-                    f"readback is)"
+                    f"within {CLUSTER_SETTLE_BUDGET_S:.0f}s — GET "
+                    f"/cluster?clusterName={ctx.code} still shows none "
+                    "(a false/true reply is not the gate; the readback "
+                    "is)"
                 )
             # saveChanges pushes the init (proven phase 9.5 step 5).
             _call(io, aggregate_source, "POST", "/appliance/saveChanges",

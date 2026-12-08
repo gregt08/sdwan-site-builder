@@ -240,7 +240,9 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok([]),                         # 10 vrrp GET ec02 -> POST
         ok({"result": True}),           # 11 vrrp POST ec02
         ok({}),                         # 12 cluster GET (absent)
-        ok(True),                       # 13 initForEdgeHA
+        ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
+                                        # 13 GET /edge-ha/groups (present)
+        ok(True),                       # 14 initForEdgeHA
         ok(CLUSTER_PRESENT),            # 14 verify readback
         ok({"result": True}),           # 15 saveChanges
     )
@@ -267,7 +269,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "GET",                                   # appliance join read
         "POST", "POST", "POST", "GET", "POST",   # ec01
         "POST", "POST", "POST", "GET", "POST",   # ec02
-        "GET", "POST", "GET", "POST",            # cluster + save
+        "GET", "GET", "POST", "GET", "POST",     # gate + ha group + save
     ]
     assert seen[0]["url"] == ORCH_BASE + "/appliance/approved"
     assert seen[1]["url"] == ORCH_BASE + "/appliance"
@@ -279,9 +281,10 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=20.NE"
     assert seen[10]["url"] == ORCH_BASE + "/appliance/rest?nePk=20.NE&url=vrrp"
     assert seen[12]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
-    assert seen[13]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
-    assert seen[14]["url"] == seen[12]["url"]
-    assert seen[15]["url"] == ORCH_BASE + "/appliance/saveChanges"
+    assert seen[13]["url"] == ORCH_BASE + "/edge-ha/groups"
+    assert seen[14]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
+    assert seen[15]["url"] == seen[12]["url"]
+    assert seen[16]["url"] == ORCH_BASE + "/appliance/saveChanges"
 
     # bodies: the deployment payloads exactly as the artifacts record
     # them; the wizard envelope's wizardData; the one-element ARRAY vrrp
@@ -293,13 +296,13 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert json.loads(seen[8]["body"]) == io.read_json("deploy-ec02.json")
     assert json.loads(seen[9]["body"]) == io.read_json("wizard-ec02.json")["body"]
     assert json.loads(seen[11]["body"]) == io.read_json("vrrp-ec02.json")
-    assert json.loads(seen[13]["body"]) == ["192.168.254.11",
+    assert json.loads(seen[14]["body"]) == ["192.168.254.11",
                                            "192.168.254.12"]
-    assert json.loads(seen[15]["body"]) == {"nePks": ["19.NE", "20.NE"]}
+    assert json.loads(seen[16]["body"]) == {"nePks": ["19.NE", "20.NE"]}
 
     # ledger: contiguous seqs, all ok, per-appliance stamps
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 17))
+    assert [call["seq"] for call in calls] == list(range(1, 18))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation read
     assert "nePk_source" not in calls[1]          # the appliance join read
@@ -333,6 +336,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     ]
     assert detail["cluster"] == {
         "clusterName": "SPR1", "members_present_before": False,
+        "ha_group_present_before": True,
         "initialized": True, "members_present_after": True, "inSync": True,
     }
     assert detail["saveChanges"]["fired"] is True
@@ -367,6 +371,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok([]),                        # vrrp GET ec02
         ok({"result": True}),          # vrrp POST ec02
         ok({}),                        # cluster GET absent
+        ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
+                                      # GET /edge-ha/groups (present)
         ok(True),                      # init
         ok(CLUSTER_PRESENT),           # verify
         ok({"result": True}),          # saveChanges
@@ -383,7 +389,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
     assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
     # saveChanges carries the reconciled pair
-    assert json.loads(seen[15]["body"]) == {"nePks": ["31.NE", "32.NE"]}
+    assert json.loads(seen[16]["body"]) == {"nePks": ["31.NE", "32.NE"]}
     # stamps: reconciled everywhere after the approved read
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled" for call in calls[2:])
@@ -428,6 +434,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
         ok([]),                        # vrrp GET ec02
         ok({"result": True}),          # vrrp POST ec02
         ok({}),                        # cluster GET absent
+        ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
+                                      # GET /edge-ha/groups (present)
         ok(True),                      # init
         ok(CLUSTER_PRESENT),           # verify
         ok({"result": True}),          # saveChanges
@@ -520,11 +528,20 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert "init + saveChanges skipped" in result.summary
 
 
-def test_execute_cluster_init_readback_gate(tmp_path: Path) -> None:
-    """First run: cluster absent -> init (IP body) -> verify readback
-    still shows no members -> stage fails, saveChanges never sent."""
+def test_execute_cluster_init_readback_gate(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """First run: group absent -> create -> init (IP body) -> verify
+    readback still shows no members (settle budget expired) -> stage
+    fails, saveChanges never sent."""
+    # expire the async settle loop at once: one readback, then refuse
+    monkeypatch.setattr(orch_deploy, "CLUSTER_SETTLE_BUDGET_S", 0.0)
     fake = FakeTransport().add(
-        *happy_outcomes()[:14],   # approved .. initForEdgeHA
+        *happy_outcomes()[:13],   # approved .. cluster gate
+        ok(None),                 # GET /edge-ha/groups: absent (404)
+        ok(True),                 # group create POST
+        ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
+                                  # group readback: created
+        ok(True),                 # initForEdgeHA
         ok({}),                   # verify readback: still no members
         ok({"result": True}),     # saveChanges — must never be reached
     )
