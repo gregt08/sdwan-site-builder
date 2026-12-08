@@ -309,10 +309,10 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert detail["ne_pk"] == {"match_field": "hostname", "appliances": [
         {"appliance": "ec01", "hostname": "Spring-Taylor-EC01",
          "nePk": "19.NE", "build_time_nePk": "19.NE",
-         "nePk_source": "allocated"},
+         "nePk_source": "allocated", "matched_by": "hostname"},
         {"appliance": "ec02", "hostname": "Spring-Taylor-EC02",
          "nePk": "20.NE", "build_time_nePk": "20.NE",
-         "nePk_source": "allocated"},
+         "nePk_source": "allocated", "matched_by": "hostname"},
     ]}
     assert detail["deployment"] == [
         {"appliance": "ec01", "nePk": "19.NE",
@@ -388,10 +388,54 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert detail["ne_pk"]["appliances"][0] == {
         "appliance": "ec01", "hostname": "Spring-Taylor-EC01",
         "nePk": "31.NE", "build_time_nePk": "19.NE",
-        "nePk_source": "reconciled",
+        "nePk_source": "reconciled", "matched_by": "hostname",
     }
     assert detail["ne_pk"]["appliances"][1]["nePk"] == "32.NE"
     assert "nePk_source reconciled" in result.summary
+
+
+def test_execute_tag_fallback_matches_factory_hostname_rows(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-08, run 666b9c65] An EC-V keeps its
+    FACTORY hostname (silverpeak-xxxxxx) until something configures it —
+    the approved row carries the TAG the registration stage set
+    (applianceInfo.site).  Reconciliation falls back to the tag, never
+    order, and records matched_by='tag' as evidence."""
+    rows = [
+        {"nePk": "31.NE", "uuid": "uuid-ec01", "publicIp": "203.0.113.10",
+         "applianceInfo": {"hostname": "silverpeak-9dff98",
+                           "site": "SPR1-EC01"}},
+        {"nePk": "32.NE", "uuid": "uuid-ec02", "publicIp": "203.0.113.11",
+         "applianceInfo": {"hostname": "silverpeak-8c7148",
+                           "site": "SPR1-EC02"}},
+    ]
+    fake = FakeTransport().add(
+        ok(rows),
+        ok({"err": None}),              # validate ec01 (31.NE)
+        ok({"result": True}),           # apply ec01
+        ok({"actionGroupId": "ag-1"}),  # wizard ec01
+        ok([]),                        # vrrp GET ec01
+        ok({"result": True}),          # vrrp POST ec01
+        ok({"err": None}),              # validate ec02 (32.NE)
+        ok({"result": True}),           # apply ec02
+        ok({"actionGroupId": "ag-2"}),  # wizard ec02
+        ok([]),                        # vrrp GET ec02
+        ok({"result": True}),          # vrrp POST ec02
+        ok({}),                        # cluster GET absent
+        ok(True),                      # init
+        ok(CLUSTER_PRESENT),           # verify
+        ok({"result": True}),          # saveChanges
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_deploy.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    seen = fake.seen
+    assert seen[1]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
+    assert seen[6]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
+    detail = deploy_detail(tmp_path)
+    assert detail["ne_pk"]["appliances"][0]["matched_by"] == "tag"
+    assert detail["ne_pk"]["appliances"][1]["matched_by"] == "tag"
 
 
 def test_execute_missing_hostname_fails_loudly(tmp_path: Path) -> None:

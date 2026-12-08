@@ -719,6 +719,23 @@ def _match_approved(rows: list[dict[str, Any]],
     return None
 
 
+def _match_approved_by_tag(rows: list[Mapping[str, Any]],
+                            tag: str) -> Mapping[str, Any] | None:
+    """The approved row whose ``applianceInfo.site`` equals *tag*.
+
+    [Live calibration 2026-12-08] an EC-V keeps its FACTORY hostname
+    until configured, but the registration stage's tag rides the row
+    (``applianceInfo.site``) — the builder-controlled deterministic
+    identity.  Same no-order, no-guess contract as the hostname match.
+    """
+    want = tag.strip().upper()
+    for row in rows:
+        info = row.get("applianceInfo") or {}
+        if want and str(info.get("site") or "").strip().upper() == want:
+            return row
+    return None
+
+
 def _expected_mgmt_ips(ctx: BuildContext) -> dict[str, str]:
     """Per-appliance management IP from the optional execute-only manifest
     mapping ``appliance_mgmt_ips`` (mgmt0 is DHCP in the lab, so the
@@ -900,20 +917,28 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     for appliance in ctx.appliances:
         hostname = ctx.hostnames[appliance]
         row = _match_approved(rows, hostname)
+        match_source = "hostname"
+        if row is None:
+            # [Live calibration 2026-12-08, run 666b9c65] an EC-V keeps
+            # its FACTORY hostname (silverpeak-9dff98) until something
+            # configures it — but the approved row carries the TAG the
+            # registration stage set (applianceInfo.site == CODE-EC0n,
+            # the builder-controlled deterministic identity).  Tag is
+            # the fallback, never order, never the build-time nePk.
+            tag = ctx.expected_tags[appliance]
+            row = _match_approved_by_tag(rows, tag)
+            match_source = "tag" if row is not None else "hostname"
         if row is None:
             seen = ", ".join(sorted(
                 {_row_hostname(other) or "<no hostname>" for other in rows}
             )) or "<empty>"
             raise ValueError(
-                f"appliance {appliance} (hostname {hostname!r}) not found "
-                f"in GET /appliance/approved — matched by HOSTNAME never "
-                f"by order; approved rows show: {seen}. If the EC-Vs are "
-                "not yet registered: the scripted registration stage "
-                "(follow-up work) boot/tags them; until it lands, boot "
-                "the lab, register the EC-Vs in the Aruba Cloud Portal "
-                "(they are tagged CODE-EC01/CODE-EC02 by default), let "
-                "the Orchestrator discover them, then re-run execute — "
-                "earlier stages are idempotent."
+                f"appliance {appliance} (hostname {hostname!r}, tag "
+                f"{ctx.expected_tags[appliance]!r}) not found in GET "
+                "/appliance/approved — matched by HOSTNAME then TAG, "
+                f"never by order; approved rows show: {seen}. If the "
+                "EC-Vs are not yet registered: run the earlier stages "
+                "(they are idempotent)."
             )
         ne_pk = _row_ne_pk(row)
         if ne_pk is None:
@@ -932,6 +957,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "nePk": ne_pk,
             "build_time_nePk": build_time,
             "nePk_source": source,
+            "matched_by": match_source,
         })
     distinct = set(sources.values())
     aggregate_source = distinct.pop() if len(distinct) == 1 else "mixed"
