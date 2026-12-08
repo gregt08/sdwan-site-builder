@@ -520,7 +520,9 @@ def _execute(ctx: BuildContext, io: StageIO,
     license_observed: dict[str, str] = {}
     license_ok = True
     for appliance in ctx.appliances:
-        request = build_license_grant(ctx, appliance)["body"]["licenseRequest"]
+        # [Live calibration 2026-12-08] the license body's fx block IS
+        # the request shape (the gate compares tier + feature mirrors)
+        request = build_license_grant(ctx, appliance)["body"]["license"]
         matched = _match_license_row(license_rows, ne_pks[appliance])
         staged = _license_staged(matched, request)
         license_observed[ne_pks[appliance]] = (

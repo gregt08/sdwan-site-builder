@@ -887,8 +887,9 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
 
     def staged_row(ne_pk: str, appliance: Appliance) -> dict[str, Any]:
         request = orch_extras.build_license_grant(ctx, appliance)["body"][
-            "licenseRequest"]
-        return {"nePk": ne_pk, "licenseRequest": request}
+            "license"]["fx"]
+        return {"nePk": ne_pk,
+                "licenseRequest": {"fx": request}}
 
     return [
         # ---- orch_group (chunk 3): 8 calls ----
@@ -930,16 +931,16 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
         ok({"result": True}),
         ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
                      "members": ["19.NE", "20.NE"]}}),
-        # ---- orch_extras (chunk 6): 20 calls ----
+        # ---- orch_extras (chunk 6): 18 calls ----
         ok(approved_rows()),
         ok(approved_rows()),   # GET /appliance tree join (nePk hostName)
         ok(overlay_current), ok(True),
         ok(ids_current), ok(True),
         ok(sse_current), ok(True),
         ok(appexpress_current), ok(True),
-        ok(license_current), ok(True), ok(True),
+        ok(license_current), ok(True),   # single license POST ec01
         ok([staged_row("19.NE", "ec01")]),
-        ok(license_current), ok(True), ok(True),
+        ok(license_current), ok(True),   # single license POST ec02
         ok([staged_row("20.NE", "ec02")]),
         ok(groups_current), ok(True),
     ]
@@ -970,8 +971,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                             # ids state
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": orch_extras.build_license_grant(
-                 ctx, app)["body"]["licenseRequest"]}
+             "licenseRequest": {"fx": orch_extras.build_license_grant(
+                 ctx, app)["body"]["license"]["fx"]}}
             for app in ctx.appliances]),                    # license
         ok([YODER_ROW, site_row(ctx)]),                     # sites
         ok([{"mac": MAC01, "site_id": SITE_ID, "model": "ECV"},
@@ -1013,7 +1014,8 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    assert report["landed_calls"] == 69
+    # -2: single license POST per appliance (2026-12-08 live-proven route)
+    assert report["landed_calls"] == 67
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1026,7 +1028,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 69
+    assert len(fake.seen) == 67
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))
@@ -1087,16 +1089,16 @@ def test_execute_failure_mid_run_via_run_build(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    assert report["landed_calls"] == 51
+    assert report["landed_calls"] == 49
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 53))
-    assert calls[51]["stage"] == "mist_site"
-    assert calls[51]["ok"] is False
-    assert calls[51]["nePk_source"] == "allocated"
+    assert [call["seq"] for call in calls] == list(range(1, 51))
+    assert calls[49]["stage"] == "mist_site"
+    assert calls[49]["ok"] is False
+    assert calls[49]["nePk_source"] == "allocated"
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
-    assert len(fake.seen) == 52
+    assert len(fake.seen) == 50
     # no secret VALUE ever reaches the report
     report_text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in report_text

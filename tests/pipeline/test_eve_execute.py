@@ -576,8 +576,8 @@ def test_execute_build_happy_path_report(
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                                # ids
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": orch_extras.build_license_grant(
-                 ctx, app)["body"]["licenseRequest"]}
+             "licenseRequest": {"fx": orch_extras.build_license_grant(
+                 ctx, app)["body"]["license"]["fx"]}}
             for app in ctx.appliances]),                       # license
         ok([{"id": "site-yoder", "name": "Yoder-Taylor"}, site_match]),  # sites
         ok([{"name": ctx.vex_hostname, "site_id": "site-spr1",

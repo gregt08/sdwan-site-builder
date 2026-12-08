@@ -193,6 +193,15 @@ def build_appexpress(ctx: BuildContext) -> dict[str, Any]:
 
 
 def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
+    """[Live calibration 2026-12-08, run 0a54e125] the account-level
+    ``/license/portal/appliance/ec/account/license`` two-step is NOT the
+    per-appliance license-change route on this orch — both its POSTs
+    returned 200 while the license readback stayed untouched.  The
+    route that flips the license (live-proven to HTTP 200 with
+    ``licenseRequest.fx.feature.adv_sec_unlimited.reqValue`` flipping to
+    1) is the pyedgeconnect ``change_appliance_license`` shape:
+    ``POST /license/portal/ec?nePk=<nePk>`` with a ``license`` body.
+    """
     tier = ctx.manifest.get("base_license_tier") or {}
     feature: dict[str, Any] = {}
     if ctx.manifest.get("advanced_security_license"):
@@ -200,27 +209,21 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
             "reqValue": 1,
             "display": "Advanced Security",
         }
-    license_request = {
-        "fx": {
-            "mini": {"enable": False},
-            "plus": {"enable": False},
-            "tier": {
-                "bandwidth": int(tier.get("bandwidth") or 0),
-                "display": str(tier.get("display") or ""),
-            },
-            "boost": {"bandwidth": 0, "enable": False},
-            "feature": feature,
+    license_fx = {
+        "mini": {},
+        "plus": {},
+        "tier": {
+            "bandwidth": int(tier.get("bandwidth") or 0),
+            "display": str(tier.get("display") or ""),
         },
-        "metered": {
-            "boost": {"bandwidth": 0, "enable": False},
-            "feature": {},
-        },
+        "boost": {"bandwidth": 0, "enable": False},
+        "feature": feature,
     }
     return {
         "method": "POST",
-        "path": "/license/portal/ec/account/license",
+        "path": "/license/portal/ec",
         "query": {"nePk": ctx.ne_pk(appliance)},
-        "body": {"licenseRequest": license_request},
+        "body": {"license": {"fx": license_fx}},
     }
 
 
@@ -272,9 +275,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
 
 # ------------------------------------------------------- execute helpers
 #: Corrected license route (plan §2b): the proven path includes the
-#: ``/appliance/`` segment the dry-run artifact predates — the artifact
-#: bytes keep the historical path (dry-run parity).
-_LICENSE_STAGE_PATH = "/license/portal/appliance/ec/account/license"
+#: [Live calibration 2026-12-08, run 0a54e125] the per-appliance
+#: license-change route (pyedgeconnect ``change_appliance_license``,
+#: orch >= 9.3 query-param spelling — the path-param form 404s).
+_LICENSE_STAGE_PATH = "/license/portal/ec"
 
 #: The four ids-state bucket arrays (PUT body / GET readback union).
 _IDS_BUCKETS: tuple[str, ...] = ("ids", "disabled", "ips_lookaside", "ips_inline")
@@ -719,12 +723,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "nePk_source": aggregate,
         }
 
-    # ---- 5. license two-step per appliance ----------------------------
+    # ---- 5. license grant per appliance (single proven POST) ----------
     license_entries: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
-        request = build_license_grant(ctx, appliance)["body"]["licenseRequest"]
+        # the ``license`` body's fx block IS the request shape the
+        # verification gate compares (tier + feature mirrors)
+        request = build_license_grant(ctx, appliance)["body"]["license"]
         raw = _call(io, source, "GET", "/license/portal/appliance")
         rows = _license_rows(raw)
         if not rows and raw not in ([], {}):
@@ -759,9 +765,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             })
             continue
         _call(io, source, "POST", _LICENSE_STAGE_PATH,
-              params={"nePk": ne_pk}, json={"licenseRequest": request})
-        _call(io, source, "POST", _LICENSE_STAGE_PATH,
-              params={"nePk": ne_pk}, json={"action": "grant"})
+              params={"nePk": ne_pk}, json={"license": request})
         verify = _license_rows(
             _call(io, source, "GET", "/license/portal/appliance"))
         if not _license_staged(_match_license_row(verify, ne_pk), request):
@@ -769,22 +773,20 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 f"license grant for {appliance} ({ne_pk}) did not verify — "
                 f"GET /license/portal/appliance shows no "
                 f"licenseRequest.adv_sec_unlimited.reqValue == 1 for it "
-                f"(portal licenses.fx is UI-only and never flips through "
-                f"the API — the licenseRequest readback still must)"
+                f"(the licenseRequest readback is the gate — live-proven "
+                f"to flip via POST /license/portal/ec)"
             )
         license_entries.append({
             "appliance": appliance, "nePk": ne_pk,
-            "action": "staged+granted", "verified": True,
+            "action": "granted", "verified": True,
             "nePk_source": source,
         })
     detail["license"] = {
-        "path": _LICENSE_STAGE_PATH, "mode": "two-step",
-        "route_note": "corrected route includes the /appliance/ segment "
-                      "(plan §2b); the dry-run artifact keeps the "
-                      "historical path",
+        "path": _LICENSE_STAGE_PATH, "mode": "single-post",
+        "route_note": "live-proven per-appliance license-change route "
+                      "(2026-12-08): the account-level two-step accepted "
+                      "the body but never flipped the license",
         "appliances": license_entries,
-        # never a re-grant reason: the portal-side fx flip is UI-only.
-        "portal_licenses_fx": "UI-only known open item",
     }
 
     # ---- 6. template groups (gate on the live group list) -------------
@@ -859,11 +861,11 @@ def _execute_summary(detail: Mapping[str, Any]) -> str:
         parts.append("appexpress: site pairs already present (no POST)")
     license_entries = detail["license"]["appliances"]
     granted = sum(1 for entry in license_entries
-                  if entry["action"] == "staged+granted")
+                  if entry["action"] == "granted")
     skipped = sum(1 for entry in license_entries
                   if entry["action"] == "skipped")
     if granted:
-        parts.append(f"license: {granted} staged+granted (verified)")
+        parts.append(f"license: {granted} granted (verified)")
     if skipped:
         parts.append(f"license: {skipped} already staged "
                      f"(grant never re-issued)")
