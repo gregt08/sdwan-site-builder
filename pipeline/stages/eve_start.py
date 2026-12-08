@@ -446,12 +446,23 @@ def _execute(ctx: BuildContext, io: StageIO,
         )
 
     def _probe_console(port: int, name: str) -> tuple[bool, str | None, int]:
-        """E7 — telnet the console until it sits at a login prompt.
+        """E7 — telnet the console until it sits at ANY ready prompt.
 
-        One ledger record per NODE (not per attempt): ok when the
+        [2026-12-08 live calibration] "Ready" is a login prompt OR any
+        authenticated shell prompt (operator ``> ``, privileged
+        ``# ``, configure ``(config)#``): a console left logged in by
+        an earlier run's session is MORE ready than a fresh getty, and
+        demanding a login prompt there burned the whole 1800s budget
+        while the box sat at its prompt the entire time.  ecv_register
+        adopts an authenticated console; this probe must not reject
+        one.
+
+        One ledger record per NODE (not per attempt): ok when any
         landmark appears, failed with the last probe error when the
         per-node budget expires.
         """
+        #: Any prompt that proves the console is past boot and alive.
+        ready_prompts = [LOGIN_PROMPT, "> ", " #", "(config)#"]
         attempts = 0
         last = "never connected"
         deadline = time.monotonic() + CONSOLE_POLL_BUDGET_S
@@ -467,19 +478,22 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # prompt ONCE: a probe attaching AFTER the prompt was
                 # printed sees silence forever unless it nudges the
                 # console to reprint.  A bare newline is harmless on a
-                # mid-boot console and makes an already-ready login
-                # prompt observable on poll 1 (the 05:15 ORO1 run
-                # burned its whole budget probing consoles that were
-                # sitting at prompts the whole time).
+                # mid-boot console and makes an already-ready prompt
+                # observable on poll 1 (the 05:15 ORO1 run burned its
+                # whole budget probing consoles that were sitting at
+                # prompts the whole time).
                 session.send_line("")
-                line = session.read_until(LOGIN_PROMPT,
-                                          timeout=CONSOLE_POLL_INTERVAL_S)
+                line = session.read_until_any(
+                    ready_prompts,
+                    timeout=CONSOLE_POLL_INTERVAL_S)
             except Exception as exc:
                 # refused (still booting), reset, or a read timeout —
                 # all retry until the budget expires
                 last = scrub(exc)
             else:
-                ledger.finish(seq, status="login prompt", ok=True)
+                kind = ("login prompt" if LOGIN_PROMPT in line
+                        else "authenticated prompt")
+                ledger.finish(seq, status=kind, ok=True)
                 return True, line.strip()[:120], attempts
             finally:
                 if session is not None:

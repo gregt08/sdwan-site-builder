@@ -279,7 +279,11 @@ class _FakeSession:
         self.sent.append(text)
 
     def read_until(self, pattern: str, timeout: float) -> str:
-        assert pattern in self._line
+        return self.read_until_any([pattern], timeout)
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        assert any(p in self._line for p in patterns), \
+            f"no ready prompt {patterns!r} in {self._line!r}"
         return self._line
 
     def close(self) -> None:
@@ -751,6 +755,39 @@ def test_console_probe_retries_after_refused_connect(
     # one ledger record per node, marked ok on the successful retry
     telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
     assert [r["ok"] for r in telnet_records] == [True, True, True]
+
+
+def test_console_probe_accepts_authenticated_prompt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 live evidence, runs c73aab43/32be3e7b] A console
+    left AUTHENTICATED by an earlier run's session (operator '> ',
+    privileged '# ', or configure '(config)#') is MORE ready than a
+    fresh getty: the probe accepts it on poll 1 instead of burning
+    the whole 1800s budget demanding a login prompt the box will
+    never print again."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    api = FakeApi(nodes=lab_nodes(status=2))
+    # every console answers the nudge with a PRIVILEGED prompt: a
+    # FakeConsole subclass whose sessions carry the '# ' line
+    class _PrivConsole(FakeConsole):
+        def __call__(self, host: str, port: int, *,
+                     connect_timeout: float = 10.0) -> _FakeSession:
+            self.opens.append((host, port))
+            return _FakeSession("silverpeak-9dff98 # ")
+    priv = _PrivConsole()
+    install_seams(monkeypatch, api=api, ssh=FakeSsh(stem="3"),
+                  console=priv)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    assert all(n["console_ready"] is True for n in detail["nodes"])
+    assert all(n["console_poll_attempts"] == 1 for n in detail["nodes"])
+    telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
+    assert [r["status"] for r in telnet_records] \
+        == ["authenticated prompt"] * 3
 
 
 def test_port_budget_expiry_fails_loudly(
