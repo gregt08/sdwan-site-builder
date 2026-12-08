@@ -329,7 +329,8 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
     assert yaml.safe_load(text)["applianceInfo"]["hostname"] == "Spring-Taylor-EC01"
     # [VSG doc + Greg 2026-12-08] the doc sections are IN the YAML now:
     # dhcpInfo (+ the edge-HA dhcpHA pair), vrrp entries, ipSla monitor.
-    assert "dhcpInfo:" in text and "dhcpHA:" in text
+    # dhcpInfo is LIVE-REJECTED by the orch validator (run 3395986f)
+    assert "dhcpInfo:" not in text
     assert "vrrp:" in text and "vrrpEntries:" in text
     assert "ipSlaRule:" in text and "ruleEntries:" in text
 
