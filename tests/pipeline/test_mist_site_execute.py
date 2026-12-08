@@ -419,9 +419,9 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         ("POST", SITES_URL),           # create
         ("GET", SITES_URL),            # readback (proven Phase 5 recipe)
         ("POST", BROADCAST_URL),
-        ("POST", REG_CODE_URL),
+        ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("19.NE")),
-        ("POST", REG_CODE_URL),
+        ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("20.NE")),
         ("GET", INVENTORY_URL),
         ("PUT", INVENTORY_URL),
@@ -480,11 +480,11 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert detail["registration"] == [
         {"appliance": "ec01", "nePk": "19.NE", "code_received": True,
          "applied": True,
-         "re_run": "fresh code + apply every run — never reused",
+         "re_run": "the SAVED orch code is re-applied every run — a fresh one never mints",
          "nePk_source": "allocated"},
         {"appliance": "ec02", "nePk": "20.NE", "code_received": True,
          "applied": True,
-         "re_run": "fresh code + apply every run — never reused",
+         "re_run": "the SAVED orch code is re-applied every run — a fresh one never mints",
          "nePk_source": "allocated"},
     ]
     assert detail["inventory"] == {
@@ -568,7 +568,7 @@ def test_registration_code_missing_fails_without_echoing_payload(
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "no registration code" in result.summary
+    assert "returned no saved code" in result.summary
     assert "authBlob" in result.summary       # key NAME, never the value
     assert secret_shaped not in result.summary
     assert secret_shaped not in json.dumps(io.calls)
@@ -595,9 +595,9 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ("GET", ORCH_BASE + "/appliance"),   # tree nePk join (new)
         ("GET", SITES_URL),
         ("POST", BROADCAST_URL),
-        ("POST", REG_CODE_URL),
+        ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("19.NE")),
-        ("POST", REG_CODE_URL),
+        ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("20.NE")),
         ("GET", INVENTORY_URL),
     ]
