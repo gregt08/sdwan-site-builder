@@ -691,8 +691,9 @@ def test_execute_failure_mid_run_via_run_build(
         ok({"result": True}),
         ok({"19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
             "20.NE": {"regionId": 1, "regionName": "NorthAmerica"}}),
-        # ---- orch_deploy (chunk 4) 15-call happy sequence ----
+        # ---- orch_deploy (chunk 4) 16-call happy sequence ----
         ok(approved_rows()),
+        ok([]),                                   # GET /appliance join
         ok({"err": None}),
         ok({"result": True}),
         ok({"actionGroupId": "ag-1"}),
@@ -733,15 +734,16 @@ def test_execute_failure_mid_run_via_run_build(
     assert "HTTP 500" in extras["summary"]
     # prior calls landed (8 orch_group + 15 orch_deploy + approved +
     # overlay GET), 1 failed
-    assert report["landed_calls"] == 25
+    # +1: orch_deploy GET /appliance join read (2026-12-08)
+    assert report["landed_calls"] == 26
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 27))
-    assert calls[25]["stage"] == "orch_extras"
-    assert calls[25]["ok"] is False
+    assert [call["seq"] for call in calls] == list(range(1, 28))
+    assert calls[26]["stage"] == "orch_extras"
+    assert calls[26]["ok"] is False
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_ORCH_EXTRAS
-    assert len(fake.seen) == 26
+    assert len(fake.seen) == 27
     # no secret VALUE ever reaches the report
     text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in text

@@ -905,8 +905,9 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
         ok({"result": True}),
         ok({"19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
             "20.NE": {"regionId": 1, "regionName": "NorthAmerica"}}),
-        # ---- orch_deploy (chunk 4): 15 calls ----
+        # ---- orch_deploy (chunk 4): 16 calls ----
         ok(approved_rows()),
+        ok([]),                                   # GET /appliance join
         ok({"err": None}), ok({"result": True}),
         ok({"actionGroupId": "ag-1"}), ok([]), ok({"result": True}),
         ok({"err": None}), ok({"result": True}),
@@ -993,7 +994,8 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert exit_code == 0 and report["ok"] is True
     # 53 landed calls through mist_site + chunk-11's 11 read-only verify
     # GETs against the post-build state
-    assert report["landed_calls"] == 64
+    # +1: orch_deploy GET /appliance join read (2026-12-08)
+    assert report["landed_calls"] == 65
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1006,7 +1008,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 64
+    assert len(fake.seen) == 65
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))
@@ -1063,16 +1065,17 @@ def test_execute_failure_mid_run_via_run_build(
     assert "HTTP 500" in mist["summary"]
     # 8 + 15 + 19 orch-chain calls + approved + sites gate + create +
     # readback landed; broadcastCli failed
-    assert report["landed_calls"] == 46
+    # +1: orch_deploy GET /appliance join read (2026-12-08)
+    assert report["landed_calls"] == 47
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 48))
-    assert calls[46]["stage"] == "mist_site"
-    assert calls[46]["ok"] is False
-    assert calls[46]["nePk_source"] == "allocated"
+    assert [call["seq"] for call in calls] == list(range(1, 49))
+    assert calls[47]["stage"] == "mist_site"
+    assert calls[47]["ok"] is False
+    assert calls[47]["nePk_source"] == "allocated"
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
-    assert len(fake.seen) == 47
+    assert len(fake.seen) == 48
     # no secret VALUE ever reaches the report
     report_text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in report_text
