@@ -497,6 +497,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # ---- EXACT console line sequence per appliance ------------------
     ec01, ec02 = console.sessions
     assert ec01.sent == [
+        "",              # the connect nudge (idle getty reprints)
         "admin", "admin",
         "show system registration",
         "configure terminal",
@@ -506,6 +507,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
         "show system registration",
     ]
     assert ec02.sent == [
+        "",              # the connect nudge
         "admin", "admin",
         "show system registration",
         "configure terminal",
@@ -634,7 +636,7 @@ def test_idempotent_console_already_tagged_skips_registration_line(
     assert fake.outcomes == []
     for session in console.sessions:
         # login + pre-check show ONLY — no registration, no write memory
-        assert session.sent == ["admin", "admin",
+        assert session.sent == ["", "admin", "admin",
                                 "show system registration"]
     detail = execute_detail(tmp_path)
     for entry in detail["appliances"]:
@@ -745,6 +747,7 @@ def test_wrong_console_tag_clears_then_resets(
     assert result.ok, result.summary
     ec01, _ec02 = console.sessions
     assert ec01.sent == [
+        "",              # the connect nudge (idle getty reprints)
         "admin", "admin",
         "show system registration",
         "configure terminal",
@@ -783,7 +786,7 @@ def test_login_rejection_stops_after_two_attempts(
     assert "NO other credential" in result.summary
     assert len(console.opens) == 2            # exactly LOGIN_ATTEMPTS
     for session in console.sessions:
-        assert session.sent == ["admin"]      # password never reached
+        assert session.sent == ["", "admin"]  # nudge + user only: password never reached
     # the poll never ran — the failed console record is the evidence
     telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
     assert telnet_records[0]["ok"] is False
