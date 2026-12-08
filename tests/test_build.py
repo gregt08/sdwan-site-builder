@@ -1078,7 +1078,7 @@ def test_build_panel_escapes_all_dynamic_values() -> None:
     assert "BUILD_POLL_MS = 1000" in script
     assert "BUILD_POLL_MAX = 120" in script
     for fn in ("async function doBuild(code, execute)",
-               "async function pollBuild(code, buildId, tries, execute)",
+               "async function pollBuild(code, buildId, tries, execute, maxTries)",
                "function stopBuildPolling(", "function buildPanelHTML(",
                "function buildTitle(code, execute)"):
         assert fn in script, fn
