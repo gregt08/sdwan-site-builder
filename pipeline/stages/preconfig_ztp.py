@@ -499,13 +499,20 @@ def _execute(ctx: BuildContext, io: StageIO,
             "/gms/appliance/preconfiguration/validate",
             json=form, id_field="err",
         )
-        if not isinstance(response, dict):
+        # [live 2026-12-08, run d6de4932] a 200 with an EMPTY body is
+        # the orch's SUCCESS shape — the validator names errors only as
+        # a 400 with a text message ("YAML invalid, …"), never as an
+        # err field riding a 200.
+        if response is None:
+            err: Any = None
+        elif isinstance(response, dict):
+            err = response.get("err")
+        else:
             raise ValueError(
                 f"preconfig validate for {appliance} ({name}) returned an "
                 f"unrecognized shape {scrub(response)!r} — refusing to "
                 f"create blind"
             )
-        err = response.get("err")
         if not _err_clear(err):
             raise ValueError(
                 f"preconfig validate for {appliance} ({name}) reported err: "

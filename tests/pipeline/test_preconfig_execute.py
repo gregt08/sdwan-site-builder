@@ -218,6 +218,33 @@ def happy_outcomes() -> tuple[Any, ...]:
     )
 
 
+def test_execute_validate_empty_body_200_is_success(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-08, run d6de4932] a 200 with an EMPTY
+    body is the orch's validate SUCCESS shape — errors ride a 400 with
+    a text message, never an err field on 200.  The run must proceed to
+    the create, not refuse the empty reply."""
+    manifest = spring_manifest()
+    ctx = BuildContext.from_manifest(manifest)
+    fake = FakeTransport().add(
+        ok([]),                    # 1 GET  list-gate
+        ("return", 200, b""),      # 2 POST validate ec01: EMPTY 200
+        ok({"id": 501}),           # 3 POST create  ec01
+        ("return", 200, b""),      # 4 POST validate ec02: EMPTY 200
+        ok({"id": 502}),           # 5 POST create  ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    detail = detail_of(tmp_path)
+    assert [entry["action"] for entry in detail["appliances"]] == [
+        "created", "created"]
+    assert [entry["preconfig_id"] for entry in detail["appliances"]] == [
+        501, 502]
+
+
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     """AC1: exact call sequence per appliance (list-gate GET -> validate
