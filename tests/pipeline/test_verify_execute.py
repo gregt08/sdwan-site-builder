@@ -911,6 +911,7 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         ok({"err": None}), ok({"result": True}),          # ec02 validate/apply
         ok([]), ok({"result": True}),                     # ec02 vrrp read/post
         ok({}),                                           # cluster gate
+        ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),  # GET /edge-ha/groups (present)
         ok(True),                                         # cluster init
         ok({"clusterName": "SPR1", "inSync": True,
             "members": ["19.NE", "20.NE"]}),              # cluster verify
@@ -944,7 +945,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     # + 8 orch_group + 13 preconfig-lane orch_deploy + the preconfig
     # gate GET landed; the validate POST failed
     # +1: orch_deploy GET /appliance join read (2026-12-08)
-    assert report["landed_calls"] == 44
+    # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
+    assert report["landed_calls"] == 45
     assert report["failed_calls"] == 1
     calls = report["calls"]
     # eve's own ledger numbers its ssh records 1-8; eve_start's ledger
@@ -953,9 +955,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
     assert [call["stage"] for call in calls[8:18]] == ["eve_start"] * 10
     assert [call["stage"] for call in calls[18:21]] == ["ecv_register"] * 3
-    assert [call["seq"] for call in calls[18:]] == list(range(1, 28))
-    assert calls[44]["stage"] == "preconfig_ztp"
-    assert calls[44]["ok"] is False
+    assert [call["seq"] for call in calls[18:]] == list(range(1, 29))
+    assert calls[45]["stage"] == "preconfig_ztp"
+    assert calls[45]["ok"] is False
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
-    assert len(fake.seen) == 27
+    assert len(fake.seen) == 28
