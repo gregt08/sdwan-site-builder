@@ -264,10 +264,23 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "site": ctx.name,                # Mist site name
         "network_role": "non-hub",       # upstream default (lab ECs are spokes)
         "region": str(ctx.manifest.get("region") or "Default"),
+        # [Greg 2026-12-08: "the address in the YAML file is not
+        # formatted correctly" + "as much as possible should be in that
+        # yaml"] — the working sites SPLIT the location (Yoder 15.NE
+        # lives as address "34250 CO-94" / city "Yoder" / state
+        # "Colorado" / zipCode "80864"), never one line in address with
+        # empty city/state/zip.  Every key stays optional: a manifest
+        # without them renders exactly as before.
         "address": str(site.get("address") or ""),
-        "city": "",
-        "state": "",
-        "zip_code": "",
+        "address2": str(site.get("address2") or ""),
+        "city": str(site.get("city") or ""),
+        "state": str(site.get("state") or ""),
+        "zip_code": str(site.get("zip") or site.get("zip_code") or ""),
+        "contact_name": str((site.get("contact") or {}).get("name") or ""),
+        "contact_email": str((site.get("contact") or {}).get("email") or ""),
+        "contact_phone": str((site.get("contact") or {}).get("phone")
+                         or (site.get("contact") or {}).get("phone_number")
+                         or ""),
         "country": str(site.get("country_code") or ""),
         "latitude": site.get("lat") if site.get("lat") is not None else "",
         "longitude": site.get("lng") if site.get("lng") is not None else "",
@@ -456,6 +469,44 @@ def _err_clear(err: Any) -> bool:
     return isinstance(err, str) and not err.strip()
 
 
+def _staged_yaml(row: Any) -> str | None:
+    """A staged row's decoded YAML text, or None when undecodable.
+
+    The replace gate NEVER acts on a row whose content it cannot read
+    (no blind deletes — Greg's 2026-12-08 "don't delete the preconfigs"
+    stands: replacement happens only on a decoded, proven mismatch).
+    """
+    import base64
+    import binascii
+    if not isinstance(row, dict):
+        return None
+    data = row.get("configData")
+    if not isinstance(data, str) or not data.strip():
+        return None
+    try:
+        return base64.b64decode(data, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _delete_preconfig(io: Any, row: Any) -> None:
+    """DELETE one staged preconfig row (the replace half)."""
+    _id = None
+    if isinstance(row, dict):
+        for key in ("id", "preconfigId", "preconfig_id"):
+            value = row.get(key)
+            if value:
+                _id = value
+                break
+    if _id is None:
+        raise ValueError(
+            "staged preconfig row carries no id — refusing a blind "
+            "DELETE; the replace gate needs the row id"
+        )
+    io.call(STAGE, "orch", "DELETE", "/gms/appliance/preconfiguration",
+            params={"id": _id})
+
+
 def _preconfig_id(response: Any) -> str | int | None:
     """The created preconfig's id, if the reply carries one ([U])."""
     if isinstance(response, dict):
@@ -491,10 +542,20 @@ def _execute(ctx: BuildContext, io: StageIO,
             f"stage 4 in docs/execute-plan.md"
         )
 
-    # ---- list-gate: same-name preconfig means already staged ---------
+    # ---- list-gate: same-name preconfig, then a CONTENT diff --------
+    # [Greg 2026-12-08] a same-name row is no longer a blind skip: the
+    # staged YAML is decoded and compared to the fresh render — a
+    # CHANGED preconfig (the split-address fix, more content) is
+    # REPLACED (DELETE the stale row -> validate -> create), recorded
+    # as action "replaced" with the reason.  A row that carries no
+    # decodable configData stays a skip — no blind deletes.
     rows = io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration")
     row_list = rows if isinstance(rows, list) else []
-    existing = {_row_name(row).lower() for row in row_list if _row_name(row)}
+    existing_rows: dict[str, Any] = {}
+    for row in row_list:
+        name = _row_name(row)
+        if name:
+            existing_rows.setdefault(name.lower(), row)
 
     entries: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
@@ -504,9 +565,22 @@ def _execute(ctx: BuildContext, io: StageIO,
             "name": name,
             "tag": tags[appliance],
         }
-        if name.lower() in existing:
+        stale = existing_rows.get(name.lower())
+        if stale is not None and _staged_yaml(stale) is not None \
+                and _staged_yaml(stale) != rendered[appliance]:
+            # content changed -> replace the staged row (the orch has
+            # no update verb: DELETE then re-create is the only path)
+            _delete_preconfig(io, stale)
+            entry["action"] = "replaced"
+            entry["reason"] = "staged preconfig content differs from " \
+                               "the render (delete + re-create)"
+        elif stale is not None:
             entry["action"] = "skipped"
-            entry["reason"] = "preconfig with the same name exists (list-gate)"
+            entry["reason"] = (
+                "preconfig with the same name exists, content identical "
+                "(list-gate)" if _staged_yaml(stale) is not None else
+                "preconfig with the same name exists (list-gate; row "
+                "carries no configData to diff)")
             entries.append(entry)
             continue
 
@@ -550,7 +624,10 @@ def _execute(ctx: BuildContext, io: StageIO,
             STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
             json=form,
         )
-        entry["action"] = "created"
+        # a replaced row keeps its "replaced" action — the create is
+        # the second half of the replace, not a fresh staging
+        if entry.get("action") != "replaced":
+            entry["action"] = "created"
         entry["preconfig_id"] = _preconfig_id(response)
         entries.append(entry)
 
@@ -568,7 +645,17 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     records carry names and tags only, never a serial value)."""
     entries = detail["appliances"]
     created = sum(1 for entry in entries if entry["action"] == "created")
-    skipped = len(entries) - created
+    replaced = sum(1 for entry in entries
+                   if entry["action"] == "replaced")
+    skipped = len(entries) - created - replaced
+    if replaced and not created:
+        return (f"content refresh: {replaced} preconfig(s) REPLACED "
+                f"(staged YAML differed from the render), {skipped} "
+                f"skipped (list-gate)")
+    if replaced:
+        return (f"execute: {created} preconfig(s) staged, {replaced} "
+                f"REPLACED (content changed), {skipped} skipped "
+                f"(list-gate)")
     if not created:
         return (f"idempotent re-run: {skipped} preconfig(s) already "
                 f"staged (list-gate), 0 POSTs")

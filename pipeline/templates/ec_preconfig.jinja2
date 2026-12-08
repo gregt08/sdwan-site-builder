@@ -30,7 +30,7 @@ applianceInfo:
   region: {{ region | quote }}
   location:
     address: {{ address | quote }}
-    address2: ""
+    address2: {{ address2 | quote }}
     city: {{ city | quote }}
     state: {{ state | quote }}
     zipCode: {{ zip_code | quote }}
@@ -38,9 +38,9 @@ applianceInfo:
     latitude: {{ latitude }}
     longitude: {{ longitude }}
   contact:
-    name: ""
-    email: ""
-    phoneNumber: ""
+    name: {{ contact_name | quote }}
+    email: {{ contact_email | quote }}
+    phoneNumber: {{ contact_phone | quote }}
 
 # businessIntentOverlays: omitted on purpose (see header) — overlay
 # association stays a post-approval Orchestrator call.
