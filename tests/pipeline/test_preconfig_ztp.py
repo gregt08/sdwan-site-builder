@@ -195,8 +195,10 @@ def test_rendered_yaml_is_valid_and_shaped(
 
     # --------------------------------------------------- deploymentInfo
     deployment = doc["deploymentInfo"]
-    assert deployment["deploymentMode"] == "router"
-    assert deployment["shapeInboundTraffic"] is True
+    # [live 2026-12-08] the validator accepts only inline-router and
+    # rejects shapeInboundTraffic (not in the preconfig schema)
+    assert deployment["deploymentMode"] == "inline-router"
+    assert "shapeInboundTraffic" not in deployment
     interfaces = deployment["deploymentInterfaces"]
     assert [i["interfaceName"] for i in interfaces] == EXPECTED_INTERFACES[
         (deployment_type, appliance)
@@ -207,31 +209,36 @@ def test_rendered_yaml_is_valid_and_shaped(
         assert intf["ipAddressMask"]
         if intf["interfaceType"] == "lan":
             assert intf["zone"] == "Trusted"
-            assert intf["segment"] == "LAN"
+            assert intf["segment"] == "Default"
             assert "inboundMaxBandwidth" not in intf  # LAN is not shaped
             assert "nextHop" not in intf
         else:
             assert intf["zone"] == "Untrusted"
             assert intf["firewallMode"] == "all"
-    shaped = [i for i in interfaces if "inboundMaxBandwidth" in i]
-    assert all(i["inboundMaxBandwidth"] == 500000 for i in shaped)
-    assert all(i["outboundMaxBandwidth"] == 100000 for i in shaped)
-    # totals = sum of the shaped WANs (proven 500000/100000 per WAN)
-    assert deployment["totalInboundBandwidth"] == 500000 * len(shaped)
-    assert deployment["totalOutboundBandwidth"] == 100000 * len(shaped)
+    with_bw = [i for i in interfaces if "inboundMaxBandwidth" in i]
+    assert all(i["inboundMaxBandwidth"] == 500000 for i in with_bw)
+    assert all(i["outboundMaxBandwidth"] == 100000 for i in with_bw)
+    # [live 2026-12-08] the validator demands non-zero bandwidth on EVERY
+    # wan interface (the lan-side HA cross-connect included), but the
+    # appliance totals keep counting only the real WANs.
     if deployment_type == "standalone":
-        assert len(shaped) == 1
+        counted = 1
+        assert len(with_bw) == 1
     elif deployment_type == "traditional_ha":
-        assert len(shaped) == 2  # one per WAN label
+        counted = 2
+        assert len(with_bw) == 2  # one per WAN label
     else:
-        assert len(shaped) == 2  # wan0 + wan-side wan1 (rtr4: proven maxBW {})
+        counted = 2
+        assert len(with_bw) == 3  # + lan-side HA subif (uncounted)
+    assert deployment["totalInboundBandwidth"] == 500000 * counted
+    assert deployment["totalOutboundBandwidth"] == 100000 * counted
 
     # ------------------------------------------ template groups / routes / licensing
     assert doc["templateGroups"]["groups"] == [
         "Default Template Group", "SEC", "PEER-PRIORITY",
     ]
     routes = doc["segmentLocalRoutes"]
-    assert routes and routes[0]["segment"] == "LAN"
+    assert routes and routes[0]["segment"] == "Default"
     assert routes[0]["useSharedSubnetInfo"] is True
     licensing = doc["ecLicensing"]
     assert licensing == {"useDefaultAccount": True, "bandwidthLevel": 1000000000,
@@ -259,7 +266,7 @@ def test_config_data_base64_round_trips(
     assert validate["path"] == "/gms/appliance/preconfiguration/validate"
     assert create["path"] == "/gms/appliance/preconfiguration"
     assert validate["content_type"] == create["content_type"] == (
-        "application/x-www-form-urlencoded"
+        "application/json"
     )
     assert validate["yaml_artifact"] == create["yaml_artifact"] == (
         f"preconfig-{appliance}.yaml"
