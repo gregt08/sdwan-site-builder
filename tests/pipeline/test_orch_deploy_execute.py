@@ -552,6 +552,22 @@ def test_execute_cluster_init_readback_gate(
     assert "did not populate members" in result.summary
     assert result.summary.startswith("ValueError:")
     urls = [call["url"] for call in fake.seen]
+    # [live 400: 'haSyncInfo cannot be null'] the create body carries
+    # per-appliance haSyncInfo derived from the pair's own 169.254.*
+    # deployment subinterfaces, plus the vlanMask 30 write value
+    create = next(c for c in fake.seen
+                  if c["url"].endswith("/edge-ha/groups")
+                  and c["method"] == "POST")
+    body = json.loads(create["body"])
+    assert body["vlanMask"] == 30
+    for entry in body["appliances"]:
+        assert entry["nePk"] in ("19.NE", "20.NE")
+        assert entry["haIf"]
+        info = entry["haSyncInfo"]
+        assert info["haSyncInterface"].startswith(entry["haIf"] + ".")
+        assert info["localIP"].startswith("169.254.")
+        assert info["peerIP"].startswith("169.254.")
+        assert info["vlanMask"] == 30
     assert not any(url.endswith("/appliance/saveChanges") for url in urls)
     assert len(fake.outcomes) == 1
 
