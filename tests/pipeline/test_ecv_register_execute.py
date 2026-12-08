@@ -464,9 +464,10 @@ def happy_outcomes() -> tuple[Any, ...]:
     return (
         ok(portal_config()),   # 1 GET /spPortal/config
         ok([]),               # 2 discovery pre-check
-        ok([]),               # 3 poll 1
-        ok([]),               # 4 poll 2
-        ok(DISCOVERED_ROWS),  # 5 poll 3 -> both tags
+        ok([]),               # 3 approved pre-check (2026-12-08)
+        ok([]),               # 4 poll 1
+        ok([]),               # 5 poll 2
+        ok(DISCOVERED_ROWS),  # 6 poll 3 -> both tags
     )
 
 
@@ -502,6 +503,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert [(call["method"], call["url"]) for call in fake.seen] == [
         ("GET", ORCH_BASE + "/spPortal/config"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/approved"),   # 2026-12-08
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
@@ -541,7 +543,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # ---- ledger: shared record shape, every call ok -------------------
     calls = io.calls
     assert [call["method"] for call in calls] == [
-        "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
+        "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
         "GET", "GET", "GET",
     ]
     assert all(call["ok"] is True for call in calls)
@@ -549,12 +551,12 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # the R1 record carries the PATH only — the body never lands
     assert calls[0]["path"] == "/spPortal/config"
     # ssh/telnet records: local ledger (seq restarts), scrubbed host
-    assert calls[2]["status"] == "exit 0"
-    assert calls[3]["path"] == "<EVE_HOST>:51701"
-    assert calls[3]["status"] == "registered"
-    assert calls[4]["path"] == "<EVE_HOST>:51702"
-    # polls: the shared ExecuteHttp ledger continues 3,4,5
-    assert [call["seq"] for call in calls[5:]] == [3, 4, 5]
+    assert calls[3]["status"] == "exit 0"
+    assert calls[4]["path"] == "<EVE_HOST>:51701"
+    assert calls[4]["status"] == "registered"
+    assert calls[5]["path"] == "<EVE_HOST>:51702"
+    # polls: the shared ExecuteHttp ledger continues 4,5,6
+    assert [call["seq"] for call in calls[6:]] == [4, 5, 6]
 
     # ---- artifact booleans (R10) ---------------------------------------
     detail = execute_detail(tmp_path)
@@ -617,7 +619,7 @@ def test_console_already_authenticated_never_resends_credentials(
             f"{node} # ",            # enable -> privileged
             show_block(tag, prompt=f"{node} # "),
         ]
-    fake = FakeTransport().add(ok(portal_config()), ok([]),
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok(DISCOVERED_ROWS))
     console = FakeConsole(scripts)
     install_seams(monkeypatch, console=console)
@@ -650,7 +652,8 @@ def test_idempotent_discovery_precheck_zero_console_writes(
     assert result.ok, result.summary
     assert fake.outcomes == []
     assert ssh.calls == [] and console.opens == []   # ZERO console work
-    assert len(io.calls) == 2                          # config + pre-check
+    # config + discovered pre-check + approved pre-check (2026-12-08)
+    assert len(io.calls) == 3
     detail = execute_detail(tmp_path)
     assert detail["discovery"]["polls"] == 0
     for entry in detail["appliances"]:
@@ -668,6 +671,45 @@ def test_idempotent_discovery_precheck_zero_console_writes(
                         json.dumps(detail))
 
 
+def test_idempotent_approved_reconciliation_zero_console_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 live calibration, runs 80d355bf/3592cb95] An
+    appliance APPROVED on an earlier run NEVER returns to the
+    discovered list (it graduated past discovery) — the pre-check
+    reconciles via GET /appliance/approved: tags found there are
+    satisfied with ZERO console writes and ZERO polls instead of
+    burning the whole discovery budget waiting for a row that cannot
+    exist."""
+    set_eve_env(monkeypatch)
+    approved = [   # live shape: applianceInfo.site carries the tag
+        {"id": 32, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC01",
+                           "serial": "1111222233334444"}},
+        {"id": 33, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC02",
+                           "serial": "5555666677778888"}},
+    ]
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok(approved))
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert ssh.calls == [] and console.opens == []   # ZERO console work
+    assert len(io.calls) == 3     # config + discovered + approved
+    detail = execute_detail(tmp_path)
+    assert detail["discovery"]["polls"] == 0
+    for entry in detail["appliances"]:
+        assert entry["registered"] is True
+        assert entry["tag_matches"] is True
+        assert entry["console_port"] is None
+        assert entry["poll_attempts"] == 0
+        assert "approved" in entry["skip_reason"]
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
 def test_idempotent_console_already_tagged_skips_registration_line(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AC3 flavor 2: discovery shows nothing, but the console pre-check
@@ -677,7 +719,8 @@ def test_idempotent_console_already_tagged_skips_registration_line(
     patch_sleep(monkeypatch)
     fake = FakeTransport().add(
         ok(portal_config()),
-        ok([]),               # pre-check: nothing discovered yet
+        ok([]),               # discovery pre-check: nothing yet
+        ok([]),               # approved pre-check (2026-12-08)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2 -> both tags
     )
@@ -728,7 +771,8 @@ def test_zero_serial_row_never_satisfies_the_poll(
     ]
     fake = FakeTransport().add(
         ok(portal_config()),
-        ok([]),        # pre-check
+        ok([]),        # discovery pre-check
+        ok([]),        # approved pre-check (2026-12-08)
         ok(zero_rows)  # poll 1: tag present, serial zero -> not usable
     )
     console = FakeConsole(happy_console_scripts())
@@ -763,7 +807,8 @@ def test_calibration_stop_hostname_row_with_different_site(
     ]
     fake = FakeTransport().add(
         ok(portal_config()),
-        ok([]),
+        ok([]),        # discovery pre-check
+        ok([]),        # approved pre-check (2026-12-08)
         ok(off_rows),
     )
     console = FakeConsole(happy_console_scripts())
@@ -789,7 +834,8 @@ def test_wrong_console_tag_clears_then_resets(
     sleeps = patch_sleep(monkeypatch)
     fake = FakeTransport().add(
         ok(portal_config()),
-        ok([]),               # pre-check
+        ok([]),               # discovery pre-check
+        ok([]),               # approved pre-check (2026-12-08)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2
     )
@@ -1003,7 +1049,7 @@ def test_verify_show_settles_within_budget(
         f"{node2} login:", "Password:", f"{node2} > ", f"{node2} # ",
         show_block("SPR1-EC02", prompt=f"{node2} # "),  # already tagged
     ]
-    fake = FakeTransport().add(ok(portal_config()), ok([]),
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok(DISCOVERED_ROWS))
     console = FakeConsole({NODE_PORTS[node]: script,
                            NODE_PORTS[node2]: script2})
@@ -1387,6 +1433,7 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     fake = FakeTransport().add(
         ok(portal_config()),
         ok([]),        # discovery pre-check
+        ok([]),        # approved pre-check (2026-12-08)
         ok(zero_rows)  # poll: zero-serial rows never satisfy
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
@@ -1412,7 +1459,8 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     # Landed calls: config + pre-check (orch ledger) + the ONE ps read
     # + both telnet sessions (the stage's own ledger) + the poll GET.
     no_secrets_anywhere(json.dumps(report))
-    assert report["landed_calls"] == 6
+    # +1: the approved pre-check reconciliation GET (2026-12-08)
+    assert report["landed_calls"] == 7
 
 
 def test_build_fast_path_runs_clean_and_stops_before_orch_group(
@@ -1445,5 +1493,6 @@ def test_build_fast_path_runs_clean_and_stops_before_orch_group(
 
     assert exit_code == 0 and report["ok"] is True
     assert report["stages_run"] == ["ecv_register"]
-    assert report["landed_calls"] == 2
+    # config + discovered + approved pre-checks (2026-12-08)
+    assert report["landed_calls"] == 3
     no_secrets_anywhere(json.dumps(report))
