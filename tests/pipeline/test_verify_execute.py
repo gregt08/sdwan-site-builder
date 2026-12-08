@@ -888,6 +888,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
             {"id": 92, "applianceInfo": {"site": "SPR1-EC02",
                                          "serial": "5555666677778888",
                                          "hostname": "Spring-Taylor-EC02"}}]),
+        # ---- approved pre-check (2026-12-08 reconciliation): empty ----
+        ok([]),
         # ---- orch_group (chunk 3): 8 calls ----
         ok([{"id": "0.Network", "name": "Root", "parentId": ""},
             {"id": "6.Network", "name": "Network", "parentId": "0.Network"},
@@ -935,11 +937,12 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert by_name["preconfig_ztp"]["summary"].startswith("ServerError:")
     # 8 eve ssh interactions + 10 eve_start records (lab already up:
     # login, node map, STEM, 3 port greps, 3 telnet probes, logout)
-    # + 2 ecv_register records (portal config + idempotent discovery
-    # pre-check: rows already carry the tags, zero console writes)
+    # + 3 ecv_register records (portal config + idempotent discovery
+    # + approved pre-check: rows already carry the tags, zero console
+    # writes)
     # + 8 orch_group + 13 preconfig-lane orch_deploy + the preconfig
     # gate GET landed; the validate POST failed
-    assert report["landed_calls"] == 42
+    assert report["landed_calls"] == 43
     assert report["failed_calls"] == 1
     calls = report["calls"]
     # eve's own ledger numbers its ssh records 1-8; eve_start's ledger
@@ -947,10 +950,10 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     # run_build — the flatten keeps the evidence, not a contiguous seq.
     assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
     assert [call["stage"] for call in calls[8:18]] == ["eve_start"] * 10
-    assert [call["stage"] for call in calls[18:20]] == ["ecv_register"] * 2
-    assert [call["seq"] for call in calls[18:]] == list(range(1, 26))
-    assert calls[42]["stage"] == "preconfig_ztp"
-    assert calls[42]["ok"] is False
+    assert [call["stage"] for call in calls[18:21]] == ["ecv_register"] * 3
+    assert [call["seq"] for call in calls[18:]] == list(range(1, 27))
+    assert calls[43]["stage"] == "preconfig_ztp"
+    assert calls[43]["ok"] is False
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
-    assert len(fake.seen) == 25
+    assert len(fake.seen) == 26

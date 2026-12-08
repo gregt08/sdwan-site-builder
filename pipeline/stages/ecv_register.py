@@ -519,6 +519,15 @@ def _execute(ctx: BuildContext, io: StageIO,
     # writes (spec §4 fast path).
     rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+    # ---- [Live calibration 2026-12-08] ALSO check the APPROVED list:
+    # an appliance that has graduated past discovery (approved into a
+    # group by orch_group on an earlier run) NEVER returns to the
+    # discovered list — a discovery-only pre-check made every re-run
+    # burn its whole poll budget waiting for a row that cannot exist.
+    # Approved rows carry the same applianceInfo.site tag carrier
+    # (live-verified: ORO1-EC01/EC02 rows with approved: true).
+    approved_rows = orch_group._discovered_rows(
+        io.call(STAGE, "orch", "GET", "/appliance/approved"))
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     for appliance in ctx.appliances:
@@ -539,8 +548,28 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "serial": _row_serial(row) or None,
                 "poll_attempts": 0,
             }
-        else:
-            pending.append(appliance)
+            continue
+        row = match_discovered_row(approved_rows, tag)
+        if row is not None:
+            entries[appliance] = {
+                "appliance": appliance,
+                "hostname": ctx.hostnames[appliance],
+                "tag": tag,
+                "already_registered": True,
+                "skip_reason": "already approved on the Orchestrator "
+                               "(graduated past discovery — spec §4 "
+                               "reconciliation)",
+                "console_port": None,
+                "registered": True,
+                "tag_matches": True,
+                "cleared_previous_tag": None,
+                "discovery_id": None,
+                "approved_id": row.get("id"),
+                "serial": _row_serial(row) or None,
+                "poll_attempts": 0,
+            }
+            continue
+        pending.append(appliance)
 
     # ---- R3: console ports, re-read from ps every run ----------------
     console_ports: dict[str, int] = {}
