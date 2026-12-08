@@ -328,7 +328,7 @@ class RejectingSession:
         self.closed = True
 
 
-def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01 > ") -> str:
+def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01 # ") -> str:
     """A (worst-case) `show system registration` reply: echoes the
     command, prints the account key verbatim, names the site."""
     return ("show system registration\n"
@@ -355,16 +355,17 @@ def fresh_console_script(appliance: str, tag: str) -> list[str]:
     return [
         f"{node} login:",
         "Password:",
-        f"{node} > ",
-        # pre-check show: nothing registered yet
+        f"{node} > ",            # factory admin/admin -> operator
+        f"{node} # ",            # enable -> privileged (no password)
+        # pre-check show at privileged: nothing registered yet
         "show system registration\n"
         "No registration configured\n"
-        f"{node} > ",
+        f"{node} # ",
         "(config)#",
         registration_echo(appliance, tag),
-        "Configuration saved\n(config)#",
-        f"{node} > ",            # exit back to the operator prompt
-        show_block(tag, prompt=f"{node} > "),
+        f"{node} # ",            # exit configure mode
+        "Configuration saved\n" + f"{node} # ",   # write memory
+        show_block(tag, prompt=f"{node} # "),
     ]
 
 
@@ -376,7 +377,8 @@ def already_tagged_script(appliance: str, tag: str) -> list[str]:
         f"{node} login:",
         "Password:",
         f"{node} > ",
-        show_block(tag, prompt=f"{node} > "),
+        f"{node} # ",            # enable -> privileged
+        show_block(tag, prompt=f"{node} # "),
     ]
 
 
@@ -389,13 +391,14 @@ def wrong_tag_script(appliance: str, old_tag: str, tag: str) -> list[str]:
         f"{node} login:",
         "Password:",
         f"{node} > ",
-        show_block(old_tag, prompt=f"{node} > "),
+        f"{node} # ",            # enable -> privileged
+        show_block(old_tag, prompt=f"{node} # "),
         "(config)#",
         "no system registration\n(config)#",
         registration_echo(appliance, tag),
-        "Configuration saved\n(config)#",
-        f"{node} > ",            # exit back to the operator prompt
-        show_block(tag, prompt=f"{node} > "),
+        f"{node} # ",            # exit configure mode
+        "Configuration saved\n" + f"{node} # ",   # write memory
+        show_block(tag, prompt=f"{node} # "),
     ]
 
 
@@ -512,23 +515,25 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert ec01.sent == [
         "",              # the connect nudge (idle getty reprints)
         "admin", "admin",
+        "enable",
         "show system registration",
         "configure terminal",
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC01",
-        "write memory",
         "exit",
+        "write memory",
         "show system registration",
     ]
     assert ec02.sent == [
         "",              # the connect nudge
         "admin", "admin",
+        "enable",
         "show system registration",
         "configure terminal",
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC02",
-        "write memory",
         "exit",
+        "write memory",
         "show system registration",
     ]
     assert all(session.closed for session in console.sessions)
@@ -586,7 +591,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert "<CLOUD_PORTAL_ACCOUNT_KEY>" not in json.dumps(detail)
 
     # paced writes: one pace before every console line after login
-    # (pre-check show, configure, registration, write memory, exit,
+    # (pre-check show, configure, registration, exit, write memory,
     # verify show — 6 per appliance), then the two 15 s poll waits
     assert sleeps == [1.0] * 12 + [15.0, 15.0]
 
@@ -597,8 +602,8 @@ def test_console_already_authenticated_never_resends_credentials(
     """[2026-12-08 live evidence, run ORO1-20261208T153938Z] A console
     whose guest tty carries an EARLIER session's login answers the
     connect nudge with the operator prompt '> ' instead of 'login:'.
-    That is state, not a guess: the stage adopts the shell and NEVER
-    sends admin/admin — a re-attached console is not a credential
+    That is state, not a guess: the stage adopts the shell, escalates
+    with 'enable', and NEVER sends admin/admin — a re-attached console is not a credential
     puzzle (the old code died here demanding a login prompt)."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
@@ -608,8 +613,9 @@ def test_console_already_authenticated_never_resends_credentials(
         node = f"Spring-Taylor-{appliance}"
         # nudge -> operator prompt -> pre-check show carries the tag
         scripts[NODE_PORTS[node]] = [
-            f"{node} > ",
-            show_block(tag, prompt=f"{node} > "),
+            f"{node} > ",            # adopted at operator level
+            f"{node} # ",            # enable -> privileged
+            show_block(tag, prompt=f"{node} # "),
         ]
     fake = FakeTransport().add(ok(portal_config()), ok([]),
                                ok(DISCOVERED_ROWS))
@@ -626,7 +632,7 @@ def test_console_already_authenticated_never_resends_credentials(
     # the adoption sent the nudge + the pre-check show ONLY — the
     # factory credential was never typed on an already-open session
     for session in console.sessions:
-        assert session.sent == ["", "show system registration"]
+        assert session.sent == ["", "enable", "show system registration"]
         assert "admin" not in session.sent
 
 
@@ -689,7 +695,7 @@ def test_idempotent_console_already_tagged_skips_registration_line(
     assert fake.outcomes == []
     for session in console.sessions:
         # login + pre-check show ONLY — no registration, no write memory
-        assert session.sent == ["", "admin", "admin",
+        assert session.sent == ["", "admin", "admin", "enable",
                                 "show system registration"]
     detail = execute_detail(tmp_path)
     for entry in detail["appliances"]:
@@ -802,13 +808,14 @@ def test_wrong_console_tag_clears_then_resets(
     assert ec01.sent == [
         "",              # the connect nudge (idle getty reprints)
         "admin", "admin",
+        "enable",
         "show system registration",
         "configure terminal",
         "no system registration",
         f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
         f"{PORTAL_GROUP} SPR1-EC01",
-        "write memory",
         "exit",
+        "write memory",
         "show system registration",
     ]
     assert '""' not in " ".join(ec01.sent)   # no empty-string tokens
@@ -856,9 +863,9 @@ def test_console_rejects_registration_line_fails_loudly(
     patch_sleep(monkeypatch)
     node = "Spring-Taylor-ecv01"
     script = [
-        f"{node} login:", "Password:", f"{node} > ",
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
         "show system registration\nNo registration configured\n"
-        f"{node} > ",
+        f"{node} # ",
         "(config)#",
         "  system   registration  " + PORTAL_KEY + '  "'
         + PORTAL_ACCOUNT + '"\n'
@@ -900,8 +907,9 @@ class TimeoutMidRegistrationSession:
             (f"{self.node} login:", "login:"),
             ("Password:", "Password:"),
             (f"{self.node} > ", ">"),
+            (f"{self.node} # ", " #"),
             ("show system registration\nNo registration configured\n"
-             f"{self.node} > ", "show system registration"),
+             f"{self.node} # ", "show system registration"),
             ("(config)#", "(config)"),
         ]
         if self._step < len(scripted):
@@ -977,14 +985,14 @@ def test_verify_show_without_tag_fails_loudly(
     patch_sleep(monkeypatch)
     node = "Spring-Taylor-ecv01"
     script = [
-        f"{node} login:", "Password:", f"{node} > ",
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
         "show system registration\nNo registration configured\n"
-        f"{node} > ",
+        f"{node} # ",
         "(config)#",
         registration_echo("ecv01", "SPR1-EC01"),
-        "Configuration saved\n(config)#",
-        f"{node} > ",                                  # exit
-        show_block("(unset)", prompt=f"{node} > "),   # tag did not stick
+        f"{node} # ",                                  # exit configure
+        "Configuration saved\n" + f"{node} # ",       # write memory
+        show_block("(unset)", prompt=f"{node} # "),   # tag did not stick
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]))
     console = FakeConsole({NODE_PORTS[node]: script})
