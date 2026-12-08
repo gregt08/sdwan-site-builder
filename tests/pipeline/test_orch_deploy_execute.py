@@ -243,8 +243,8 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
                                         # 13 GET /edge-ha/groups (present)
         ok(True),                       # 14 initForEdgeHA
-        ok(CLUSTER_PRESENT),            # 14 verify readback
-        ok({"result": True}),           # 15 saveChanges
+        ok({"result": True}),           # 15 saveChanges (the PUSH)
+        ok(CLUSTER_PRESENT),            # 16 verify readback
     )
 
 
@@ -269,7 +269,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "GET",                                   # appliance join read
         "POST", "POST", "POST", "GET", "POST",   # ec01
         "POST", "POST", "POST", "GET", "POST",   # ec02
-        "GET", "GET", "POST", "GET", "POST",     # gate + ha group + save
+        "GET", "GET", "POST", "POST", "GET",     # gate, groups, init, save, verify
     ]
     assert seen[0]["url"] == ORCH_BASE + "/appliance/approved"
     assert seen[1]["url"] == ORCH_BASE + "/appliance"
@@ -283,8 +283,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert seen[12]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
     assert seen[13]["url"] == ORCH_BASE + "/edge-ha/groups"
     assert seen[14]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
-    assert seen[15]["url"] == seen[12]["url"]
-    assert seen[16]["url"] == ORCH_BASE + "/appliance/saveChanges"
+    assert seen[15]["url"] == ORCH_BASE + "/appliance/saveChanges"
+    assert seen[16]["url"] == seen[12]["url"]
 
     # bodies: the deployment payloads exactly as the artifacts record
     # them; the wizard envelope's wizardData; the one-element ARRAY vrrp
@@ -298,7 +298,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert json.loads(seen[11]["body"]) == io.read_json("vrrp-ec02.json")
     assert json.loads(seen[14]["body"]) == ["192.168.254.11",
                                            "192.168.254.12"]
-    assert json.loads(seen[16]["body"]) == {"nePks": ["19.NE", "20.NE"]}
+    assert json.loads(seen[15]["body"]) == {"nePks": ["19.NE", "20.NE"]}
 
     # ledger: contiguous seqs, all ok, per-appliance stamps
     calls = io.calls
@@ -374,8 +374,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
                                       # GET /edge-ha/groups (present)
         ok(True),                      # init
+        ok({"result": True}),          # saveChanges (the PUSH)
         ok(CLUSTER_PRESENT),           # verify
-        ok({"result": True}),          # saveChanges
     )
     io = make_io(tmp_path, fake)
     ctx = make_ctx()
@@ -389,7 +389,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
     assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
     # saveChanges carries the reconciled pair
-    assert json.loads(seen[16]["body"]) == {"nePks": ["31.NE", "32.NE"]}
+    assert json.loads(seen[15]["body"]) == {"nePks": ["31.NE", "32.NE"]}
     # stamps: reconciled everywhere after the approved read
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled" for call in calls[2:])
@@ -437,8 +437,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
         ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
                                       # GET /edge-ha/groups (present)
         ok(True),                      # init
+        ok({"result": True}),          # saveChanges (the PUSH)
         ok(CLUSTER_PRESENT),           # verify
-        ok({"result": True}),          # saveChanges
     )
     io = make_io(tmp_path, fake)
     result = orch_deploy.run(make_ctx(), io)
@@ -542,8 +542,8 @@ def test_execute_cluster_init_readback_gate(
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
                                   # group readback: created
         ok(True),                 # initForEdgeHA
+        ok({"result": True}),     # saveChanges (the PUSH — fires first)
         ok({}),                   # verify readback: still no members
-        ok({"result": True}),     # saveChanges — must never be reached
     )
     io = make_io(tmp_path, fake)
     result = orch_deploy.run(make_ctx(), io)
@@ -551,6 +551,8 @@ def test_execute_cluster_init_readback_gate(
     assert result.ok is False
     assert "did not populate members" in result.summary
     assert result.summary.startswith("ValueError:")
+    # [live 2026-12-08] the PUSH fires before the readback — saveChanges
+    # is no longer gated on members appearing
     urls = [call["url"] for call in fake.seen]
     # [live 400: 'haSyncInfo cannot be null'] the create body carries
     # per-appliance haSyncInfo derived from the pair's own 169.254.*
@@ -568,8 +570,10 @@ def test_execute_cluster_init_readback_gate(
         assert info["localIP"].startswith("169.254.")
         assert info["peerIP"].startswith("169.254.")
         assert info["vlanMask"] == 30
-    assert not any(url.endswith("/appliance/saveChanges") for url in urls)
-    assert len(fake.outcomes) == 1
+    # [live 2026-12-08] the PUSH fires before the readback —
+    # saveChanges is no longer gated on members appearing
+    assert any(url.endswith("/appliance/saveChanges") for url in urls)
+    assert len(fake.outcomes) == 0
 
 
 # ------------------------------------------------------------- failure

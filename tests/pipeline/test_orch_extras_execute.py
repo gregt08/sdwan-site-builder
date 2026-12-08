@@ -707,9 +707,9 @@ def test_execute_failure_mid_run_via_run_build(
         ok({}),
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
         ok(True),
+        ok({"result": True}),
         ok({"clusterName": "SPR1", "inSync": True,
             "members": ["19.NE", "20.NE"]}),
-        ok({"result": True}),
         # ---- orch_extras ----
         ok(approved_rows()),              # 24 landed
         ok(OVERLAY_CURRENT),              # 25 landed

@@ -913,9 +913,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         ok({}),                                           # cluster gate
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),  # GET /edge-ha/groups (present)
         ok(True),                                         # cluster init
+        ok({"result": True}),                             # saveChanges (PUSH)
         ok({"clusterName": "SPR1", "inSync": True,
             "members": ["19.NE", "20.NE"]}),              # cluster verify
-        ok({"result": True}),                             # saveChanges
         # ---- preconfig_ztp (chunk 5): list-gate ok, validate fails ----
         ok([]),
         http_error(500, b"orch exploded"),

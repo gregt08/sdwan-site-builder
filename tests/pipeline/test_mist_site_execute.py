@@ -915,9 +915,9 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
         ok({}),
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
         ok(True),
+        ok({"result": True}),
         ok({"clusterName": "SPR1", "inSync": True,
             "members": ["19.NE", "20.NE"]}),
-        ok({"result": True}),
         # ---- orch_extras (chunk 6): 19 calls ----
         ok(approved_rows()),
         ok(overlay_current), ok(True),
