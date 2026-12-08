@@ -110,20 +110,31 @@ CONSOLE_READ_TIMEOUT_S = 20.0
 #: Paced writes (spec R5: "short, paced writes").
 CONSOLE_PACE_S = 1.0
 
-#: Console landmarks.  A factory console presents ``login:`` /
-#: ``Password:`` (FreeBSD style, probe 11).  CALIBRATED LIVE
-#: 2026-12-08 (run ORO1-20261208T153938Z + direct console probe):
-#: factory admin/admin lands at the OPERATOR prompt
-#: ``silverpeak-xxxxxx > `` — never ``#``; configure mode presents
-#: ``...(config)#``.  A console may ALSO attach already-authenticated
-#: (an earlier session's login persists on the guest tty): the login
-#: path accepts that state instead of dying on a missing ``login:``.
+#: Console landmarks.  CALIBRATED LIVE 2026-12-08 on EC-V 9.6.4.1
+#: (consoles 57113/36539, runs 144711Z-1650Z + direct probes):
+#: - factory admin/admin lands at the OPERATOR prompt
+#:   ``silverpeak-xxxxxx > ``;
+#: - ``enable`` (no password on factory) escalates to the PRIVILEGED
+#:   prompt ``silverpeak-xxxxxx #``;
+#: - ``configure terminal`` exists ONLY at privileged, entering
+#:   ``...(config)#`` — at operator it is Unrecognized;
+#: - ``show system registration`` exists ONLY at privileged and
+#:   prints tab-separated fields (``Appliance Site Name:\t<site>``);
+#: - a console may ALSO attach already-authenticated (an earlier
+#:   session's login persists on the guest tty): the login path
+#:   adopts that state instead of dying on a missing ``login:``.
 LOGIN_PROMPT = "login:"
 PASSWORD_PROMPT = "Password:"
 #: The operator prompt landmark (live: "silverpeak-9dff98 > ").
 PROMPT_OP = "> "
-#: The configure-mode prompt landmark (live shape "...(config)#").
+#: The configure-mode prompt landmark (live: "...(config)#").
 PROMPT_CONF = "(config)#"
+#: The privileged prompt landmark — space-hash, which does NOT occur
+#: in "(config)#" (no space before its hash) (live: "... # ").
+PROMPT_PRIV = " #"
+#: Every console read is bounded by whichever prompt the console is
+#: at (operator, configure, or privileged).
+READ_PROMPTS = [PROMPT_OP, PROMPT_CONF, PROMPT_PRIV]
 
 #: Factory credentials (pitfalls #21): a fresh EC-V accepts admin/admin
 #: UNTIL enrollment.  On rejection: stop after two attempts, loudly,
@@ -282,15 +293,16 @@ def _registration_state(show_text: str, tag: str) -> tuple[bool, bool, str | Non
     - ``observed_tag`` — a different non-empty site value, when the
       output names one (the clear path: ``no system registration``).
 
-    The exact ECOS output shape is unverified [U]; the readings are
-    deliberately tolerant and the first live run calibrates them.
+    Live shape (2026-12-08, EC-V 9.6.4.1): the show prints tab-separated
+    fields — ``Appliance Site Name:\\t<site>`` — read at the privileged
+    prompt; the readings tolerate both that and label-colon styles.
     """
     redacted = redact_console_text(show_text)
     lowered = redacted.lower()
     tag_matches = tag.strip().lower() in lowered
     registered = tag_matches or "<redacted>" in lowered
     observed: str | None = None
-    match = re.search(r"site\s*[:=]\s*(\S+)", lowered)
+    match = re.search(r"site(?:\s+name)?\s*[:=][ \t]*(\S+)", lowered)
     if match:
         value = match.group(1)
         if value and value.upper() != tag.strip().upper():
@@ -738,7 +750,7 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             """
             try:
                 raw = session.read_until_any(
-                    [PROMPT_OP, PROMPT_CONF], CONSOLE_READ_TIMEOUT_S)
+                    READ_PROMPTS, CONSOLE_READ_TIMEOUT_S)
             except (TimeoutError, OSError) as exc:
                 raise _console_failure(exc, appliance, port,
                                        account=account) from exc
@@ -805,14 +817,13 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 "pipeline.md phase 8 (the reply is never recorded)"
             )
         _pace()
-        _send("write memory")
-        _read()
-        # Back to the operator prompt before the verify show — never
-        # rely on show working inside configure mode (live-calibrated
-        # flow: the console a human uses is configure -> write -> exit
-        # -> show).
-        _pace()
+        # [2026-12-08 live calibration] write memory is a PRIVILEGED
+        # command — exit configure mode FIRST, save from the
+        # privileged prompt, then verify from there.
         _send("exit")
+        _read()
+        _pace()
+        _send("write memory")
         _read()
 
         # ---- R8: verify — the show output ECHOES THE KEY: redacted on
@@ -873,27 +884,42 @@ def _console_login(host: str, port: int, appliance: Appliance):
         session = None
         try:
             session = open_console(host, port)
-            # [2026-12-08 live evidence, run ORO1-20261208T153938Z] an
-            # idle getty prints its prompt ONCE — a session attaching
-            # after the prompt was printed sees silence until nudged
-            # (last output was just the terminal title escape).  A bare
-            # newline reprints whatever prompt the guest tty is at.
+            # [2026-12-08 live evidence] an idle getty prints its prompt
+            # ONCE — a session attaching after the prompt was printed
+            # sees silence until nudged.  A bare newline reprints
+            # whatever prompt the guest tty is at.
             session.send_line("")
             first = session.read_until_any(
-                [LOGIN_PROMPT, PROMPT_OP], CONSOLE_READ_TIMEOUT_S)
+                [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
+                CONSOLE_READ_TIMEOUT_S)
             if PROMPT_OP in first:
-                # Already authenticated: an earlier session's login
-                # persists on the guest tty (live evidence: a failed
-                # attempt left the console at 'silverpeak-xxxxxx > ').
-                # That is state, not a guess — proceed from this shell.
-                return session, first.strip()[:120], first.strip()[:120]
-            prompt_line = first
-            session.send_line(CONSOLE_USER)
-            session.read_until(PASSWORD_PROMPT, CONSOLE_READ_TIMEOUT_S)
-            session.send_line(CONSOLE_PASSWORD)
+                # Already authenticated at OPERATOR level: an earlier
+                # session's login persists on the guest tty (live
+                # evidence: a failed attempt left the console at
+                # 'silverpeak-xxxxxx > ').  That is state, not a guess
+                # — escalate from here, never re-credential.
+                prompt_line = first
+            elif PROMPT_PRIV in first:
+                # Adopted ALREADY-PRIVILEGED: nothing to escalate.
+                return (session, first.strip()[:120],
+                        first.strip()[:120])
+            else:
+                prompt_line = first
+                session.send_line(CONSOLE_USER)
+                session.read_until(PASSWORD_PROMPT,
+                                   CONSOLE_READ_TIMEOUT_S)
+                session.send_line(CONSOLE_PASSWORD)
+                session.read_until(PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
+            # [2026-12-08 live calibration] `configure terminal` and
+            # `show system registration` exist ONLY at the privileged
+            # prompt; `enable` escalates there with NO password on a
+            # factory box.  A console that demanded an enable password
+            # fails loudly here instead of misreading every reply.
+            session.send_line("enable")
             shell_prompt = session.read_until(
-                PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
-            return session, prompt_line.strip()[:120], shell_prompt.strip()[:120]
+                PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
+            return session, prompt_line.strip()[:120], \
+                shell_prompt.strip()[:120]
         except Exception as exc:
             # The raw tail may carry console bytes — redact it the same
             # way the mid-registration seam does (never a secret in the
