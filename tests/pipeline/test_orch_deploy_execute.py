@@ -228,7 +228,8 @@ def happy_outcomes() -> tuple[Any, ...]:
     VRRP readback empty (both POST), cluster absent (init + save)."""
     return (
         ok(approved_rows()),            # 1 GET /appliance/approved
-        ok({"err": None}),              # 2 validate ec01
+        ok([]),                         # 2 GET /appliance (join list)
+        ok({"err": None}),              # 3 validate ec01
         ok({"result": True}),           # 3 apply ec01
         ok({"actionGroupId": "ag-1"}),  # 4 wizard ec01
         ok([]),                         # 5 vrrp GET ec01 -> POST
@@ -263,46 +264,48 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     seen = fake.seen
     assert [call["method"] for call in seen] == [
         "GET",                                   # approved
+        "GET",                                   # appliance join read
         "POST", "POST", "POST", "GET", "POST",   # ec01
         "POST", "POST", "POST", "GET", "POST",   # ec02
         "GET", "POST", "GET", "POST",            # cluster + save
     ]
     assert seen[0]["url"] == ORCH_BASE + "/appliance/approved"
-    assert seen[1]["url"] == ORCH_BASE + "/deployment/validate?nePk=19.NE"
-    assert seen[2]["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=deployment"
-    assert seen[3]["url"] == ORCH_BASE + "/gms/applianceWizard/apply?nePk=19.NE"
-    assert seen[4]["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=vrrp"
-    assert seen[5]["url"] == seen[4]["url"]
-    assert seen[6]["url"] == ORCH_BASE + "/deployment/validate?nePk=20.NE"
+    assert seen[1]["url"] == ORCH_BASE + "/appliance"
+    assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=19.NE"
+    assert seen[3]["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=deployment"
+    assert seen[4]["url"] == ORCH_BASE + "/gms/applianceWizard/apply?nePk=19.NE"
+    assert seen[5]["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=vrrp"
+    assert seen[6]["url"] == seen[5]["url"]
+    assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=20.NE"
     assert seen[10]["url"] == ORCH_BASE + "/appliance/rest?nePk=20.NE&url=vrrp"
-    assert seen[11]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
-    assert seen[12]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
-    assert seen[13]["url"] == seen[11]["url"]
-    assert seen[14]["url"] == ORCH_BASE + "/appliance/saveChanges"
+    assert seen[12]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
+    assert seen[13]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
+    assert seen[14]["url"] == seen[12]["url"]
+    assert seen[15]["url"] == ORCH_BASE + "/appliance/saveChanges"
 
     # bodies: the deployment payloads exactly as the artifacts record
     # them; the wizard envelope's wizardData; the one-element ARRAY vrrp
     # body; management IPs (NOT nePks) for cluster init.
     deploy_ec01 = io.read_json("deploy-ec01.json")
-    assert json.loads(seen[1]["body"]) == deploy_ec01
-    assert json.loads(seen[2]["body"]) == deploy_ec01
-    assert json.loads(seen[3]["body"]) == io.read_json("wizard-ec01.json")["body"]
-    assert json.loads(seen[5]["body"]) == io.read_json("vrrp-ec01.json")
-    assert json.loads(seen[7]["body"]) == io.read_json("deploy-ec02.json")
-    assert json.loads(seen[8]["body"]) == io.read_json("wizard-ec02.json")["body"]
-    assert json.loads(seen[10]["body"]) == io.read_json("vrrp-ec02.json")
-    assert json.loads(seen[12]["body"]) == ["192.168.254.11",
+    assert json.loads(seen[3]["body"]) == deploy_ec01
+    assert json.loads(seen[4]["body"]) == io.read_json("wizard-ec01.json")["body"]
+    assert json.loads(seen[6]["body"]) == io.read_json("vrrp-ec01.json")
+    assert json.loads(seen[8]["body"]) == io.read_json("deploy-ec02.json")
+    assert json.loads(seen[9]["body"]) == io.read_json("wizard-ec02.json")["body"]
+    assert json.loads(seen[11]["body"]) == io.read_json("vrrp-ec02.json")
+    assert json.loads(seen[13]["body"]) == ["192.168.254.11",
                                            "192.168.254.12"]
-    assert json.loads(seen[14]["body"]) == {"nePks": ["19.NE", "20.NE"]}
+    assert json.loads(seen[15]["body"]) == {"nePks": ["19.NE", "20.NE"]}
 
     # ledger: contiguous seqs, all ok, per-appliance stamps
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 16))
+    assert [call["seq"] for call in calls] == list(range(1, 17))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation read
-    assert all(call["nePk_source"] == "allocated" for call in calls[1:])
-    assert calls[3]["response_id"] == "ag-1"      # wizard actionGroupId
-    assert calls[8]["response_id"] == "ag-2"
+    assert "nePk_source" not in calls[1]          # the appliance join read
+    assert all(call["nePk_source"] == "allocated" for call in calls[2:])
+    assert calls[4]["response_id"] == "ag-1"      # wizard actionGroupId
+    assert calls[9]["response_id"] == "ag-2"
 
     # execute-only artifact
     detail = deploy_detail(tmp_path)
@@ -352,6 +355,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     guesses — every downstream call must carry the reconciled nePk."""
     fake = FakeTransport().add(
         ok(approved_rows(ec01_pk="31.NE", ec02_pk="32.NE")),
+        ok([]),                         # GET /appliance join list
         ok({"err": None}),              # validate ec01 (31.NE)
         ok({"result": True}),           # apply ec01
         ok({"actionGroupId": "ag-1"}),  # wizard ec01
@@ -376,13 +380,13 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     # never the build-time guesses 19.NE/20.NE on any call
     assert "nePk=19.NE" not in json.dumps([call["url"] for call in seen])
     assert "nePk=20.NE" not in json.dumps([call["url"] for call in seen])
-    assert seen[1]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
-    assert seen[6]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
+    assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
+    assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
     # saveChanges carries the reconciled pair
-    assert json.loads(seen[14]["body"]) == {"nePks": ["31.NE", "32.NE"]}
+    assert json.loads(seen[15]["body"]) == {"nePks": ["31.NE", "32.NE"]}
     # stamps: reconciled everywhere after the approved read
     calls = io.calls
-    assert all(call["nePk_source"] == "reconciled" for call in calls[1:])
+    assert all(call["nePk_source"] == "reconciled" for call in calls[2:])
 
     detail = deploy_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0] == {
@@ -411,6 +415,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
     ]
     fake = FakeTransport().add(
         ok(rows),
+        ok([{"nePk": "31.NE", "hostName": "silverpeak-9dff98"},
+            {"nePk": "32.NE", "hostName": "silverpeak-8c7148"}]),
         ok({"err": None}),              # validate ec01 (31.NE)
         ok({"result": True}),           # apply ec01
         ok({"actionGroupId": "ag-1"}),  # wizard ec01
@@ -431,8 +437,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
 
     assert result.ok, result.summary
     seen = fake.seen
-    assert seen[1]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
-    assert seen[6]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
+    assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
+    assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
     detail = deploy_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0]["matched_by"] == "tag"
     assert detail["ne_pk"]["appliances"][1]["matched_by"] == "tag"
@@ -452,8 +458,8 @@ def test_execute_missing_hostname_fails_loudly(tmp_path: Path) -> None:
     assert "Spring-Taylor-EC01" in result.summary
     assert "Other-EC01" in result.summary
     assert "hostname" in result.summary
-    assert len(fake.seen) == 1  # only the approved read
-    assert len(io.calls) == 1
+    assert len(fake.seen) == 2  # approved read + appliance join read
+    assert len(io.calls) == 2
 
 
 def test_execute_approved_row_without_ne_pk(tmp_path: Path) -> None:
@@ -468,7 +474,7 @@ def test_execute_approved_row_without_ne_pk(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "no nePk-looking id" in result.summary
-    assert len(fake.seen) == 1
+    assert len(fake.seen) == 2
 
 
 # --------------------------------------------------------- idempotency
@@ -479,6 +485,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok([]),                         # GET /appliance join list
         ok({"err": None}),              # validate ec01 (full-replace runs)
         ok({"result": True}),           # apply ec01
         ok({"actionGroupId": "ag-1"}),  # wizard ec01
@@ -493,7 +500,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     result = orch_deploy.run(ctx, io)
 
     assert result.ok, result.summary
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
     urls = [call["url"] for call in fake.seen]
     # zero VRRP POSTs, zero cluster init, zero saveChanges
     assert not any("url=vrrp" in url and fake.seen[i]["method"] == "POST"
@@ -517,7 +524,7 @@ def test_execute_cluster_init_readback_gate(tmp_path: Path) -> None:
     """First run: cluster absent -> init (IP body) -> verify readback
     still shows no members -> stage fails, saveChanges never sent."""
     fake = FakeTransport().add(
-        *happy_outcomes()[:13],   # approved .. initForEdgeHA
+        *happy_outcomes()[:14],   # approved .. initForEdgeHA
         ok({}),                   # verify readback: still no members
         ok({"result": True}),     # saveChanges — must never be reached
     )
@@ -622,6 +629,7 @@ def test_execute_validate_retries_then_clears(
     ctx = BuildContext.from_manifest(standalone_manifest())
     fake = FakeTransport().add(
         ok(approved_rows()),           # approved (ec01 matched by hostname)
+        ok([]),                        # GET /appliance join list
         ok({"err": ["appliance still activating"]}),  # validate attempt 1
         ok({"err": None}),             # validate attempt 2
         ok({"result": True}),          # apply ec01
@@ -645,6 +653,7 @@ def test_execute_validate_never_clears_stops_before_apply(
     monkeypatch.setattr(orch_deploy, "_VALIDATE_RETRY_SECONDS", 0)
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok([]),                  # GET /appliance join list
         ok({"err": ["rtr9 unknown interface"]}),
         ok({"err": ["rtr9 unknown interface"]}),
         ok({"err": ["rtr9 unknown interface"]}),
@@ -657,7 +666,7 @@ def test_execute_validate_never_clears_stops_before_apply(
     assert result.summary.startswith("ValueError:")
     assert "still reports err" in result.summary
     assert "rtr9 unknown interface" in result.summary
-    assert len(fake.seen) == 4   # approved + 3 validate attempts
+    assert len(fake.seen) == 5   # approved + 3 validate attempts
     assert len(fake.outcomes) == 1
 
 
@@ -667,6 +676,7 @@ def test_execute_validate_unrecognized_shape_stops(
     blind, on the FIRST attempt (a wrong shape never clears)."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok([]),                # GET /appliance join list
         ok(True),              # not a dict: no err contract
         ok({"result": True}),  # apply — must never be reached
     )
@@ -676,7 +686,7 @@ def test_execute_validate_unrecognized_shape_stops(
     assert result.ok is False
     assert "unrecognized shape" in result.summary
     assert "refusing to apply blind" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
 
 
 # ------------------------------------------------------ lane / variants
@@ -685,6 +695,7 @@ def test_execute_standalone_no_cluster_no_save(tmp_path: Path) -> None:
     ctx = BuildContext.from_manifest(standalone_manifest())
     fake = FakeTransport().add(
         ok(approved_rows()),            # ec01 matched; ec02 row ignored
+        ok([]),                         # GET /appliance join list
         ok({"err": None}),
         ok({"result": True}),
         ok({"actionGroupId": "ag-1"}),
@@ -693,7 +704,7 @@ def test_execute_standalone_no_cluster_no_save(tmp_path: Path) -> None:
     result = orch_deploy.run(ctx, io)
 
     assert result.ok, result.summary
-    assert len(fake.seen) == 4
+    assert len(fake.seen) == 5
     urls = [call["url"] for call in fake.seen]
     assert not any("/cluster" in url for url in urls)
     assert not any("saveChanges" in url for url in urls)
@@ -712,6 +723,7 @@ def test_execute_preconfig_lane_skips_wizard(tmp_path: Path) -> None:
     ctx = make_ctx(lane="preconfig_ztp")
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok([]),                             # GET /appliance join list
         ok({"err": None}),                  # validate ec01
         ok({"result": True}),               # apply ec01
         ok(drifted_readback(ctx, "ec01")),   # vrrp GET: identical
@@ -726,7 +738,7 @@ def test_execute_preconfig_lane_skips_wizard(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert not any("applianceWizard" in url for url in urls)
-    assert len(fake.seen) == 8
+    assert len(fake.seen) == 9
     detail = deploy_detail(tmp_path)
     assert detail["wizard"] == {"skipped": "preconfig_ztp lane"}
     assert "wizard skipped (preconfig_ztp lane)" in result.summary

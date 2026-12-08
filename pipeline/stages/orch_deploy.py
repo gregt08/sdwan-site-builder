@@ -91,7 +91,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Sequence, Mapping
 
 from ..ctx import LAN_DNS, Appliance, BuildContext, WanLink
 from . import StageIO, StageResult
@@ -719,7 +719,7 @@ def _match_approved(rows: list[dict[str, Any]],
     return None
 
 
-def _match_approved_by_tag(rows: list[Mapping[str, Any]],
+def _match_approved_by_tag(rows: Sequence[Mapping[str, Any]],
                             tag: str) -> Mapping[str, Any] | None:
     """The approved row whose ``applianceInfo.site`` equals *tag*.
 
@@ -733,6 +733,25 @@ def _match_approved_by_tag(rows: list[Mapping[str, Any]],
         info = row.get("applianceInfo") or {}
         if want and str(info.get("site") or "").strip().upper() == want:
             return row
+    return None
+
+
+def _ne_pk_by_hostname(rows: Sequence[Mapping[str, Any]],
+                       hostname: str) -> str | None:
+    """The nePk of the ``GET /appliance`` row with *hostname*.
+
+    [Live calibration 2026-12-08] the approved (discovery-era) rows
+    carry the tag but NO nePk; GET /appliance rows carry ``nePk`` and
+    ``hostName`` — the join key is the hostname both lists share.
+    """
+    want = (hostname or "").strip().upper()
+    for row in rows:
+        name = str(row.get("hostName") or row.get("hostname") or "").strip()
+        if want and name.upper() == want:
+            for key in ("nePk", "id"):
+                value = row.get(key)
+                if isinstance(value, str) and _NE_PK_RE.match(value):
+                    return value
     return None
 
 
@@ -911,6 +930,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     # ---- nePk reconciliation (biggest first-execute risk) --------------
     rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    # [Live calibration 2026-12-08, runs 666b9c65/16a4021f] the APPROVED
+    # (discovery-era) rows carry the tag but NO nePk; the nePk lives on
+    # GET /appliance, whose rows carry nePk + hostName (live-verified:
+    # 21.NE/22.NE, silverpeak-9dff98/8c7148, groupId 18.Network).  The
+    # join key is the row's hostname — same box, same string on both
+    # lists.
+    appliance_rows = _approved_rows(
+        io.call(STAGE, "orch", "GET", "/appliance"))
     ne_pks: dict[str, str] = {}
     sources: dict[str, str] = {}
     ne_pk_detail: list[dict[str, Any]] = []
@@ -942,10 +969,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             )
         ne_pk = _row_ne_pk(row)
         if ne_pk is None:
+            # The approved row carries no nePk (live shape) — join to
+            # GET /appliance by the row's hostname; that list carries
+            # the nePk (live: 21.NE/22.NE).
+            ne_pk = _ne_pk_by_hostname(appliance_rows, _row_hostname(row))
+        if ne_pk is None:
             raise ValueError(
-                f"approved row for {appliance} (hostname {hostname!r}) "
-                f"carries no nePk-looking id — refusing to deploy onto a "
-                f"guessed nePk"
+                f"approved row for {appliance} (hostname "
+                f"{_row_hostname(row)!r}) carries no nePk-looking id and "
+                f"no GET /appliance row joins on that hostname — "
+                "refusing to deploy onto a guessed nePk"
             )
         build_time = ctx.ne_pk(appliance)
         source = "allocated" if ne_pk == build_time else "reconciled"
