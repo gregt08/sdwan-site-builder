@@ -205,9 +205,13 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
     tier = ctx.manifest.get("base_license_tier") or {}
     feature: dict[str, Any] = {}
     if ctx.manifest.get("advanced_security_license"):
+        # [Live calibration 2026-12-08, run 86d19d07] the orch WHITELISTS
+        # the display token — "EC-AS-UL" (pyedgeconnect's exact spelling)
+        # flips the licenseRequest; any other display (e.g. "Advanced
+        # Security") returns 200 but silently does NOTHING.
         feature["adv_sec_unlimited"] = {
             "reqValue": 1,
-            "display": "Advanced Security",
+            "display": "EC-AS-UL",
         }
     license_fx = {
         "mini": {},
