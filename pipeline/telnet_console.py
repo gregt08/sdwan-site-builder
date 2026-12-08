@@ -83,18 +83,27 @@ class TelnetConsole:
 
     # ------------------------------------------------------------ reads
     def read_until(self, pattern: str, timeout: float) -> str:
-        """Read until *pattern* (plain text) appears; return its line.
+        """Read until *pattern* (plain text) appears; return the span.
 
-        Raises :class:`TimeoutError` when *timeout* elapses first — the
-        caller decides whether that means "boot still in progress"
+        The span is EVERYTHING received since the last read — echo,
+        command output, and the landmark — and it is CONSUMED: the
+        buffer never re-offers a prompt a previous read already
+        returned (live evidence 2026-12-08: the old line-slice
+        semantics left stale prompts in the buffer, so every read
+        after the first matched yesterday's prompt and the stage
+        parsed its own echoes while the real output sat unread).
+
+        Raises :class:`TimeoutError` when *timeout* elapses first —
+        the caller decides whether that means "boot still in progress"
         (reconnect and retry) or "console dead".
         """
         deadline = time.monotonic() + timeout
         while True:
             index = self._buf.find(pattern)
             if index != -1:
-                start = self._buf.rfind("\n", 0, index) + 1
-                return self._buf[start:index + len(pattern)].strip()
+                end = index + len(pattern)
+                span, self._buf = self._buf[:end], self._buf[end:]
+                return span.strip()
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"console never showed {pattern!r} within "
@@ -103,20 +112,26 @@ class TelnetConsole:
             self._buf += self._recv_some()
 
     def read_until_any(self, patterns: list[str], timeout: float) -> str:
-        """Read until ANY of *patterns* appears; return that line.
+        """Read until ANY of *patterns* appears; return the span.
 
-        ECOS consoles alternate prompt shapes — operator ``... > `` and
-        configure-mode ``...(config)#`` — so a command reply is bounded
-        by whichever prompt follows it.  Same contract as
-        :meth:`read_until`: :class:`TimeoutError` on deadline.
+        ECOS consoles alternate prompt shapes — operator ``... > ``,
+        privileged ``... #``, configure-mode ``...(config)#`` — so a
+        command reply is bounded by whichever prompt follows it.  Same
+        consume-the-span contract as :meth:`read_until`:
+        :class:`TimeoutError` on deadline.
         """
         deadline = time.monotonic() + timeout
         while True:
+            hit = None
             for pattern in patterns:
                 index = self._buf.find(pattern)
-                if index != -1:
-                    start = self._buf.rfind("\n", 0, index) + 1
-                    return self._buf[start:index + len(pattern)].strip()
+                if index != -1 and (hit is None or index < hit[0]):
+                    hit = (index, pattern)
+            if hit is not None:
+                index, pattern = hit
+                end = index + len(pattern)
+                span, self._buf = self._buf[:end], self._buf[end:]
+                return span.strip()
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"console never showed any of {patterns!r} within "

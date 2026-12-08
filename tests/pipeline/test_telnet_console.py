@@ -190,6 +190,35 @@ def test_read_until_deadline_is_honoured_when_the_wire_is_silent() -> None:
         client.read_until("Password:", timeout=0.05)
 
 
+def test_reads_consume_no_stale_prompt_rematch() -> None:
+    """[2026-12-08 live evidence] a read CONSUMES what it returns: a
+    second read must never re-match the prompt the first one already
+    returned (the old line-slice semantics left it in the buffer, so
+    the live stage matched yesterday's prompt and parsed its own
+    echoes while the real command output sat unread)."""
+    client, _wire = connect([b"silverpeak-x # \n"])
+    first = client.read_until(" #", timeout=1.0)
+    assert first == "silverpeak-x #"
+    with pytest.raises(TimeoutError):
+        client.read_until(" #", timeout=0.05)
+
+
+def test_read_span_keeps_multi_line_command_output() -> None:
+    """A command reply spans many lines (fields above the prompt): the
+    read returns the WHOLE span, not just the prompt's line — the live
+    registration verify false-negatived on exactly this (the tag was
+    set on the box; the parser only ever saw the prompt line)."""
+    client, _wire = connect([
+        b"Account Key:\t\txxxx\n"
+        b"Appliance Site Name:\tORO1-EC01\n"
+        b"silverpeak-x # \n",
+    ])
+    span = client.read_until_any(["> ", " #"], timeout=1.0)
+    assert "ORO1-EC01" in span
+    assert "Account Key" in span
+    assert " #" in span
+
+
 # ------------------------------------------- chunk-split IAC sequences
 def test_iac_option_split_across_two_chunks_is_reassembled() -> None:
     """The chunk boundary lands INSIDE a command: ``IAC DO`` in chunk
