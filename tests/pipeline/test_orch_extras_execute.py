@@ -1015,7 +1015,7 @@ def test_license_staged_semantics() -> None:
     request = {"fx": {"tier": {"display": "Unlimited",
                                "bandwidth": 1000000000},
                       "feature": {"adv_sec_unlimited": {
-                          "reqValue": 1, "display": "Advanced Security"}}}}
+                          "reqValue": 1, "display": "EC-AS-UL"}}}}
     assert orch_extras._license_staged(
         {"licenseRequest": request}, request) is True
     # adv_sec present but reqValue 0 -> NOT staged
