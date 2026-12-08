@@ -94,7 +94,14 @@ PORT_POLL_BUDGET_S = 180.0
 #: silent console alone is never a "hung" verdict — the failure text
 #: names the qemu-CPU spin check instead (pitfalls #25).
 CONSOLE_POLL_INTERVAL_S = 15.0
-CONSOLE_POLL_BUDGET_S = 720.0
+#: Console-ready budget per node: cold-boot silveredge EC-Vs on a
+#: loaded host take well over 12 minutes to reach the login prompt
+#: (live evidence 2026-12-08: two EC-Vs booted under load-avg ~20 and
+#: BOTH reached 'silverpeak-xxxxxx login:' after the old 720s budget
+#: had expired — verified by direct console probe 3h later, both idle
+#: at login prompts).  A warm re-run never waits: the login prompt is
+#: already there and poll 1 succeeds.
+CONSOLE_POLL_BUDGET_S = 1800.0
 
 #: The console landmark (probe 11: "<hostname> login:").
 LOGIN_PROMPT = "login:"
