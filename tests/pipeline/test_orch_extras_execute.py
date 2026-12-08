@@ -704,7 +704,19 @@ def test_execute_failure_mid_run_via_run_build(
         ok({"actionGroupId": "ag-2"}),
         ok([]),
         ok({"result": True}),
-        ok({}),
+        ok({"ifInfo": [
+            {"ifname": "mgmt0", "mac": "02:00:00:00:00:01"},
+            {"ifname": "lan0", "mac": "02:00:00:00:00:02"},
+            {"ifname": "wan0", "mac": "02:00:00:00:00:03"},
+            {"ifname": "wan1", "mac": "02:00:00:00:00:04"},
+        ], "availMACs": []}),   # MAC read ec01 (assigned)
+        ok({"ifInfo": [
+            {"ifname": "mgmt0", "mac": "02:00:00:00:00:01"},
+            {"ifname": "lan0", "mac": "02:00:00:00:00:02"},
+            {"ifname": "wan0", "mac": "02:00:00:00:00:03"},
+            {"ifname": "wan1", "mac": "02:00:00:00:00:04"},
+        ], "availMACs": []}),   # MAC read ec02 (assigned)
+        ok({}),                   # cluster gate
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
         ok(True),
         ok({"result": True}),
@@ -737,15 +749,16 @@ def test_execute_failure_mid_run_via_run_build(
     # overlay GET), 1 failed
     # +1: orch_deploy GET /appliance join read (2026-12-08)
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
-    assert report["landed_calls"] == 27
+    # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
+    assert report["landed_calls"] == 29
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 29))
-    assert calls[27]["stage"] == "orch_extras"
-    assert calls[27]["ok"] is False
+    assert [call["seq"] for call in calls] == list(range(1, 31))
+    assert calls[29]["stage"] == "orch_extras"
+    assert calls[29]["ok"] is False
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_ORCH_EXTRAS
-    assert len(fake.seen) == 28
+    assert len(fake.seen) == 30
     # no secret VALUE ever reaches the report
     text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in text
