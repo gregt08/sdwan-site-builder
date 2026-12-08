@@ -71,6 +71,9 @@ deploymentInfo:
 {% if intf.next_hop %}
       nextHop: {{ intf.next_hop | quote }}
 {% endif %}
+{% if intf.get("intf_mode") %}
+      intf_mode: {{ intf.get("intf_mode") | quote }}
+{% endif %}
 {% if intf.segment %}
       segment: {{ intf.segment | quote }}
 {% endif %}

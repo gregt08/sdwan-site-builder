@@ -162,6 +162,33 @@ _INTERFACE_KEYS = {
 }
 
 
+def test_rendered_wan_dhcp_shape(tmp_path) -> None:
+    """[Live calibration 2026-12-08, Greg directive] the lab WAN bridge
+    is SHARED across site labs — a DHCP wan link renders the
+    live-validated DHCP spelling: EMPTY ipAddressMask, NO nextHop,
+    ``intf_mode: dhcpv4`` (the orch validator rejects dhcpClient/dhcp/
+    addressingMode; static entries keep omitting the field entirely)."""
+    from pipeline.ctx import WanLink
+    ctx = make_ctx(deployment_type="edge_ha",
+                  deployment_lane="preconfig_ztp")
+    ctx.wan_links = (WanLink(name="LOCAL_INET", vlan=92,
+                             subnet="192.168.92.0/24",
+                             ec01_ip="192.168.92.30",
+                             ec02_ip="192.168.92.31",
+                             nexthop="192.168.92.1", dhcp=True),)
+    text = preconfig_ztp.render_preconfig(ctx, "ec01")
+    doc = yaml.safe_load(text)
+    entry = next(e for e in doc["deploymentInfo"]["deploymentInterfaces"]
+                 if e["interfaceName"] == "wan0.92")
+    assert entry["ipAddressMask"] == ""
+    assert "nextHop" not in entry or entry["nextHop"] == ""
+    assert entry["intf_mode"] == "dhcpv4"
+    # static entries (HA cross-connects) omit the field entirely
+    assert "intf_mode" not in next(
+        e for e in doc["deploymentInfo"]["deploymentInterfaces"]
+        if e["interfaceName"] == "wan1.100")
+
+
 @pytest.mark.parametrize(
     "deployment_type,appliance",
     [

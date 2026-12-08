@@ -287,7 +287,8 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
                 for app in ctx.appliances}
     outcomes = [
         ok(approved_rows()),                     # 1 reconcile + appliance-state
-        ok(GROUP_TREE),                          # 2 group tree
+        ok(approved_rows()),   # 2 GET /appliance tree join (verify join)
+        ok(GROUP_TREE),                          # 3 group tree
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ctx.ne_pks}),              # 3 regions readback
     ]
@@ -323,6 +324,7 @@ def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
     """The exact expected dispatch list (edge_ha + mist onboarding)."""
     return [
         APPROVED_URL,
+        ORCH_BASE + "/appliance",   # tree nePk join (new)
         GROUP_TREE_URL,
         REGIONS_URL,
         CLUSTER_URL,
@@ -352,21 +354,22 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         ("GET", url) for url in edge_ha_dispatch(ctx)
     ]
 
-    # ---- ledger: 11 GETs, reconciliation read unstamped, rest stamped
+    # ---- ledger: 12 GETs, reconcile reads unstamped, rest stamped
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 12))
+    assert [call["seq"] for call in calls] == list(range(1, 13))
     assert all(call["ok"] for call in calls)
     assert all(call["method"] == "GET" for call in calls)
-    assert "nePk_source" not in calls[0]          # the reconciliation read
+    assert "nePk_source" not in calls[0]          # the reconciliation reads
+    assert "nePk_source" not in calls[1]           # (approved list + tree)
     # orch records carry the stamp: aggregate for site-level checks,
     # per-appliance for the VRRP reads; the Mist calls carry no nePk.
-    assert all(call["nePk_source"] == "allocated" for call in calls[1:5])
-    assert calls[4]["nePk_source"] == "allocated"   # vrrp ec01
-    assert calls[5]["nePk_source"] == "allocated"   # vrrp ec02
+    assert all(call["nePk_source"] == "allocated" for call in calls[2:6])
+    assert calls[5]["nePk_source"] == "allocated"   # vrrp ec01
+    assert calls[6]["nePk_source"] == "allocated"   # vrrp ec02
     assert all(call["nePk_source"] == "allocated"
-               for call in calls[6:9])              # site-level aggregate
-    assert "nePk_source" not in calls[9]            # mist sites
-    assert "nePk_source" not in calls[10]           # mist inventory
+               for call in calls[7:10])             # site-level aggregate
+    assert "nePk_source" not in calls[10]           # mist sites
+    assert "nePk_source" not in calls[11]           # mist inventory
 
     # ---- per-check detail --------------------------------------------
     detail = verify_detail(tmp_path)
@@ -428,8 +431,8 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
     check (not a crash), and the stage outcome is ok: False."""
     ctx = make_ctx()
     outcomes = verify_outcomes(ctx)
-    # regions readback (index 2): ec01 drifted to EMEA
-    outcomes[2] = ok({"19.NE": {"regionId": 2, "regionName": "EMEA"},
+    # regions readback (index 3): ec01 drifted to EMEA
+    outcomes[3] = ok({"19.NE": {"regionId": 2, "regionName": "EMEA"},
                       "20.NE": {"regionId": 1,
                                 "regionName": "NorthAmerica"}})
     fake = FakeTransport().add(*outcomes)
@@ -438,7 +441,7 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert fake.outcomes == []          # EVERY check still ran
-    assert len(fake.seen) == 11         # no early exit after the failure
+    assert len(fake.seen) == 12         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
         "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
@@ -460,7 +463,7 @@ def test_execute_unmatched_region_pk_is_a_fail(tmp_path: Path) -> None:
     with observed None — never silently read as matching."""
     ctx = make_ctx()
     outcomes = verify_outcomes(ctx)
-    outcomes[2] = ok({"20.NE": {"regionId": 1, "regionName": "NorthAmerica"}})
+    outcomes[3] = ok({"20.NE": {"regionId": 1, "regionName": "NorthAmerica"}})
     fake = FakeTransport().add(*outcomes)
     io = make_io(tmp_path, fake)
     result = verify.run(ctx, io)
@@ -478,6 +481,7 @@ def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
     6-8 loud refusal; no execute artifact is written."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(GROUP_TREE),
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ("19.NE", "20.NE")}),
@@ -495,7 +499,7 @@ def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 8
+    assert len(fake.seen) == 9
     assert len(fake.outcomes) == 1     # the license read never consumed
     assert not (tmp_path / "out" / "verify-execute.json").exists()
 
@@ -506,6 +510,7 @@ def test_execute_scalar_readback_refuses_loudly(tmp_path: Path) -> None:
     from — loud refusal before the next dispatch."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ("return", 200, b'"just a string"'),   # /gms/group — scalar-ish
         ok(True),                      # never reached
     )
@@ -515,8 +520,46 @@ def test_execute_scalar_readback_refuses_loudly(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "unreadable shape" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
     assert not (tmp_path / "out" / "verify-execute.json").exists()
+
+
+def test_execute_join_tag_fallback_and_tree_ne_pk(
+        tmp_path: pathlib.Path) -> None:
+    """[Live calibration 2026-12-08, runs 5c117d00/86d19d07] the
+    discovery rows keep the FACTORY hostname and carry NO nePk (live
+    shape) — the verify join must fall back to the TAG and take the
+    nePk from the GET /appliance tree rows (post-apply those carry the
+    manifest hostname)."""
+    ctx = make_ctx()
+    factory_rows = [
+        {"uuid": "u1", "applianceInfo": {
+            "hostname": "silverpeak-9dff98", "site": "SPR1-EC01"}},
+        {"uuid": "u2", "applianceInfo": {
+            "hostname": "silverpeak-8c7148", "site": "SPR1-EC02"}},
+    ]
+    tree_rows = [
+        {"nePk": "19.NE", "hostName": "Spring-Taylor-EC01"},
+        {"nePk": "20.NE", "hostName": "Spring-Taylor-EC02"},
+    ]
+    fake = FakeTransport().add(
+        ok(factory_rows),     # approved (discovery shape: no nePk)
+        ok(tree_rows),        # GET /appliance tree join
+        # the rest: the standard post-build world minus BOTH reconcile
+        # reads (approved + tree are scripted above)
+        *verify_outcomes(ctx)[2:],
+    )
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    detail = verify_detail(tmp_path)
+    join = detail.get("ne_pk") or {}
+    entries = join.get("appliances") or list(join.get("rows") or [])
+    assert entries, f"no join detail under keys {sorted(detail)}"
+    assert [e.get("match_field") for e in entries] == ["tag", "tag"]
+    assert [e.get("nePk") for e in entries] == ["19.NE", "20.NE"]
 
 
 def test_execute_hostname_not_approved_refuses_before_checks(
@@ -534,7 +577,7 @@ def test_execute_hostname_not_approved_refuses_before_checks(
     assert result.summary.startswith("ValueError:")
     assert "Spring-Taylor-EC01" in result.summary
     assert "matched by HOSTNAME" in result.summary
-    assert len(fake.seen) == 1
+    assert len(fake.seen) == 2
     assert not (tmp_path / "out" / "verify-execute.json").exists()
 
 
@@ -550,7 +593,7 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert SITES_URL not in urls and INVENTORY_URL not in urls
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 10
     detail = verify_detail(tmp_path)
     ids = [c["id"] for c in detail["checks"]]
     assert "mist-site-readback" not in ids
@@ -573,7 +616,7 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     urls = [call["url"] for call in fake.seen]
     assert CLUSTER_URL not in urls
     assert all("url=vrrp" not in url for url in urls)
-    assert len(fake.seen) == 8
+    assert len(fake.seen) == 9
     detail = verify_detail(tmp_path)
     statuses = {c["id"]: c["status"] for c in detail["checks"]}
     assert "orch-cluster" not in statuses
