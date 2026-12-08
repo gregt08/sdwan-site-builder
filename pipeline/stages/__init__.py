@@ -41,6 +41,7 @@ STAGE_ORDER: tuple[str, ...] = (
     "eve_start",
     "ecv_register",
     "orch_group",
+    "appliance_upgrade",
     "orch_deploy",
     "preconfig_ztp",
     "orch_extras",
@@ -57,6 +58,14 @@ STAGE_ORDER: tuple[str, ...] = (
 #: set.
 DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 
+#: Stages only the ``preconfig_ztp`` lane runs by default (2026-12-08):
+#: ``appliance_upgrade`` — the EC-Vs are UPGRADED to the manifest's
+#: pinned ``ecos_version`` right after they come online (managed), BEFORE
+#: the preconfig/deployment apply; a box without the endpoint (9.6.4.1)
+#: cannot even register to Mist.  The wizard lane keeps its golden
+#: stage set; a manifest without ``ecos_version`` skips the stage legibly.
+LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",)
+
 
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """Default stage set for a deployment lane.
@@ -70,7 +79,9 @@ def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """
     if lane == "preconfig_ztp":
         return STAGE_ORDER
-    return tuple(name for name in STAGE_ORDER if name not in DECLARATIVE_STAGES)
+    return tuple(name for name in STAGE_ORDER
+                 if name not in DECLARATIVE_STAGES
+                 and name not in LANE_ZTP_ONLY_STAGES)
 
 
 class NetworkDisabled(RuntimeError):

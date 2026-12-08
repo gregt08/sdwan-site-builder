@@ -829,7 +829,8 @@ def test_lane_stage_sets() -> None:
     assert list(stages_for_lane("preconfig_ztp")) == PRECONFIG_STAGES
     assert stages_for_lane("wizard") == tuple(
         name for name in STAGE_ORDER
-        if name not in ("preconfig_ztp", "mist_switch_template"))
+        if name not in ("preconfig_ztp", "mist_switch_template",
+                        "appliance_upgrade"))
     assert stages_for_lane(None) == stages_for_lane("wizard")
     # canonical order pins preconfig between orch_deploy and orch_extras,
     # mist_switch_template between mist_site and console_plan.
@@ -897,7 +898,8 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
 
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group", "orch_deploy",
+                                    "orch_group", "appliance_upgrade",
+                                    "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
         "orch_extras", "mist_site", "mist_switch_template",
@@ -985,7 +987,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
 
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group", "orch_deploy",
+                                    "orch_group", "appliance_upgrade",
+                                    "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
         "orch_extras", "mist_site", "mist_switch_template",
