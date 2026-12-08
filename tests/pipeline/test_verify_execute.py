@@ -759,6 +759,10 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
     class _Session:
         def read_until(self, pattern: str, timeout: float) -> str:
+            return self.read_until_any([pattern], timeout)
+
+        def read_until_any(self, patterns: list[str],
+                           timeout: float) -> str:
             return "Spring-Taylor-ecv01 login:"
 
         def send_line(self, text: str) -> None:   # the console nudge
