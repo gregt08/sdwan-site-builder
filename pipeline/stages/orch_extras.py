@@ -509,9 +509,15 @@ def _license_rows(payload: Any) -> list[dict[str, Any]]:
 
 def _match_license_row(rows: list[dict[str, Any]],
                         ne_pk: str) -> dict[str, Any] | None:
-    """The license row for *ne_pk* (``nePk`` or ``id`` key tolerated)."""
+    """The license row for *ne_pk*.
+
+    [Live calibration 2026-12-08, run dec4404b] the live
+    ``GET /license/portal/appliance`` rows key the nePk as
+    ``applianceId`` (their ``id`` is a hex PORTAL id, never an nePk —
+    the historical ``id`` tolerance can only ever false-match garbage).
+    """
     for row in rows:
-        for key in ("nePk", "id"):
+        for key in ("nePk", "applianceId"):
             if str(row.get(key)) == ne_pk:
                 return row
     return None
