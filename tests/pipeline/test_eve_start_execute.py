@@ -217,8 +217,10 @@ class FakeApi:
                           "message": "User logged in (fake)."},
                     COOKIE_NAMES, dict(COOKIE_FIXTURES))
         if path == "/api/labs/Lab/SPR1.unl/nodes":
+            # LIVE-VERIFIED shape (2026-12-08): the node map rides
+            # directly under "data", NOT "data.nodes"
             return (200, {"code": 200, "status": "success",
-                          "data": {"nodes": self.nodes}}, (),
+                          "data": self.nodes}, (),
                     dict(cookies or {}))
         if path.endswith("/start"):
             self.starts.append(path)
@@ -913,6 +915,37 @@ def test_login_success_without_cookies_refuses(
     assert "set no session cookies" in result.summary
     assert "PHPSESSID" in result.summary
     assert len(api.calls) == 1          # login only — nothing continued
+
+
+def test_nested_node_map_shape_still_resolves(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 live post-mortem] The LIVE-verified shape is the node
+    map DIRECTLY under ``data``; an edition that nests it under
+    ``data.nodes`` must still resolve (tolerant fallback), never read as
+    an empty map."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+
+    class _NestedMapApi(FakeApi):
+        def __call__(self, method: str, path: str, body: Any = None, *,
+                     host: str | None = None,
+                     cookies: dict[str, str] | None = None
+                     ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+            status, payload, names, jar = super().__call__(
+                method, path, body, host=host, cookies=cookies)
+            if path.endswith("/nodes"):
+                payload = {**payload, "data": {"nodes": payload["data"]}}
+            return status, payload, names, jar
+
+    api, ssh, console = install_seams(monkeypatch, api=_NestedMapApi())
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    assert [node["role"] for node in detail["nodes"]] == \
+        ["ec01", "ec02", "vex"]
+    assert [node["node_id"] for node in detail["nodes"]] == [1, 6, 5]
 
 
 def test_empty_node_map_refuses_with_eve_lab_hint(

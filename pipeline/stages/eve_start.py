@@ -15,9 +15,11 @@ Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
   per user: a run's login invalidates an interactive UI session
   (pitfalls #9), so the stage ALWAYS logs out in a ``finally`` and the
   operator uses the dedicated API identity.
-- ``GET /api/labs/Lab/{CODE}.unl/nodes`` answers ``data.nodes`` keyed by
-  node id, each entry carrying ``name, type, template, console, status``
-  (probe 12).  Node ids are PER-FILE — ORO1 carries ecv01=1, ecv02=6
+- ``GET /api/labs/Lab/{CODE}.unl/nodes`` answers the node map DIRECTLY
+  under ``data`` — ``{"data": {"1": {...}}}`` — keyed by node id, each
+  entry carrying ``name, type, template, console, status`` (live-
+  verified 2026-12-08; a ``data.nodes`` nesting is tolerated as a
+  fallback).  Node ids are PER-FILE — ORO1 carries ecv01=1, ecv02=6
   (probe 15) — and are NEVER hardcoded here: EC nodes resolve by
   ``template == "silveredge"`` plus a name pattern, the vEX by
   ``template == "vjunosswitch"``.
@@ -510,8 +512,18 @@ def _execute(ctx: BuildContext, io: StageIO,
         # no cookies must never drop the session.
         map_body, _, _ = _api(
             "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", cookies=jar)
-        node_map = (map_body.get("data", {}).get("nodes")
-                    if isinstance(map_body, dict) else None)
+        # Live-verified shape (2026-12-08 live run post-mortem, EVE
+        # 7.4.0-2-PRO): the node map rides DIRECTLY under ``data`` —
+        # ``{"data": {"1": {...}, "6": {...}}}`` — NOT under
+        # ``data.nodes`` (the research probe's loose wording made the
+        # spec say ``data.nodes`` and the first live run read an empty
+        # map).  The ``data.nodes`` spelling stays as a tolerated
+        # fallback so an edition that nests it still works.
+        data = map_body.get("data") if isinstance(map_body, dict) else None
+        node_map = None
+        if isinstance(data, dict):
+            nested = data.get("nodes")
+            node_map = nested if isinstance(nested, dict) and nested else data
         if not isinstance(node_map, dict) or not node_map:
             raise ValueError(
                 f"the EVE node map for {ctx.code}.unl came back empty — "
