@@ -740,7 +740,7 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
                       "template": "vjunosswitch", "status": 2},
             }
             return (200, {"code": 200, "status": "success",
-                          "data": {"nodes": nodes}}, (),
+                          "data": nodes}, (),
                     dict(cookies or {}))
         return (200, {"code": 200, "status": "success"}, (),
                 dict(cookies or {}))
