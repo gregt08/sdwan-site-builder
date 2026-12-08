@@ -250,7 +250,8 @@ def test_execute_happy_path_exact_sequence(
     assert exec_cmds == [
         # running-check greps the STEM: running nodes carry '<stem>-<node>'
         # process names, never the .unl path (empirical EVE probe 2026-12-07)
-        "ps aux | grep -F -- SPR1 | grep -v grep | wc -l",
+        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
+        "| grep -v grep | wc -l",
         f"test -f {REMOTE}",
         f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>",
         f"mv {REMOTE}.tmp-<STAMP> {REMOTE}",
@@ -340,7 +341,8 @@ def test_execute_running_lab_skips_upload_zero_writes(
     assert "never overwritten" in result.summary
     # zero writes: only the read-only running check ever ran
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
-        "ps aux | grep -F -- SPR1 | grep -v grep | wc -l",
+        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
+        "| grep -v grep | wc -l",
     ]
     assert fake.puts == []
     assert fake.closed == 1

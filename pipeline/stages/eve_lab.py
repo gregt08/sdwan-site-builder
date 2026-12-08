@@ -402,9 +402,16 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         # so a live lab is the normal resume path of the flow: upload
         # (lab down) -> scripted boot/register/tag (follow-up work) ->
         # re-run (lab up, upload skipped, chain proceeds).]
+        # [Amended 2026-12-08 live evidence: node processes carry the LAB
+        # NAME stem ("orono-taylor-ecv01"), NOT the site code ("ORO1") —
+        # a code-only grep read 0 while six live processes matched the
+        # name stem, and the 05:15 run overwrote a running lab's file
+        # (identical bytes + backup, harmless once — never again).  Grep
+        # BOTH, case-insensitive: the code matches the .unl file/UI, the
+        # name matches qemu_wrapper -t <name>-<node> process args.]
         _, out = _exec(
-            f"ps aux | grep -F -- {shlex.quote(ctx.code)} "
-            f"| grep -v grep | wc -l"
+            f"ps aux | grep -iF -e {shlex.quote(ctx.code)} "
+            f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l"
         )
         running = _running_count(out)
         if running:
