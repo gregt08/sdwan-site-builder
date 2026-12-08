@@ -273,9 +273,11 @@ _INVENTORY_ENVELOPE_KEYS: tuple[str, ...] = (
     "inventory", "devices", "data", "rows",
 )
 
-#: Response keys a ``POST /mist/registration-code`` payload may carry the
-#: fresh JWT under (verified live: ``registrationCode``).  The VALUE is a
-#: per-appliance secret: it is applied and then discarded — never stored.
+#: [Live calibration 2026-12-08, run 556e3efe] ``/mist/registration-code``
+#: does NOT mint codes: POST SAVES a Mist-issued JWT on the orch, GET
+#: returns the saved one (live-verified: a valid code is already saved).
+#: The stage reads the saved code and applies it; the VALUE is a secret:
+#: applied and then discarded — never stored.
 _REGISTRATION_CODE_KEYS: tuple[str, ...] = (
     "registrationCode", "registration_code", "code",
 )
@@ -370,7 +372,7 @@ def _site_readback_mismatches(row: dict[str, Any],
 
 
 def _registration_code(payload: Any) -> str | None:
-    """The fresh JWT from a ``POST /mist/registration-code`` response.
+    """The saved JWT from a ``GET /mist/registration-code`` response.
 
     The VALUE never leaves this function's return: callers apply it once
     and record ``code_received`` booleans only.
@@ -622,23 +624,27 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "idempotency": "[U] managed CLI — dispatch acceptable on re-run",
     }
 
-    # ---- registration: FRESH code per appliance, value never recorded --
+    # ---- registration: the SAVED orch code, applied per appliance -----
+    # [Live calibration 2026-12-08] the old flow POSTed to mint a fresh
+    # code — the orch 400s ("Registration code is required"): the real
+    # contract is GET (the operator saves a Mist-issued JWT on the
+    # orch once, via the Mist UI / POST).  Missing -> legible failure,
+    # never a guess.
     registration_detail: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
-        payload = io.call(STAGE, "orch", "POST", "/mist/registration-code",
-                          json={})
+        payload = io.call(STAGE, "orch", "GET", "/mist/registration-code")
         code = _registration_code(payload)
         if code is None:
             keys = (sorted(payload) if isinstance(payload, dict)
                     else type(payload).__name__)
             raise ValueError(
-                f"POST /mist/registration-code for {appliance} ({ne_pk}) "
-                f"returned no registration code (payload keys: {keys}) — "
-                f"the code VALUE is never recorded, so an applied code "
-                f"cannot be recovered from the report; re-run fetches a "
-                f"FRESH code"
+                f"GET /mist/registration-code returned no saved code "
+                f"(payload keys: {keys}) — no Mist-issued JWT is saved "
+                f"on the orch; save one (Mist org -> EdgeConnect "
+                f"registration, then POST /mist/registration-code once) "
+                f"and re-run"
             )
         # The code transits ONLY the injected transport (the ledger records
         # path+params, never request bodies) and is discarded right after.
@@ -656,7 +662,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         registration_detail.append({
             "appliance": appliance, "nePk": ne_pk,
             "code_received": True, "applied": True,
-            "re_run": "fresh code + apply every run — never reused",
+            "re_run": "the SAVED orch code is re-applied every run — "
+                      "a fresh one never mints",
             "nePk_source": source,
         })
 
