@@ -818,6 +818,94 @@ def test_console_rejects_registration_line_fails_loudly(
     no_secrets_anywhere(result.summary, json.dumps(io.calls))
 
 
+class TimeoutMidRegistrationSession:
+    """[2026-12-08 review fix] A fresh-box console that TIMES OUT on the
+    read right after the registration write — the raw TimeoutError
+    mirrors TelnetConsole.read_until's real shape and carries the last
+    120 console chars, i.e. the ECHOED registration line (key + account
+    name).  The seam must convert this to a redacted ValueError before
+    anything reaches a summary, ledger, or artifact."""
+
+    def __init__(self, tag: str) -> None:
+        self.node = "Spring-Taylor-ecv01"
+        self.tag = tag
+        self.sent: list[str] = []
+        self.closed = False
+        self._step = 0
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        scripted = [
+            (f"{self.node} login:", "login:"),
+            ("Password:", "Password:"),
+            (f"{self.node}#", "#"),
+            ("show system registration\nNo registration configured\n"
+             f"{self.node}#", "show system registration"),
+            ("(config)#", "(config)"),
+        ]
+        if self._step < len(scripted):
+            text, landmark = scripted[self._step]
+            self._step += 1
+            assert landmark in text, \
+                f"console landmark {landmark!r} not scripted in {text!r}"
+            return text
+        raise TimeoutError(
+            "read_until timed out waiting for the post-write prompt; "
+            "last output:   system   registration  " + PORTAL_KEY
+            + '  "' + PORTAL_ACCOUNT + '"  fakegroup1 ' + self.tag)
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SingleSessionConsole:
+    """Returns the one scripted session for the one node port."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, host: str, port: int) -> Any:
+        self.calls.append((host, int(port)))
+        return self.session
+
+
+def test_console_timeout_mid_registration_leaks_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 review fix, blocking finding 1] A read_until TIMEOUT
+    on the read right after the registration line was sent — the exact
+    moment the echoed key + account name sit in the console tail — maps
+    to a FAILED stage (never escapes run()'s handler), and the key and
+    account name never reach the summary, the ledger (including the
+    console-failed record's error field), or any artifact."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    session = TimeoutMidRegistrationSession("SPR1-EC01")
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    install_seams(monkeypatch, console=SingleSessionConsole(session))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    # mapped to a failed StageResult (the raw TimeoutError never
+    # escapes run()'s except (HttpCallError, ValueError))
+    assert result.ok is False
+    assert "console interaction with ec01" in result.summary
+    assert "redacted" in result.summary.lower()
+    # the registration line WAS sent before the timeout
+    assert any("system registration" in sent for sent in session.sent)
+    # SECRET-ECHO GUARD over every surface: summary, the whole ledger
+    # (the console-failed record's error field included), and every
+    # out/*.json artifact written by the stage
+    artifacts = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((tmp_path / "out").glob("*.json")))
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
+    # the failed console session is still closed
+    assert session.closed is True
+
+
 def test_verify_show_without_tag_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R8: a verify show that does not carry the expected tag after the
@@ -1025,6 +1113,18 @@ def test_registration_line_builder() -> None:
     # a needed tag with an empty group is inexpressible -> refuse
     with pytest.raises(ValueError, match="Site TAG rides positionally"):
         ecv_register.registration_line("KEY123", "Acme Portal", "", "T1")
+    # [2026-12-08 review fix, nit 4] per-token normalization: padded
+    # tokens strip, and a whitespace-only group is EMPTY — either the
+    # refusal above (tag needed) or a clean omission (no tag), never a
+    # whitespace token on the command line
+    assert ecv_register.registration_line(
+        "  KEY123  ", " Acme Portal ", "  grp1  ", " SPR1-EC01 ") == \
+        'system registration KEY123 "Acme Portal" grp1 SPR1-EC01'
+    with pytest.raises(ValueError, match="Site TAG rides positionally"):
+        ecv_register.registration_line("KEY123", "Acme Portal", "   ", "T1")
+    assert ecv_register.registration_line(
+        "KEY123", "Acme Portal", "   ", "") == \
+        'system registration KEY123 "Acme Portal"'
 
 
 def test_redact_console_text_drops_echoes_and_redacts_tokens() -> None:

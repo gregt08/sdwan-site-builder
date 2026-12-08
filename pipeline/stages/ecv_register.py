@@ -237,7 +237,15 @@ def registration_line(key: str, account: str, group: str, tag: str) -> str:
     omitted rather than sent as ``""``.  The tag rides positionally
     AFTER the group: a needed tag with an empty group cannot be
     expressed safely and raises instead of guessing.
+
+    Every token is stripped and a whitespace-only token normalizes to
+    empty, so a portal that answers ``" "`` for the group can never
+    emit a whitespace token into the command line.
     """
+    key = key.strip()
+    account = account.strip()
+    group = group.strip()
+    tag = tag.strip()
     args = [key, f'"{account}"']
     if group:
         args.append(group)
@@ -636,6 +644,52 @@ def _poll_failure_text(ctx: BuildContext, still_pending: list[Appliance],
     return " — ".join(parts)
 
 
+# ------------------------------------------------- console failure seam
+def _console_tail(exc: BaseException, *, account: str = "") -> str:
+    """The REDACTED text of a console-seam failure — the only form that
+    may reach a ledger error field or a summary.
+
+    Two layers, matching the eve_start console-timeout precedent:
+
+    1. :func:`redact_console_text` over the scrubbed message —
+       whitespace-normalized echo drop (the ``system registration``
+       line, which carries the account KEY) + >=16-char alnum redaction;
+    2. an outright blank of the account NAME — it is a local, never an
+       env value, so ``scrub()`` does not know it.
+
+    Returns "" when redaction consumed everything (callers substitute a
+    legible placeholder naming the exception type).
+    """
+    text = redact_console_text(scrub_local(exc))
+    if account:
+        text = text.replace(account, "<REDACTED>")
+    return text.strip()
+
+
+def _console_failure(exc: BaseException, appliance: Appliance, port: int,
+                     *, account: str = "") -> ValueError:
+    """A console-seam ``TimeoutError``/``OSError`` -> a redacted,
+    legible :class:`ValueError`.
+
+    ``TelnetConsole.read_until``'s TimeoutError embeds the raw console
+    tail (``buf[-120:]``) — at registration time that tail carries the
+    echoed ``system registration`` line, and the account NAME is not in
+    env, so ``scrub()`` alone would let it escape the stage.  Converting
+    here keeps the message redacted AND makes ``run()``'s
+    ``except (HttpCallError, ValueError)`` map it to a failed
+    StageResult instead of letting the raw TimeoutError propagate.
+    """
+    tail = _console_tail(exc, account=account)
+    if not tail:
+        tail = (f"{type(exc).__name__} (captured console output "
+                "redacted — the tail carried the registration echo)")
+    return ValueError(
+        f"console interaction with {appliance} (port {port}) failed: "
+        f"{tail} — the console tail is echo-suppressed before it can "
+        "reach any record (spec §2.3)"
+    )
+
+
 def _register_on_console(ctx: BuildContext, io: StageIO,
                          ledger: "CallLedgerLike",
                          _adopt, host: str, port: int,
@@ -647,7 +701,10 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
 
     Echo suppression applies to EVERY captured console string before
     it can reach a record (see :func:`redact_console_text`); only
-    booleans and non-secret fields leave this function.
+    booleans and non-secret fields leave this function.  Console
+    ``TimeoutError``/``OSError`` from a read or a write is converted
+    to a redacted :class:`ValueError` (:func:`_console_failure`) so it
+    can never escape this stage raw.
     """
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
@@ -661,13 +718,33 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             time.sleep(CONSOLE_PACE_S)
 
         def _read() -> str:
-            """One prompt-bounded read, echo-suppressed on capture."""
-            return redact_console_text(
-                session.read_until(SHELL_PROMPT, CONSOLE_READ_TIMEOUT_S))
+            """One prompt-bounded read, echo-suppressed on capture.
+
+            A read timeout/OSError carries the raw console tail in its
+            message — redacted and re-raised as ValueError, never
+            propagated raw (it would bypass scrub() for the NAME).
+            """
+            try:
+                raw = session.read_until(SHELL_PROMPT,
+                                         CONSOLE_READ_TIMEOUT_S)
+            except (TimeoutError, OSError) as exc:
+                raise _console_failure(exc, appliance, port,
+                                       account=account) from exc
+            return redact_console_text(raw)
+
+        def _send(line: str) -> None:
+            """One paced console write; a transport failure is redacted
+            the same way a read failure is (the line being sent may be
+            the registration command)."""
+            try:
+                session.send_line(line)
+            except (TimeoutError, OSError) as exc:
+                raise _console_failure(exc, appliance, port,
+                                       account=account) from exc
 
         # ---- pre-check (idempotency flavor 2): is the tag already set?
         _pace()
-        session.send_line("show system registration")
+        _send("show system registration")
         pre_registered, pre_matches, pre_observed = \
             _registration_state(_read(), tag)
         entry: dict[str, Any] = {
@@ -694,19 +771,19 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
 
         # ---- registration write (R5-R7) --------------------------------
         _pace()
-        session.send_line("configure terminal")
+        _send("configure terminal")
         _read()
         if pre_registered and pre_observed:
             # A DIFFERENT tag is set: the documented clear path first
             # (spec §4) — `no system registration`, then re-set.
             _pace()
-            session.send_line("no system registration")
+            _send("no system registration")
             _read()
             entry["cleared_previous_tag"] = pre_observed
         _pace()
         # Built in-process, sent, never logged: the echoed line is
         # dropped from every capture (echo suppression, spec R6).
-        session.send_line(registration_line(key, account, group, tag))
+        _send(registration_line(key, account, group, tag))
         reply = _read()
         if _UNRECOGNIZED_RE.search(reply):
             raise ValueError(
@@ -716,13 +793,13 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 "pipeline.md phase 8 (the reply is never recorded)"
             )
         _pace()
-        session.send_line("write memory")
+        _send("write memory")
         _read()
 
         # ---- R8: verify — the show output ECHOES THE KEY: redacted on
         # capture, booleans only.
         _pace()
-        session.send_line("show system registration")
+        _send("show system registration")
         _registered, tag_matches, _observed = \
             _registration_state(_read(), tag)
         if not tag_matches:
@@ -738,8 +815,14 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         return entry
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
-            ledger.finish(seq, status="console-failed", ok=False,
-                          error=scrub_local(exc))
+            # The telnet ledger error field carries REDACTED text only
+            # (fix: a raw console TimeoutError tail must not ride here).
+            error = _console_tail(exc, account=account)
+            ledger.finish(
+                seq, status="console-failed", ok=False,
+                error=error or f"{type(exc).__name__} (console output "
+                               "redacted — the captured tail carried "
+                               "the registration echo)")
         raise
     finally:
         if session is not None:
@@ -780,7 +863,11 @@ def _console_login(host: str, port: int, appliance: Appliance):
                 SHELL_PROMPT, CONSOLE_READ_TIMEOUT_S)
             return session, prompt_line.strip()[:120], shell_prompt.strip()[:120]
         except Exception as exc:
-            last = f"{type(exc).__name__}: {scrub_local(exc)}"
+            # The raw tail may carry console bytes — redact it the same
+            # way the mid-registration seam does (never a secret in the
+            # refusal message or the telnet ledger error).
+            last = (f"{type(exc).__name__}: "
+                    + (_console_tail(exc) or "console output redacted"))
             if session is not None:
                 try:
                     session.close()
