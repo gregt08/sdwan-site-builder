@@ -85,7 +85,14 @@ _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "sdwan-site-builder.eve-identit
 
 @dataclass(frozen=True)
 class WanLink:
-    """One WAN segment an appliance address is built from."""
+    """One WAN segment an appliance address is built from.
+
+    ``dhcp`` [live calibration 2026-12-08, Greg directive] the lab WAN
+    bridge is SHARED across site labs (Spring and Orono both sit on
+    vlan 92 with the same static .30/.31) — the WAN side must DHCP, so
+    a ``dhcp`` row renders an interface that REQUESTS an address
+    instead of pinning one.
+    """
 
     name: str          # WAN label name this link serves
     vlan: int
@@ -93,6 +100,7 @@ class WanLink:
     ec01_ip: str
     ec02_ip: str
     nexthop: str
+    dhcp: bool = False
 
     @property
     def network(self) -> ipaddress.IPv4Network:
@@ -139,6 +147,37 @@ DEFAULT_HA_LINKS: tuple[HaLink, ...] = (
     HaLink(subnet="169.254.1.4/30", vlan=101, ec01_ip="169.254.1.6",
            ec02_ip="169.254.1.5", ec01_wan_side=False),
 )
+
+def _wan_links_from_interfaces(data: dict[str, Any]
+                              ) -> tuple[WanLink, ...] | None:
+    """WanLinks derived from the manifest's ``interfaces`` WAN rows.
+
+    None when the manifest carries no interfaces key (legacy shape —
+    the DEFAULT_WAN_LINKS apply).  Rows keep their derived addresses
+    (ips unused under DHCP but harmless to carry, same as the
+    deployment path's proven dhcpv4 source shape).
+    """
+    rows = [row for row in (data.get("interfaces") or [])
+            if isinstance(row, dict) and str(row.get("role")) == "wan"]
+    if not rows and not (data.get("interfaces") or []):
+        return None
+    if not rows:
+        return None
+    import ipaddress as _ipa
+    links: list[WanLink] = []
+    for row in rows:
+        net = _ipa.ip_network(str(row.get("cidr")), strict=False)
+        links.append(WanLink(
+            name=str(row.get("label") or ""),
+            vlan=int(row.get("vlan") or 0),
+            subnet=str(row.get("cidr")),
+            ec01_ip=str(row.get("ec01_ip") or (net.network_address + 30)),
+            ec02_ip=str(row.get("ec02_ip") or (net.network_address + 31)),
+            nexthop=str(row.get("nexthop") or (net.network_address + 1)),
+            dhcp=bool(row.get("dhcp")),
+        ))
+    return tuple(links)
+
 
 #: Proven WAN plan: link 1 is the lab INET segment used by every edge payload;
 #: link 2 serves a second label for traditional_ha (each box its own WAN).
@@ -510,6 +549,12 @@ class BuildContext:
             kwargs["ne_pk_start"] = ne_pk_start
         if wan_links is not None:
             kwargs["wan_links"] = wan_links
+        elif _wan_links_from_interfaces(data) is not None:
+            # [2026-12-08] manifest interface rows are the source of
+            # truth when present (a wan row with dhcp: true renders a
+            # DHCP interface everywhere); the DEFAULT_WAN_LINKS only
+            # cover legacy manifests without an interfaces key.
+            kwargs["wan_links"] = _wan_links_from_interfaces(data)
         if ha_links is not None:
             kwargs["ha_links"] = ha_links
         return cls(**kwargs)

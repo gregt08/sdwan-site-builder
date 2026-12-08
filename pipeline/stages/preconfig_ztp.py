@@ -122,6 +122,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
                    next_hop: str = "", zone: str = WAN_ZONE,
                    firewall_mode: str = "all", behind_nat: str = "none",
                    bandwidth: bool = True, in_totals: bool = True,
+                   intf_mode: str = "",
                    comment: str = "") -> dict[str, Any]:
     """One WAN entry of ``deploymentInfo.deploymentInterfaces``.
 
@@ -139,6 +140,11 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
         "label": label,
         "ip_address_mask": ip_address_mask,
         "next_hop": next_hop,
+        # [live 2026-12-08] intf_mode "dhcpv4" (with EMPTY mask/nextHop)
+        # is the live-validated DHCP spelling — the validator rejects
+        # dhcpClient/dhcp/addressingMode/mode; "static" entries OMIT the
+        # field entirely (the all-static YAML validated 200 without it)
+        "intf_mode": intf_mode,
         "segment": "",
         "zone": zone,
         "firewall_mode": firewall_mode,
@@ -181,25 +187,45 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     }]
 
     primary = ctx.wan_links[0]
-    interfaces.append(_wan_interface(
-        name=f"wan0.{primary.vlan}",
-        ip_address_mask=f"{primary.ip(appliance)}/{primary.network.prefixlen}",
-        label=labels[0] if labels else "",
-        next_hop=primary.nexthop,
-        comment=f"WAN {labels[0]}" if labels else "WAN",
-    ))
+    # [live 2026-12-08, Greg directive] the lab WAN bridge is SHARED
+    # across site labs — the WAN side must DHCP, never pin a static.
+    if getattr(primary, "dhcp", False):
+        interfaces.append(_wan_interface(
+            name=f"wan0.{primary.vlan}",
+            ip_address_mask="",
+            label=labels[0] if labels else "",
+            next_hop="",
+            intf_mode="dhcpv4",
+            comment=f"WAN {labels[0]}" if labels else "WAN",
+        ))
+    else:
+        interfaces.append(_wan_interface(
+            name=f"wan0.{primary.vlan}",
+            ip_address_mask=f"{primary.ip(appliance)}/{primary.network.prefixlen}",
+            label=labels[0] if labels else "",
+            next_hop=primary.nexthop,
+            comment=f"WAN {labels[0]}" if labels else "WAN",
+        ))
 
     if ctx.is_traditional_ha:
         # Each box has its OWN WAN: one address per WAN label (PITT1 pattern).
         for position, label in enumerate(labels[1:], start=1):
             link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
-            interfaces.append(_wan_interface(
-                name=f"wan0.{link.vlan}",
-                ip_address_mask=f"{link.ip(appliance)}/{link.network.prefixlen}",
-                label=label,
-                next_hop=link.nexthop,
-                comment=f"WAN {label}",
-            ))
+            if getattr(link, "dhcp", False):
+                interfaces.append(_wan_interface(
+                    name=f"wan0.{link.vlan}",
+                    ip_address_mask="", label=label, next_hop="",
+                    intf_mode="dhcpv4",
+                    comment=f"WAN {label}",
+                ))
+            else:
+                interfaces.append(_wan_interface(
+                    name=f"wan0.{link.vlan}",
+                    ip_address_mask=f"{link.ip(appliance)}/{link.network.prefixlen}",
+                    label=label,
+                    next_hop=link.nexthop,
+                    comment=f"WAN {label}",
+                ))
 
     if ctx.is_edge_ha:
         peer: Appliance = "ec02" if appliance == "ec01" else "ec01"

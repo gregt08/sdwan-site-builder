@@ -286,6 +286,7 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     readback + broadcastCli + fresh code/apply per appliance + assign."""
     return (
         ok(approved_rows()),               # 1 GET /appliance/approved
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),                 # 2 sites gate GET
         ok({"id": SITE_ID, "name": ctx.name}),   # 3 create POST
         ok([YODER_ROW, site_row(ctx)]),    # 4 readback GET
@@ -304,6 +305,7 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     registration pair mints FRESH codes (never the run-1 values)."""
     return (
         ok(approved_rows()),               # 1 GET /appliance/approved
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok([YODER_ROW, site_row(ctx)]),    # 2 sites gate — found
         ok(True),                          # 3 broadcastCli ([U] re-dispatch)
         ok({"registrationCode": JWT_EC01_R2}),   # 4 fresh code ec01
@@ -337,7 +339,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     echo_body = json.dumps(
         {"error": "bad request", "code": JWT_EC01}).encode("utf-8")
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:6],       # approved .. code ec01
+        *happy_outcomes(ctx)[:7],       # approved .. code ec01
         http_error(400, echo_body),    # apply ec01 — echoes the code
     )
     io = make_io(tmp_path, fake)
@@ -351,7 +353,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     assert_no_jwt_leak(result.summary, json.dumps(io.calls))
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
     # ec02 was never dispatched (stop-on-failure)
-    assert len(fake.seen) == 7
+    assert len(fake.seen) == 8
     assert fake.outcomes == []
 
 
@@ -362,6 +364,7 @@ def test_execute_sites_mixed_rows_refuse_before_create(
     (that would gate-create a duplicate site blind)."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok([YODER_ROW, "garbage"]),    # sites gate — unreadable row
         ok({"id": SITE_ID}),           # the create POST — never reached
     )
@@ -372,7 +375,7 @@ def test_execute_sites_mixed_rows_refuse_before_create(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "sites" in result.summary
-    assert len(fake.seen) == 2         # nothing after the gate GET
+    assert len(fake.seen) == 3         # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -382,7 +385,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     any PUT (silently dropping it could clobber assignment state)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:9],      # approved .. apply ec02
+        *happy_outcomes(ctx)[:10],     # approved .. apply ec02
         ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
         ok(True),                      # the assign PUT — never reached
     )
@@ -393,7 +396,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "inventory" in result.summary
-    assert len(fake.seen) == 10        # nothing after the gate GET
+    assert len(fake.seen) == 11        # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -411,6 +414,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     seen = fake.seen
     assert [(call["method"], call["url"]) for call in seen] == [
         ("GET", APPROVED_URL),
+        ("GET", ORCH_BASE + "/appliance"),   # tree nePk join (new)
         ("GET", SITES_URL),            # guarded-create gate
         ("POST", SITES_URL),           # create
         ("GET", SITES_URL),            # readback (proven Phase 5 recipe)
@@ -424,35 +428,36 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     ]
     # provider routing: mist calls carry the Mist token header, the
     # orch-routed onboarding calls the X-Auth-Token header
-    assert seen[1]["headers"]["authorization"] == \
+    assert seen[2]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"
-    assert seen[4]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
+    assert seen[5]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
 
     # ---- bodies: the site-create body is exactly the artifact's ------
-    assert json.loads(seen[2]["body"]) == \
+    assert json.loads(seen[3]["body"]) == \
         mist_site.build_site_create(ctx)["body"]
     # broadcastCli: reconciled nePks + the single managed-CLI command
-    assert json.loads(seen[4]["body"]) == {
+    assert json.loads(seen[5]["body"]) == {
         "nePks": ["19.NE", "20.NE"], "cmdList": ["hpe-integration mist enable"]}
     # registration apply: the FRESH JWT value (transits the transport
     # only — the ledger never records request bodies)
-    assert json.loads(seen[6]["body"]) == {"code": JWT_EC01}
-    assert json.loads(seen[8]["body"]) == {"code": JWT_EC02}
+    assert json.loads(seen[7]["body"]) == {"code": JWT_EC01}
+    assert json.loads(seen[9]["body"]) == {"code": JWT_EC02}
     # inventory assign: op/site_id/mac12s, only the unassigned pair
-    assert json.loads(seen[10]["body"]) == {
+    assert json.loads(seen[11]["body"]) == {
         "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
 
     # ---- ledger: contiguous seqs, all ok, selective nePk_source ------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 12))
+    assert [call["seq"] for call in calls] == list(range(1, 13))
     assert all(call["ok"] for call in calls)
-    assert "nePk_source" not in calls[0]    # the reconciliation read
-    for index in (1, 2, 3, 9, 10):          # mist-site/inventory calls
+    assert "nePk_source" not in calls[0]    # the reconciliation reads
+    assert "nePk_source" not in calls[1]    # (approved list + tree join)
+    for index in (2, 3, 4, 10, 11):         # mist-site/inventory calls
         assert "nePk_source" not in calls[index]
-    assert calls[4]["nePk_source"] == "allocated"    # broadcastCli
-    assert calls[6]["nePk_source"] == "allocated"   # apply ec01
-    assert calls[8]["nePk_source"] == "allocated"    # apply ec02
-    assert calls[2]["response_id"] == SITE_ID       # id_field lift
+    assert calls[5]["nePk_source"] == "allocated"    # broadcastCli
+    assert calls[7]["nePk_source"] == "allocated"   # apply ec01
+    assert calls[9]["nePk_source"] == "allocated"    # apply ec02
+    assert calls[3]["response_id"] == SITE_ID       # id_field lift
     # the ledger stores NO request bodies at all — the apply JWT never
     # had a place to leak into
     for call in calls:
@@ -462,6 +467,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     detail = mist_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0] == {
         "appliance": "ec01", "hostname": "Spring-Taylor-EC01",
+        "match_field": "hostname",
         "nePk": "19.NE", "build_time_nePk": "19.NE",
         "nePk_source": "allocated",
     }
@@ -510,6 +516,7 @@ def test_registration_code_value_never_recorded(tmp_path: Path) -> None:
     sneaky = "sneaky-secret-shaped-value-never-to-be-recorded"
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -548,6 +555,7 @@ def test_registration_code_missing_fails_without_echoing_payload(
     secret_shaped = "eyJhbGciOi.very-secret-shaped-unexpected-value"
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -564,7 +572,7 @@ def test_registration_code_missing_fails_without_echoing_payload(
     assert "authBlob" in result.summary       # key NAME, never the value
     assert secret_shaped not in result.summary
     assert secret_shaped not in json.dumps(io.calls)
-    assert len(fake.seen) == 6
+    assert len(fake.seen) == 7
     assert fake.outcomes == [ok(True)]        # apply never consumed
 
 
@@ -584,6 +592,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     # EXACT dispatch list: no site POST, no readback GET, no inventory PUT
     assert [(call["method"], call["url"]) for call in seen] == [
         ("GET", APPROVED_URL),
+        ("GET", ORCH_BASE + "/appliance"),   # tree nePk join (new)
         ("GET", SITES_URL),
         ("POST", BROADCAST_URL),
         ("POST", REG_CODE_URL),
@@ -593,8 +602,8 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ("GET", INVENTORY_URL),
     ]
     # fresh codes: the R2 JWTs (never the run-1 pair)
-    assert json.loads(seen[4]["body"]) == {"code": JWT_EC01_R2}
-    assert json.loads(seen[6]["body"]) == {"code": JWT_EC02_R2}
+    assert json.loads(seen[5]["body"]) == {"code": JWT_EC01_R2}
+    assert json.loads(seen[7]["body"]) == {"code": JWT_EC02_R2}
     seen_text = json.dumps([str(call["body"]) for call in seen])
     assert JWT_EC01 not in seen_text and JWT_EC02 not in seen_text
 
@@ -621,6 +630,7 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx, timezone="Europe/Paris",
@@ -636,7 +646,7 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert "timezone" in result.summary
     assert "latlng.lat" in result.summary
     assert "expected 'America/Chicago'" in result.summary
-    assert len(fake.seen) == 4
+    assert len(fake.seen) == 5
     assert fake.outcomes == [ok(True)]
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
@@ -649,6 +659,7 @@ def test_execute_existing_site_mismatch_fails_naming_field(
     stale = site_row(ctx, address="500 Old Address Ln")
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok([YODER_ROW, stale]),
         ok(True),   # broadcastCli — never reached
     )
@@ -657,7 +668,7 @@ def test_execute_existing_site_mismatch_fails_naming_field(
 
     assert result.ok is False
     assert "address" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
 
 
 # ------------------------------------------------------- reconciliation
@@ -667,6 +678,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows(ec01_pk="31.NE", ec02_pk="32.NE")),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -685,12 +697,12 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     seen = fake.seen
     all_text = json.dumps([call["url"] for call in seen])
     assert "19.NE" not in all_text and "20.NE" not in all_text
-    assert seen[6]["url"] == apply_url("31.NE")
-    assert seen[8]["url"] == apply_url("32.NE")
-    assert json.loads(seen[4]["body"])["nePks"] == ["31.NE", "32.NE"]
+    assert seen[7]["url"] == apply_url("31.NE")
+    assert seen[9]["url"] == apply_url("32.NE")
+    assert json.loads(seen[5]["body"])["nePks"] == ["31.NE", "32.NE"]
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled"
-               for call in (calls[4], calls[6], calls[8]))
+               for call in (calls[5], calls[7], calls[9]))
     detail = mist_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0]["nePk_source"] == "reconciled"
     assert detail["registration"][1]["nePk"] == "32.NE"
@@ -713,8 +725,8 @@ def test_execute_missing_hostname_fails_before_any_write(
     assert "Spring-Taylor-EC01" in result.summary
     assert "Other-EC01" in result.summary
     assert "hostname" in result.summary
-    assert len(fake.seen) == 1  # only the approved read
-    assert len(io.calls) == 1
+    assert len(fake.seen) == 2  # only the approved read
+    assert len(io.calls) == 2
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
 
@@ -742,6 +754,7 @@ def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -760,7 +773,7 @@ def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
     assert result.summary.startswith("ValueError:")
     assert "not in GET /orgs/{org}/inventory yet" in result.summary
     assert MAC02 in result.summary
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
     assert fake.outcomes == [ok(True)]
 
 
@@ -771,6 +784,7 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -788,7 +802,7 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     assert result.ok is False
     assert "refusing to steal" in result.summary
     assert "site-yoder" in result.summary
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
 
 
 # ------------------------------------------------- shape refusals (gates)
@@ -798,6 +812,7 @@ def test_execute_unrecognized_sites_shape_never_creates(
     it would duplicate a site.  Refuse loudly."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok({"weird": 1}),   # sites GET — unknown envelope
         ok(True),           # the POST — never reached
     )
@@ -807,7 +822,7 @@ def test_execute_unrecognized_sites_shape_never_creates(
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "refusing to create blind" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
     assert fake.outcomes == [ok(True)]
 
 
@@ -817,6 +832,7 @@ def test_execute_unrecognized_inventory_shape_never_puts(
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -833,7 +849,7 @@ def test_execute_unrecognized_inventory_shape_never_puts(
 
     assert result.ok is False
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
     assert fake.outcomes == [ok(True)]
 
 
@@ -846,6 +862,7 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -858,11 +875,11 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
     assert result.summary.startswith("ServerError:")
     assert "HTTP 500" in result.summary
     assert "orch exploded" in result.summary
-    assert len(fake.seen) == 5
+    assert len(fake.seen) == 6
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, True, True, False]
-    assert calls[4]["stage"] == "mist_site"
-    assert calls[4]["nePk_source"] == "allocated"
+    assert [call["ok"] for call in calls] == [True, True, True, True, True, False]
+    assert calls[5]["stage"] == "mist_site"
+    assert calls[5]["nePk_source"] == "allocated"
     # dry-run-style artifacts stay on disk; the execute one does not
     assert (tmp_path / "out" / "mist-site-create.json").exists()
     assert (tmp_path / "out" / "ecv-mist-enable.json").exists()
@@ -954,6 +971,7 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
                 for app in ctx.appliances}
     return [
         ok(approved_rows()),                                # approved
+        ok(approved_rows()),   # GET /appliance tree join (verify join)
         ok([{"id": "0.Network", "name": "Root", "parentId": ""},
             {"id": "6.Network", "name": "Network",
              "parentId": "0.Network"},
@@ -1014,8 +1032,8 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    # -2: single license POST per appliance (2026-12-08 live-proven route)
-    assert report["landed_calls"] == 67
+    # -2: single license POST x2 (2026-12-08) +1: verify tree join
+    assert report["landed_calls"] == 69
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1028,7 +1046,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 67
+    assert len(fake.seen) == 69
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))
@@ -1060,6 +1078,7 @@ def test_execute_failure_mid_run_via_run_build(
         *_orch_chain_outcomes(ctx),
         # ---- mist_site: approved + sites gate + create + readback ----
         ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1089,16 +1108,16 @@ def test_execute_failure_mid_run_via_run_build(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    assert report["landed_calls"] == 49
+    assert report["landed_calls"] == 50
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 51))
-    assert calls[49]["stage"] == "mist_site"
-    assert calls[49]["ok"] is False
-    assert calls[49]["nePk_source"] == "allocated"
+    assert [call["seq"] for call in calls] == list(range(1, 52))
+    assert calls[50]["stage"] == "mist_site"
+    assert calls[50]["ok"] is False
+    assert calls[50]["nePk_source"] == "allocated"
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
-    assert len(fake.seen) == 50
+    assert len(fake.seen) == 51
     # no secret VALUE ever reaches the report
     report_text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in report_text

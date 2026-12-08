@@ -430,32 +430,50 @@ def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
     addressed to the REAL nePks.  Returns per-appliance nePks, sources,
     the aggregate source ("mixed" on disagreement) and the detail rows."""
     from .orch_deploy import (  # lazy: dry-run never loads it
-        _approved_rows, _match_approved, _row_hostname, _row_ne_pk,
+        _approved_rows, _match_approved, _match_approved_by_tag,
+        _row_hostname, _row_ne_pk, _tree_ne_pk,
     )
 
+    # [Live calibration 2026-12-08, runs a0e2923e/5c117d00] the same
+    # two-list join orch_deploy/orch_extras use: the discovery rows keep
+    # the FACTORY hostname (tag is the fallback identity) and carry NO
+    # nePk — the nePk joins from GET /appliance tree rows by EITHER
+    # hostname (pre-apply factory name, post-apply manifest name).
     rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    appliance_rows = _approved_rows(
+        io.call(STAGE, "orch", "GET", "/appliance"))
     ne_pks: dict[str, str] = {}
     sources: dict[str, str] = {}
     detail: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         hostname = ctx.hostnames[appliance]
         row = _match_approved(rows, hostname)
+        match_field = "hostname"
+        if row is None:
+            tag = ctx.expected_tags[appliance]
+            row = _match_approved_by_tag(rows, tag)
+            match_field = "tag" if row is not None else "hostname"
         if row is None:
             seen = ", ".join(sorted(
                 {_row_hostname(other) or "<no hostname>" for other in rows}
             )) or "<empty>"
             raise ValueError(
-                f"appliance {appliance} (hostname {hostname!r}) not found "
-                f"in GET /appliance/approved — matched by HOSTNAME never "
-                f"by order; broadcastCli/registration cannot be addressed "
-                f"to a guessed nePk; approved rows show: {seen}"
+                f"appliance {appliance} (hostname {hostname!r}, tag "
+                f"{ctx.expected_tags[appliance]!r}) not found in GET "
+                f"/appliance/approved — matched by HOSTNAME then TAG, "
+                f"never by order; broadcastCli/registration cannot be "
+                f"addressed to a guessed nePk; approved rows show: {seen}"
             )
         ne_pk = _row_ne_pk(row)
         if ne_pk is None:
+            ne_pk = _tree_ne_pk(appliance_rows, row, hostname)
+        if ne_pk is None:
             raise ValueError(
-                f"approved row for {appliance} (hostname {hostname!r}) "
-                f"carries no nePk-looking id — refusing to address "
-                f"broadcastCli/registration with a guessed nePk"
+                f"approved row for {appliance} (hostname "
+                f"{_row_hostname(row)!r}) carries no nePk-looking id and "
+                f"no GET /appliance row joins on that hostname — "
+                "refusing to address broadcastCli/registration with a "
+                "guessed nePk"
             )
         build_time = ctx.ne_pk(appliance)
         source = "allocated" if ne_pk == build_time else "reconciled"
@@ -464,6 +482,7 @@ def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
         detail.append({
             "appliance": appliance,
             "hostname": hostname,
+            "match_field": match_field,
             "nePk": ne_pk,
             "build_time_nePk": build_time,
             "nePk_source": source,

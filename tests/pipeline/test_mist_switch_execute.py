@@ -275,6 +275,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
         ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
              "applianceInfo": {"hostname": ctx.hostnames[app]}}
             for app in ctx.appliances]),                    # approved
+        ok([{"nePk": ctx.ne_pk(app), "hostName": ctx.hostnames[app]}
+            for app in ctx.appliances]),            # GET /appliance tree join
         ok([{"id": "6.Network", "name": "Network",
              "parentId": "0.Network"},
             {"id": "16.Network", "name": ctx.title,
@@ -726,7 +728,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     # 5 mist_switch_template calls + chunk-11's 11 read-only verify GETs
     # (the ecv check skips: the chunk-8 manifest carries no
     # appliance_macs — the vEX row check still runs)
-    assert report["landed_calls"] == 16
+    assert report["landed_calls"] == 17
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
@@ -739,7 +741,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.seen) == 16
+    assert len(fake.seen) == 17   # +1: verify tree nePk join
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

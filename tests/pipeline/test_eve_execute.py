@@ -561,6 +561,8 @@ def test_execute_build_happy_path_report(
         ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
              "applianceInfo": {"hostname": ctx.hostnames[app]}}
             for app in ctx.appliances]),                       # approved
+        ok([{"nePk": ctx.ne_pk(app), "hostName": ctx.hostnames[app]}
+            for app in ctx.appliances]),            # GET /appliance tree join
         ok([{"id": "6.Network", "name": "Network", "parentId": "0.Network"},
             {"id": "16.Network", "name": ctx.title,
              "parentId": "6.Network"}]),                       # group tree
@@ -606,10 +608,10 @@ def test_execute_build_happy_path_report(
     assert report["dry_run"] is False
     # 8 eve ssh interactions + 11 read-only verify GETs (the ecv check
     # skips: the chunk-9 manifest carries no appliance_macs)
-    assert report["landed_calls"] == 19
+    assert report["landed_calls"] == 20
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 8 + ["verify"] * 11
+        ["eve_lab"] * 8 + ["verify"] * 12   # +1: verify tree nePk join
     assert all(call["method"] == "GET" for call in report["calls"][8:])
     stage = report["stages"][0]
     assert stage["ok"] is True
