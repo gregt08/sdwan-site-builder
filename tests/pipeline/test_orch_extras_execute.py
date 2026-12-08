@@ -264,7 +264,8 @@ def staged_row(ne_pk: str, ctx: BuildContext, appliance: Appliance
                ) -> dict[str, Any]:
     """A license readback row whose licenseRequest already mirrors the
     desired request — the re-run gate's 'already staged' world."""
-    return {"nePk": ne_pk,
+    # [live 2026-12-08] the real rows key the nePk as applianceId
+    return {"applianceId": ne_pk,
             "licenseRequest": {"fx": license_request(ctx, appliance)}}
 
 
