@@ -70,10 +70,12 @@ GROUP_PARENT_ID: int = 6
 #: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
 
-#: Tag keys a discovered row may carry (shape [U] — the route is verified
-#: 200 but the live list was empty at probe time).  The tolerant multi-key
-#: read keeps an unexpected live field name from silently matching
-#: nothing.
+#: Tag keys a discovered row may carry.  The LIVE-VERIFIED carrier is
+#: ``applianceInfo.site`` (spec §0 probes 4+5: the DiscoveredAppliance
+#: schema has NO top-level tag property, and approved rows carry their
+#: per-appliance tag-like values — Pittsgrove2 / Orlando1 / yoder — in
+#: ``applianceInfo.site``); the top-level spellings stay first as the
+#: historical tolerance for an unexpected live shape.
 _TAG_KEYS: tuple[str, ...] = ("tag", "tagName", "deviceTag", "applianceTag")
 
 
@@ -176,9 +178,21 @@ def _discovered_rows(payload: Any) -> list[dict[str, Any]]:
 
 
 def _tag_of(row: Mapping[str, Any]) -> str:
-    """Row tag under any of the known keys, normalized for matching."""
+    """Row tag under any of the known keys, normalized for matching.
+
+    The LIVE-VERIFIED carrier is ``applianceInfo.site`` (spec §0.1,
+    probes 4+5) — the same field ``ecv_register`` polls and the same tag
+    the console registration's Site argument assigns — so it is read
+    after the historical top-level spellings.  One shared shape: what
+    ecv_register waits for is exactly what orch_group approves by.
+    """
     for key in _TAG_KEYS:
         value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip().upper()
+    info = row.get("applianceInfo")
+    if isinstance(info, Mapping):
+        value = info.get("site")
         if value is not None and str(value).strip():
             return str(value).strip().upper()
     return ""
@@ -239,22 +253,15 @@ def _region_map(payload: Any) -> dict[str, dict[str, Any]]:
 
 
 def _expected_tags(ctx: BuildContext) -> dict[str, str]:
-    """Per-appliance expected TAG from the optional manifest mapping.
+    """Per-appliance expected TAG — the SHARED implementation.
 
-    [Amended 2026-12-07 per Greg: no manual tag entry — an appliance
-    with no explicit tag DEFAULTS to the site-code convention
-    ``<CODE>-EC0n`` (the tag the scripted EC-V registration assigns,
-    e.g. ORO1-EC01); an explicit ``appliance_tags`` value overrides.
-    Matching stays TAG-based, never serial (fresh EC-Vs report
-    000000000000 until the portal registers them).]
+    Moved to :attr:`pipeline.ctx.BuildContext.expected_tags` (2026-12-07,
+    issue #33 ecv_register) so orch_group, preconfig_ztp and ecv_register
+    share ONE derivation (manifest ``appliance_tags`` override >
+    ``<CODE>-EC0n`` default).  This wrapper keeps the stage's historical
+    call shape; the derivation lives in exactly one place.
     """
-    raw = ctx.manifest.get("appliance_tags") or {}
-    tags = {app: str(raw.get(app) or "").strip()
-            for app in ctx.appliances}
-    for app in ctx.appliances:
-        if not tags[app] and ctx.code:
-            tags[app] = f"{ctx.code}-{app.upper()}"
-    return tags
+    return ctx.expected_tags
 
 
 def _execute(ctx: BuildContext, io: StageIO, region: str,

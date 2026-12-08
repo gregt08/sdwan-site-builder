@@ -1,0 +1,939 @@
+"""Stage 3 — ecv_register: scripted EC-V console registration + discovery
+poll (issue #33 real-world follow-up, EC-V activation 2/2; authoritative
+spec ``ecv-activation-spec.md`` §1.2, calls R1-R10).
+
+The stage that turns a booted-but-anonymous EC-V into a discovered
+Orchestrator row: it registers each appliance on its console with the
+Cloud Portal account key/name plus the derived ``CODE-EC0n`` site TAG,
+then polls ``GET /appliance/discovered`` until a row carrying that tag
+appears.  ``orch_group`` approves BY TAG — this stage is what puts the
+tag in front of it.
+
+Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
+
+- ``GET {orch}/gms/rest/spPortal/config`` carries the Cloud Portal
+  registration credentials: ``registration.key`` (Account Key, 32 ch)
+  and ``registration.account`` (Account Name, 25 ch), plus
+  ``registration.group`` (probe 2).  The response body is NEVER
+  recorded, printed, or written (the ledger records method + path
+  only); the values live in locals and the key is immediately set
+  into ``os.environ["CLOUD_PORTAL_ACCOUNT_KEY"]`` so the existing
+  ``scrub()`` blanks it in every downstream string (spec R1).
+- The TAG mechanism (spec §0.1, RESOLVED — Greg, verbatim: "The tag
+  is set on the appliance"): the ECOS console registration's Site
+  argument becomes the discovered row's ``applianceInfo.site``
+  (live-verified on approved rows: Pittsgrove2 / Orlando1 / yoder,
+  probe 4; the Orchestrator exposes NO write that sets it, probe 10).
+  The registration line is therefore positional and the tag rides
+  LAST: ``system registration <KEY> "<Account Name>" <group> <TAG>``
+  — key FIRST, quoted account name second (pitfalls #21).
+- Console ports are per-start and change every boot — re-read from
+  ``ps -eo args | grep qemu_wrapper`` every run, never cached
+  (pitfalls #3, probe 16); the ps line carries ``-t <node name> ...
+  -C <port>``.
+- A console sits at a FreeBSD-style ``<hostname> login:`` prompt
+  (probe 11).  A FACTORY EC-V accepts ``admin``/``admin`` until
+  enrollment (pitfalls #21); on rejection the stage stops after two
+  attempts with a loud refusal — it never guesses credentials.
+- ``GET /appliance/discovered`` both reads AND triggers a server-side
+  discovery refresh before returning (probe 1) — a read with a
+  documented side effect, acceptable at the 15 s poll cadence.
+- ``show system registration`` ECHOES the account key (pitfalls #21):
+  its output is redacted before anything is recorded, and only
+  booleans are ever written (spec R8).
+
+Echo suppression is MANDATORY (spec §2.3, pitfalls #18): the
+registration line is built in-process, sent, and every echoed line
+containing ``system registration`` is dropped from captured output
+before anything is logged — whitespace-normalized, never exact-match —
+and any >=16-char alnum token is redacted outright.
+
+Idempotency (spec §4): a discovery row already carrying the tag means
+ZERO console writes (the console is never opened for that appliance);
+a console that already shows the expected tag skips the registration
+line (``already_registered: true``).  A console showing a DIFFERENT
+tag takes the documented clear path — ``no system registration`` —
+then re-sets (empty-string args are rejected by ECOS, so the line
+builder omits trailing empty tokens and the stage refuses loudly
+when the group token is empty: the tag rides positionally after it).
+
+Seams (the ``eve_lab.ssh_connect`` pattern — module-level,
+monkeypatched by the test suite; the root conftest socket fence stays
+untouched and no test ever opens a socket):
+
+- :func:`ssh_exec` — the read-only ``ps`` port discovery (delegates
+  to :func:`eve_start.ssh_exec`, one ssh implementation in the repo).
+- :func:`open_console` — the telnet console session (default: the
+  IAC-aware in-repo :class:`pipeline.telnet_console.TelnetConsole`).
+- R1/R9 ride :meth:`StageIO.call` -> the shared
+  ``pipeline.http.urllib_transport`` seam.
+
+Calibration caveat (spec §0.1, first live run): the tag mechanism is
+the operator-confirmed hypothesis; the FIRST LIVE RUN is the
+end-to-end calibration — if a discovered row's ``applianceInfo.site``
+does not equal the derived tag, the stage STOPS and reports the
+observed non-secret fields instead of approving (approval is
+``orch_group``'s job anyway; a hostname-matched row with a different
+site is reported as a calibration failure, never matched as success).
+
+Dry run (zero calls, byte-identical across runs): writes
+``out/ecv-register-plan.json`` — the registration plan derived from
+the context alone (tags, console sequence, poll budgets, calibration
+caveat).  Execute writes the same plan plus
+``out/ecv-register-execute.json`` after the live work.
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import TYPE_CHECKING, Any
+
+from ..ctx import Appliance, BuildContext
+from . import StageIO, StageResult
+from .eve_start import _NAME_RE
+
+if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
+    from ..http import CallLedger as CallLedgerLike
+
+STAGE = "ecv_register"
+
+#: Discovery poll (spec §3): 15 s cadence, 10 min TOTAL budget shared by
+#: every appliance still pending.  Each GET triggers a server-side
+#: discovery refresh (documented side effect — probe 1).
+DISCOVERY_POLL_INTERVAL_S = 15.0
+DISCOVERY_POLL_BUDGET_S = 600.0
+
+#: Per-read console timeout (paced, short waits — the console is
+#: already booted; eve_start proved it sits at a login prompt).
+CONSOLE_READ_TIMEOUT_S = 20.0
+#: Paced writes (spec R5: "short, paced writes").
+CONSOLE_PACE_S = 1.0
+
+#: Console landmarks.  A factory console presents ``login:`` /
+#: ``Password:`` (FreeBSD style, probe 11); ``#`` is the shell prompt
+#: landmark (the exact prompt spelling is unverified [U] — the first
+#: live run calibrates it, mirroring eve_start's console_evidence).
+LOGIN_PROMPT = "login:"
+PASSWORD_PROMPT = "Password:"
+SHELL_PROMPT = "#"
+
+#: Factory credentials (pitfalls #21): a fresh EC-V accepts admin/admin
+#: UNTIL enrollment.  On rejection: stop after two attempts, loudly,
+#: naming the credential problem — never guess.
+CONSOLE_USER = "admin"
+CONSOLE_PASSWORD = "admin"
+LOGIN_ATTEMPTS = 2
+
+#: A fresh EC-V reports serial 000000000000 until the Cloud Portal
+#: assigns one at registration — such a row is SEEN but never usable
+#: as success (spec R9; serial-matching would collapse every appliance
+#: onto the first discovered row).
+ZERO_SERIAL = "000000000000"
+
+#: Echo suppression (spec §2.3, pitfalls #18): whitespace-normalized,
+#: never exact-match — "  system   registration  …" must drop too.
+_ECHO_LINE_RE = re.compile(r"system\s+registration", re.IGNORECASE)
+#: Any >=16-char alnum token (an account key is 32 ch alnum, probe 2).
+_ALNUM16_RE = re.compile(r"[A-Za-z0-9]{16,}")
+
+#: The qemu_wrapper ps line: ``… -t <node name> … -C <port>`` (probe 16).
+_PS_NAME_RE = re.compile(r"-t\s+(\S+)")
+_PORT_RE = re.compile(r"-C\s+(\d+)")
+
+#: ECOS rejects empty-string arguments (``Unrecognized command ""``);
+#: trailing empty tokens are omitted, never sent as ``""`` (spec §1.2
+#: group/site note).  The tag rides positionally AFTER the group, so
+#: an empty group with a needed tag is a loud refusal, not a guess.
+_UNRECOGNIZED_RE = re.compile(r"unrecognized", re.IGNORECASE)
+
+
+# ------------------------------------------------------------- plan (pure)
+def _registration_plan(ctx: BuildContext, tags: dict[str, str]) -> dict[str, Any]:
+    """The dry-run registration plan — context-derived, zero network,
+    deterministic bytes."""
+    return {
+        "site": ctx.code,
+        "appliances": list(ctx.appliances),
+        "expected_tags": dict(tags),
+        "tag_source": ("manifest appliance_tags override > CODE-EC0n "
+                       "default (shared BuildContext.expected_tags)"),
+        "account_config": {
+            "path": "/spPortal/config",
+            "note": ("fetched in-process only — registration.key / "
+                     "registration.account never recorded, printed, or "
+                     "written; CLOUD_PORTAL_ACCOUNT_KEY is set into the "
+                     "environment right after the fetch so scrub() blanks "
+                     "it in every downstream string"),
+        },
+        "console_sequence": [
+            "login admin (factory admin/admin; 2 attempts max, then a "
+            "loud refusal — no guessing)",
+            "show system registration (pre-check: skip every write when "
+            "the expected tag is already set)",
+            "configure terminal",
+            'system registration <CLOUD_PORTAL_ACCOUNT_KEY> '
+            '"<CLOUD_PORTAL_ACCOUNT>" <group> <TAG>',
+            "write memory",
+            "show system registration (verify — output redacted, "
+            "booleans only)",
+        ],
+        "echo_suppression": ("every echoed line containing 'system "
+                             "registration' is dropped before anything is "
+                             "logged (whitespace-normalized); >=16-char "
+                             "alnum tokens redacted; show output is never "
+                             "recorded verbatim"),
+        "console_port_discovery": (
+            "ps -eo args | grep qemu_wrapper -> -t <name> -C <port> "
+            "(re-read every run, never cached — ports change every start)"
+        ),
+        "discovery_poll": {
+            "path": "/appliance/discovered",
+            "match": ("applianceInfo.site == TAG (case-insensitive) AND "
+                      "serial != 000000000000 — a zero-serial row is seen "
+                      "but never treated as success; a hostname-matched "
+                      "row with a different site is a CALIBRATION stop, "
+                      "never a match"),
+            "interval_s": DISCOVERY_POLL_INTERVAL_S,
+            "budget_s": DISCOVERY_POLL_BUDGET_S,
+            "side_effect": ("every GET triggers a server-side discovery "
+                            "refresh before returning (read with a "
+                            "documented side effect)"),
+        },
+        "calibration": ("the tag mechanism (registration Site arg -> "
+                        "applianceInfo.site) is the operator-confirmed "
+                        "hypothesis; the FIRST LIVE RUN is the end-to-end "
+                        "calibration — if a discovered row's "
+                        "applianceInfo.site != the derived tag, STOP and "
+                        "report instead of approving"),
+        "env_required": ["ORCH_HOST", "ORCH_API_KEY", "EVE_HOST",
+                         "EVE_SSH_USER", "EVE_SSH_KEY"],
+    }
+
+
+# ----------------------------------------------------- redaction (pure)
+def redact_console_text(text: str) -> str:
+    """Echo suppression for captured console output (spec §2.3, R6/R8).
+
+    Whitespace-normalized BEFORE matching (pitfalls #18): every line
+    containing ``system registration`` (in any spacing) is dropped,
+    then any >=16-char alnum token is blanked — the account key (32 ch
+    alnum, probe 2) can never survive a capture.  Never raises.
+    """
+    kept: list[str] = []
+    for raw_line in str(text).splitlines():
+        line = " ".join(raw_line.split())
+        if not line or _ECHO_LINE_RE.search(line):
+            continue
+        kept.append(_ALNUM16_RE.sub("<REDACTED>", line))
+    return "\n".join(kept)
+
+
+def registration_line(key: str, account: str, group: str, tag: str) -> str:
+    """The ECOS registration command — key FIRST, quoted account second,
+    then the positional group + site TAG (pitfalls #21, spec R6).
+
+    ECOS rejects empty-string arguments, so trailing empty tokens are
+    omitted rather than sent as ``""``.  The tag rides positionally
+    AFTER the group: a needed tag with an empty group cannot be
+    expressed safely and raises instead of guessing.
+
+    Every token is stripped and a whitespace-only token normalizes to
+    empty, so a portal that answers ``" "`` for the group can never
+    emit a whitespace token into the command line.
+    """
+    key = key.strip()
+    account = account.strip()
+    group = group.strip()
+    tag = tag.strip()
+    args = [key, f'"{account}"']
+    if group:
+        args.append(group)
+    if tag:
+        if not group:
+            raise ValueError(
+                "cannot build the registration line: the Site TAG rides "
+                "positionally after the group argument, but the Cloud "
+                "Portal group is empty (ECOS rejects \"\" arguments, so "
+                "omitting the group would put the TAG in the group "
+                "position) — set the Cloud Portal group first"
+            )
+        args.append(tag)
+    return "system registration " + " ".join(args)
+
+
+def _registration_state(show_text: str, tag: str) -> tuple[bool, bool, str | None]:
+    """Booleans from (already redacted) ``show system registration``
+    output — the ONLY thing ever recorded from it (spec R8).
+
+    Returns ``(registered, tag_matches, observed_tag)``:
+
+    - ``tag_matches`` — the expected TAG appears in the output;
+    - ``registered`` — a registration exists at all: the show output
+      echoes the account key, which survives only as the ``<REDACTED>``
+      placeholder after redaction;
+    - ``observed_tag`` — a different non-empty site value, when the
+      output names one (the clear path: ``no system registration``).
+
+    The exact ECOS output shape is unverified [U]; the readings are
+    deliberately tolerant and the first live run calibrates them.
+    """
+    redacted = redact_console_text(show_text)
+    lowered = redacted.lower()
+    tag_matches = tag.strip().lower() in lowered
+    registered = tag_matches or "<redacted>" in lowered
+    observed: str | None = None
+    match = re.search(r"site\s*[:=]\s*(\S+)", lowered)
+    if match:
+        value = match.group(1)
+        if value and value.upper() != tag.strip().upper():
+            observed = value.upper()
+    return registered, tag_matches, observed
+
+
+# ------------------------------------------------------------ row matching
+def _row_site(row: dict[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    return str((info or {}).get("site") or "").strip() if isinstance(info, dict) else ""
+
+
+def _row_hostname(row: dict[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    return str((info or {}).get("hostname") or "").strip() if isinstance(info, dict) else ""
+
+
+def _row_serial(row: dict[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    return str((info or {}).get("serial") or "").strip() if isinstance(info, dict) else ""
+
+
+def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
+    """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
+
+    NEVER a zero-serial row, NEVER order, NEVER a bare hostname match: a
+    fresh EC-V reports serial ``000000000000`` until the portal assigns
+    one, and a hostname-matched row whose site differs is the CALIBRATION
+    stop (reported, never matched — spec R9 + the calibration caveat).
+    """
+    want = tag.strip().upper()
+    if not want:
+        return None
+    for row in rows:
+        if _row_site(row).upper() == want and _row_serial(row) != ZERO_SERIAL:
+            return row
+    return None
+
+
+def _observed_fields(rows: list[dict[str, Any]], tags: list[str],
+                     hostnames: list[str]) -> list[dict[str, Any]]:
+    """Non-secret observed row fields for failure diagnostics (spec §3:
+    the mechanism question must self-diagnose — site/hostname/serial/
+    model are reported, never a secret).  Prefers rows whose hostname
+    matches an expected appliance name, then rows carrying any pending
+    tag shape (a zero-serial row included: seen but not usable)."""
+    lowered_names = {name.lower() for name in hostnames if name}
+    wanted = {tag.strip().upper() for tag in tags if tag}
+    picked: list[dict[str, Any]] = []
+    for row in rows:
+        info = row.get("applianceInfo") or {}
+        entry = {
+            "site": _row_site(row) or None,
+            "hostname": _row_hostname(row) or None,
+            "serial": _row_serial(row) or None,
+            "model": (str(info.get("model")).strip()
+                      if isinstance(info, dict) and info.get("model") else None),
+            "hostname_match": _row_hostname(row).lower() in lowered_names,
+            "zero_serial": _row_serial(row) == ZERO_SERIAL,
+        }
+        if (entry["hostname_match"]
+                or (entry["site"] or "").upper() in wanted
+                or entry["zero_serial"]):
+            picked.append(entry)
+    if not picked:
+        picked = [{"site": None, "hostname": None, "serial": None,
+                   "model": None, "hostname_match": False,
+                   "zero_serial": False}]
+    return picked
+
+
+# --------------------------------------------------------- execute seams
+def ssh_exec(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
+    """One ssh command on the EVE host — the live seam (tests monkeypatch).
+
+    Delegates to :func:`eve_start.ssh_exec` (which reuses the
+    ``eve_lab`` transport env + :func:`eve_lab.ssh_connect`), so exactly
+    one ssh implementation exists in the repo.
+    """
+    from . import eve_start
+
+    return eve_start.ssh_exec(command, timeout=timeout)
+
+
+def open_console(host: str, port: int, *, connect_timeout: float = 10.0):
+    """Open the node's telnet console — the live seam (tests monkeypatch).
+
+    Default implementation is the IAC-aware in-repo client shared with
+    ``eve_start`` (:class:`pipeline.telnet_console.TelnetConsole`) — the
+    IAC rules exist exactly once (see that module's docstring).
+    """
+    from ..telnet_console import TelnetConsole
+
+    return TelnetConsole(host, int(port), connect_timeout=connect_timeout)
+
+
+def _portal_config(io: StageIO) -> tuple[str, str, str]:
+    """R1 — Cloud Portal account config, in-process ONLY.
+
+    ``GET /spPortal/config`` through the shared ledger (the record
+    carries method + path only — response bodies are never recorded).
+    The key and account name go straight into locals; the key is
+    immediately set into ``os.environ["CLOUD_PORTAL_ACCOUNT_KEY"]`` so
+    the existing ``scrub()`` blanks it in every downstream string.
+    The response dict itself never leaves this function.
+    """
+    config = io.call(STAGE, "orch", "GET", "/spPortal/config")
+    if not isinstance(config, dict):
+        raise ValueError(
+            "GET /spPortal/config answered an unusable shape "
+            f"({type(config).__name__}) — cannot register without the "
+            "Cloud Portal account key/name (values never recorded)"
+        )
+    registration = config.get("registration")
+    if not isinstance(registration, dict):
+        raise ValueError(
+            "GET /spPortal/config carries no 'registration' object — "
+            "cannot register without the Cloud Portal account key/name "
+            "(values never recorded)"
+        )
+    key = str(registration.get("key") or "").strip()
+    account = str(registration.get("account") or "").strip()
+    group = str(registration.get("group") or "").strip()
+    if not key or not account:
+        missing = [name for name, value in (("registration.key", key),
+                                            ("registration.account", account))
+                   if not value]
+        raise ValueError(
+            "Cloud Portal account config unusable: "
+            + ", ".join(missing)
+            + " missing from GET /spPortal/config — refusing to register "
+            "with a guessed credential (values never recorded)"
+        )
+    if not group:
+        # Fail FAST, before any console is opened: the Site TAG rides
+        # positionally after the group argument (pitfalls #21) and ECOS
+        # rejects empty-string arguments, so an empty group makes a
+        # tagged registration inexpressible — never guess a value.
+        raise ValueError(
+            "Cloud Portal account config carries an empty "
+            "registration.group — the Site TAG rides positionally after "
+            "the group argument and ECOS rejects \"\" arguments, so a "
+            "tagged registration cannot be built without it (set the "
+            "Cloud Portal group first; values never recorded)"
+        )
+    # The key becomes scrub-covered the moment it lands in env (spec R1).
+    os.environ["CLOUD_PORTAL_ACCOUNT_KEY"] = key
+    del config, registration  # the body never leaves this function
+    return key, account, group
+
+
+# -------------------------------------------------------------- execute
+def _execute(ctx: BuildContext, io: StageIO,
+             tags: dict[str, str]) -> dict[str, Any]:
+    """Live registration + discovery poll (spec §1.2, R1-R10).
+
+    Call order: EVE ssh env gate (before any connection) -> R1 portal
+    config (in-process) -> R9 pre-check discovery read (idempotency
+    fast path: a row already carrying the tag means ZERO console
+    writes for that appliance) -> R3-R8 console registration per
+    pending appliance -> R9 discovery poll until every tag appears.
+
+    Raises :class:`~pipeline.http.ConfigMissingError` (missing env),
+    the shared typed HTTP errors, or :class:`ValueError` (legible
+    refusal / loud failure diagnostics).  The account key and name
+    live in locals only — never a record, artifact, or summary.
+    """
+    from ..http import CallLedger, scrub
+    from . import eve_lab, orch_group
+
+    # ---- env gate: EVE ssh transport before ANY connection (E1 style)
+    host, _user, _key_path = eve_lab._ssh_env()
+
+    ledger = CallLedger()
+
+    def _adopt(before: int) -> None:
+        io.calls.extend(ledger.records[before:])
+
+    def _ssh(command: str, *, timeout: float = 90.0) -> str:
+        """One ledger-recorded ssh probe; a nonzero exit refuses loudly."""
+        before = len(ledger.records)
+        seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+        _adopt(before)
+        try:
+            status, out, err = ssh_exec(command, timeout=timeout)
+        except Exception as exc:
+            ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+            raise ValueError(
+                f"ssh exec on the EVE host failed: {scrub(exc)}") from exc
+        ok = status == 0
+        ledger.finish(seq, status=f"exit {status}", ok=ok,
+                      error=None if ok else scrub(err or out)[:300])
+        if not ok:
+            raise ValueError(
+                f"ssh command failed (exit {status}) on the EVE host: "
+                f"{command} :: {scrub((err or out)[:300])}")
+        return out
+
+    # ---- R1: Cloud Portal account config (in-process only) -----------
+    key, account, group = _portal_config(io)
+
+    # ---- R9 pre-check: discovery rows that already carry the tag ----
+    # One GET up front (it triggers a server-side refresh — documented):
+    # an appliance already discovered with its tag needs ZERO console
+    # writes (spec §4 fast path).
+    rows = orch_group._discovered_rows(
+        io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+    entries: dict[str, dict[str, Any]] = {}
+    pending: list[Appliance] = []
+    for appliance in ctx.appliances:
+        tag = tags[appliance]
+        row = match_discovered_row(rows, tag)
+        if row is not None:
+            entries[appliance] = {
+                "appliance": appliance,
+                "hostname": ctx.hostnames[appliance],
+                "tag": tag,
+                "already_registered": True,
+                "skip_reason": "discovery row already carries the tag",
+                "console_port": None,
+                "registered": True,
+                "tag_matches": True,
+                "cleared_previous_tag": None,
+                "discovery_id": row.get("id"),
+                "serial": _row_serial(row) or None,
+                "poll_attempts": 0,
+            }
+        else:
+            pending.append(appliance)
+
+    # ---- R3: console ports, re-read from ps every run ----------------
+    console_ports: dict[str, int] = {}
+    if pending:
+        out = _ssh("ps -eo args | grep qemu_wrapper | grep -v grep")
+        for line in out.splitlines():
+            name_match = _PS_NAME_RE.search(line)
+            port_match = _PORT_RE.search(line)
+            if not name_match or not port_match:
+                continue
+            name = name_match.group(1)
+            for appliance in pending:
+                role = appliance  # ec01 / ec02
+                if (console_ports.get(appliance) is None
+                        and _NAME_RE[role].search(name)
+                        and ctx.name.lower() in name.lower()):
+                    console_ports[appliance] = int(port_match.group(1))
+        for appliance in pending:
+            if console_ports.get(appliance) is None:
+                raise ValueError(
+                    f"no running qemu_wrapper console line matches "
+                    f"{appliance} (site {ctx.name!r}, expected-tag "
+                    f"{tags[appliance]}) in ps — the node is not running: "
+                    "run eve_start first (console ports are re-read from "
+                    "ps every run and never cached)"
+                )
+
+    # ---- R4-R8: console registration per pending appliance -----------
+    for appliance in pending:
+        entries[appliance] = _register_on_console(
+            ctx, io, ledger, _adopt, host, console_ports[appliance],
+            appliance, tags[appliance], key, account, group)
+
+    # ---- R9: discovery poll until every pending tag appears ----------
+    poll_started = time.monotonic()
+    attempts = 0
+    still_pending = list(pending)
+    matched_on: dict[str, int] = {}
+    last_rows: list[dict[str, Any]] = rows
+    while still_pending:
+        attempts += 1
+        last_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        for appliance in list(still_pending):
+            row = match_discovered_row(last_rows, tags[appliance])
+            if row is not None:
+                matched_on[appliance] = attempts
+                still_pending.remove(appliance)
+                entry = entries[appliance]
+                entry["discovery_id"] = row.get("id")
+                entry["serial"] = _row_serial(row) or None
+        if not still_pending:
+            break
+        if time.monotonic() - poll_started >= DISCOVERY_POLL_BUDGET_S:
+            break
+        time.sleep(DISCOVERY_POLL_INTERVAL_S)
+
+    if still_pending:
+        pending_tags = [tags[app] for app in still_pending]
+        raise ValueError(_poll_failure_text(
+            ctx, still_pending, pending_tags, attempts, last_rows))
+
+    for appliance in pending:
+        entry = entries[appliance]
+        entry["poll_attempts"] = matched_on[appliance]
+        entry["elapsed_s"] = round(
+            time.monotonic() - poll_started, 1)
+
+    return {
+        "code": ctx.code,
+        "account_config": {
+            "ok": True,
+            "source": ("GET /spPortal/config (in-process only — key/name "
+                       "values never recorded)"),
+        },
+        "appliances": [entries[appliance] for appliance in ctx.appliances],
+        "discovery": {
+            "precheck_rows": len(rows),
+            "polls": attempts,
+            "interval_s": DISCOVERY_POLL_INTERVAL_S,
+            "budget_s": DISCOVERY_POLL_BUDGET_S,
+            "side_effect": ("every GET triggers a server-side discovery "
+                            "refresh (documented read with a side effect)"),
+        },
+    }
+
+
+def _poll_failure_text(ctx: BuildContext, still_pending: list[Appliance],
+                       pending_tags: list[str], attempts: int,
+                       rows: list[dict[str, Any]]) -> str:
+    """The loud budget-expiry diagnostic (spec §3): observed NON-SECRET
+    fields only, and the calibration rule stated outright when a
+    hostname-matched row's site differs from the expected tag."""
+    hostnames = []
+    for appliance in still_pending:
+        hostnames.append(ctx.hostnames[appliance])
+        hostnames.append(f"{ctx.name}-{appliance}")
+    observed = _observed_fields(rows, pending_tags, hostnames)
+    parts = [
+        "discovery poll expired without every tag: still pending "
+        + ", ".join(f"{app} (tag {tag})"
+                    for app, tag in zip(still_pending, pending_tags))
+        + f" after {attempts} poll(s) within "
+        f"{DISCOVERY_POLL_BUDGET_S:.0f}s",
+        "observed non-secret rows: " + "; ".join(
+            f"site={row['site']!r} hostname={row['hostname']!r} "
+            f"serial={row['serial']!r} model={row['model']!r}"
+            + (" [zero-serial: seen but never usable]" if row["zero_serial"]
+               else "")
+            for row in observed),
+    ]
+    calibration = [row for row in observed
+                   if row["hostname_match"]
+                   and (row["site"] or "").upper()
+                   not in {tag.upper() for tag in pending_tags}]
+    if calibration:
+        parts.append(
+            "CALIBRATION STOP: a discovered row matches an expected "
+            "hostname but its applianceInfo.site does not equal the "
+            "derived tag — the registration-Site-arg mechanism did NOT "
+            "reproduce end to end. STOP and report this run; do NOT "
+            "approve (spec §0.1 calibration caveat)"
+        )
+    parts.append(
+        "registration reached the console but the Orchestrator never "
+        "discovered the row — check Cloud Portal registration state and "
+        "the EC-V's uplink before re-running")
+    return " — ".join(parts)
+
+
+# ------------------------------------------------- console failure seam
+def _console_tail(exc: BaseException, *, account: str = "") -> str:
+    """The REDACTED text of a console-seam failure — the only form that
+    may reach a ledger error field or a summary.
+
+    Two layers, matching the eve_start console-timeout precedent:
+
+    1. :func:`redact_console_text` over the scrubbed message —
+       whitespace-normalized echo drop (the ``system registration``
+       line, which carries the account KEY) + >=16-char alnum redaction;
+    2. an outright blank of the account NAME — it is a local, never an
+       env value, so ``scrub()`` does not know it.
+
+    Returns "" when redaction consumed everything (callers substitute a
+    legible placeholder naming the exception type).
+    """
+    text = redact_console_text(scrub_local(exc))
+    if account:
+        text = text.replace(account, "<REDACTED>")
+    return text.strip()
+
+
+def _console_failure(exc: BaseException, appliance: Appliance, port: int,
+                     *, account: str = "") -> ValueError:
+    """A console-seam ``TimeoutError``/``OSError`` -> a redacted,
+    legible :class:`ValueError`.
+
+    ``TelnetConsole.read_until``'s TimeoutError embeds the raw console
+    tail (``buf[-120:]``) — at registration time that tail carries the
+    echoed ``system registration`` line, and the account NAME is not in
+    env, so ``scrub()`` alone would let it escape the stage.  Converting
+    here keeps the message redacted AND makes ``run()``'s
+    ``except (HttpCallError, ValueError)`` map it to a failed
+    StageResult instead of letting the raw TimeoutError propagate.
+    """
+    tail = _console_tail(exc, account=account)
+    if not tail:
+        tail = (f"{type(exc).__name__} (captured console output "
+                "redacted — the tail carried the registration echo)")
+    return ValueError(
+        f"console interaction with {appliance} (port {port}) failed: "
+        f"{tail} — the console tail is echo-suppressed before it can "
+        "reach any record (spec §2.3)"
+    )
+
+
+def _register_on_console(ctx: BuildContext, io: StageIO,
+                         ledger: "CallLedgerLike",
+                         _adopt, host: str, port: int,
+                         appliance: Appliance, tag: str,
+                         key: str, account: str,
+                         group: str) -> dict[str, Any]:
+    """R4-R8 for ONE appliance: console login -> pre-check show ->
+    (only when needed) registration write -> write memory -> verify show.
+
+    Echo suppression applies to EVERY captured console string before
+    it can reach a record (see :func:`redact_console_text`); only
+    booleans and non-secret fields leave this function.  Console
+    ``TimeoutError``/``OSError`` from a read or a write is converted
+    to a redacted :class:`ValueError` (:func:`_console_failure`) so it
+    can never escape this stage raw.
+    """
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
+    _adopt(before)
+    session = None
+    try:
+        session, login_evidence, shell_prompt = _console_login(
+            host, port, appliance)
+
+        def _pace() -> None:
+            time.sleep(CONSOLE_PACE_S)
+
+        def _read() -> str:
+            """One prompt-bounded read, echo-suppressed on capture.
+
+            A read timeout/OSError carries the raw console tail in its
+            message — redacted and re-raised as ValueError, never
+            propagated raw (it would bypass scrub() for the NAME).
+            """
+            try:
+                raw = session.read_until(SHELL_PROMPT,
+                                         CONSOLE_READ_TIMEOUT_S)
+            except (TimeoutError, OSError) as exc:
+                raise _console_failure(exc, appliance, port,
+                                       account=account) from exc
+            return redact_console_text(raw)
+
+        def _send(line: str) -> None:
+            """One paced console write; a transport failure is redacted
+            the same way a read failure is (the line being sent may be
+            the registration command)."""
+            try:
+                session.send_line(line)
+            except (TimeoutError, OSError) as exc:
+                raise _console_failure(exc, appliance, port,
+                                       account=account) from exc
+
+        # ---- pre-check (idempotency flavor 2): is the tag already set?
+        _pace()
+        _send("show system registration")
+        pre_registered, pre_matches, pre_observed = \
+            _registration_state(_read(), tag)
+        entry: dict[str, Any] = {
+            "appliance": appliance,
+            "hostname": ctx.hostnames[appliance],
+            "tag": tag,
+            "already_registered": False,
+            "console_port": port,
+            "console_login_evidence": login_evidence,
+            "console_prompt_evidence": shell_prompt,
+            "registered": False,
+            "tag_matches": False,
+            "cleared_previous_tag": None,
+        }
+        if pre_matches:
+            # The console already carries the expected tag: skip the
+            # registration line entirely (zero writes, spec §4).
+            entry["already_registered"] = True
+            entry["skip_reason"] = "console already shows the expected tag"
+            entry["registered"] = True
+            entry["tag_matches"] = True
+            ledger.finish(seq, status="already-registered", ok=True)
+            return entry
+
+        # ---- registration write (R5-R7) --------------------------------
+        _pace()
+        _send("configure terminal")
+        _read()
+        if pre_registered and pre_observed:
+            # A DIFFERENT tag is set: the documented clear path first
+            # (spec §4) — `no system registration`, then re-set.
+            _pace()
+            _send("no system registration")
+            _read()
+            entry["cleared_previous_tag"] = pre_observed
+        _pace()
+        # Built in-process, sent, never logged: the echoed line is
+        # dropped from every capture (echo suppression, spec R6).
+        _send(registration_line(key, account, group, tag))
+        reply = _read()
+        if _UNRECOGNIZED_RE.search(reply):
+            raise ValueError(
+                f"the console rejected the registration line for "
+                f"{appliance} ('Unrecognized command' in the reply, "
+                "redacted) — check the ECOS registration syntax against "
+                "pipeline.md phase 8 (the reply is never recorded)"
+            )
+        _pace()
+        _send("write memory")
+        _read()
+
+        # ---- R8: verify — the show output ECHOES THE KEY: redacted on
+        # capture, booleans only.
+        _pace()
+        _send("show system registration")
+        _registered, tag_matches, _observed = \
+            _registration_state(_read(), tag)
+        if not tag_matches:
+            raise ValueError(
+                f"registration verification failed for {appliance}: "
+                "'show system registration' (redacted, booleans only) "
+                "does not show the expected tag after the write — the "
+                "registration did not stick; nothing is approved"
+            )
+        entry["registered"] = True   # tag_matches implies a live registration
+        entry["tag_matches"] = tag_matches
+        ledger.finish(seq, status="registered", ok=True)
+        return entry
+    except Exception as exc:
+        if ledger.records[seq - 1]["ok"] is None:
+            # The telnet ledger error field carries REDACTED text only
+            # (fix: a raw console TimeoutError tail must not ride here).
+            error = _console_tail(exc, account=account)
+            ledger.finish(
+                seq, status="console-failed", ok=False,
+                error=error or f"{type(exc).__name__} (console output "
+                               "redacted — the captured tail carried "
+                               "the registration echo)")
+        raise
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # pragma: no cover - best-effort
+                pass
+
+
+def scrub_local(exc: BaseException) -> str:
+    """Scrub an exception text without importing pipeline.http twice."""
+    from ..http import scrub
+
+    return scrub(exc)
+
+
+def _console_login(host: str, port: int, appliance: Appliance):
+    """R4 — console session at a shell prompt, admin/admin, at most
+    :data:`LOGIN_ATTEMPTS` attempts.
+
+    A rejected login (the password prompt never appears — the console
+    loops back to ``login:``) is retried ONCE, then the stage STOPS
+    with a loud refusal naming the credential problem.  Factory
+    credentials only: an enrolled box needs its stored appliance
+    credential, which this stage will never guess (pitfalls #21).
+    """
+    last = "never connected"
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        session = None
+        try:
+            session = open_console(host, port)
+            prompt_line = session.read_until(
+                LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            session.send_line(CONSOLE_USER)
+            session.read_until(PASSWORD_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            session.send_line(CONSOLE_PASSWORD)
+            shell_prompt = session.read_until(
+                SHELL_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            return session, prompt_line.strip()[:120], shell_prompt.strip()[:120]
+        except Exception as exc:
+            # The raw tail may carry console bytes — redact it the same
+            # way the mid-registration seam does (never a secret in the
+            # refusal message or the telnet ledger error).
+            last = (f"{type(exc).__name__}: "
+                    + (_console_tail(exc) or "console output redacted"))
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - best-effort
+                    pass
+            if attempt < LOGIN_ATTEMPTS:
+                time.sleep(CONSOLE_PACE_S)
+    raise ValueError(
+        f"console login for {appliance} (port {port}) failed after "
+        f"{LOGIN_ATTEMPTS} attempts with the FACTORY credential "
+        f"admin/admin ({last}) — the box may already be enrolled and "
+        "needs its stored appliance credential. NO other credential "
+        "will be tried: fix the credential source and re-run "
+        "(pitfalls #21)"
+    )
+
+
+def _execute_summary(base: str, detail: dict[str, Any]) -> str:
+    """Human-readable execute summary (report.json + CLI line)."""
+    parts = [base]
+    registered = [entry["appliance"] for entry in detail["appliances"]
+                  if not entry.get("already_registered")]
+    already = [entry["appliance"] for entry in detail["appliances"]
+               if entry.get("already_registered")]
+    if registered:
+        tags = ", ".join(
+            f"{entry['appliance']}={entry['tag']}"
+            for entry in detail["appliances"]
+            if entry["appliance"] in registered)
+        parts.append(f"registered on console: {tags}")
+    if already:
+        parts.append("already registered (zero console writes): "
+                     + ", ".join(already))
+    polls = detail["discovery"]["polls"]
+    if polls:
+        parts.append(f"every tag discovered on poll {polls}/{polls} "
+                     "(applianceInfo.site; zero-serial rows never "
+                     "counted)")
+    else:
+        parts.append("every tag already in discovery (zero polls)")
+    return "; ".join(parts)
+
+
+def run(ctx: BuildContext, io: StageIO) -> StageResult:
+    """Plan the EC-V registration; execute it against live consoles."""
+    tags = ctx.expected_tags  # shared derivation (R2)
+    plan_artifact = io.write_json(
+        "ecv-register-plan.json", _registration_plan(ctx, tags))
+    artifacts = [plan_artifact]
+    base = (f"EC-V registration plan for {ctx.code}: "
+            + ", ".join(f"{app}={tags[app]}" for app in ctx.appliances)
+            + " (console registration + discovery poll)")
+
+    if io.dry_run:
+        # Byte-identical dry-run output: the live console/http wiring
+        # lives only in the execute block below.
+        return StageResult(STAGE, True, artifacts, base)
+
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io, tags)
+    except (HttpCallError, ValueError) as exc:
+        # Every interaction up to the failure is already recorded in
+        # io.calls; the mapped error text rides the summary, the dry-run
+        # artifacts stay on disk, no execute artifact is written.
+        return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("ecv-register-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _execute_summary(base, detail))

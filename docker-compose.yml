@@ -23,6 +23,13 @@ services:
       # in-process by the stage's login body — never a record or log.
       - EVE_API_USER=${EVE_API_USER:-}
       - EVE_API_PASS=${EVE_API_PASS:-}
+      # Cloud Portal account key (issue #33 follow-up, ecv_register).
+      # Normally NOT set here: the stage fetches it in-process from the
+      # Orchestrator (GET /gms/rest/spPortal/config) right before use.
+      # The passthrough exists only for an operator who prefers to
+      # pre-seed it; the stage's fetch overwrites whatever is present.
+      # The VALUE is scrubbed from every record/log/artifact either way.
+      - CLOUD_PORTAL_ACCOUNT_KEY=${CLOUD_PORTAL_ACCOUNT_KEY:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik

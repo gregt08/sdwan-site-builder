@@ -245,6 +245,31 @@ class BuildContext:
         return f"{self.name}-vEX"
 
     @property
+    def expected_tags(self) -> dict[str, str]:
+        """Per-appliance expected Cloud Portal tag (shared, one source).
+
+        Moved here (2026-12-07, issue #33 ecv_register) from the two
+        identical stage-local copies (``orch_group._expected_tags`` /
+        ``preconfig_ztp._expected_tags``) so the approval matcher
+        (orch_group), the preconfig stager (preconfig_ztp) and the
+        console registrator (ecv_register) can never drift.
+
+        An explicit ``appliance_tags`` manifest value overrides; a
+        missing/blank value DEFAULTS to the site-code convention
+        ``<CODE>-EC0n`` — exactly the tag the scripted EC-V registration
+        assigns (Greg 2026-12-07: no manual tag entry).  Matching stays
+        TAG-based, never serial: a fresh EC-V reports ``000000000000``
+        until the Cloud Portal registers it.
+        """
+        raw = self.manifest.get("appliance_tags") or {}
+        tags = {app: str(raw.get(app) or "").strip()
+                for app in self.appliances}
+        for app in self.appliances:
+            if not tags[app] and self.code:
+                tags[app] = f"{self.code}-{app.upper()}"
+        return tags
+
+    @property
     def site_notes(self) -> str:
         """Mist site notes — the exact format used by the proven creates."""
         return f"Site code: {self.code}\nLab LAN: {self.lan_net}"

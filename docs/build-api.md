@@ -3,7 +3,7 @@
 The web app can run the deterministic site-build pipeline for any saved site, in-process, from a button — in two modes (issue #33 chunk 10):
 
 - **dry run** (default): artifacts only, zero network.
-- **execute**: the same manifest through the live stage wiring — real API calls to the Aruba EdgeConnect Orchestrator and Mist clouds, an SSH upload of the transformed lab to the EVE-NG server, then a **scripted boot of that lab via the EVE web API** (the `eve_start` stage: staggered node starts, and every EC-V / vEX console must reach a login prompt before the run proceeds).
+- **execute**: the same manifest through the live stage wiring — real API calls to the Aruba EdgeConnect Orchestrator and Mist clouds, an SSH upload of the transformed lab to the EVE-NG server, a **scripted boot of that lab via the EVE web API** (the `eve_start` stage: staggered node starts, and every EC-V / vEX console must reach a login prompt before the run proceeds), and then the **scripted EC-V registration** (the `ecv_register` stage: each EC-V's console is driven through `system registration <key> "<account>" <group> <TAG>` with the derived `CODE-EC0n` site tag, and Orchestrator discovery is polled until rows carrying those tags appear).
 
 ## Endpoints
 
@@ -51,12 +51,26 @@ Execute mode reads its provider config from the environment (docker-compose pass
 
 | Provider | Vars | Used by |
 |---|---|---|
-| Orchestrator | `ORCH_HOST`, `ORCH_API_KEY` | orch_group, orch_deploy, preconfig_ztp, orch_extras |
+| Orchestrator | `ORCH_HOST`, `ORCH_API_KEY` | orch_group, orch_deploy, preconfig_ztp, orch_extras, **ecv_register** (portal config + discovery poll) |
 | Mist | `MIST_TOKEN`, `MIST_ORG_ID` | mist_site, mist_switch_template |
-| EVE (SSH) | `EVE_HOST`, `EVE_SSH_USER`, `EVE_SSH_KEY` | eve_lab (first stage in both lanes) |
+| EVE (SSH) | `EVE_HOST`, `EVE_SSH_USER`, `EVE_SSH_KEY` | eve_lab (first stage in both lanes), **ecv_register** (console-port `ps` read) |
 | EVE (web API) | `EVE_HOST`, `EVE_API_USER`, `EVE_API_PASS` | eve_start (boots the uploaded lab; both lanes) |
 
+`CLOUD_PORTAL_ACCOUNT_KEY` is **fetched, not configured**: `ecv_register` reads it in-process from `GET /gms/rest/spPortal/config` right before use and sets it into the environment itself, so the existing scrubber blanks it from every downstream record. Compose passes the variable through only so an operator *may* pre-seed it; the stage's fetch overwrites whatever is present, and the value never reaches a record, summary, artifact, or log either way.
+
 `EVE_SSH_KEY` is a path to the private key inside the container; the key value is only ever read by paramiko at connect time and never reaches a record, summary, or log line. `EVE_API_USER` / `EVE_API_PASS` are the EVE web-API login (the dedicated API identity, sourced once from the operator vault — the container never reads the vault itself); the password rides the in-process login body only, and the session cookies it buys live in memory for the duration of the stage — cookie *names* appear in the execute artifact, cookie *values* never reach a record, summary, or log line. The EVE host presents a self-signed certificate: TLS verification is disabled for the EVE web API only, as a documented lab-only exception (it is never disabled for the Orchestrator or Mist).
+
+## The `ecv_register` stage (EC-V activation 2/2)
+
+Runs in **both lanes**, right after `eve_start`, before `orch_group` (approval needs discovery, and discovery needs registration). Per appliance:
+
+1. `GET /gms/rest/spPortal/config` — in-process only; `registration.key` / `registration.account` never recorded.
+2. Console login (`admin`/`admin` factory; two attempts, then a loud refusal — no guessing), `show system registration` pre-check (skip every write when the expected tag is already set), `configure terminal`, `system registration <KEY> "<Account Name>" <group> <TAG>` — the tag is the derived `CODE-EC0n` value and rides LAST — then `write memory` and a redacted verify (`show system registration` **echoes the key**: its output is never recorded verbatim, only booleans).
+3. Poll `GET /gms/rest/appliance/discovered` (15 s cadence, 10-minute shared budget) until each appliance's row shows `applianceInfo.site == TAG` with a real serial. A fresh EC-V reports serial `000000000000` until the Cloud Portal assigns one — such rows are seen but **never treated as success**.
+
+**Discovery-poll side effect:** every `GET /appliance/discovered` triggers a server-side discovery refresh before returning — a read with a documented side effect, acceptable at the 15 s poll cadence.
+
+**Calibration caveat (first live run):** the tag mechanism — the console registration's Site argument becoming `applianceInfo.site` — is the operator-confirmed hypothesis (live-verified on approved rows: `Pittsgrove2` / `Orlando1` / `yoder`; the Orchestrator exposes no write that sets the field). The **first live `ecv_register` run is the end-to-end calibration**: if a discovered row's `applianceInfo.site` does not equal the derived tag, the stage **stops and reports the observed non-secret fields instead of approving**. Never approve through a calibration mismatch.
 
 ## Stop-on-failure semantics (execute)
 

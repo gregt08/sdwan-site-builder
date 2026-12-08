@@ -1,0 +1,1330 @@
+"""Issue #33 real-world follow-up — ecv_register execute: scripted EC-V
+console registration + discovery poll (spec ``ecv-activation-spec.md``
+§1.2 calls R1-R10; test plan §7.3 items 3-4).
+
+Mocked seams ONLY: the module-level ``ssh_exec`` (ps port discovery) and
+``open_console`` (telnet session) are monkeypatched, and the orch HTTP
+calls ride the shared ``pipeline.http.urllib_transport`` seam through a
+real :class:`ExecuteHttp` — so NO test ever opens a socket and the
+autouse conftest fence stays untouched and untripped.
+
+Covers the stage acceptance criteria:
+
+1. happy path — portal config fetch (in-process only) -> discovery
+   pre-check -> ONE ps port read -> per-appliance console login ->
+   pre-check show -> configure terminal -> `system registration <KEY>
+   "<Account>" <group> <TAG>` -> write memory -> verify show ->
+   discovery poll returning the tags on poll 3; EXACT console line
+   sequence and ledger sequence asserted;
+2. SECRET-ECHO GUARD — the fake console echoes the sent registration
+   line (worst case: whitespace-mangled) and the verify show prints
+   the account key: neither the key nor the account name ever reaches
+   an artifact, summary, ledger record, or report;
+3. idempotency — discovery already carries the tag -> ZERO console
+   writes; the console pre-check already shows the tag -> the
+   registration line is never sent (``already_registered``);
+4. zero-serial — a discovered row with serial ``000000000000`` NEVER
+   satisfies the poll, and budget expiry fails LOUDLY with the
+   observed non-secret fields;
+5. calibration stop — a hostname-matched row whose
+   ``applianceInfo.site`` differs from the derived tag is reported as
+   a CALIBRATION STOP, never matched as success;
+6. wrong console tag — the documented clear path
+   (``no system registration``) then re-set; empty trailing tokens are
+   omitted, never sent as ``""``;
+7. missing env — legible ConfigMissingError naming the vars BEFORE
+   any transport call;
+8. shared tag helper — ``BuildContext.expected_tags`` is the ONE
+   derivation (orch_group / preconfig_ztp wrappers agree), and
+   orch_group's row matcher reads the live-verified
+   ``applianceInfo.site`` carrier.
+"""
+from __future__ import annotations
+
+import io as io_module
+import json
+import os
+import urllib.error
+from email import message as email_message
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipeline import build_site
+from pipeline.ctx import BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import (
+    DECLARATIVE_STAGES,
+    STAGE_ORDER,
+    StageIO,
+    stages_for_lane,
+)
+from pipeline.stages import ecv_register, orch_group, preconfig_ztp
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_LAB = REPO_ROOT / "tests" / "fixtures" / "spr1" / "Yoder-Taylor.unl"
+ORCH_BASE = "https://orch.example/gms/rest"
+
+#: Obviously-fake Cloud Portal credentials — never real values, never
+#: printed by a passing test (the guard tests prove they never reach a
+#: record).  The KEY is 32-ch alnum-shaped like the live one (probe 2).
+PORTAL_KEY = "FAKEPORTALKEY0123456789ABCDE1"
+PORTAL_ACCOUNT = "Fake Portal Account chunk12"
+PORTAL_GROUP = "fakegroup1"
+
+#: EVE ssh transport env — the stage's env gate (E1 style) needs these
+#: BEFORE any connection; values ride the ps/telnet ledger paths
+#: scrubbed.
+EVE_ENV: dict[str, str] = {
+    "EVE_HOST": "eve-host-fake-ecvreg",
+    "EVE_SSH_USER": "root",
+    "EVE_SSH_KEY": "/keys/fake-ed25519-ecvreg",  # a PATH, never a value
+}
+
+#: Execute-mode provider env for the build-level test (run_build builds
+#: the registry from env before any stage runs).
+PROVIDER_ENV: dict[str, str] = {
+    "ORCH_HOST": "https://orch.example/",
+    "ORCH_API_KEY": "fake-orch-key-ecvreg",
+    "MIST_TOKEN": "fake-mist-token-ecvreg",
+    "MIST_ORG_ID": "org-uuid-ecvreg",
+}
+
+NODE_PORTS: dict[str, int] = {
+    "Spring-Taylor-ecv01": 51701,
+    "Spring-Taylor-ecv02": 51702,
+}
+
+DISCOVERED_ROWS: list[dict[str, Any]] = [
+    {"id": 91, "applianceInfo": {"site": "SPR1-EC01",
+                                  "serial": "1111222233334444",
+                                  "hostname": "Spring-Taylor-EC01"}},
+    {"id": 92, "applianceInfo": {"site": "SPR1-EC02",
+                                  "serial": "5555666677778888",
+                                  "hostname": "Spring-Taylor-EC02"}},
+]
+
+
+def _readable(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _readable(SOURCE_LAB), reason="source lab fixture missing",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_portal_key_env():
+    """The stage sets os.environ['CLOUD_PORTAL_ACCOUNT_KEY'] in-process
+    (spec R1); restore the variable so no test leaks it to its peers."""
+    saved = os.environ.get("CLOUD_PORTAL_ACCOUNT_KEY")
+    yield
+    if saved is None:
+        os.environ.pop("CLOUD_PORTAL_ACCOUNT_KEY", None)
+    else:
+        os.environ["CLOUD_PORTAL_ACCOUNT_KEY"] = saved
+
+
+# ------------------------------------------------------------- fixtures
+def spring_manifest(**overrides: Any) -> dict[str, Any]:
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-05T20:00:00Z",
+        "site": {
+            "name": "Spring-Taylor",
+            "code": "SPR1",
+            "address": "1701 E Mossy Oaks Rd, Spring, TX 77389",
+            "country_code": "US",
+            "timezone": "America/Chicago",
+            "lat": 30.0927438,
+            "lng": -95.4546079,
+            "geocode_needed": False,
+            "notes": "",
+        },
+        "lan": {
+            "cidr": "192.168.248.0/24",
+            "vlan": 248,
+            "gateway": "192.168.248.1",
+            "ec01_ip": "192.168.248.2",
+            "ec02_ip": "192.168.248.3",
+        },
+        "edge_ha": True,
+        "deployment_type": "edge_ha",
+        "vrrp": {
+            "instances": [
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
+            ],
+            "ec01_priority": 200,
+            "ec02_priority": 128,
+        },
+        "wan_labels": {
+            "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+            "ec02": ["LOCAL_INET2", "LOCAL_INET"],
+        },
+        "region": "NorthAmerica",
+        "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
+        "base_license_tier": {"display": "Unlimited",
+                              "bandwidth": 1000000000},
+        "advanced_security_license": True,
+        "ids_mode": "ips_lookaside",
+        "hpe_sse": True,
+        "mist_onboarding": True,
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def make_ctx(**manifest_overrides: Any) -> BuildContext:
+    return BuildContext.from_manifest(
+        spring_manifest(**manifest_overrides), source_lab=SOURCE_LAB)
+
+
+def set_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in EVE_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+def clear_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in EVE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Neutralize every pace/poll sleep and record its duration."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(ecv_register.time, "sleep",
+                        lambda seconds: sleeps.append(seconds))
+    return sleeps
+
+
+def portal_config() -> dict[str, Any]:
+    return {"registration": {"key": PORTAL_KEY, "account": PORTAL_ACCOUNT,
+                             "group": PORTAL_GROUP}}
+
+
+def ok(payload: Any) -> tuple[str, int, bytes]:
+    return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+
+def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        ORCH_BASE + "/x", code, f"HTTP {code}",
+        email_message.Message(), io_module.BytesIO(body),
+    )
+
+
+# ---------------------------------------------------------------- fakes
+class FakeTransport:
+    """The urllib_transport seam fake: records calls, replays outcomes
+    in order (the same pattern as the other orch-stage suites)."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+        self.outcomes: list[Any] = []
+
+    def add(self, *outcomes: Any) -> "FakeTransport":
+        self.outcomes.extend(outcomes)
+        return self
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        headers = {key.lower(): value for key, value
+                   in request.header_items()}
+        self.seen.append({
+            "method": request.get_method(),
+            "url": request.full_url,
+            "headers": headers,
+            "body": request.data,
+            "timeout": timeout,
+        })
+        if not self.outcomes:
+            return 200, b"{}"
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        _tag, status, body = outcome
+        return status, body
+
+
+class FakeSsh:
+    """The ssh seam fake: one full qemu_wrapper ps answer."""
+
+    def __init__(self, *, ports: dict[str, int] | None = None,
+                 empty: bool = False) -> None:
+        self.ports = ports if ports is not None else dict(NODE_PORTS)
+        self.empty = empty
+        self.calls: list[str] = []
+
+    def __call__(self, command: str, *,
+                 timeout: float = 90.0) -> tuple[int, str, str]:
+        self.calls.append(command)
+        if self.empty:
+            return 0, "", ""
+        lines = "".join(
+            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
+            for name, port in self.ports.items())
+        return 0, lines, ""
+
+
+class FakeSession:
+    """One scripted console session: reads pop a fixed script, sends are
+    recorded.  Reads assert the landmark so a wrong sequence fails
+    loudly."""
+
+    def __init__(self, script: list[str]) -> None:
+        self.script = list(script)
+        self.sent: list[str] = []
+        self.closed = False
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        assert self.script, "unexpected extra console read"
+        text = self.script.pop(0)
+        assert pattern in text, \
+            f"console landmark {pattern!r} not scripted in {text!r}"
+        return text
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class RejectingSession:
+    """A console that never presents the password prompt (login loops
+    back) — the factory login-rejection world."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.closed = False
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        if pattern == "login:":
+            return "Spring-Taylor-ecv01 login:"
+        raise TimeoutError(
+            f"console never showed {pattern!r} (Login incorrect, fake)")
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01#") -> str:
+    """A (worst-case) `show system registration` reply: echoes the
+    command, prints the account key verbatim, names the site."""
+    return ("show system registration\n"
+            "  Account Key   :  " + PORTAL_KEY + "\n"
+            "  Account Name  : " + PORTAL_ACCOUNT + "\n"
+            "  Group         : " + PORTAL_GROUP + "\n"
+            "  Site          : " + site + "\n"
+            + prompt)
+
+
+#: The registration ECHO, whitespace-mangled on purpose (pitfalls #18):
+#: exact-match redaction must NOT be what saves the secret.
+def registration_echo(appliance: str, tag: str) -> str:
+    return ("  system   registration   " + PORTAL_KEY + '  "'
+            + PORTAL_ACCOUNT + '"  ' + PORTAL_GROUP + "  " + tag + "\n"
+            "Registration accepted\n"
+            f"Spring-Taylor-{appliance}#")
+
+
+def fresh_console_script(appliance: str, tag: str) -> list[str]:
+    """The happy-path console script: fresh box (no registration), full
+    registration write, verify show carrying the tag."""
+    node = f"Spring-Taylor-{appliance}"
+    return [
+        f"{node} login:",
+        "Password:",
+        f"{node}#",
+        # pre-check show: nothing registered yet
+        "show system registration\n"
+        "No registration configured\n"
+        f"{node}#",
+        "(config)#",
+        registration_echo(appliance, tag),
+        "Configuration saved\n" + f"{node}#",
+        show_block(tag, prompt=f"{node}#"),
+    ]
+
+
+def already_tagged_script(appliance: str, tag: str) -> list[str]:
+    """The idempotency-flavor-2 console script: the pre-check show
+    already carries the expected tag."""
+    node = f"Spring-Taylor-{appliance}"
+    return [
+        f"{node} login:",
+        "Password:",
+        f"{node}#",
+        show_block(tag, prompt=f"{node}#"),
+    ]
+
+
+def wrong_tag_script(appliance: str, old_tag: str, tag: str) -> list[str]:
+    """The clear-path console script: a DIFFERENT tag is set (with a
+    live registration), so `no system registration` precedes the
+    re-set."""
+    node = f"Spring-Taylor-{appliance}"
+    return [
+        f"{node} login:",
+        "Password:",
+        f"{node}#",
+        show_block(old_tag, prompt=f"{node}#"),
+        "(config)#",
+        "no system registration\n(config)#",
+        registration_echo(appliance, tag),
+        "Configuration saved\n" + f"{node}#",
+        show_block(tag, prompt=f"{node}#"),
+    ]
+
+
+class FakeConsole:
+    """The open_console seam fake: scripted sessions per port."""
+
+    def __init__(self, scripts: dict[int, list[str]] | None = None,
+                 reject: bool = False) -> None:
+        self.scripts = dict(scripts or {})
+        self.reject = reject
+        self.opens: list[tuple[str, int]] = []
+        self.sessions: list[FakeSession | RejectingSession] = []
+
+    def __call__(self, host: str, port: int, *,
+                 connect_timeout: float = 10.0) -> FakeSession:
+        self.opens.append((host, port))
+        if self.reject:
+            session: Any = RejectingSession()
+        else:
+            session = FakeSession(self.scripts[int(port)])
+        self.sessions.append(session)
+        return session
+
+
+def install_seams(monkeypatch: pytest.MonkeyPatch, *,
+                  ssh: FakeSsh | None = None,
+                  console: FakeConsole | None = None,
+                  ) -> tuple[FakeSsh, FakeConsole]:
+    ssh = ssh or FakeSsh()
+    console = console or FakeConsole()
+    monkeypatch.setattr(ecv_register, "ssh_exec", ssh)
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    return ssh, console
+
+
+def make_io(tmp_path: Path, fake: FakeTransport) -> StageIO:
+    """Direct StageIO seam: injected ExecuteHttp + fake transport."""
+    ledger = CallLedger()
+    provider = Provider(name="orch", base=ORCH_BASE,
+                        headers={"X-Auth-Token": "fake-orch-key-ecvreg"})
+    return StageIO(dry_run=False, out_dir=tmp_path / "out",
+                   http=ExecuteHttp({"orch": provider}, ledger,
+                                    transport=fake))
+
+
+def execute_detail(tmp_path: Path) -> dict[str, Any]:
+    return json.loads(
+        (tmp_path / "out" / "ecv-register-execute.json").read_text(
+            encoding="utf-8"))
+
+
+def no_secrets_anywhere(*texts: str) -> None:
+    """The SECRET-ECHO GUARD: neither the fixture account key nor the
+    account name (both echoed by the fake console, worst case) ever
+    reaches a record, summary, or artifact."""
+    for text in texts:
+        assert PORTAL_KEY not in text
+        assert PORTAL_ACCOUNT not in text
+
+
+def happy_outcomes() -> tuple[Any, ...]:
+    """Portal config + empty pre-check + polls 1-2 empty + poll 3 rows."""
+    return (
+        ok(portal_config()),   # 1 GET /spPortal/config
+        ok([]),               # 2 discovery pre-check
+        ok([]),               # 3 poll 1
+        ok([]),               # 4 poll 2
+        ok(DISCOVERED_ROWS),  # 5 poll 3 -> both tags
+    )
+
+
+def happy_console_scripts() -> dict[int, list[str]]:
+    return {
+        NODE_PORTS["Spring-Taylor-ecv01"]:
+            fresh_console_script("ecv01", "SPR1-EC01"),
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    }
+
+
+# ---------------------------------------------------------- happy path
+def test_execute_happy_path_console_sequence_and_poll3(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC1: R1 portal config -> R9 pre-check -> ONE ps read -> console
+    login + registration per appliance (EXACT line sequence) -> verify
+    show -> poll-3 discovery match; artifact booleans; no secrets."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    fake = FakeTransport().add(*happy_outcomes())
+    console = FakeConsole(happy_console_scripts())
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert result.artifacts == ["ecv-register-plan.json",
+                                "ecv-register-execute.json"]
+    assert fake.outcomes == []  # every scripted call consumed, in order
+
+    # ---- exact orch call sequence -------------------------------
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", ORCH_BASE + "/spPortal/config"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+    ]
+
+    # ---- ONE ps read for both appliances, re-read shape ------------
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+
+    # ---- EXACT console line sequence per appliance ------------------
+    ec01, ec02 = console.sessions
+    assert ec01.sent == [
+        "admin", "admin",
+        "show system registration",
+        "configure terminal",
+        f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+        f"{PORTAL_GROUP} SPR1-EC01",
+        "write memory",
+        "show system registration",
+    ]
+    assert ec02.sent == [
+        "admin", "admin",
+        "show system registration",
+        "configure terminal",
+        f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+        f"{PORTAL_GROUP} SPR1-EC02",
+        "write memory",
+        "show system registration",
+    ]
+    assert all(session.closed for session in console.sessions)
+
+    # ---- ledger: shared record shape, every call ok -------------------
+    calls = io.calls
+    assert [call["method"] for call in calls] == [
+        "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
+        "GET", "GET", "GET",
+    ]
+    assert all(call["ok"] is True for call in calls)
+    assert all(call["stage"] == "ecv_register" for call in calls)
+    # the R1 record carries the PATH only — the body never lands
+    assert calls[0]["path"] == "/spPortal/config"
+    # ssh/telnet records: local ledger (seq restarts), scrubbed host
+    assert calls[2]["status"] == "exit 0"
+    assert calls[3]["path"] == "<EVE_HOST>:51701"
+    assert calls[3]["status"] == "registered"
+    assert calls[4]["path"] == "<EVE_HOST>:51702"
+    # polls: the shared ExecuteHttp ledger continues 3,4,5
+    assert [call["seq"] for call in calls[5:]] == [3, 4, 5]
+
+    # ---- artifact booleans (R10) ---------------------------------------
+    detail = execute_detail(tmp_path)
+    assert detail["code"] == "SPR1"
+    assert detail["account_config"]["ok"] is True
+    assert detail["discovery"]["polls"] == 3
+    entry01, entry02 = detail["appliances"]
+    assert entry01["appliance"] == "ec01"
+    assert entry01["tag"] == "SPR1-EC01"
+    assert entry01["already_registered"] is False
+    assert entry01["console_port"] == 51701
+    assert entry01["registered"] is True
+    assert entry01["tag_matches"] is True
+    assert entry01["cleared_previous_tag"] is None
+    assert entry01["discovery_id"] == 91
+    assert entry01["serial"] == "1111222233334444"
+    assert entry01["poll_attempts"] == 3
+    assert entry02["discovery_id"] == 92
+    assert entry02["poll_attempts"] == 3
+
+    # ---- summary ---------------------------------------------------------
+    assert result.summary.startswith("EC-V registration plan for SPR1")
+    assert "registered on console: ec01=SPR1-EC01, ec02=SPR1-EC02" \
+        in result.summary
+    assert "every tag discovered on poll 3/3" in result.summary
+
+    # ---- AC2: SECRET-ECHO GUARD — echoed key/name reach nothing --------
+    no_secrets_anywhere(result.summary, json.dumps(calls),
+                        json.dumps(detail))
+    for artifact in (tmp_path / "out").glob("*.json"):
+        no_secrets_anywhere(artifact.read_text(encoding="utf-8"))
+    # the key IS in the environment (scrub-covered), never in a record
+    assert os.environ.get("CLOUD_PORTAL_ACCOUNT_KEY") == PORTAL_KEY
+    assert "<CLOUD_PORTAL_ACCOUNT_KEY>" not in json.dumps(detail)
+
+    # paced writes: one pace before every console line after login
+    # (pre-check show, configure, registration, write memory, verify
+    # show — 5 per appliance), then the two 15 s poll waits
+    assert sleeps == [1.0] * 10 + [15.0, 15.0]
+
+
+# -------------------------------------------------- idempotency flavors
+def test_idempotent_discovery_precheck_zero_console_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC3 flavor 1: the pre-check discovery read already carries both
+    tags -> ZERO console writes (no ps, no telnet, no registration), a
+    discovery fast-path entry per appliance, zero polls."""
+    set_eve_env(monkeypatch)
+    fake = FakeTransport().add(ok(portal_config()), ok(DISCOVERED_ROWS))
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert ssh.calls == [] and console.opens == []   # ZERO console work
+    assert len(io.calls) == 2                          # config + pre-check
+    detail = execute_detail(tmp_path)
+    assert detail["discovery"]["polls"] == 0
+    for entry in detail["appliances"]:
+        assert entry["already_registered"] is True
+        assert entry["registered"] is True
+        assert entry["tag_matches"] is True
+        assert entry["console_port"] is None
+        assert entry["poll_attempts"] == 0
+        assert entry["serial"] in ("1111222233334444",
+                                    "5555666677778888")
+    assert "already registered (zero console writes): ec01, ec02" \
+        in result.summary
+    assert "every tag already in discovery (zero polls)" in result.summary
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+def test_idempotent_console_already_tagged_skips_registration_line(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC3 flavor 2: discovery shows nothing, but the console pre-check
+    already carries the expected tag -> the registration line is NEVER
+    sent (no writes at all), the poll still converges on poll 2."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),               # pre-check: nothing discovered yet
+        ok([]),               # poll 1
+        ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+    )
+    console = FakeConsole({
+        NODE_PORTS["Spring-Taylor-ecv01"]:
+            already_tagged_script("ecv01", "SPR1-EC01"),
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            already_tagged_script("ecv02", "SPR1-EC02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    for session in console.sessions:
+        # login + pre-check show ONLY — no registration, no write memory
+        assert session.sent == ["admin", "admin",
+                                "show system registration"]
+    detail = execute_detail(tmp_path)
+    for entry in detail["appliances"]:
+        assert entry["already_registered"] is True
+        assert entry["skip_reason"] == \
+            "console already shows the expected tag"
+        assert entry["registered"] is True
+        assert entry["tag_matches"] is True
+    assert detail["discovery"]["polls"] == 2
+    telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
+    assert [r["status"] for r in telnet_records] == \
+        ["already-registered", "already-registered"]
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+# --------------------------------------------- poll failure semantics
+def test_zero_serial_row_never_satisfies_the_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC4: a discovered row with serial 000000000000 is SEEN but never
+    treated as success; budget expiry fails LOUDLY listing the observed
+    non-secret fields."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "DISCOVERY_POLL_BUDGET_S", 0.0)
+    zero_rows = [
+        {"id": 91, "applianceInfo": {"site": "SPR1-EC01",
+                                      "serial": "000000000000",
+                                      "hostname": "Spring-Taylor-EC01"}},
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),        # pre-check
+        ok(zero_rows)  # poll 1: tag present, serial zero -> not usable
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "discovery poll expired without every tag" in result.summary
+    assert "zero-serial: seen but never usable" in result.summary
+    assert "'000000000000'" in result.summary     # observed, non-secret
+    assert "CALIBRATION" not in result.summary    # no hostname-only row
+    assert not (tmp_path / "out" / "ecv-register-execute.json").exists()
+    assert (tmp_path / "out" / "ecv-register-plan.json").exists()
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+def test_calibration_stop_hostname_row_with_different_site(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC5: a discovered row whose hostname matches but whose
+    applianceInfo.site differs from the derived tag is a CALIBRATION
+    STOP — reported with its observed fields, never matched, never
+    approved."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "DISCOVERY_POLL_BUDGET_S", 0.0)
+    off_rows = [
+        {"id": 91, "applianceInfo": {"site": "SPRING1-WEIRD",
+                                      "serial": "1111222233334444",
+                                      "hostname": "Spring-Taylor-EC01"}},
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),
+        ok(off_rows),
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "CALIBRATION STOP" in result.summary
+    assert "'SPRING1-WEIRD'" in result.summary
+    assert "do NOT approve" in result.summary
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+# ------------------------------------------------------- wrong-tag path
+def test_wrong_console_tag_clears_then_resets(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC6: the console shows a DIFFERENT tag -> the documented clear
+    path (`no system registration`) precedes the re-set; the observed
+    old tag is recorded (non-secret), empty trailing tokens never sent
+    as \"\"."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),               # pre-check
+        ok([]),               # poll 1
+        ok(DISCOVERED_ROWS),  # poll 2
+    )
+    console = FakeConsole({
+        NODE_PORTS["Spring-Taylor-ecv01"]:
+            wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01"),
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            wrong_tag_script("ecv02", "OLDTAG8", "SPR1-EC02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    ec01, _ec02 = console.sessions
+    assert ec01.sent == [
+        "admin", "admin",
+        "show system registration",
+        "configure terminal",
+        "no system registration",
+        f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+        f"{PORTAL_GROUP} SPR1-EC01",
+        "write memory",
+        "show system registration",
+    ]
+    assert '""' not in " ".join(ec01.sent)   # no empty-string tokens
+    detail = execute_detail(tmp_path)
+    assert detail["appliances"][0]["cleared_previous_tag"] == "OLDTAG9"
+    assert detail["appliances"][1]["cleared_previous_tag"] == "OLDTAG8"
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+# ------------------------------------------------------ console refusal
+def test_login_rejection_stops_after_two_attempts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC7: a console that rejects admin/admin is retried ONCE, then
+    the stage STOPS with a loud refusal naming the credential problem —
+    no third attempt, no guessing, no registration line ever sent."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    console = FakeConsole(reject=True)
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "failed after 2 attempts" in result.summary
+    assert "admin/admin" in result.summary
+    assert "NO other credential" in result.summary
+    assert len(console.opens) == 2            # exactly LOGIN_ATTEMPTS
+    for session in console.sessions:
+        assert session.sent == ["admin"]      # password never reached
+    # the poll never ran — the failed console record is the evidence
+    telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
+    assert telnet_records[0]["ok"] is False
+    assert "admin/admin" in telnet_records[0]["error"]
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+def test_console_rejects_registration_line_fails_loudly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An 'Unrecognized command' reply to the registration line is a
+    loud failure (the reply itself is never recorded verbatim)."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    script = [
+        f"{node} login:", "Password:", f"{node}#",
+        "show system registration\nNo registration configured\n"
+        f"{node}#",
+        "(config)#",
+        "  system   registration  " + PORTAL_KEY + '  "'
+        + PORTAL_ACCOUNT + '"\n'
+        'Unrecognized command ""\n(config)#',
+    ]
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    console = FakeConsole({NODE_PORTS[node]: script})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "the console rejected the registration line" in result.summary
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+class TimeoutMidRegistrationSession:
+    """[2026-12-08 review fix] A fresh-box console that TIMES OUT on the
+    read right after the registration write — the raw TimeoutError
+    mirrors TelnetConsole.read_until's real shape and carries the last
+    120 console chars, i.e. the ECHOED registration line (key + account
+    name).  The seam must convert this to a redacted ValueError before
+    anything reaches a summary, ledger, or artifact."""
+
+    def __init__(self, tag: str) -> None:
+        self.node = "Spring-Taylor-ecv01"
+        self.tag = tag
+        self.sent: list[str] = []
+        self.closed = False
+        self._step = 0
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        scripted = [
+            (f"{self.node} login:", "login:"),
+            ("Password:", "Password:"),
+            (f"{self.node}#", "#"),
+            ("show system registration\nNo registration configured\n"
+             f"{self.node}#", "show system registration"),
+            ("(config)#", "(config)"),
+        ]
+        if self._step < len(scripted):
+            text, landmark = scripted[self._step]
+            self._step += 1
+            assert landmark in text, \
+                f"console landmark {landmark!r} not scripted in {text!r}"
+            return text
+        raise TimeoutError(
+            "read_until timed out waiting for the post-write prompt; "
+            "last output:   system   registration  " + PORTAL_KEY
+            + '  "' + PORTAL_ACCOUNT + '"  fakegroup1 ' + self.tag)
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SingleSessionConsole:
+    """Returns the one scripted session for the one node port."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, host: str, port: int) -> Any:
+        self.calls.append((host, int(port)))
+        return self.session
+
+
+def test_console_timeout_mid_registration_leaks_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 review fix, blocking finding 1] A read_until TIMEOUT
+    on the read right after the registration line was sent — the exact
+    moment the echoed key + account name sit in the console tail — maps
+    to a FAILED stage (never escapes run()'s handler), and the key and
+    account name never reach the summary, the ledger (including the
+    console-failed record's error field), or any artifact."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    session = TimeoutMidRegistrationSession("SPR1-EC01")
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    install_seams(monkeypatch, console=SingleSessionConsole(session))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    # mapped to a failed StageResult (the raw TimeoutError never
+    # escapes run()'s except (HttpCallError, ValueError))
+    assert result.ok is False
+    assert "console interaction with ec01" in result.summary
+    assert "redacted" in result.summary.lower()
+    # the registration line WAS sent before the timeout
+    assert any("system registration" in sent for sent in session.sent)
+    # SECRET-ECHO GUARD over every surface: summary, the whole ledger
+    # (the console-failed record's error field included), and every
+    # out/*.json artifact written by the stage
+    artifacts = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((tmp_path / "out").glob("*.json")))
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
+    # the failed console session is still closed
+    assert session.closed is True
+
+
+def test_verify_show_without_tag_fails_loudly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R8: a verify show that does not carry the expected tag after the
+    write is a loud failure — the registration did not stick and
+    nothing is approved."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    script = [
+        f"{node} login:", "Password:", f"{node}#",
+        "show system registration\nNo registration configured\n"
+        f"{node}#",
+        "(config)#",
+        registration_echo("ecv01", "SPR1-EC01"),
+        "Configuration saved\n" + f"{node}#",
+        show_block("(unset)", prompt=f"{node}#"),   # tag did not stick
+    ]
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    console = FakeConsole({NODE_PORTS[node]: script})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "registration verification failed for ec01" in result.summary
+    assert "nothing is approved" in result.summary
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+# ------------------------------------------------------- pre-call gates
+def test_missing_eve_env_config_missing_before_any_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC8: no EVE_SSH_USER -> legible ConfigMissingError naming the
+    vars BEFORE any transport/console call (the seams never fire)."""
+    clear_eve_env(monkeypatch)
+    monkeypatch.setenv("EVE_HOST", EVE_ENV["EVE_HOST"])
+    monkeypatch.setenv("EVE_SSH_KEY", EVE_ENV["EVE_SSH_KEY"])
+    fake = FakeTransport()
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ConfigMissingError:")
+    assert "config-missing" in result.summary
+    assert "'eve'" in result.summary
+    assert "EVE_SSH_USER" in result.summary
+    assert "EVE_HOST" not in result.summary       # names ONLY the missing
+    assert fake.seen == [] and ssh.calls == [] and console.opens == []
+    assert io.calls == []
+    assert not (tmp_path / "out" / "ecv-register-execute.json").exists()
+    assert (tmp_path / "out" / "ecv-register-plan.json").exists()
+
+
+def test_portal_config_missing_key_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 without registration.key: loud refusal, no console opened, no
+    registration attempted with a guessed credential."""
+    set_eve_env(monkeypatch)
+    broken = {"registration": {"account": PORTAL_ACCOUNT,
+                              "group": PORTAL_GROUP}}
+    fake = FakeTransport().add(ok(broken))
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "registration.key" in result.summary
+    assert "refusing to register with a guessed credential" \
+        in result.summary
+    assert ssh.calls == [] and console.opens == []
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+def test_portal_config_empty_group_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty registration.group makes a TAGGED registration
+    inexpressible (the tag rides positionally after the group; ECOS
+    rejects \"\" arguments) -> fail FAST, before any console opens."""
+    set_eve_env(monkeypatch)
+    no_group = {"registration": {"key": PORTAL_KEY,
+                                 "account": PORTAL_ACCOUNT, "group": ""}}
+    fake = FakeTransport().add(ok(no_group))
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "empty registration.group" in result.summary
+    assert "Site TAG rides positionally" in result.summary
+    assert ssh.calls == [] and console.opens == []
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+def test_portal_config_unusable_shape_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A non-dict / registration-less config answer refuses loudly."""
+    set_eve_env(monkeypatch)
+    fake = FakeTransport().add(ok([1, 2, 3]))
+    install_seams(monkeypatch)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+    assert result.ok is False
+    assert "unusable shape" in result.summary
+
+    fake2 = FakeTransport().add(ok({"portal": True}))
+    io2 = make_io(tmp_path, fake2)
+    result2 = ecv_register.run(make_ctx(), io2)
+    assert result2.ok is False
+    assert "no 'registration' object" in result2.summary
+
+
+def test_missing_console_port_loud_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3: no qemu_wrapper line for the site's EC-Vs -> the node is not
+    running; loud failure pointing at eve_start, never a guess."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    install_seams(monkeypatch, ssh=FakeSsh(empty=True))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "no running qemu_wrapper console line matches ec01" \
+        in result.summary
+    assert "run eve_start first" in result.summary
+    assert not (tmp_path / "out" / "ecv-register-execute.json").exists()
+
+
+# -------------------------------------------------------- dry-run parity
+def test_dry_run_byte_identical_zero_calls(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dry run writes the plan unconditionally, makes ZERO calls, and
+    two runs produce byte-identical artifacts (even with live-looking
+    seams installed and the env unset)."""
+    clear_eve_env(monkeypatch)
+    ssh, console = install_seams(monkeypatch)
+    outs = []
+    for run in ("a", "b"):
+        out = tmp_path / run
+        io = StageIO(dry_run=True, out_dir=out)
+        result = ecv_register.run(make_ctx(), io)
+        assert result.ok, result.summary
+        assert result.artifacts == ["ecv-register-plan.json"]
+        assert io.calls == []
+        outs.append((out / "ecv-register-plan.json").read_bytes())
+    assert outs[0] == outs[1]   # byte-identical dry-run output
+    assert ssh.calls == [] and console.opens == []
+    assert not (tmp_path / "a" / "ecv-register-execute.json").exists()
+
+
+def test_dry_run_with_env_set_still_never_connects(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dry run never reads env — a fully-set execute env changes nothing
+    on the dry-run path."""
+    set_eve_env(monkeypatch)
+    ssh, console = install_seams(monkeypatch)
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert io.calls == []
+    assert ssh.calls == [] and console.opens == []
+
+
+def test_plan_artifact_shape(tmp_path: Path) -> None:
+    """The plan is ctx-derived: tags, console sequence, poll budgets,
+    the discovery-refresh side effect, and the calibration caveat."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    ecv_register.run(make_ctx(), io)
+    plan = json.loads(
+        (tmp_path / "out" / "ecv-register-plan.json").read_text(
+            encoding="utf-8"))
+    assert plan["site"] == "SPR1"
+    assert plan["appliances"] == ["ec01", "ec02"]
+    assert plan["expected_tags"] == {"ec01": "SPR1-EC01",
+                                     "ec02": "SPR1-EC02"}
+    assert 'system registration <CLOUD_PORTAL_ACCOUNT_KEY> ' \
+        '"<CLOUD_PORTAL_ACCOUNT>" <group> <TAG>' \
+        in plan["console_sequence"]
+    assert plan["discovery_poll"]["interval_s"] == 15.0
+    assert plan["discovery_poll"]["budget_s"] == 600.0
+    assert "server-side discovery refresh" \
+        in plan["discovery_poll"]["side_effect"]
+    assert "000000000000" in plan["discovery_poll"]["match"]
+    assert "FIRST LIVE RUN is the end-to-end calibration" \
+        in plan["calibration"]
+    assert plan["env_required"] == ["ORCH_HOST", "ORCH_API_KEY",
+                                    "EVE_HOST", "EVE_SSH_USER",
+                                    "EVE_SSH_KEY"]
+
+
+# ------------------------------------------------ pure helper unit tests
+def test_registration_line_builder() -> None:
+    """Key FIRST, quoted account name second, then positional group and
+    TAG; trailing empty tokens omitted, never sent as \"\"."""
+    line = ecv_register.registration_line(
+        "KEY123", "Acme Portal", "grp1", "SPR1-EC01")
+    assert line == 'system registration KEY123 "Acme Portal" grp1 SPR1-EC01'
+    # an empty tag omits the trailing site token (never a "" arg)
+    assert ecv_register.registration_line(
+        "KEY123", "Acme Portal", "grp1", "") == \
+        'system registration KEY123 "Acme Portal" grp1'
+    # a needed tag with an empty group is inexpressible -> refuse
+    with pytest.raises(ValueError, match="Site TAG rides positionally"):
+        ecv_register.registration_line("KEY123", "Acme Portal", "", "T1")
+    # [2026-12-08 review fix, nit 4] per-token normalization: padded
+    # tokens strip, and a whitespace-only group is EMPTY — either the
+    # refusal above (tag needed) or a clean omission (no tag), never a
+    # whitespace token on the command line
+    assert ecv_register.registration_line(
+        "  KEY123  ", " Acme Portal ", "  grp1  ", " SPR1-EC01 ") == \
+        'system registration KEY123 "Acme Portal" grp1 SPR1-EC01'
+    with pytest.raises(ValueError, match="Site TAG rides positionally"):
+        ecv_register.registration_line("KEY123", "Acme Portal", "   ", "T1")
+    assert ecv_register.registration_line(
+        "KEY123", "Acme Portal", "   ", "") == \
+        'system registration KEY123 "Acme Portal"'
+
+
+def test_redact_console_text_drops_echoes_and_redacts_tokens() -> None:
+    """Echo suppression (pitfalls #18): whitespace-mangled echoes drop,
+    >=16-char alnum tokens blank, exact-match is never the mechanism."""
+    mangled = ("  system   registration   " + PORTAL_KEY + '  "'
+               + PORTAL_ACCOUNT + '"  fakegroup1  SPR1-EC01')
+    assert ecv_register.redact_console_text(mangled) == ""
+    # the key on its own data line redacts to a placeholder
+    redacted = ecv_register.redact_console_text(
+        "  Account Key   :  " + PORTAL_KEY + "\nSite: SPR1-EC01")
+    assert PORTAL_KEY not in redacted
+    assert "<REDACTED>" in redacted
+    assert "Site: SPR1-EC01" in redacted
+    # the show command's own echo line drops too
+    assert ecv_register.redact_console_text(
+        "show system registration\nnothing else") == "nothing else"
+    # short alnum tokens (<16) pass through untouched
+    assert ecv_register.redact_console_text("Site: SPR1-EC01") \
+        == "Site: SPR1-EC01"
+
+
+def test_registration_state_readings() -> None:
+    """Booleans only: tag present, key-echo => registered, a different
+    site value => the observed tag for the clear path."""
+    tagged = show_block("SPR1-EC01")
+    registered, matches, observed = \
+        ecv_register._registration_state(tagged, "SPR1-EC01")
+    assert (registered, matches, observed) == (True, True, None)
+    fresh = ("show system registration\nNo registration configured\n"
+             "Spring-Taylor-ecv01#")
+    registered, matches, observed = \
+        ecv_register._registration_state(fresh, "SPR1-EC01")
+    assert (registered, matches, observed) == (False, False, None)
+    other = show_block("OLDTAG9")
+    registered, matches, observed = \
+        ecv_register._registration_state(other, "SPR1-EC01")
+    assert (registered, matches, observed) == (True, False, "OLDTAG9")
+
+
+def test_match_discovered_row_rules() -> None:
+    """Success = applianceInfo.site == TAG (case-insensitive) AND serial
+    != 000000000000 — never order, never a bare hostname match."""
+    rows = [
+        {"id": 90, "applianceInfo": {"site": "spr1-ec01",
+                                      "serial": "000000000000"}},
+        {"id": 91, "applianceInfo": {"site": "SPR1-EC01",
+                                      "serial": "1111222233334444"}},
+        {"id": 92, "applianceInfo": {"site": "",
+                                      "hostname": "Spring-Taylor-EC01"}},
+    ]
+    assert ecv_register.match_discovered_row(rows, "SPR1-EC01")["id"] \
+        == 91
+    # zero-serial row never satisfies, even with the tag present
+    assert ecv_register.match_discovered_row(rows[:1], "spr1-ec01") is None
+    # hostname alone never matches
+    assert ecv_register.match_discovered_row(rows[2:], "SPR1-EC01") is None
+    assert ecv_register.match_discovered_row([], "SPR1-EC01") is None
+    assert ecv_register.match_discovered_row(rows, "") is None
+
+
+# --------------------------------------------- shared tag helper (R2)
+def test_expected_tags_shared_single_derivation() -> None:
+    """R2: BuildContext.expected_tags is THE derivation — the
+    orch_group / preconfig_ztp wrappers agree exactly, a manifest
+    override wins, blank/missing values derive CODE-EC0n, standalone
+    drops ec02."""
+    ctx = make_ctx()
+    expected = {"ec01": "SPR1-EC01", "ec02": "SPR1-EC02"}
+    assert ctx.expected_tags == expected
+    # the three stages share ONE implementation — never drift
+    assert orch_group._expected_tags(ctx) == expected
+    assert preconfig_ztp._expected_tags(ctx) == expected
+
+    override = make_ctx(appliance_tags={"ec01": "CUSTOM-TAG-1"})
+    assert override.expected_tags == {"ec01": "CUSTOM-TAG-1",
+                                       "ec02": "SPR1-EC02"}
+    # a blank-but-present value is treated as missing and derives
+    blank = make_ctx(appliance_tags={"ec01": "   ", "ec02": ""})
+    assert blank.expected_tags == expected
+
+
+def test_expected_tags_standalone_only_ec01() -> None:
+    manifest = spring_manifest(deployment_type="standalone")
+    manifest["vrrp"] = None
+    manifest["lan"]["ec02_ip"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    assert ctx.appliances == ["ec01"]
+    assert ctx.expected_tags == {"ec01": "SPR1-EC01"}
+
+
+def test_orch_group_tag_of_reads_live_verified_site_carrier() -> None:
+    """Cross-stage contract: the live-verified tag carrier is
+    applianceInfo.site (spec §0 probes 4+5) — orch_group's matcher
+    reads it, so what ecv_register polls for is exactly what
+    orch_group approves by."""
+    row = {"id": 91, "applianceInfo": {"site": "Pittsgrove2",
+                                        "serial": "1111222233334444"}}
+    assert orch_group._tag_of(row) == "PITTSGROVE2"
+    assert orch_group._match_discovered([row], "pittsgrove2") is row
+    # the historical top-level spellings still win first
+    assert orch_group._tag_of({"tag": "Orlando1"}) == "ORLANDO1"
+    # no carrier at all -> empty, never a guess
+    assert orch_group._tag_of({"applianceInfo": {}}) == ""
+
+
+def test_stage_order_position_both_lanes() -> None:
+    """The stage sits after eve_start, before orch_group, in BOTH
+    lanes."""
+    assert STAGE_ORDER.index("ecv_register") \
+        == STAGE_ORDER.index("eve_start") + 1
+    assert STAGE_ORDER.index("ecv_register") \
+        == STAGE_ORDER.index("orch_group") - 1
+    wizard = stages_for_lane("wizard")
+    assert "ecv_register" in wizard
+    assert "ecv_register" in stages_for_lane("preconfig_ztp")
+    assert "ecv_register" not in DECLARATIVE_STAGES
+
+
+# --------------------------------------------------- build-level wiring
+def test_build_failure_skips_later_stages_and_keeps_secrets_out(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build level: a failed ecv_register stops the run — later stages
+    land in stages_skipped, the ledger rides report.json, and the
+    echoed key/name never reach the report."""
+    from pipeline import http as http_module
+
+    for key, value in {**PROVIDER_ENV, **EVE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "DISCOVERY_POLL_BUDGET_S", 0.0)
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    zero_rows = [
+        {"id": 91, "applianceInfo": {"site": "SPR1-EC01",
+                                      "serial": "000000000000",
+                                      "hostname": "Spring-Taylor-EC01"}},
+        {"id": 92, "applianceInfo": {"site": "SPR1-EC02",
+                                      "serial": "000000000000",
+                                      "hostname": "Spring-Taylor-EC02"}},
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),        # discovery pre-check
+        ok(zero_rows)  # poll: zero-serial rows never satisfy
+    )
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(spring_manifest()),
+                             encoding="utf-8")
+    exit_code, report = build_site.run_build(
+        manifest_path, tmp_path / "out",
+        dry_run=False, seed_path="none", echo=False,
+        source_lab=SOURCE_LAB,
+        stages="ecv_register,console_plan",
+    )
+
+    assert exit_code == 1 and report["ok"] is False
+    assert report["stages_run"] == ["ecv_register"]
+    assert report["stages_skipped"] == ["console_plan"]
+    stage = report["stages"][0]
+    assert stage["ok"] is False
+    assert stage["summary"].startswith("ValueError:")
+    assert "zero-serial: seen but never usable" in stage["summary"]
+    # the flattened ledger rides the report — scrubbed of secrets.
+    # Landed calls: config + pre-check (orch ledger) + the ONE ps read
+    # + both telnet sessions (the stage's own ledger) + the poll GET.
+    no_secrets_anywhere(json.dumps(report))
+    assert report["landed_calls"] == 6
+
+
+def test_build_fast_path_runs_clean_and_stops_before_orch_group(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build level happy path: the idempotent discovery fast path
+    (pre-check rows already tagged) leaves ZERO console work, the
+    stage lands ok, and the run continues into orch_group's dispatches
+    (faked empty here — the stage-level suites cover their detail)."""
+    from pipeline import http as http_module
+
+    for key, value in {**PROVIDER_ENV, **EVE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    patch_sleep(monkeypatch)
+    install_seams(monkeypatch)
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok(DISCOVERED_ROWS),
+    )
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(spring_manifest()),
+                             encoding="utf-8")
+    exit_code, report = build_site.run_build(
+        manifest_path, tmp_path / "out",
+        dry_run=False, seed_path="none", echo=False,
+        source_lab=SOURCE_LAB,
+        stages="ecv_register",
+    )
+
+    assert exit_code == 0 and report["ok"] is True
+    assert report["stages_run"] == ["ecv_register"]
+    assert report["landed_calls"] == 2
+    no_secrets_anywhere(json.dumps(report))

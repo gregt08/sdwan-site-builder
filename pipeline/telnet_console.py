@@ -11,18 +11,24 @@ stream.
 
 Scope:
 
-* Never imported by a dry run, never exercised by the test suite — the
-  stages expose ``open_console`` seams that tests monkeypatch, and the
-  root conftest socket fence would refuse a real connect anyway.
+* The stages expose ``open_console`` seams that tests monkeypatch, and
+  the root conftest socket fence refuses a real connect — so the client
+  itself is covered by PURE unit tests (``tests/pipeline/
+  test_telnet_console.py``): a fake in-memory transport is injected,
+  no socket is ever created.
 * ``read_until(pattern, timeout)`` — the console-ready landmark probe
   (stage ``eve_start``) and the paced command sessions (stage
   ``ecv_register``) both ride this one client, so the IAC rules exist
   exactly once.
+* IAC commands split across ``recv()`` chunk boundaries are buffered
+  on the instance (``_iac_tail``) and re-offered with the next chunk —
+  never dropped, never leaked into the data stream as control bytes.
 """
 from __future__ import annotations
 
 import socket
 import time
+from typing import Any
 
 # Telnet protocol bytes (RFC 854/855).
 IAC = 255
@@ -35,6 +41,12 @@ SE = 240
 
 ECHO = 1   # the console should echo what we type
 SGA = 3    # suppress go-ahead: character-at-a-time interaction
+
+#: Cap on the partial trailing IAC sequence buffered across ``recv()``
+#: chunks.  A subnegotiation block (``IAC SB … IAC SE``) that never
+#: terminates would otherwise grow without bound; beyond this the tail
+#: is dropped, exactly as the stateless filter always did.
+_MAX_IAC_TAIL = 4096
 
 
 class TelnetConsole:
@@ -49,15 +61,25 @@ class TelnetConsole:
     """
 
     def __init__(self, host: str, port: int, *,
-                 connect_timeout: float = 10.0) -> None:
-        self._sock = socket.create_connection((host, int(port)),
-                                              timeout=connect_timeout)
+                 connect_timeout: float = 10.0,
+                 _sock: Any = None) -> None:
+        if _sock is None:
+            _sock = socket.create_connection((host, int(port)),
+                                             timeout=connect_timeout)
+        # Duck-typed transport (``sendall``/``settimeout``/``recv``/
+        # ``close``) — ``_sock`` is the pure-unit-test injection seam;
+        # production callers never pass it.
+        self._sock = _sock
         # Make the console usable: WILL ECHO (echo our writes back so
         # read_until can see them) + WILL SGA (no line-mode buffering).
         # The server's replies are consumed by the de-IAC filter below.
         self._sock.sendall(bytes((IAC, WILL, ECHO, IAC, WILL, SGA)))
         self._sock.settimeout(1.0)
         self._buf = ""
+        #: A telnet command split across two ``recv()`` chunks (the
+        #: chunk ends inside the sequence) is held here and re-offered
+        #: with the next chunk — see :func:`_filter_iac_parts`.
+        self._iac_tail = b""
 
     # ------------------------------------------------------------ reads
     def read_until(self, pattern: str, timeout: float) -> str:
@@ -92,14 +114,24 @@ class TelnetConsole:
 
     # ------------------------------------------------------------ internals
     def _recv_some(self) -> str:
-        """Drain the socket: de-IAC the bytes, answer negotiations."""
+        """Drain the socket: de-IAC the bytes, answer negotiations.
+
+        A command the chunk boundary cut in half is NOT dropped: the
+        incomplete tail is kept on the instance and re-offered with
+        the next chunk (``_iac_tail``), so ``IAC DO <opt>`` split as
+        ``…IAC DO`` + ``<opt>…`` still answers ``IAC WILL <opt>`` and
+        never emits the option byte as data.
+        """
         try:
             chunk = self._sock.recv(4096)
         except TimeoutError:  # socket.timeout is a TimeoutError alias
             return ""
         if not chunk:
             return ""  # EOF: the deadline in read_until decides the verdict
-        text, replies = _filter_iac(chunk)
+        text, replies, tail = _filter_iac_parts(self._iac_tail + chunk)
+        if len(tail) > _MAX_IAC_TAIL:  # pragma: no cover - pathological peer
+            tail = b""  # never-terminated SB: fall back to the old drop
+        self._iac_tail = tail
         if replies:
             try:
                 self._sock.sendall(replies)
@@ -114,6 +146,23 @@ def _filter_iac(data: bytes) -> tuple[str, bytes]:
     Returns ``(text, reply_bytes)`` — in-band data decoded, and the IAC
     reply block the caller should send back (WONT for anything we do not
     implement, WILL for the two options the console handshake needs).
+
+    Pure helper for the COMPLETE-buffer case: a trailing sequence the
+    buffer cuts short is dropped here — :class:`TelnetConsole` keeps
+    that tail (:attr:`TelnetConsole._iac_tail`) and re-offers it with
+    the next chunk, so the split is never lost or leaked as data.
+    """
+    text, replies, _tail = _filter_iac_parts(data)
+    return text, replies
+
+
+def _filter_iac_parts(data: bytes) -> tuple[str, bytes, bytes]:
+    """``(text, reply_bytes, pending_tail)`` — :func:`_filter_iac` plus
+    the pending tail: the maximal SUFFIX of *data* that is an incomplete
+    telnet command (a lone ``IAC``, ``IAC`` + option opcode without its
+    option byte, or an ``IAC SB`` whose ``IAC SE`` has not arrived yet).
+
+    An empty tail means *data* ended exactly on a command boundary.
     """
     out = bytearray()
     replies = bytearray()
@@ -126,11 +175,15 @@ def _filter_iac(data: bytes) -> tuple[str, bytes]:
             i += 1
             continue
         if i + 1 >= size:
-            break  # truncated IAC pair — dropped, the sender will repeat
+            # Truncated IAC pair — held for the next chunk.
+            return (out.decode("utf-8", errors="replace"),
+                    bytes(replies), data[i:])
         command = data[i + 1]
         if command in (DO, DONT, WILL, WONT):
             if i + 2 >= size:
-                break  # truncated option — dropped
+                # Truncated option — held for the next chunk.
+                return (out.decode("utf-8", errors="replace"),
+                        bytes(replies), data[i:])
             option = data[i + 2]
             if command == DO and option in (ECHO, SGA):
                 replies += bytes((IAC, WILL, option))
@@ -141,10 +194,15 @@ def _filter_iac(data: bytes) -> tuple[str, bytes]:
             i += 3
         elif command == SB:
             end = data.find(bytes((IAC, SE)), i + 2)
-            i = size if end == -1 else end + 2
+            if end == -1:
+                # Subnegotiation not terminated yet — everything to the
+                # end of the buffer is held for the next chunk.
+                return (out.decode("utf-8", errors="replace"),
+                        bytes(replies), data[i:])
+            i = end + 2
         elif command == IAC:
             out.append(IAC)  # escaped 0xFF literal
             i += 2
         else:
             i += 2  # any other two-byte command
-    return out.decode("utf-8", errors="replace"), bytes(replies)
+    return out.decode("utf-8", errors="replace"), bytes(replies), b""

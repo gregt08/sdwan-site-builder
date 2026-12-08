@@ -33,11 +33,11 @@ from pipeline.stages import (  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_LAB = REPO_ROOT / "tests" / "fixtures" / "spr1" / "Yoder-Taylor.unl"
 
-#: The wizard lane's proven run order — eve_start joined it with the
-#: scripted EC-V activation work (#33 real-world follow-up).
+#: The wizard lane's proven run order — eve_start + ecv_register joined it
+#: with the scripted EC-V activation work (#33 real-world follow-up).
 WIZARD_STAGES: list[str] = [
-    "eve_lab", "eve_start", "orch_group", "orch_deploy", "orch_extras",
-    "mist_site", "console_plan", "verify",
+    "eve_lab", "eve_start", "ecv_register", "orch_group", "orch_deploy",
+    "orch_extras", "mist_site", "console_plan", "verify",
 ]
 
 
@@ -118,7 +118,7 @@ def write_manifest(tmp_path: Path, manifest: dict[str, Any],
 
 # ------------------------------------------------------------- lane contract
 def test_stages_for_lane_contract() -> None:
-    """Wizard keeps its 8 stages; preconfig_ztp adds the declarative two."""
+    """Wizard keeps its 9 stages; preconfig_ztp adds the declarative two."""
     assert list(stages_for_lane("wizard")) == WIZARD_STAGES
     assert set(stages_for_lane("wizard")).isdisjoint(DECLARATIVE_STAGES)
     assert list(stages_for_lane("preconfig_ztp")) == list(STAGE_ORDER)
@@ -315,7 +315,9 @@ def _run_cli(tmp_path: Path, manifest: dict[str, Any], *extra: str,
 
 
 def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
-    """The default wizard run must keep the exact pre-#19 stages + artifacts."""
+    """The default wizard run must keep the exact wizard-lane stages +
+    artifacts (the 9-stage golden run: the pre-#19 stages plus
+    eve_start + ecv_register, which joined the lane with #33)."""
     code, report, produced = _run_cli(tmp_path, fixture_manifest())
     assert code == 0, report
     assert report["ok"] is True
