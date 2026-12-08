@@ -928,8 +928,8 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
         ok(True),
         ok({"result": True}),
-        ok({"clusterName": "SPR1", "inSync": True,
-            "members": ["19.NE", "20.NE"]}),
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": ["19.NE", "20.NE"]}}),
         # ---- orch_extras (chunk 6): 19 calls ----
         ok(approved_rows()),
         ok(overlay_current), ok(True),
@@ -959,8 +959,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
              "parentId": "6.Network"}]),                    # group tree
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ctx.ne_pks}),                         # regions
-        ok({"clusterName": "SPR1", "inSync": True,
-            "members": list(ctx.ne_pks)}),                  # cluster
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": list(ctx.ne_pks)}}),        # cluster
         *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
           for app in ctx.appliances),                       # vrrp x2
         ok({oid: list(ctx.ne_pks) + ["10.NE"]

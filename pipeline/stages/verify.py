@@ -66,7 +66,7 @@ from .mist_site import (
 from .orch_deploy import (
     SourcePayloadMissing,
     _approved_rows,
-    _cluster_members_present,
+    _cluster_pair_in_list,
     _match_approved,
     _row_hostname,
     _row_ne_pk,
@@ -406,27 +406,32 @@ def _execute(ctx: BuildContext, io: StageIO,
 
     # ---- 3. cluster (edge_ha only; the checklist adds the item there) --
     if ctx.is_edge_ha:
-        # GET /cluster?clusterName=<code>&cached=false — 404 (NotFound)
-        # is tolerated as "cluster absent" (a not-yet-initialized site's
-        # most natural REST reading; same rule as orch_deploy's gate).
-        # NOT orch_deploy._cluster_read: that helper stamps its ledger
-        # records with the orch_deploy stage name, and a verify check
-        # must attribute its own reads.
+        # GET /cluster?cached=false (the FULL list) — 404 (NotFound) is
+        # tolerated as "cluster absent"; matching is by MEMBER nePks,
+        # never by name ([live 2026-12-08] the orch names init-created
+        # clusters Cluster__N, so a clusterName=<code> read shows {}
+        # even after formation SUCCEEDED — same rule as orch_deploy's
+        # gate).  NOT orch_deploy._cluster_pair_read: that helper stamps
+        # its ledger records with the orch_deploy stage name, and a
+        # verify check must attribute its own reads.
         from ..http import NotFound  # lazy: dry-run never loads it
 
         try:
-            read = _call(io, aggregate, "GET", "/cluster",
-                         params={"clusterName": ctx.code,
-                                 "cached": "false"})
+            payload = _call(io, aggregate, "GET", "/cluster",
+                            params={"cached": "false"})
         except NotFound:
-            read = None
-        members = _cluster_members_present(read)
+            payload = None
+        pair = _cluster_pair_in_list(payload, ctx.ne_pks)
+        members = pair is not None
         record(
             "orch-cluster", "pass" if members else "fail",
-            (f"GET /cluster?clusterName={ctx.code} shows cluster members"
+            (f"cluster '{pair[0]}' carries both pair nePks in "
+             "GET /cluster?cached=false"
              if members else
-             f"GET /cluster?clusterName={ctx.code} shows NO cluster members"),
-            inSync=(read.get("inSync") if isinstance(read, dict) else None),
+             "no cluster in GET /cluster?cached=false carries BOTH "
+             "pair nePks"),
+            inSync=(pair[1].get("inSync")
+                    if pair and isinstance(pair[1], dict) else None),
         )
 
     # ---- 4. VRRP readback vs the manifest-derived desired rows ---------
