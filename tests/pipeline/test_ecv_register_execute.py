@@ -976,13 +976,61 @@ def test_console_timeout_mid_registration_leaks_nothing(
     assert session.closed is True
 
 
+def test_verify_show_settles_within_budget(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-08 live evidence, runs c73aab43/32be3e7b] The Site
+    field settles only after the appliance completes its portal
+    handshake: the FIRST verify show reads unset, the retry inside the
+    settle budget sees the tag, and the stage approves — exactly what
+    the live boxes did (write stuck; immediate verify false-negatived;
+    a later probe showed the tag)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    script = [
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
+        "show system registration\nNo registration configured\n"
+        f"{node} # ",
+        "(config)#",
+        registration_echo("ecv01", "SPR1-EC01"),
+        f"{node} # ",                                 # exit configure
+        "Configuration saved\n" + f"{node} # ",       # write memory
+        show_block("(unset)", prompt=f"{node} # "),  # settles late...
+        show_block("SPR1-EC01", prompt=f"{node} # "),  # ...then lands
+    ]
+    node2 = "Spring-Taylor-ecv02"
+    script2 = [
+        f"{node2} login:", "Password:", f"{node2} > ", f"{node2} # ",
+        show_block("SPR1-EC02", prompt=f"{node2} # "),  # already tagged
+    ]
+    fake = FakeTransport().add(ok(portal_config()), ok([]),
+                               ok(DISCOVERED_ROWS))
+    console = FakeConsole({NODE_PORTS[node]: script,
+                           NODE_PORTS[node2]: script2})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    ec01 = next(e for e in detail["appliances"]
+                if e["appliance"] == "ec01")
+    assert ec01["registered"] is True
+    assert ec01["tag_matches"] is True
+    # one settle wait between the unset show and the landed one
+    assert 15.0 in sleeps
+
+
 def test_verify_show_without_tag_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R8: a verify show that does not carry the expected tag after the
-    write is a loud failure — the registration did not stick and
+    write (and does not settle within the budget) is a loud failure —
     nothing is approved."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
+    # expire the settle budget at once: one unset show, then refuse
+    monkeypatch.setattr(ecv_register, "REGISTRATION_SETTLE_BUDGET_S",
+                        0.0)
     node = "Spring-Taylor-ecv01"
     script = [
         f"{node} login:", "Password:", f"{node} > ", f"{node} # ",

@@ -136,6 +136,14 @@ PROMPT_PRIV = " #"
 #: at (operator, configure, or privileged).
 READ_PROMPTS = [PROMPT_OP, PROMPT_CONF, PROMPT_PRIV]
 
+#: [2026-12-08 live evidence] The show's Appliance Site field settles
+#: only AFTER the appliance completes its portal handshake — both live
+#: writes stuck, both immediate verifies (~2s later) false-negatived,
+#: and a probe minutes later showed the tag set on both boxes.  The
+#: verify therefore RETRIES within this budget before refusing.
+REGISTRATION_SETTLE_BUDGET_S = 300.0
+REGISTRATION_SETTLE_INTERVAL_S = 15.0
+
 #: Factory credentials (pitfalls #21): a fresh EC-V accepts admin/admin
 #: UNTIL enrollment.  On rejection: stop after two attempts, loudly,
 #: naming the credential problem — never guess.
@@ -827,17 +835,31 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         _read()
 
         # ---- R8: verify — the show output ECHOES THE KEY: redacted on
-        # capture, booleans only.
-        _pace()
-        _send("show system registration")
-        _registered, tag_matches, _observed = \
-            _registration_state(_read(), tag)
+        # capture, booleans only.  The Site field settles after the
+        # portal handshake (live evidence 2026-12-08), so the show is
+        # retried within the settle budget before the stage refuses.
+        deadline = time.monotonic() + REGISTRATION_SETTLE_BUDGET_S
+        _registered, tag_matches, _observed = False, False, None
+        while True:
+            _pace()
+            _send("show system registration")
+            _registered, tag_matches, _observed = \
+                _registration_state(_read(), tag)
+            if tag_matches:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(REGISTRATION_SETTLE_INTERVAL_S)
         if not tag_matches:
             raise ValueError(
                 f"registration verification failed for {appliance}: "
                 "'show system registration' (redacted, booleans only) "
-                "does not show the expected tag after the write — the "
-                "registration did not stick; nothing is approved"
+                "does not show the expected tag within "
+                f"{REGISTRATION_SETTLE_BUDGET_S:.0f}s of the write — "
+                "the site field settles after the appliance completes "
+                "its portal handshake, so the write may still be in "
+                "flight (check the box's portal reachability); "
+                "nothing is approved"
             )
         entry["registered"] = True   # tag_matches implies a live registration
         entry["tag_matches"] = tag_matches
