@@ -117,7 +117,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     assert dispatch == [
         ("GET", LIST_URL),
         ("DELETE", ORCH_BASE
-         + "/gms/appliance/preconfiguration?id=71"),
+         + "/gms/appliance/preconfiguration?preconfigId=71"),
         ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
         ("POST", LIST_URL),
         ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
@@ -125,7 +125,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     ]
     # the DELETE addressed the STALE row's id
     delete = fake.seen[1]
-    assert "id=71" in delete["url"]
+    assert "preconfigId=71" in delete["url"]
     detail = detail_of(tmp_path)
     ec01 = detail["appliances"][0]
     assert ec01["action"] == "replaced"
