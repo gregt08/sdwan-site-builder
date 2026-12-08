@@ -203,6 +203,16 @@ def approved_rows(ec01_pk: str = "19.NE",
     ]
 
 
+def tree_rows() -> list[dict[str, Any]]:
+    """``GET /appliance`` tree rows (live shape: nePk + hostName join
+    list).  Content unused when the approved rows carry their nePk —
+    the call just must be consumable in order."""
+    return [
+        {"nePk": "19.NE", "hostName": "Spring-Taylor-EC01"},
+        {"nePk": "20.NE", "hostName": "Spring-Taylor-EC02"},
+    ]
+
+
 #: Live overlays carrying one FOREIGN appliance — neither site nePk is
 #: associated yet (verified GET shape ``{"1": [nePks…], …}``).
 OVERLAY_CURRENT: dict[str, Any] = {
@@ -263,6 +273,7 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     its POST/PUT; license two-step per appliance with verify GETs."""
     return (
         ok(approved_rows()),          # 1 GET /appliance/approved
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),          # 2 overlays gate GET
         ok(True),                     # 3 overlays POST
         ok(IDS_CURRENT),              # 4 ids fresh GET
@@ -304,6 +315,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     seen = fake.seen
     assert [call["method"] for call in seen] == [
         "GET",                                   # approved (reconcile)
+        "GET",                                   # /appliance tree join
         "GET", "POST",                           # overlays
         "GET", "PUT",                            # ids read-merge-write
         "GET", "POST",                           # hpe-sse merge
@@ -314,27 +326,28 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     ]
     urls = [call["url"] for call in seen]
     assert urls[0] == ORCH_BASE + "/appliance/approved"
-    assert urls[1] == OVERLAY_URL
-    assert urls[3] == IDS_URL
-    assert urls[5] == SSE_URL
-    assert urls[7] == APPEXPRESS_URL
+    assert urls[1] == ORCH_BASE + "/appliance"
+    assert urls[2] == OVERLAY_URL
+    assert urls[4] == IDS_URL
+    assert urls[6] == SSE_URL
+    assert urls[8] == APPEXPRESS_URL
     # the CORRECTED license route (the /appliance/ segment the plan's
     # §2b correction adds — never the dry-run artifact's path)
-    assert urls[10] == LICENSE_GRANT_URL + "?nePk=19.NE"
     assert urls[11] == LICENSE_GRANT_URL + "?nePk=19.NE"
-    assert urls[12] == LICENSE_LIST_URL
+    assert urls[12] == LICENSE_GRANT_URL + "?nePk=19.NE"
     assert urls[13] == LICENSE_LIST_URL
-    assert urls[14] == LICENSE_GRANT_URL + "?nePk=20.NE"
-    assert urls[16] == LICENSE_LIST_URL
-    assert urls[17] == GROUPS_URL
+    assert urls[14] == LICENSE_LIST_URL
+    assert urls[15] == LICENSE_GRANT_URL + "?nePk=20.NE"
+    assert urls[17] == LICENSE_LIST_URL
     assert urls[18] == GROUPS_URL
+    assert urls[19] == GROUPS_URL
 
     # ---- bodies: exactly the artifacts' shapes, reconciled nePks ----
-    assert json.loads(seen[2]["body"]) == \
+    assert json.loads(seen[3]["body"]) == \
         io.read_json("overlay-association.json")["body"]
-    assert json.loads(seen[4]["body"]) == IDS_MERGED
+    assert json.loads(seen[5]["body"]) == IDS_MERGED
     # SSE merge: existing row + lastUpdateTime PRESERVED, site appended
-    sse_body = json.loads(seen[6]["body"])
+    sse_body = json.loads(seen[7]["body"])
     assert sse_body == {"applianceAssociation": [
         {"nePk": "5.NE", "priority": 1, "lastUpdateTime": 1700000000000},
         {"nePk": "19.NE"}, {"nePk": "20.NE"},
@@ -343,32 +356,35 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         == 1700000000000
     # appexpress: the full-replacement body the artifact records
     appexpress_body = io.read_json("appexpress-association.json")["body"]
-    assert json.loads(seen[8]["body"]) == appexpress_body
+    assert json.loads(seen[9]["body"]) == appexpress_body
     # license two-step: stage the licenseRequest, then the grant action
-    assert json.loads(seen[10]["body"]) == {
+    assert json.loads(seen[11]["body"]) == {
         "licenseRequest": license_request(ctx, "ec01")}
-    assert json.loads(seen[11]["body"]) == {"action": "grant"}
-    assert json.loads(seen[14]["body"]) == {
+    assert json.loads(seen[12]["body"]) == {"action": "grant"}
+    assert json.loads(seen[15]["body"]) == {
         "licenseRequest": license_request(ctx, "ec02")}
-    assert json.loads(seen[15]["body"]) == {"action": "grant"}
+    assert json.loads(seen[16]["body"]) == {"action": "grant"}
     # template groups: the manifest's names, none existing
-    assert json.loads(seen[18]["body"]) == {
+    assert json.loads(seen[19]["body"]) == {
         "templates": ["Default Template Group", "SEC", "PEER-PRIORITY"]}
 
     # ---- ledger: contiguous seqs, all ok, stamps ---------------------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 20))
+    assert [call["seq"] for call in calls] == list(range(1, 21))
     assert all(call["ok"] for call in calls)
-    assert "nePk_source" not in calls[0]     # the reconciliation read
-    assert all(call["nePk_source"] == "allocated" for call in calls[1:])
+    assert "nePk_source" not in calls[0]     # the reconciliation reads
+    assert "nePk_source" not in calls[1]     # (approved list + tree join)
+    assert all(call["nePk_source"] == "allocated" for call in calls[2:])
 
     # ---- execute-only artifact --------------------------------------
     detail = extras_detail(tmp_path)
     assert detail["ne_pk"] == {"match_field": "hostname", "appliances": [
         {"appliance": "ec01", "hostname": "Spring-Taylor-EC01",
+         "match_field": "hostname",
          "nePk": "19.NE", "build_time_nePk": "19.NE",
          "nePk_source": "allocated"},
         {"appliance": "ec02", "hostname": "Spring-Taylor-EC02",
+         "match_field": "hostname",
          "nePk": "20.NE", "build_time_nePk": "20.NE",
          "nePk_source": "allocated"},
     ]}
@@ -422,12 +438,65 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------------ reconciliation
+def test_execute_reconciliation_tag_fallback_and_tree_join(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-08, run a0e2923e] after a preconfig
+    apply the BOX is renamed but the discovery rows keep the FACTORY
+    hostname forever — the join must fall back to the TAG
+    (applianceInfo.site), and the nePk comes from the GET /appliance
+    tree rows (the approved rows carry NO nePk in the live shape)."""
+    ctx = make_ctx()
+    factory_rows = [
+        {"uuid": "u1", "applianceInfo": {
+            "hostname": "silverpeak-9dff98", "site": "SPR1-EC01"}},
+        {"uuid": "u2", "applianceInfo": {
+            "hostname": "silverpeak-8c7148", "site": "SPR1-EC02"}},
+    ]   # live shape: factory hostnames, tag set, NO nePk field
+    fake = FakeTransport().add(
+        ok(factory_rows),
+        ok(tree_rows()),  # GET /appliance: nePk + hostName join rows
+        ok(OVERLAY_CURRENT),
+        ok(True),
+        ok(IDS_CURRENT),
+        ok(True),
+        ok(SSE_CURRENT),
+        ok(True),
+        ok(APPEXPRESS_CURRENT),
+        ok(True),
+        ok(LICENSE_CURRENT),
+        ok(True),
+        ok(True),
+        ok([staged_row("19.NE", ctx, "ec01")]),
+        ok(LICENSE_CURRENT),
+        ok(True),
+        ok(True),
+        ok([staged_row("20.NE", ctx, "ec02")]),
+        ok(GROUPS_CURRENT),
+        ok(True),
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_extras.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    detail = extras_detail(tmp_path)
+    assert [entry["match_field"] for entry in
+            detail["ne_pk"]["appliances"]] == ["tag", "tag"]
+    assert [entry["nePk"] for entry in
+            detail["ne_pk"]["appliances"]] == ["19.NE", "20.NE"]
+    # every downstream URL carries the tree-joined nePk
+    urls = [call["url"] for call in fake.seen]
+    assert any(url.endswith("/license/portal/appliance/ec/account"
+                            "/license?nePk=19.NE") for url in urls)
+
+
 def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     """AC4: approved rows return nePks DIFFERENT from the build-time
     guesses — every downstream URL/body carries the reconciled nePk."""
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows(ec01_pk="31.NE", ec02_pk="32.NE")),
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),
         ok(True),
         ok(IDS_CURRENT),
@@ -456,34 +525,35 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     all_text = json.dumps([call["url"] for call in seen])
     assert "nePk=19.NE" not in all_text
     assert "nePk=20.NE" not in all_text
-    assert seen[10]["url"] == LICENSE_GRANT_URL + "?nePk=31.NE"
-    assert seen[14]["url"] == LICENSE_GRANT_URL + "?nePk=32.NE"
+    assert seen[11]["url"] == LICENSE_GRANT_URL + "?nePk=31.NE"
+    assert seen[15]["url"] == LICENSE_GRANT_URL + "?nePk=32.NE"
     # overlay body carries the reconciled pair
-    assert json.loads(seen[2]["body"])[:2] == [
+    assert json.loads(seen[3]["body"])[:2] == [
         {"nePk": "31.NE", "overlayId": "1"},
         {"nePk": "32.NE", "overlayId": "1"},
     ]
     # ids merge PUT lands the reconciled pair in the target bucket
-    assert json.loads(seen[4]["body"]) == {
+    assert json.loads(seen[5]["body"]) == {
         "nePks": ["3.NE", "31.NE", "32.NE"], "ids": [],
         "disabled": ["3.NE"], "ips_lookaside": ["31.NE", "32.NE"],
         "ips_inline": [],
     }
     # sse merge appends the reconciled rows
-    assert json.loads(seen[6]["body"])["applianceAssociation"][-2:] == [
+    assert json.loads(seen[7]["body"])["applianceAssociation"][-2:] == [
         {"nePk": "31.NE"}, {"nePk": "32.NE"}]
     # appexpress full replacement swaps build-time guesses for 31/32
     swap = {"19.NE": "31.NE", "20.NE": "32.NE"}
     expected = [{**row, "nePk": swap.get(row["nePk"], row["nePk"])}
                 for row in io.read_json("appexpress-association.json")["body"]]
-    assert json.loads(seen[8]["body"]) == expected
-    # stamps: reconciled everywhere after the approved read
+    assert json.loads(seen[9]["body"]) == expected
+    # stamps: reconciled everywhere after the two reconciliation reads
     calls = io.calls
-    assert all(call["nePk_source"] == "reconciled" for call in calls[1:])
+    assert all(call["nePk_source"] == "reconciled" for call in calls[2:])
 
     detail = extras_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0] == {
         "appliance": "ec01", "hostname": "Spring-Taylor-EC01",
+        "match_field": "hostname",
         "nePk": "31.NE", "build_time_nePk": "19.NE",
         "nePk_source": "reconciled",
     }
@@ -506,8 +576,8 @@ def test_execute_missing_hostname_fails_before_any_write(
     assert "Spring-Taylor-EC01" in result.summary
     assert "Other-EC01" in result.summary
     assert "hostname" in result.summary
-    assert len(fake.seen) == 1  # only the approved read
-    assert len(io.calls) == 1
+    assert len(fake.seen) == 2  # approved read + tree join
+    assert len(io.calls) == 2  # approved read + tree join, then raise
     # no execute artifact, no per-artifact dispatch
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
@@ -524,7 +594,7 @@ def test_execute_approved_row_without_ne_pk(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "no nePk-looking id" in result.summary
-    assert len(fake.seen) == 1
+    assert len(fake.seen) == 2
 
 
 # --------------------------------------------------------- idempotency
@@ -536,6 +606,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     appexpress_body = orch_extras.build_appexpress(ctx)["body"]
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(tree_rows()),  # new: GET /appliance join
         # overlays: both site nePks on every overlay
         ok({oid: ["19.NE", "20.NE"] for oid in ("1", "2", "3", "4", "5")}),
         # ids: the fresh read already equals the merged state
@@ -561,9 +632,10 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     result = orch_extras.run(ctx, io)
 
     assert result.ok, result.summary
-    # the dispatch list, EXACTLY: 8 GETs and nothing else
+    # the dispatch list, EXACTLY: 9 GETs and nothing else
     assert [(call["method"], call["url"]) for call in fake.seen] == [
         ("GET", ORCH_BASE + "/appliance/approved"),
+        ("GET", ORCH_BASE + "/appliance"),
         ("GET", OVERLAY_URL),
         ("GET", IDS_URL),
         ("GET", SSE_URL),
@@ -598,7 +670,7 @@ def test_execute_template_groups_partial_gate(tmp_path: Path) -> None:
     the POST (an existing name is a duplicate error, never re-sent)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:17],   # approved .. verify ec02
+        *happy_outcomes(ctx)[:18],   # approved .. verify ec02
         ok([{"name": "Default Template Group"}]),   # partial gate GET
         ok(True),                                     # groups POST
     )
@@ -606,8 +678,8 @@ def test_execute_template_groups_partial_gate(tmp_path: Path) -> None:
     result = orch_extras.run(ctx, io)
 
     assert result.ok, result.summary
-    assert fake.seen[17]["url"] == GROUPS_URL
-    body = json.loads(fake.seen[18]["body"])
+    assert fake.seen[18]["url"] == GROUPS_URL
+    body = json.loads(fake.seen[19]["body"])
     assert body == {"templates": ["SEC", "PEER-PRIORITY"]}
     assert "Default Template Group" not in json.dumps(body)
     detail = extras_detail(tmp_path)
@@ -621,6 +693,7 @@ def test_execute_failure_at_call_n_skips_later_artifacts(
     calls landed, ids/sse/appexpress/license/groups never dispatched."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),
         http_error(500, b"orch exploded"),
     )
@@ -631,9 +704,9 @@ def test_execute_failure_at_call_n_skips_later_artifacts(
     assert result.summary.startswith("ServerError:")
     assert "HTTP 500" in result.summary
     assert "orch exploded" in result.summary
-    assert len(fake.seen) == 3
+    assert len(fake.seen) == 4
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, False]
+    assert [call["ok"] for call in calls] == [True, True, True, False]
     assert calls[2]["stage"] == "orch_extras"
     assert calls[2]["nePk_source"] == "allocated"
     # the dry-run-style artifacts stay on disk, the execute one does not
@@ -654,7 +727,7 @@ def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
     licenseRequest readback is the gate)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:12],   # approved .. grant ec01
+        *happy_outcomes(ctx)[:13],   # approved .. grant ec01
         ok(LICENSE_CURRENT),         # verify: still not staged
         ok([staged_row("20.NE", ctx, "ec02")]),  # ec02 — never reached
     )
@@ -665,7 +738,7 @@ def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
     assert result.summary.startswith("ValueError:")
     assert "did not verify" in result.summary
     assert "19.NE" in result.summary
-    assert len(fake.seen) == 13   # approved .. verify ec01, nothing after
+    assert len(fake.seen) == 14   # approved .. verify ec01, nothing after
     assert len(fake.outcomes) == 1
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
@@ -724,6 +797,7 @@ def test_execute_failure_mid_run_via_run_build(
                      "members": ["19.NE", "20.NE"]}}),
         # ---- orch_extras ----
         ok(approved_rows()),              # 24 landed
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),              # 25 landed
         http_error(500, b"orch exploded"),  # 26 fails
     )
@@ -746,19 +820,20 @@ def test_execute_failure_mid_run_via_run_build(
     assert extras["summary"].startswith("ServerError:")
     assert "HTTP 500" in extras["summary"]
     # prior calls landed (8 orch_group + 15 orch_deploy + approved +
-    # overlay GET), 1 failed
+    # tree join + overlay GET), 1 failed
     # +1: orch_deploy GET /appliance join read (2026-12-08)
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
-    assert report["landed_calls"] == 29
+    # +1: orch_extras GET /appliance join read (2026-12-08, this PR)
+    assert report["landed_calls"] == 30
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 31))
-    assert calls[29]["stage"] == "orch_extras"
-    assert calls[29]["ok"] is False
+    assert [call["seq"] for call in calls] == list(range(1, 32))
+    assert calls[30]["stage"] == "orch_extras"
+    assert calls[30]["ok"] is False
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_ORCH_EXTRAS
-    assert len(fake.seen) == 30
+    assert len(fake.seen) == 31
     # no secret VALUE ever reaches the report
     text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in text
@@ -771,6 +846,7 @@ def test_execute_ids_unrecognized_read_never_puts(tmp_path: Path) -> None:
     ids readback without the four bucket lists fails before the PUT."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),
         ok(True),
         ok({"unexpected": "shape"}),   # ids GET — not the union shape
@@ -782,7 +858,7 @@ def test_execute_ids_unrecognized_read_never_puts(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 4
+    assert len(fake.seen) == 5
     assert len(fake.outcomes) == 1
 
 
@@ -792,6 +868,7 @@ def test_execute_sse_missing_enabled_envelope_never_posts(
     POST (existing rows and their lastUpdateTime must not be risked)."""
     fake = FakeTransport().add(
         ok(approved_rows()),
+        ok(tree_rows()),  # new: GET /appliance join
         ok(OVERLAY_CURRENT),
         ok(True),
         ok(IDS_CURRENT),
@@ -805,7 +882,7 @@ def test_execute_sse_missing_enabled_envelope_never_posts(
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "'.enabled' envelope list" in result.summary
-    assert len(fake.seen) == 6
+    assert len(fake.seen) == 7
     assert len(fake.outcomes) == 1
 
 
@@ -816,7 +893,7 @@ def test_execute_license_unrecognized_readback_never_grants(
     way would blindly re-issue the paid grant.  Refuse before any POST."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:9],      # approved .. appexpress POST
+        *happy_outcomes(ctx)[:10],     # approved .. appexpress POST
         ok({"error": "boom"}),          # license gate GET — 200 envelope
     )
     io = make_io(tmp_path, fake)
@@ -826,7 +903,7 @@ def test_execute_license_unrecognized_readback_never_grants(
     assert result.summary.startswith("ValueError:")
     assert "normalized to zero rows" in result.summary
     assert "refusing to re-issue the grant blind" in result.summary
-    assert len(fake.seen) == 10        # nothing after the gate GET
+    assert len(fake.seen) == 11        # nothing after the gate GET
     assert fake.seen[-1]["method"] == "GET"
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
@@ -838,7 +915,7 @@ def test_execute_license_unparseable_request_never_grants(
     the grant there is a duplicate-license hazard.  Refuse loudly."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:9],      # approved .. appexpress POST
+        *happy_outcomes(ctx)[:10],     # approved .. appexpress POST
         ok([{"nePk": "19.NE",
              "licenseRequest": "garbage"}]),   # matched, unparseable
         ok(True),                      # the stage POST — never reached
@@ -850,7 +927,7 @@ def test_execute_license_unparseable_request_never_grants(
     assert result.summary.startswith("ValueError:")
     assert "unrecognized licenseRequest shape" in result.summary
     assert "refusing to re-issue the grant blind" in result.summary
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
     assert len(fake.outcomes) == 1    # the stage POST never consumed
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
@@ -861,7 +938,7 @@ def test_execute_template_groups_unrecognized_readback_never_posts(
     — gate-creating from it would duplicate existing groups.  Refuse."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:9],                  # .. appexpress POST
+        *happy_outcomes(ctx)[:10],                 # .. appexpress POST
         ok([staged_row("19.NE", ctx, "ec01")]),    # license gate: staged
         ok([staged_row("20.NE", ctx, "ec02")]),    # license gate: staged
         ok({"weird": 1}),        # templateGroups GET — unknown envelope
@@ -874,7 +951,7 @@ def test_execute_template_groups_unrecognized_readback_never_posts(
     assert result.summary.startswith("ValueError:")
     assert "templateGroups envelope" in result.summary
     assert "refusing to gate-create blind" in result.summary
-    assert len(fake.seen) == 12
+    assert len(fake.seen) == 13
     assert len(fake.outcomes) == 1
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 

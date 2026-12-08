@@ -775,6 +775,23 @@ def _ne_pk_by_hostname(rows: Sequence[Mapping[str, Any]],
     return None
 
 
+def _tree_ne_pk(appliance_rows: Sequence[Mapping[str, Any]],
+                discovery_row: Mapping[str, Any],
+                manifest_hostname: str) -> str | None:
+    """The appliance's nePk from ``GET /appliance`` tree rows, joining by
+    EITHER hostname.
+
+    [Live calibration 2026-12-08, run a0e2923e] once a preconfig apply
+    renames the box, the TREE row carries the NEW (manifest) hostname
+    while the DISCOVERY row keeps the FACTORY one forever — a single
+    join on the discovery hostname breaks every re-run.  Try the
+    discovery row's hostname first (pre-apply shape), then the
+    manifest's (post-apply shape).
+    """
+    return (_ne_pk_by_hostname(appliance_rows, _row_hostname(discovery_row))
+            or _ne_pk_by_hostname(appliance_rows, manifest_hostname))
+
+
 def _expected_mgmt_ips(ctx: BuildContext) -> dict[str, str]:
     """Per-appliance management IP from the optional execute-only manifest
     mapping ``appliance_mgmt_ips`` (mgmt0 is DHCP in the lab, so the
@@ -1301,7 +1318,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             # The approved row carries no nePk (live shape) — join to
             # GET /appliance by the row's hostname; that list carries
             # the nePk (live: 21.NE/22.NE).
-            ne_pk = _ne_pk_by_hostname(appliance_rows, _row_hostname(row))
+            ne_pk = _tree_ne_pk(appliance_rows, row, hostname)
         if ne_pk is None:
             raise ValueError(
                 f"approved row for {appliance} (hostname "
