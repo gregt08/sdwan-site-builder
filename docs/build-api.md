@@ -45,6 +45,15 @@ Returns the whitelisted public view — identical shape for both modes:
 
 Registry entries persist under `DATA_DIR/builds/<build_id>.json` and artifacts under `DATA_DIR/builds/<code>-<timestamp>/`, so status survives an app restart. `out_dir` is never exposed, and every response passes a scrubber that blanks env secret values and `Bearer`/`key=value` patterns before anything is returned. In execute mode the same whitelist applies — the per-call ledger (calls, response ids) lives in the on-disk `report.json`, not the API response.
 
+### `GET /api/builds/latest/{code}`
+
+The **View status** lookup — re-open a site's run at any time, from any page state (after a reload, after navigating away, an hour into a long execute build):
+
+- `200` `{build_id, status, execute, dry_run, started}` — the site's newest build. A live run answers from the in-memory registry first (`status: "running"`); otherwise the newest persisted record for the code is answered, ordered by the stored `started_utc` stamp (no mtimes). The scan reads the write-through registry records (`<build_id>.json`) — not the artifact dirs: `report.json` carries no `build_id`, while the record is the same source `GET /api/build/{id}` reads.
+- `404` `{"detail": "no builds for site '<code>'"}` when the site has never been built.
+
+The view is a fixed five-key whitelist — no stage summaries, no env values, no paths, same scrub discipline as `GET /api/build/{id}`. A registered-but-unresolved id is a plain 404; corrupt or foreign files in the registry are never served. The UI uses it to re-attach the existing 1s poll loop for a running build, or to render the finished panel directly.
+
 ## Execute env requirements
 
 Execute mode reads its provider config from the environment (docker-compose passes all of these through); any missing var is a named 422 before a build starts:
@@ -90,5 +99,7 @@ Per-site actions offer **Build (dry run)** (default; dispatches immediately — 
 > This is NOT a dry run: real configuration will land on live systems. The run stops at the first failed stage. Continue?
 
 The status panel is mode-aware (`<CODE> — build (execute)` vs `— build (dry run)`) and polls once per second (bounded at ~120 tries), showing stage-by-stage progress, the artifact list on completion, or the scrubbed error on failure — including the legible `config-missing` text if a credential disappears between pre-flight and thread start.
+
+**View status (reopen a run).** Every saved row also carries a **View status** button next to the build buttons. The run panel used to be reachable only while you stayed on it — after a reload or a navigation there was no way to find a run again, so a long execute build was invisible the moment you walked away. The button asks `GET /api/builds/latest/{code}` server-side (never page state): a running build re-attaches the existing 1s poll loop, a finished one renders the final panel directly, and a site that has never been built gets a small inline "no builds yet for `<CODE>`" note instead of a modal. When the saved table renders, any row with a build running right now is relabeled **View status (running)** — fire-and-forget, corrected on the next refresh; the click always answers fresh from the server.
 
 **Test runs were removed (issue #33 chunk 10).** The old `POST /api/sites/{code}/testrun` / `GET /api/testruns*` endpoints and their dispatch-queue helpers are gone: the flow duplicated the build button, produced no stage-level output, and a consumer check (repo grep + the deployed CT host: crontab, `/data/dispatch`, `/data/testruns`, `/opt` scripts) found no reader of the queue anywhere. The routes now 404.

@@ -1601,6 +1601,85 @@ async function doBuild(code, execute){
   }
 }
 
+/* ------------------------------------------ reopen a run ("View status") */
+/* The run panel used to be reachable only while you stayed on it: after
+ * a reload or a navigation there was NO way to find a run again — a
+ * long execute build was invisible the moment you walked away.  The
+ * server owns the memory now: GET /api/builds/latest/{code} answers
+ * the site's newest build (live run first, else the newest persisted
+ * record), so this button works from any page state.  Reuse only: a
+ * running build re-attaches the EXISTING pollBuild loop (generation
+ * token semantics included — no second polling system), a finished one
+ * renders the final panel straight from GET /api/build/{id}. */
+async function viewBuildStatus(code, btn){
+  stopBuildPolling();  // a superseded panel must never paint over this one
+  let latest = null, status = 0;
+  try {
+    const res = await fetch("/api/builds/latest/" + encodeURIComponent(code));
+    status = res.status;
+    if (res.ok) latest = await res.json();
+  } catch (e) { latest = null; }
+  if (status === 404){
+    // never built: a small inline note by the button, no modal
+    if (btn) markNoBuildsYet(btn, code);
+    setGlobal("No builds yet for " + code, "");
+    return;
+  }
+  if (!latest || !latest.build_id){
+    showBody(buildTitle(code, false),
+      `<div class="run-pending">Could not reach the server &mdash; try again.</div>`);
+    return;
+  }
+  const execute = !!latest.execute;
+  if (latest.status === "running"){
+    pollBuild(code, String(latest.build_id), 1, execute);
+    return;
+  }
+  // finished: render the final report directly — no poll to fork
+  let build = null;
+  try {
+    const res = await fetch("/api/build/" + encodeURIComponent(latest.build_id));
+    if (res.ok) build = await res.json();
+  } catch (e) { build = null; }
+  showBody(buildTitle(code, execute),
+    build ? buildPanelHTML(build)
+    : `<div class="run-pending">Build <code>${esc(latest.build_id)}</code> not found (404).</div>`);
+}
+
+/** Inline "no builds yet for CODE" note beside the clicked button (the
+ *  404 case) — textContent only, so nothing needs escaping. */
+function markNoBuildsYet(btn, code){
+  const cell = btn.closest("td");
+  if (!cell) return;
+  cell.querySelectorAll(".no-builds-note").forEach(n => n.remove());
+  const note = document.createElement("span");
+  note.className = "no-builds-note";
+  note.style.cssText = "font-size:11px;color:var(--muted)";
+  note.textContent = "no builds yet for " + code;
+  btn.after(note);
+  setTimeout(() => note.remove(), 5000);
+}
+
+/** Cheap row hint: after the saved table renders, silently ask which
+ *  sites have a build RUNNING right now and relabel those rows' button
+ *  "View status (running)" — fire-and-forget, never blocks the render;
+ *  a stale label is corrected by the next refresh, and the click always
+ *  answers fresh from the server either way. */
+function markRunningBuildButtons(){
+  document.querySelectorAll('#savedBody button[data-act="status"]')
+    .forEach(btn => {
+      const code = btn.dataset.code;
+      if (!code) return;
+      fetch("/api/builds/latest/" + encodeURIComponent(code))
+        .then(res => res.ok ? res.json() : null)
+        .then(latest => {
+          if (latest && latest.status === "running")
+            btn.textContent = "View status (running)";
+        })
+        .catch(() => {});
+    });
+}
+
 /* -------------------------------------------------- edit a saved site (#35) */
 /**
  * Rebuild one card's state from a saved manifest — the inverse of payload()
@@ -1780,11 +1859,13 @@ async function refreshSaved(){
         <button type="button" data-act="edit" data-code="${esc(r.code)}">Edit</button>
         <button type="button" data-act="build" data-code="${esc(r.code)}">Build (dry run)</button>
         <button type="button" data-act="build-exec" data-code="${esc(r.code)}" class="danger">Build &amp; execute</button>
+        <button type="button" data-act="status" data-code="${esc(r.code)}">View status</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
         <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
       </td>
     </tr>`).join("");
+  markRunningBuildButtons();
 }
 
 document.getElementById("savedBody").addEventListener("click", async e => {
@@ -1803,6 +1884,8 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     doBuild(code, false);
   } else if (act === "build-exec"){
     doBuild(code, true);
+  } else if (act === "status"){
+    viewBuildStatus(code, btn);
   } else if (act === "dl"){
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
