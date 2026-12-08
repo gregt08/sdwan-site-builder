@@ -51,8 +51,10 @@ STAGE_ORDER: tuple[str, ...] = (
 )
 
 #: Stages only the ``preconfig_ztp`` lane runs by default.  The ``wizard``
-#: lane keeps the exact seven-stage proven run (golden assertion), so these
-#: two must never join its default set.
+#: lane keeps its exact golden-asserted run — 9 stages today (STAGE_ORDER
+#: is 11; ``eve_start`` + ``ecv_register`` joined the lane with the #33
+#: scripted EC-V activation) — so these two must never join its default
+#: set.
 DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 
 

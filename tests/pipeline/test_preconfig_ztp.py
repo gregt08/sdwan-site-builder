@@ -315,7 +315,9 @@ def _run_cli(tmp_path: Path, manifest: dict[str, Any], *extra: str,
 
 
 def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
-    """The default wizard run must keep the exact pre-#19 stages + artifacts."""
+    """The default wizard run must keep the exact wizard-lane stages +
+    artifacts (the 9-stage golden run: the pre-#19 stages plus
+    eve_start + ecv_register, which joined the lane with #33)."""
     code, report, produced = _run_cli(tmp_path, fixture_manifest())
     assert code == 0, report
     assert report["ok"] is True
