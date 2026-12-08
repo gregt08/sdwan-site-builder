@@ -854,6 +854,13 @@ def _console_login(host: str, port: int, appliance: Appliance):
         session = None
         try:
             session = open_console(host, port)
+            # [2026-12-08 live evidence, run ORO1-20261208T144711Z] an
+            # idle getty prints its prompt ONCE — a session attaching
+            # after the prompt was printed sees silence until nudged
+            # (last output was just the terminal title escape).  A bare
+            # newline reprints the prompt; harmless mid-boot, and it
+            # never reaches the password exchange (read_until gates it).
+            session.send_line("")
             prompt_line = session.read_until(
                 LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
             session.send_line(CONSOLE_USER)
