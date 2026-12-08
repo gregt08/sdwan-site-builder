@@ -91,6 +91,9 @@ from .orch_deploy import (
     _NE_PK_RE,
     _approved_rows,
     _match_approved,
+    _match_approved_by_tag,
+    _ne_pk_by_hostname,
+    _tree_ne_pk,
     _row_hostname,
     _row_ne_pk,
 )
@@ -309,30 +312,54 @@ def _reconcile_ne_pks(io: StageIO, ctx: BuildContext
     biggest first-execute risk (chunk-4 pattern, helpers imported from
     ``orch_deploy``): build-time ``19.NE/20.NE`` are guesses, the live
     Orchestrator's 10-20.NE can be foreign, so each manifest appliance is
-    matched by HOSTNAME — the identity the builder controls — never by
-    order and never by the guess.  Raises before any per-artifact write."""
+    matched by HOSTNAME — the identity the builder controls — then by TAG,
+    never by order and never by the guess.  Raises before any
+    per-artifact write."""
     rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    # [Live calibration 2026-12-08, run a0e2923e] the APPROVED rows carry
+    # the tag but NO nePk (live keys: applianceInfo/approved/… — no nePk
+    # field); the nePk lives on GET /appliance, joined by the row's
+    # hostname.  Same two-list join orch_deploy uses.
+    appliance_rows = _approved_rows(
+        io.call(STAGE, "orch", "GET", "/appliance"))
     ne_pks: dict[Appliance, str] = {}
     sources: dict[Appliance, str] = {}
     detail: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         hostname = ctx.hostnames[appliance]
         row = _match_approved(rows, hostname)
+        match_field = "hostname"
+        if row is None:
+            # [Live calibration 2026-12-08] an EC-V keeps its FACTORY
+            # hostname (silverpeak-…) in the discovery rows even after
+            # a preconfig apply renames the box — but the approved row
+            # carries the TAG the registration stage set
+            # (applianceInfo.site).  Tag is the fallback, never order.
+            tag = ctx.expected_tags[appliance]
+            row = _match_approved_by_tag(rows, tag)
+            match_field = "tag" if row is not None else "hostname"
         if row is None:
             seen = ", ".join(sorted(
                 {_row_hostname(other) or "<no hostname>" for other in rows}
             )) or "<empty>"
             raise ValueError(
-                f"appliance {appliance} (hostname {hostname!r}) not found "
-                f"in GET /appliance/approved — matched by HOSTNAME never "
-                f"by order; approved rows show: {seen}"
+                f"appliance {appliance} (hostname {hostname!r}, tag "
+                f"{ctx.expected_tags[appliance]!r}) not found in GET "
+                "/appliance/approved — matched by HOSTNAME then TAG, "
+                f"never by order; approved rows show: {seen}"
             )
         ne_pk = _row_ne_pk(row)
         if ne_pk is None:
+            # The approved row carries no nePk (live shape) — join to
+            # GET /appliance by the row's hostname; that list carries
+            # the nePk (live: 21.NE/22.NE).
+            ne_pk = _tree_ne_pk(appliance_rows, row, hostname)
+        if ne_pk is None:
             raise ValueError(
-                f"approved row for {appliance} (hostname {hostname!r}) "
-                f"carries no nePk-looking id — refusing to write onto a "
-                f"guessed nePk"
+                f"approved row for {appliance} (hostname "
+                f"{_row_hostname(row)!r}) carries no nePk-looking id and "
+                f"no GET /appliance row joins on that hostname — "
+                "refusing to write onto a guessed nePk"
             )
         build_time = ctx.ne_pk(appliance)
         source = "allocated" if ne_pk == build_time else "reconciled"
@@ -341,6 +368,7 @@ def _reconcile_ne_pks(io: StageIO, ctx: BuildContext
         detail.append({
             "appliance": appliance,
             "hostname": hostname,
+            "match_field": match_field,
             "nePk": ne_pk,
             "build_time_nePk": build_time,
             "nePk_source": source,
