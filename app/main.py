@@ -600,6 +600,25 @@ def api_build_status(build_id: str) -> Any:
     return view
 
 
+@app.get("/api/builds/latest/{code}")
+def api_build_latest(code: str) -> Any:
+    """Latest build for a saved site: re-open a run at any time.
+
+    Answers ``{build_id, status, execute, dry_run, started}`` — a live
+    run first, else the newest persisted record — so the UI's ``View
+    status`` button works after a page reload and after navigating
+    away (the run panel used to be unreachable the moment you left it).
+    ``404`` when the site has never been built.  Same scrub discipline
+    as ``GET /api/build/{id}``: a fixed key list, never env values or
+    raw API payloads (see ``app.builds.latest_build``).
+    """
+    view = builds.latest_build(code)
+    if view is None:
+        raise HTTPException(
+            status_code=404, detail=f"no builds for site '{code}'")
+    return view
+
+
 @app.get("/api/export")
 def api_export() -> Any:
     """Zip archive: one ``<CODE>_manifest.json`` per saved site."""

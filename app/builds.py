@@ -198,6 +198,70 @@ def build_status(build_id: str) -> dict[str, Any] | None:
     return public_view(data)
 
 
+def latest_build(code: str) -> dict[str, Any] | None:
+    """Latest build for one saved site — the ``View status`` lookup.
+
+    Returns ``{build_id, status, execute, dry_run, started}`` or ``None``
+    when the site has never been built.  A live run always wins: the
+    in-memory registry is checked first (``_BUILDS``, status
+    ``running``).  Otherwise the persisted records under
+    ``builds_dir()`` are scanned and the newest one for the code is
+    answered — ordered by the stored ``started_utc`` stamp (a lexically
+    sortable ISO string; no mtimes, the same no-clock rule as the
+    ``CODE-<UTCstamp>`` artifact-dir naming).  The scan reads the
+    write-through registry records, not the artifact dirs:
+    ``report.json`` carries no ``build_id`` (and ties on the second-
+    collision suffix), while the record is the same source
+    :func:`build_status` reads — one lookup answers id, mode, status
+    and start time without a second read.
+
+    Same response discipline as :func:`build_status`: a fixed five-key
+    view, never env values, raw API payloads or paths.
+    """
+    with _lock:
+        running = [
+            record for record in _BUILDS.values()
+            if record.get("code") == code
+            and record.get("status") == "running"
+        ]
+        if running:
+            # the 409 guard means at most one; newest wins regardless
+            record = max(
+                running,
+                key=lambda rec: str(rec.get("started_utc") or ""),
+            )
+            return _latest_view(record)
+    newest: dict[str, Any] | None = None
+    for path in builds_dir().glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # corrupt file: never served (same rule as the sweep)
+        if not isinstance(record, dict):
+            continue
+        if record.get("build_id") != path.stem:
+            continue  # foreign/mismatched file: not ours to serve
+        if record.get("code") != code:
+            continue
+        if (newest is None
+                or str(record.get("started_utc") or "")
+                > str(newest.get("started_utc") or "")):
+            newest = record
+    return _latest_view(newest) if newest is not None else None
+
+
+def _latest_view(record: dict[str, Any]) -> dict[str, Any]:
+    """Fixed five-key projection for the latest-build lookup."""
+    dry_run = bool(record.get("dry_run", True))
+    return {
+        "build_id": record.get("build_id"),
+        "status": record.get("status"),
+        "execute": not dry_run,
+        "dry_run": dry_run,
+        "started": record.get("started_utc"),
+    }
+
+
 def fail_interrupted_runs() -> int:
     """Startup sweep: a persisted ``running`` record is a lie.
 
