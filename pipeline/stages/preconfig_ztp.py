@@ -287,6 +287,23 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "template_groups": [
             str(name) for name in (ctx.manifest.get("template_groups") or [])
         ],
+        # [Aruba VSG "Deploy with Pre-Configuration", 2026-12-08]
+        # applianceInfo.softwareVersion pins the ECOS the preconfig
+        # targets — rides the SAME manifest key as the appliance_upgrade
+        # stage's ecos_version pin, so the YAML and the upgrade gate
+        # can never disagree.
+        "software_version": str(
+            ctx.manifest.get("ecos_version") or "").strip(),
+        # [VSG, verbatim] "If the overlays are missing from the
+        # template, the gateway does NOT build tunnels to its peers.
+        # The gateway does not default to either of these settings."
+        # Optional manifest key; the VSG's standard four are the lab
+        # default.  Empty -> the section is omitted (post-approval
+        # orch_extras association still covers it).
+        "business_intent_overlays": [
+            str(name) for name in
+            (ctx.manifest.get("business_intent_overlays") or [])
+        ],
         "deployment_mode": DEPLOYMENT_MODE,
         # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN);
         # the lan-side HA cross-connect stays out of the totals (live
