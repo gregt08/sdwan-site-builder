@@ -220,12 +220,17 @@ def _match_discovered(rows: list[dict[str, Any]],
 
 
 def _ne_pk_from_response(payload: Any) -> str | None:
-    """First ``nePk``-keyed ``"<n>.NE"`` value anywhere in a reply.
+    """The approved appliance's ``"<n>.NE"`` nePk from the reply.
 
-    The approve response shape is unverified [U] — search defensively rather
-    than trust one nesting, but only accept values that look like real
-    nePks so a wrong shape cannot smuggle in a bogus id.
+    [Live calibration 2026-12-08] POST /appliance/discovered/approve
+    returns the nePk as a BARE JSON string (``"22.NE"``) — not a
+    keyed object.  A bare string that matches the nePk shape is
+    accepted directly; inside objects the nePk-keyed value still
+    applies (other reply shapes remain unverified, and a wrong shape
+    must never smuggle in a bogus id).
     """
+    if isinstance(payload, str) and _NE_PK_RE.match(payload.strip()):
+        return payload.strip()
     stack: list[Any] = [payload]
     while stack:
         item = stack.pop()

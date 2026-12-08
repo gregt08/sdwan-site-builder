@@ -194,8 +194,8 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok(GROUP_TREE),                       # 1 GET /gms/group
         ok({"id": "16.Network"}),             # 2 POST /gms/group/new
         ok(DISCOVERED_ROWS),                  # 3 GET /appliance/discovered
-        ok({"nePk": "19.NE"}),                # 4 POST approve?id=91
-        ok({"nePk": "20.NE"}),                # 5 POST approve?id=92
+        ok("19.NE"),                          # 4 POST approve?id=91
+        ok("20.NE"),                          # 5 POST approve?id=92
         ok([]),                               # 6 GET discovered (re-read)
         ok({"result": True}),                 # 7 POST /regions/appliances
         ok(REGION_MAP),                       # 8 GET /regions/appliances

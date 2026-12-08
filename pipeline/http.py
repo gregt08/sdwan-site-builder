@@ -381,8 +381,14 @@ class ExecuteHttp:
 
         response = _parse_payload(payload)
         response_id = None
-        if id_field is not None and isinstance(response, dict):
-            response_id = response.get(id_field)
+        if id_field is not None:
+            if isinstance(response, dict):
+                response_id = response.get(id_field)
+            elif isinstance(response, str):
+                # [Live calibration 2026-12-08] some replies ARE the id
+                # (POST /appliance/discovered/approve returns the nePk as
+                # a bare JSON string) — a bare string IS the response_id.
+                response_id = response.strip() or None
         self.ledger.finish(seq, status=str(status), ok=True,
                            response_id=response_id)
         return response
