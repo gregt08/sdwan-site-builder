@@ -259,8 +259,8 @@ def staged_license_rows(ctx: BuildContext) -> list[dict[str, Any]]:
     (tier + adv_sec) — the staged/granted world."""
     return [
         {"nePk": ctx.ne_pk(appliance),
-         "licenseRequest": orch_extras.build_license_grant(
-             ctx, appliance)["body"]["licenseRequest"]}
+         "licenseRequest": {"fx": orch_extras.build_license_grant(
+             ctx, appliance)["body"]["license"]["fx"]}}
         for appliance in ctx.appliances
     ]
 

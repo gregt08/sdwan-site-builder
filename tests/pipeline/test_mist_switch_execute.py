@@ -291,8 +291,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                             # ids state
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": orch_extras.build_license_grant(
-                 ctx, app)["body"]["licenseRequest"]}
+             "licenseRequest": {"fx": orch_extras.build_license_grant(
+                 ctx, app)["body"]["license"]["fx"]}}
             for app in ctx.appliances]),                    # license
         ok([YODER_ROW, current_site_row(ctx)]),             # sites
         ok([{"name": ctx.vex_hostname, "site_id": SITE_ID,

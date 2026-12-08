@@ -63,7 +63,7 @@ IDS_URL = ORCH_BASE + "/ids/state"
 SSE_URL = ORCH_BASE + "/thirdPartyServices/axis/applianceAssociation"
 APPEXPRESS_URL = ORCH_BASE + "/applicationDefinition/appExpressGroup/association"
 LICENSE_LIST_URL = ORCH_BASE + "/license/portal/appliance"
-LICENSE_GRANT_URL = LICENSE_LIST_URL + "/ec/account/license"
+LICENSE_GRANT_URL = ORCH_BASE + "/license/portal/ec"
 GROUPS_URL = ORCH_BASE + "/template/templateGroups"
 
 #: wizard lane: the stages that must be skipped when orch_extras fails.
@@ -254,10 +254,10 @@ GROUPS_CURRENT: list[dict[str, Any]] = [{"name": "Baseline Group"}]
 
 
 def license_request(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
-    """The desired ``licenseRequest`` (mirrors an already-licensed
+    """The desired ``license`` body fx (mirrors an already-licensed
     appliance's tier shape; ``adv_sec_unlimited.reqValue == 1``)."""
     return orch_extras.build_license_grant(ctx, appliance)["body"][
-        "licenseRequest"]
+        "license"]["fx"]
 
 
 def staged_row(ne_pk: str, ctx: BuildContext, appliance: Appliance
@@ -265,7 +265,7 @@ def staged_row(ne_pk: str, ctx: BuildContext, appliance: Appliance
     """A license readback row whose licenseRequest already mirrors the
     desired request — the re-run gate's 'already staged' world."""
     return {"nePk": ne_pk,
-            "licenseRequest": license_request(ctx, appliance)}
+            "licenseRequest": {"fx": license_request(ctx, appliance)}}
 
 
 def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
@@ -282,14 +282,12 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok(True),                     # 7 sse merge POST
         ok(APPEXPRESS_CURRENT),       # 8 appexpress GET
         ok(True),                     # 9 appexpress full-replacement POST
-        ok(LICENSE_CURRENT),          # 10 license gate ec01
-        ok(True),                     # 11 stage ec01
-        ok(True),                     # 12 grant ec01
-        ok([staged_row("19.NE", ctx, "ec01")]),   # 13 verify ec01
-        ok(LICENSE_CURRENT),          # 14 license gate ec02
-        ok(True),                     # 15 stage ec02
-        ok(True),                     # 16 grant ec02
-        ok([staged_row("20.NE", ctx, "ec02")]),   # 17 verify ec02
+        ok(LICENSE_CURRENT),          # license gate ec01
+        ok(True),                     # license POST ec01 (single route)
+        ok([staged_row("19.NE", ctx, "ec01")]),   # verify ec01
+        ok(LICENSE_CURRENT),          # license gate ec02
+        ok(True),                     # license POST ec02 (single route)
+        ok([staged_row("20.NE", ctx, "ec02")]),   # verify ec02
         ok(GROUPS_CURRENT),           # 18 templateGroups gate GET
         ok(True),                     # 19 templateGroups POST
     )
@@ -320,8 +318,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "GET", "PUT",                            # ids read-merge-write
         "GET", "POST",                           # hpe-sse merge
         "GET", "POST",                           # appexpress
-        "GET", "POST", "POST", "GET",             # license ec01
-        "GET", "POST", "POST", "GET",             # license ec02
+        "GET", "POST", "GET",                     # license ec01
+        "GET", "POST", "GET",                     # license ec02
         "GET", "POST",                           # template groups
     ]
     urls = [call["url"] for call in seen]
@@ -331,16 +329,17 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert urls[4] == IDS_URL
     assert urls[6] == SSE_URL
     assert urls[8] == APPEXPRESS_URL
-    # the CORRECTED license route (the /appliance/ segment the plan's
-    # §2b correction adds — never the dry-run artifact's path)
+    # the LIVE-PROVEN per-appliance license route (2026-12-08):
+    # POST /license/portal/ec?nePk=<nePk> — the account-level two-step
+    # accepted bodies but never flipped the license
+    assert urls[10] == LICENSE_LIST_URL
     assert urls[11] == LICENSE_GRANT_URL + "?nePk=19.NE"
-    assert urls[12] == LICENSE_GRANT_URL + "?nePk=19.NE"
+    assert urls[12] == LICENSE_LIST_URL
     assert urls[13] == LICENSE_LIST_URL
-    assert urls[14] == LICENSE_LIST_URL
-    assert urls[15] == LICENSE_GRANT_URL + "?nePk=20.NE"
-    assert urls[17] == LICENSE_LIST_URL
-    assert urls[18] == GROUPS_URL
-    assert urls[19] == GROUPS_URL
+    assert urls[14] == LICENSE_GRANT_URL + "?nePk=20.NE"
+    assert urls[15] == LICENSE_LIST_URL
+    assert urls[16] == GROUPS_URL
+    assert urls[17] == GROUPS_URL
 
     # ---- bodies: exactly the artifacts' shapes, reconciled nePks ----
     assert json.loads(seen[3]["body"]) == \
@@ -357,20 +356,18 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     # appexpress: the full-replacement body the artifact records
     appexpress_body = io.read_json("appexpress-association.json")["body"]
     assert json.loads(seen[9]["body"]) == appexpress_body
-    # license two-step: stage the licenseRequest, then the grant action
+    # license: ONE POST per appliance carrying the license body
     assert json.loads(seen[11]["body"]) == {
-        "licenseRequest": license_request(ctx, "ec01")}
-    assert json.loads(seen[12]["body"]) == {"action": "grant"}
-    assert json.loads(seen[15]["body"]) == {
-        "licenseRequest": license_request(ctx, "ec02")}
-    assert json.loads(seen[16]["body"]) == {"action": "grant"}
+        "license": {"fx": license_request(ctx, "ec01")}}
+    assert json.loads(seen[14]["body"]) == {
+        "license": {"fx": license_request(ctx, "ec02")}}
     # template groups: the manifest's names, none existing
-    assert json.loads(seen[19]["body"]) == {
+    assert json.loads(seen[17]["body"]) == {
         "templates": ["Default Template Group", "SEC", "PEER-PRIORITY"]}
 
     # ---- ledger: contiguous seqs, all ok, stamps ---------------------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 21))
+    assert [call["seq"] for call in calls] == list(range(1, 19))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]     # the reconciliation reads
     assert "nePk_source" not in calls[1]     # (approved list + tree join)
@@ -410,14 +407,12 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "rows_after": len(appexpress_body), "posted": True,
         "nePk_source": "allocated",
     }
-    assert detail["license"]["portal_licenses_fx"] == \
-        "UI-only known open item"
     assert detail["license"]["appliances"] == [
         {"appliance": "ec01", "nePk": "19.NE",
-         "action": "staged+granted", "verified": True,
+         "action": "granted", "verified": True,
          "nePk_source": "allocated"},
         {"appliance": "ec02", "nePk": "20.NE",
-         "action": "staged+granted", "verified": True,
+         "action": "granted", "verified": True,
          "nePk_source": "allocated"},
     ]
     assert detail["template_groups"]["posted"] == \
@@ -427,7 +422,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert "overlays: 10 association(s) posted" in result.summary
     assert "ids: merge PUT 1->3 nePks" in result.summary
     assert "lastUpdateTime preserved" in result.summary
-    assert "license: 2 staged+granted (verified)" in result.summary
+    assert "license: 2 granted (verified)" in result.summary
     assert "template groups: 3 posted" in result.summary
     assert result.artifacts == [
         "overlay-association.json", "ids-state.json",
@@ -464,12 +459,10 @@ def test_execute_reconciliation_tag_fallback_and_tree_join(
         ok(APPEXPRESS_CURRENT),
         ok(True),
         ok(LICENSE_CURRENT),
-        ok(True),
-        ok(True),
+        ok(True),                     # single license POST ec01
         ok([staged_row("19.NE", ctx, "ec01")]),
         ok(LICENSE_CURRENT),
-        ok(True),
-        ok(True),
+        ok(True),                     # single license POST ec02
         ok([staged_row("20.NE", ctx, "ec02")]),
         ok(GROUPS_CURRENT),
         ok(True),
@@ -486,8 +479,8 @@ def test_execute_reconciliation_tag_fallback_and_tree_join(
             detail["ne_pk"]["appliances"]] == ["19.NE", "20.NE"]
     # every downstream URL carries the tree-joined nePk
     urls = [call["url"] for call in fake.seen]
-    assert any(url.endswith("/license/portal/appliance/ec/account"
-                            "/license?nePk=19.NE") for url in urls)
+    assert any(url.endswith("/license/portal/ec?nePk=19.NE")
+               for url in urls)
 
 
 def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
@@ -506,12 +499,10 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok(APPEXPRESS_CURRENT),
         ok(True),
         ok(LICENSE_CURRENT),
-        ok(True),
-        ok(True),
+        ok(True),                     # single license POST ec01
         ok([staged_row("31.NE", ctx, "ec01")]),
         ok(LICENSE_CURRENT),
-        ok(True),
-        ok(True),
+        ok(True),                     # single license POST ec02
         ok([staged_row("32.NE", ctx, "ec02")]),
         ok(GROUPS_CURRENT),
         ok(True),
@@ -526,7 +517,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert "nePk=19.NE" not in all_text
     assert "nePk=20.NE" not in all_text
     assert seen[11]["url"] == LICENSE_GRANT_URL + "?nePk=31.NE"
-    assert seen[15]["url"] == LICENSE_GRANT_URL + "?nePk=32.NE"
+    assert seen[14]["url"] == LICENSE_GRANT_URL + "?nePk=32.NE"
     # overlay body carries the reconciled pair
     assert json.loads(seen[3]["body"])[:2] == [
         {"nePk": "31.NE", "overlayId": "1"},
@@ -670,7 +661,7 @@ def test_execute_template_groups_partial_gate(tmp_path: Path) -> None:
     the POST (an existing name is a duplicate error, never re-sent)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:18],   # approved .. verify ec02
+        *happy_outcomes(ctx)[:16],   # approved .. verify ec02
         ok([{"name": "Default Template Group"}]),   # partial gate GET
         ok(True),                                     # groups POST
     )
@@ -678,8 +669,8 @@ def test_execute_template_groups_partial_gate(tmp_path: Path) -> None:
     result = orch_extras.run(ctx, io)
 
     assert result.ok, result.summary
-    assert fake.seen[18]["url"] == GROUPS_URL
-    body = json.loads(fake.seen[19]["body"])
+    assert fake.seen[16]["url"] == GROUPS_URL
+    body = json.loads(fake.seen[17]["body"])
     assert body == {"templates": ["SEC", "PEER-PRIORITY"]}
     assert "Default Template Group" not in json.dumps(body)
     detail = extras_detail(tmp_path)
@@ -727,7 +718,7 @@ def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
     licenseRequest readback is the gate)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:13],   # approved .. grant ec01
+        *happy_outcomes(ctx)[:12],   # approved .. license POST ec01
         ok(LICENSE_CURRENT),         # verify: still not staged
         ok([staged_row("20.NE", ctx, "ec02")]),  # ec02 — never reached
     )
@@ -738,7 +729,7 @@ def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
     assert result.summary.startswith("ValueError:")
     assert "did not verify" in result.summary
     assert "19.NE" in result.summary
-    assert len(fake.seen) == 14   # approved .. verify ec01, nothing after
+    assert len(fake.seen) == 13   # approved .. verify ec01, nothing after
     assert len(fake.outcomes) == 1
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
@@ -977,11 +968,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     )
     assert io.calls == []
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
-    # the license artifact keeps the HISTORICAL path — the corrected
-    # route lives only in the execute block (dry-run parity)
+    # [Live calibration 2026-12-08] the artifact records the
+    # live-proven route: the historical account-level path accepted
+    # bodies but never flipped the license
     grant = json.loads((tmp_path / "out" / "license-grant-ec01.json")
                        .read_text(encoding="utf-8"))
-    assert grant["path"] == "/license/portal/ec/account/license"
+    assert grant["path"] == "/license/portal/ec"
+    assert "license" in grant["body"]
+    assert "licenseRequest" not in grant["body"]
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
