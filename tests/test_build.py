@@ -455,6 +455,142 @@ def test_build_status_survives_restart(client: TestClient,
     assert client.get("/api/build/deadbeef").status_code == 404
 
 
+# --------------------------------------- latest-build lookup ("View status")
+#: The exact whitelist GET /api/builds/latest/{code} must answer with.
+LATEST_KEYS = {"build_id", "status", "execute", "dry_run", "started"}
+
+
+def test_latest_build_running_in_memory(client: TestClient,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A live run answers from the in-memory registry, in both modes."""
+    save(client, site())
+    release = threading.Event()
+
+    def blocker(ctx: Any, io: Any) -> Any:
+        from pipeline.stages import StageResult
+        assert release.wait(timeout=10), "test never released the stage"
+        return StageResult("eve_lab", True, ["eve_lab.json"], "lab cloned")
+
+    install_stages(monkeypatch, {"eve_lab": blocker})
+    dry_id = client.post("/api/build", json={"code": "RVB1"}).json()["build_id"]
+
+    resp = client.get("/api/builds/latest/RVB1")
+    assert resp.status_code == 200, resp.text
+    view = resp.json()
+    assert set(view) == LATEST_KEYS
+    assert view["build_id"] == dry_id
+    assert view["status"] == "running"
+    assert view["dry_run"] is True and view["execute"] is False
+    assert view["started"]
+
+    release.set()
+    assert wait_build(client, dry_id)["status"] == "ok"
+
+    # an execute run answers the same lookup with its mode flipped
+    _fake_execute_env(monkeypatch)
+    release2 = threading.Event()
+
+    def blocker2(ctx: Any, io: Any) -> Any:
+        from pipeline.stages import StageResult
+        assert release2.wait(timeout=10), "test never released the stage"
+        return StageResult("eve_lab", True, ["eve_lab.json"], "lab cloned")
+
+    install_stages(monkeypatch, {"eve_lab": blocker2})
+    ex_id = client.post("/api/build", json={"code": "RVB1",
+                                            "execute": True}).json()["build_id"]
+    resp = client.get("/api/builds/latest/RVB1")
+    assert resp.status_code == 200, resp.text
+    view = resp.json()
+    assert set(view) == LATEST_KEYS
+    assert view["build_id"] == ex_id
+    assert view["status"] == "running"
+    assert view["dry_run"] is False and view["execute"] is True
+
+    release2.set()
+    assert wait_build(client, ex_id)["status"] == "ok"
+
+
+def test_latest_build_finished_from_disk(client: TestClient,
+                                         tmp_path: Path) -> None:
+    """After a restart the NEWEST persisted record wins — and corrupt,
+    foreign/mismatched or older planted files never answer."""
+    save(client, site())
+    first = client.post("/api/build", json={"code": "RVB1"}).json()
+    assert wait_build(client, first["build_id"])["status"] == "ok"
+    second = client.post("/api/build", json={"code": "RVB1"}).json()
+    assert wait_build(client, second["build_id"])["status"] == "ok"
+
+    builds_dir = tmp_path / "builds"
+    # an OLDER planted record for the same code must never win
+    (builds_dir / "deadbeef00.json").write_text(json.dumps({
+        "build_id": "deadbeef00", "code": "RVB1", "status": "failed",
+        "dry_run": True, "started_utc": "2020-01-01T00:00:00+00:00",
+        "finished_utc": "2020-01-01T00:00:01+00:00",
+        "stages": [], "artifacts": [], "error": None,
+    }), encoding="utf-8")
+    # a corrupt file and a build_id/filename mismatch are never served
+    (builds_dir / "corrupt0.json").write_text("{not json", encoding="utf-8")
+    (builds_dir / "mismatch0.json").write_text(json.dumps({
+        "build_id": "someother", "code": "RVB1", "status": "ok",
+        "dry_run": True, "started_utc": "2099-01-01T00:00:00+00:00",
+    }), encoding="utf-8")
+    # a record for a DIFFERENT site is never answered for this one
+    (builds_dir / "othercode.json").write_text(json.dumps({
+        "build_id": "othercode", "code": "OTH1", "status": "ok",
+        "dry_run": True, "started_utc": "2099-01-01T00:00:00+00:00",
+    }), encoding="utf-8")
+
+    builds._BUILDS.clear()          # simulate a process restart
+    resp = client.get("/api/builds/latest/RVB1")
+    assert resp.status_code == 200, resp.text
+    view = resp.json()
+    assert set(view) == LATEST_KEYS
+    assert view["build_id"] == second["build_id"]   # newest real build
+    assert view["started"] == second["started_utc"]
+    assert view["status"] == "ok"
+    assert view["dry_run"] is True and view["execute"] is False
+
+
+def test_latest_build_none_is_404(client: TestClient) -> None:
+    """A site with no builds answers 404, whatever the code shape."""
+    save(client, site())
+    resp = client.get("/api/builds/latest/RVB1")
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["detail"] == "no builds for site 'RVB1'"
+    # unknown site / traversal-shaped code: just "no builds", no file reads
+    assert client.get("/api/builds/latest/ZZZ9").status_code == 404
+    assert client.get("/api/builds/latest/..%2Fetc").status_code == 404
+    # nothing above launched a build or wrote a byte
+    assert list(builds.builds_dir().iterdir()) == []
+
+
+def test_latest_build_view_is_scrubbed(client: TestClient,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """The view is a fixed five-key list — no env value can ever ride it."""
+    monkeypatch.setenv("ORCH_API_KEY", "orch-super-secret-9f2a")
+    save(client, site())
+
+    def leaky(ctx: Any, io: Any) -> Any:
+        raise RuntimeError(
+            "orch login failed for " + os.environ["ORCH_API_KEY"])
+
+    install_stages(monkeypatch, {"orch_group": leaky})
+    build_id = client.post("/api/build", json={"code": "RVB1"}).json()["build_id"]
+    final = wait_build(client, build_id)
+    assert final["status"] == "failed"
+    assert "orch login failed" in final["error"]   # the record holds it…
+
+    builds._BUILDS.clear()          # force the disk path
+    resp = client.get("/api/builds/latest/RVB1")
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()) == LATEST_KEYS
+    text = resp.text
+    # …but the latest view never carries summaries, errors or secrets
+    assert "orch-super-secret-9f2a" not in text
+    assert "orch login failed" not in text
+    assert str(builds.data_dir()) not in text
+
+
 # ------------------------------------------- execute mode (#33 chunk 10)
 #: Faked provider env — the pre-flight accepts it (names only, no values
 #: ever leave), and the mocked stages below never dispatch a call.
@@ -767,6 +903,53 @@ def test_appliance_tags_ui_contract() -> None:
     tagline = _function_source(script, "savedTagLine")
     assert "r.appliance_tags" in tagline
     assert "portal tags" in tagline
+
+
+def test_view_status_ui_contract() -> None:
+    """"View status" per saved row: the button renders next to the build
+    buttons, the handler routes to viewBuildStatus, a running build
+    re-attaches the EXISTING poll loop, a finished one renders the final
+    panel directly, 404 answers an inline note, and a running build
+    relabels the row button on render."""
+    script = _script_source()
+
+    # the saved-row actions render the button right after the builds
+    saved = _function_source(script, "refreshSaved")
+    assert 'data-act="status"' in saved
+    assert ">View status</button>" in saved
+    build_at = saved.index('data-act="build"')
+    exec_at = saved.index('data-act="build-exec"')
+    status_at = saved.index('data-act="status"')
+    assert build_at < exec_at < status_at
+
+    # the table handler routes act === "status" to viewBuildStatus
+    handler_at = script.index('act === "status"')
+    assert "viewBuildStatus(code, btn)" in script[handler_at:handler_at + 120]
+
+    fn = _function_source(script, "viewBuildStatus")
+    # the lookup is server-side: the button works after reload/navigation
+    assert '"/api/builds/latest/"' in fn
+    # a superseded panel's poll never paints over the reopened one
+    assert "stopBuildPolling()" in fn
+    # running -> the EXISTING poll loop re-attaches (no second system)
+    assert "pollBuild(code, String(latest.build_id), 1, execute)" in fn
+    # finished -> final panel rendered from GET /api/build/{id} directly
+    assert '"/api/build/"' in fn
+    assert "buildPanelHTML" in fn
+    assert fn.index('"/api/builds/latest/"') < fn.index("pollBuild(")
+    # 404 -> an inline note by the button, never a modal
+    assert "markNoBuildsYet(btn, code)" in fn
+    note = _function_source(script, "markNoBuildsYet")
+    assert 'textContent = "no builds yet for " + code' in note
+    assert "innerHTML" not in note          # textContent only, no escaping
+    # latest.build_id escapes into the one template it reaches
+    assert "esc(latest.build_id)" in fn
+
+    # optional row hint: a running build relabels the row button
+    hint = _function_source(script, "markRunningBuildButtons")
+    assert '"View status (running)"' in hint
+    assert '"/api/builds/latest/"' in hint
+    assert "markRunningBuildButtons()" in saved   # wired into the render
 
 
 def _script_source() -> str:
