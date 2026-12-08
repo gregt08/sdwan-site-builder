@@ -659,7 +659,7 @@ def _delete_preconfig(io: Any, row: Any) -> None:
             "DELETE; the replace gate needs the row id"
         )
     io.call(STAGE, "orch", "DELETE", "/gms/appliance/preconfiguration",
-            params={"id": _id})
+            params={"preconfigId": _id})
 
 
 def _preconfig_id(response: Any) -> str | int | None:
