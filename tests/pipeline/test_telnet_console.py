@@ -1,0 +1,260 @@
+"""Pure unit tests for ``pipeline.telnet_console`` — no sockets, ever.
+
+The root conftest fence refuses any INET socket / DNS call, so the
+client is exercised with an injected in-memory transport (the
+``_sock=`` test seam on ``__init__``); the public seam shape
+(connect / read_until / send_line / close) is unchanged.
+
+Covers:
+
+1. ``_filter_iac`` — plain pass-through, DO/DONT/WILL/WONT stripping
+   with the correct negotiation replies, ``IAC SB … IAC SE``
+   subnegotiation skipping, and the escaped ``IAC IAC`` literal;
+2. ``read_until`` against the fake wire — handshake on connect, the
+   returned landmark line, negotiation answers sent back;
+3. the timeout DEADLINE — no landmark before the deadline raises
+   ``TimeoutError`` carrying the last output;
+4. the chunk-SPLIT case: a telnet command whose bytes straddle two
+   ``recv()`` chunks must be reassembled by the instance tail buffer
+   (never dropped, never emitted as data) — ``IAC DO <opt>`` split
+   across chunks still answers ``IAC WILL <opt>``, and an
+   ``IAC SB …`` whose ``IAC SE`` arrives in the next chunk never leaks
+   subnegotiation bytes into the text.
+"""
+from __future__ import annotations
+
+import pytest
+
+from pipeline.telnet_console import (
+    DO,
+    DONT,
+    ECHO,
+    IAC,
+    SB,
+    SE,
+    SGA,
+    WILL,
+    WONT,
+    TelnetConsole,
+    _filter_iac,
+    _filter_iac_parts,
+)
+
+#: The bytes the client writes on connect: WILL ECHO + WILL SGA.
+HANDSHAKE = bytes((IAC, WILL, ECHO, IAC, WILL, SGA))
+
+
+class FakeWire:
+    """An in-memory socket stand-in: replays scripted ``recv()``
+    chunks, records every byte the client writes."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.sent: list[bytes] = []
+        self.timeout: float | None = None
+        self.closed = False
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(bytes(data))
+
+    def settimeout(self, value: float) -> None:
+        self.timeout = value
+
+    def recv(self, size: int) -> bytes:
+        if not self._chunks:
+            return b""  # EOF: the deadline in read_until decides
+        return self._chunks.pop(0)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def connect(chunks: list[bytes]) -> tuple[TelnetConsole, FakeWire]:
+    wire = FakeWire(chunks)
+    return TelnetConsole("console.local", 12345, _sock=wire), wire
+
+
+# ------------------------------------------------------- _filter_iac (pure)
+def test_filter_iac_pass_through() -> None:
+    """Plain data with no IAC anywhere: bytes decode, no replies."""
+    assert _filter_iac(b"Spring login: \r\n") == ("Spring login: \r\n", b"")
+    assert _filter_iac(b"") == ("", b"")
+
+
+def test_filter_iac_strips_option_commands_and_answers_them() -> None:
+    """DO/DONT/WILL/WONT never reach the data stream; DO of an option
+    we implement answers WILL (ECHO/SGA), everything else WONT/DONT."""
+    data = (b"a"
+            + bytes((IAC, DO, ECHO)) + b"b"
+            + bytes((IAC, DO, SGA)) + b"c"
+            + bytes((IAC, DO, 42)) + b"d"
+            + bytes((IAC, DONT, 7)) + b"e"
+            + bytes((IAC, WILL, 7)) + b"f"
+            + bytes((IAC, WONT, 7)) + b"g")
+    text, replies = _filter_iac(data)
+    assert text == "abcdefg"
+    assert replies == (bytes((IAC, WILL, ECHO))
+                       + bytes((IAC, WILL, SGA))
+                       + bytes((IAC, WONT, 42))
+                       + bytes((IAC, DONT, 7))
+                       + bytes((IAC, DONT, 7))
+                       + bytes((IAC, DONT, 7)))
+    # no control byte survives into the text
+    assert "\xff" not in text
+
+
+def test_filter_iac_skips_subnegotiation_block() -> None:
+    """IAC SB … IAC SE is consumed whole; its payload never decodes
+    into the text and it produces no reply."""
+    data = b"pre" + bytes((IAC, SB, 24, 1, 2, 3, IAC, SE)) + b"post"
+    text, replies = _filter_iac(data)
+    assert text == "prepost"
+    assert replies == b""
+    # the subnegotiation option byte (24) must not leak
+    assert "\x18" not in text
+
+
+def test_filter_iac_escapes_a_doubled_iac_as_a_literal() -> None:
+    """IAC IAC is the escaped 0xFF data byte, not a command: it stays
+    in the stream (decoded UTF-8 turns the raw 0xFF into U+FFFD) and
+    earns no reply — the point is that it is DATA, not a command."""
+    text, replies = _filter_iac(b"x" + bytes((IAC, IAC)) + b"y")
+    assert text == "x\ufffdy"
+    assert replies == b""
+
+
+def test_filter_iac_drops_an_incomplete_tail_but_parts_reports_it() -> None:
+    """The PURE helper keeps the complete-buffer contract (an
+    incomplete trailing command is dropped); ``_filter_iac_parts``
+    additionally reports that tail so the client can buffer it."""
+    # lone IAC at the end
+    assert _filter_iac(b"ab" + bytes((IAC,))) == ("ab", b"")
+    assert _filter_iac_parts(b"ab" + bytes((IAC,))) == ("ab", b"", b"\xff")
+    # IAC + option opcode without the option byte
+    assert _filter_iac(b"ab" + bytes((IAC, DO))) == ("ab", b"")
+    text, replies, tail = _filter_iac_parts(b"ab" + bytes((IAC, DO)))
+    assert (text, replies) == ("ab", b"")
+    assert tail == bytes((IAC, DO))
+    # unterminated subnegotiation: everything after IAC SB is held
+    text, replies, tail = _filter_iac_parts(
+        b"ab" + bytes((IAC, SB, 24, 1)) + b"cd")
+    assert (text, replies) == ("ab", b"")
+    assert tail == bytes((IAC, SB, 24, 1)) + b"cd"
+    # a complete buffer ends on the boundary: no tail at all
+    assert _filter_iac_parts(b"abc") == ("abc", b"", b"")
+    assert _filter_iac_parts(bytes((IAC, DO, ECHO))) == ("", bytes((IAC, WILL, ECHO)), b"")
+
+
+# ------------------------------------------------------- read_until (wire)
+def test_connect_sends_the_handshake_and_sets_a_read_timeout() -> None:
+    _client, wire = connect([])
+    assert wire.sent == [HANDSHAKE]
+    assert wire.timeout == 1.0
+
+
+def test_read_until_returns_the_landmark_line() -> None:
+    client, wire = connect([b"Spring-Taylor-ecv01 login: "])
+    line = client.read_until("login:", timeout=1.0)
+    assert line == "Spring-Taylor-ecv01 login:"
+    # only the handshake left the client: the filter answered nothing
+    assert wire.sent == [HANDSHAKE]
+
+
+def test_read_until_answers_a_negotiation_offer() -> None:
+    """An in-band ``IAC DO ECHO`` is answered (IAC WILL ECHO) and never
+    appears in the returned text."""
+    client, wire = connect([bytes((IAC, DO, ECHO)) + b"login: "])
+    line = client.read_until("login:", timeout=1.0)
+    assert line == "login:"
+    assert "\x01" not in line
+    assert wire.sent == [HANDSHAKE, bytes((IAC, WILL, ECHO))]
+
+
+def test_read_until_raises_a_timeout_deadline_with_last_output() -> None:
+    """No landmark before the deadline -> TimeoutError naming the
+    pattern and carrying the last console output (the raw tail the
+    ecv_register stage must redact before recording)."""
+    client, _wire = connect([b"booting...\n"])
+    with pytest.raises(TimeoutError) as excinfo:
+        client.read_until("login:", timeout=0.05)
+    message = str(excinfo.value)
+    assert "login:" in message
+    assert "booting..." in message
+
+
+def test_read_until_deadline_is_honoured_when_the_wire_is_silent() -> None:
+    """An EOF/silent wire (recv returns b'') still trips the deadline
+    instead of looping forever."""
+    client, _wire = connect([])  # every recv() answers EOF at once
+    with pytest.raises(TimeoutError):
+        client.read_until("Password:", timeout=0.05)
+
+
+# ------------------------------------------- chunk-split IAC sequences
+def test_iac_option_split_across_two_chunks_is_reassembled() -> None:
+    """The chunk boundary lands INSIDE a command: ``IAC DO`` in chunk
+    one, its option byte in chunk two.  The instance tail buffer must
+    reassemble it — the option byte is consumed as the option (a reply
+    goes out), never emitted as data, and the command is never lost."""
+    client, wire = connect([
+        b"login: " + bytes((IAC, DO)),     # chunk 1 ends mid-command
+        bytes((ECHO,)) + b"password: ",    # chunk 2 opens with the option
+    ])
+    line = client.read_until("password:", timeout=1.0)
+    assert line == "login: password:"
+    assert "\x01" not in line            # ECHO=1 never became data
+    assert wire.sent == [HANDSHAKE, bytes((IAC, WILL, ECHO))]
+    # the buffered tail was consumed, not left pending
+    assert client._iac_tail == b""
+
+
+def test_subnegotiation_split_across_two_chunks_is_reassembled() -> None:
+    """``IAC SB …`` in chunk one, ``IAC SE`` in chunk two: the block is
+    skipped whole and the data after SE survives."""
+    client, wire = connect([
+        b"abc" + bytes((IAC, SB, 24, 1, 2)),   # subnegotiation unterminated
+        bytes((IAC, SE)) + b"def",
+    ])
+    line = client.read_until("def", timeout=1.0)
+    assert line == "abcdef"
+    assert "\x18" not in line            # the SB option byte never leaked
+    assert wire.sent == [HANDSHAKE]      # subnegotiation earns no reply
+    assert client._iac_tail == b""
+
+
+def test_lone_iac_split_across_two_chunks_is_an_escaped_literal() -> None:
+    """A bare ``IAC`` at the chunk end is the first half of an escaped
+    ``IAC IAC`` literal: it must wait for the next chunk, not be
+    dropped or turned into a replacement character."""
+    client, _wire = connect([
+        b"ab" + bytes((IAC,)),           # chunk 1 ends on a lone IAC
+        bytes((IAC,)) + b"cd",           # chunk 2 completes the literal
+    ])
+    # read until the full text is in the buffer
+    line = client.read_until("cd", timeout=1.0)
+    # the two IAC bytes are one escaped 0xFF DATA byte (UTF-8 decoding
+    # maps the raw 0xFF to U+FFFD), not a dropped/replaced command
+    assert line == "ab\ufffdcd"
+
+
+def test_iac_tail_never_accumulates_past_the_cap() -> None:
+    """A never-terminated subnegotiation block must not grow the
+    instance tail without bound (the cap falls back to the old drop)."""
+    from pipeline.telnet_console import _MAX_IAC_TAIL
+
+    client, _wire = connect([
+        b"start\n" + bytes((IAC, SB)) + b"x" * (_MAX_IAC_TAIL + 100),
+    ])
+    with pytest.raises(TimeoutError):
+        client.read_until("never", timeout=0.05)
+    assert len(client._iac_tail) <= _MAX_IAC_TAIL
+
+
+# ------------------------------------------------------------ send / close
+def test_send_line_is_crlf_terminated_and_close_is_idempotent() -> None:
+    client, wire = connect([])
+    client.send_line("admin")
+    assert wire.sent == [HANDSHAKE, b"admin\r\n"]
+    client.close()
+    client.close()          # close is best-effort, never raises
+    assert wire.closed is True
