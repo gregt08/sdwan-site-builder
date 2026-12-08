@@ -41,9 +41,22 @@ applianceInfo:
     name: {{ contact_name | quote }}
     email: {{ contact_email | quote }}
     phoneNumber: {{ contact_phone | quote }}
+{% if software_version %}
+  softwareVersion: {{ software_version | quote }}
+{% endif %}
 
-# businessIntentOverlays: omitted on purpose (see header) — overlay
-# association stays a post-approval Orchestrator call.
+{% if business_intent_overlays %}
+# [Aruba VSG] overlays missing from the template -> the gateway does
+# NOT build tunnels to its peers (it does not default to any).
+businessIntentOverlays:
+  overlays:
+{% for overlay in business_intent_overlays %}
+    - {{ overlay | quote }}
+{% endfor %}
+{% else %}
+# businessIntentOverlays: omitted (no business_intent_overlays in the
+# manifest) — overlay association stays a post-approval orch_extras call.
+{% endif %}
 
 templateGroups:
   groups:
