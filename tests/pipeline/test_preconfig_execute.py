@@ -181,12 +181,14 @@ def make_ctx(**kwargs: Any) -> BuildContext:
     return BuildContext.from_manifest(spring_manifest(**kwargs))
 
 
-def form_of(seen_entry: dict[str, Any]) -> dict[str, list[str]]:
-    """The urlencoded FORM body a dispatched POST carried, parsed."""
-    assert seen_entry["headers"]["content-type"] == (
-        "application/x-www-form-urlencoded")
-    return urllib.parse.parse_qs(seen_entry["body"].decode("utf-8"),
-                                 keep_blank_values=True)
+def form_of(seen_entry: dict[str, Any]) -> dict[str, Any]:
+    """The JSON body a dispatched POST carried, parsed.
+
+    [Live calibration 2026-12-08, run aeff4fd5] the preconfig validate/
+    create endpoints take application/json — the form-urlencoded shape
+    draws HTTP 415 from the live orch."""
+    assert seen_entry["headers"]["content-type"] == "application/json"
+    return json.loads(seen_entry["body"].decode("utf-8"))
 
 
 def detail_of(tmp_path: Path) -> dict[str, Any]:
@@ -245,21 +247,21 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         for form in (validate_form, create_form):
             # the pyedgeconnect 0.16.0a1 FORM contract, field for field
             assert set(form) == set(preconfig_ztp.FORM_FIELDS)
-            assert form["name"] == [f"Spring-Taylor-{appliance.upper()}"]
+            assert form["name"] == f"Spring-Taylor-{appliance.upper()}"
             # TAG-BASED STAGING: the manifest tag, never the empty
             # dry-run placeholder, and NEVER a serial (portal-assigned
             # at registration — serialNum stays empty).
-            assert form["tag"] == [tag]
-            assert form["serialNum"] == [""]
-            assert form["autoApply"] == [str(preconfig_ztp.AUTO_APPLY)]
+            assert form["tag"] == tag
+            assert form["serialNum"] == ""
+            assert form["autoApply"] is preconfig_ztp.AUTO_APPLY
             yaml_text = (tmp_path / "out" / f"preconfig-{appliance}.yaml"
                          ).read_text(encoding="utf-8")
-            assert base64.b64decode(form["configData"][0]) \
+            assert base64.b64decode(form["configData"]) \
                 .decode("utf-8") == yaml_text
-            assert form["comment"] == [
+            assert form["comment"] == (
                 f"SPR1 {appliance} preconfig "
                 f"(sdwan-site-builder lane=preconfig_ztp)"
-            ]
+            )
 
     # ledger: 5 calls, all ok, validate response ids lifted from "err"
     calls = io.calls
@@ -382,8 +384,8 @@ def test_execute_derived_default_tags_when_manifest_omits_them(
     for index, (appliance, tag) in enumerate(
             (("ec01", "SPR1-EC01"), ("ec02", "SPR1-EC02")), start=1):
         for form in map(form_of, seen[index * 2 - 1: index * 2 + 1]):
-            assert form["tag"] == [tag]        # derived default
-            assert form["serialNum"] == [""]    # never a serial
+            assert form["tag"] == tag           # derived default
+            assert form["serialNum"] == ""      # never a serial
 
 
 def test_execute_partial_tag_derives_only_the_missing_one(
@@ -401,10 +403,10 @@ def test_execute_partial_tag_derives_only_the_missing_one(
 
     assert result.ok, result.summary
     seen = fake.seen
-    assert form_of(seen[1])["tag"] == ["CUSTOM-EC01"]   # explicit wins
-    assert form_of(seen[2])["tag"] == ["CUSTOM-EC01"]
-    assert form_of(seen[3])["tag"] == ["SPR1-EC02"]     # derived default
-    assert form_of(seen[4])["tag"] == ["SPR1-EC02"]
+    assert form_of(seen[1])["tag"] == "CUSTOM-EC01"     # explicit wins
+    assert form_of(seen[2])["tag"] == "CUSTOM-EC01"
+    assert form_of(seen[3])["tag"] == "SPR1-EC02"       # derived default
+    assert form_of(seen[4])["tag"] == "SPR1-EC02"
 
 
 # ------------------------------------------------------------ validate

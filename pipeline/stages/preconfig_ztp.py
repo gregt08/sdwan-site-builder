@@ -76,11 +76,17 @@ WAN_MAX_BW: dict[str, int] = {"inbound": 500000, "outbound": 100000}
 LAN_ZONE = "Trusted"
 WAN_ZONE = "Untrusted"
 
-#: ``spr1/payload-ec0N.json::sysConfig.mode`` (``router``).
-DEPLOYMENT_MODE = "router"
+#: [Live calibration 2026-12-08, run aeff4fd5] the preconfig VALIDATOR
+#: rejects the deployment-REST spellings: ``deploymentMode`` accepts only
+#: ``inline-router`` (not ``router``), and interface ``segment`` accepts
+#: only the built-in segments ``Guest``/``Default`` (not ``LAN`` — custom
+#: segments are a post-approval concern, never activation-time).  The
+#: deployment REST payload (orch_deploy) keeps its own spellings; these
+#: constants govern the activation-time YAML alone.
+DEPLOYMENT_MODE = "inline-router"
 #: Segment named on the LAN interface; the local-routes entry uses the same
 #: name (upstream ``segmentLocalRoutes[].segment``).
-LAN_SEGMENT = "LAN"
+LAN_SEGMENT = "Default"
 #: ``spr1/payload-ec0N.json::sysConfig.license``: useDefaultAccount/boost.
 USE_DEFAULT_ACCOUNT = True
 BOOST = 0
@@ -115,9 +121,17 @@ def _environment() -> Environment:
 def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
                    next_hop: str = "", zone: str = WAN_ZONE,
                    firewall_mode: str = "all", behind_nat: str = "none",
-                   bandwidth: bool = True,
+                   bandwidth: bool = True, in_totals: bool = True,
                    comment: str = "") -> dict[str, Any]:
-    """One WAN entry of ``deploymentInfo.deploymentInterfaces``."""
+    """One WAN entry of ``deploymentInfo.deploymentInterfaces``.
+
+    [Live calibration 2026-12-08, run aeff4fd5] the validator REQUIRES a
+    next-hop and non-zero in/out bandwidth on EVERY wan interface —
+    including the HA cross-connects — so the lan-side subif carries the
+    peer's /30 address and the standard WAN bandwidths, but stays out
+    of the shaped totals (``in_totals=False``) so the appliance totals
+    keep matching the proven spr1 numbers.
+    """
     return {
         "name": name,
         "type": "wan",
@@ -131,6 +145,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
         "behind_nat": behind_nat,
         "inbound_bandwidth": WAN_MAX_BW["inbound"] if bandwidth else None,
         "outbound_bandwidth": WAN_MAX_BW["outbound"] if bandwidth else None,
+        "in_totals": in_totals,
     }
 
 
@@ -200,7 +215,11 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
         interfaces.append(_wan_interface(
             name=f"wan1.{lan_link.vlan}",
             ip_address_mask=f"{lan_link.ip(appliance)}/{lan_link.network.prefixlen}",
-            bandwidth=False,  # proven rtr4 carries maxBW {}
+            # [live 2026-12-08] the validator demands a next-hop and
+            # non-zero bandwidth here too (proven rtr4 maxBW {} was a
+            # deployment-REST fact, not a preconfig-schema fact).
+            next_hop=lan_link.ip(peer),
+            in_totals=False,
             comment="EdgeHA lan-side cross-connect",
         ))
     return interfaces
@@ -211,7 +230,8 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
     site = ctx.manifest.get("site") or {}
     tier = ctx.manifest.get("base_license_tier") or {}
     interfaces = interface_plan(ctx, appliance)
-    shaped = [entry for entry in interfaces if entry["inbound_bandwidth"]]
+    shaped = [entry for entry in interfaces
+              if entry["inbound_bandwidth"] and entry.get("in_totals", True)]
     return {
         "hostname": ctx.hostnames[appliance],
         "group": ctx.title,              # group-create.json body name
@@ -229,10 +249,12 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             str(name) for name in (ctx.manifest.get("template_groups") or [])
         ],
         "deployment_mode": DEPLOYMENT_MODE,
-        # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN).
+        # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN);
+        # the lan-side HA cross-connect stays out of the totals (live
+        # 2026-12-08: the validator accepts the spr1 totals with the
+        # lan-side bandwidths present but uncounted).
         "total_inbound": sum(entry["inbound_bandwidth"] for entry in shaped),
         "total_outbound": sum(entry["outbound_bandwidth"] for entry in shaped),
-        "shape_inbound": True,
         "interfaces": interfaces,
         "lan_segment": LAN_SEGMENT,
         "use_default_account": USE_DEFAULT_ACCOUNT,
@@ -287,7 +309,10 @@ def build_api_artifact(ctx: BuildContext, appliance: Appliance, *,
     return {
         "method": "POST",
         "path": path,
-        "content_type": "application/x-www-form-urlencoded",
+        # [live 2026-12-08, run aeff4fd5] the live orch's request contract
+        # is application/json (MCP-catalogued); pyedgeconnect 0.16.0a1's
+        # form-urlencoded shape draws HTTP 415.
+        "content_type": "application/json",
         "data": form,
         "yaml_artifact": f"preconfig-{appliance}.yaml",
         "note": note,
@@ -465,10 +490,14 @@ def _execute(ctx: BuildContext, io: StageIO,
                                tag=tags[appliance])
 
         # ---- validate: the authoritative gate before the create ------
+        # [live 2026-12-08, run aeff4fd5] this endpoint takes a JSON
+        # body — the pyedgeconnect 0.16.0a1 form-urlencoded shape draws
+        # HTTP 415 (Unsupported Media Type) from the live orch; the
+        # MCP-catalogued request contract is application/json.
         response = io.call(
             STAGE, "orch", "POST",
             "/gms/appliance/preconfiguration/validate",
-            form=form, id_field="err",
+            json=form, id_field="err",
         )
         if not isinstance(response, dict):
             raise ValueError(
@@ -486,7 +515,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         # ---- create: stage the YAML against the tag ------------------
         response = io.call(
             STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
-            form=form,
+            json=form,
         )
         entry["action"] = "created"
         entry["preconfig_id"] = _preconfig_id(response)
