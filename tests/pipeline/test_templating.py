@@ -244,9 +244,12 @@ def test_edge_ha_structure(tmp_path: Path) -> None:
     assert wan["vlan"] == 92 and wan["ip"] == "192.168.92.30"
     ha_wan = payload["modeIfs"][2]["applianceIPs"][0]
     ha_lan = payload["modeIfs"][3]["applianceIPs"][0]
+    # [live 2026-12-08, run 77f7ac20] the HA-link cross-connects carry NO
+    # label — a label there collides at the Edge HA group create
+    # (400: Duplicate wan label); the recipe clears rtr3/rtr4 only.
     assert (ha_wan["ip"], ha_wan["vlan"], ha_wan["label"]) == (
-        "169.254.1.1", 100, "19",
-    )  # second WAN label name -> ID
+        "169.254.1.1", 100, "",
+    )
     assert (ha_lan["ip"], ha_lan["vlan"], ha_lan["label"]) == (
         "169.254.1.6", 101, "",
     )

@@ -302,8 +302,10 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
         ("192.168.93.30", 24, 93, "19", "192.168.93.1")]
     assert all(a["intf_mode"] == "static" for a in _addrs(ec01, "rtr2"))
     # edge-HA cross-connects unchanged
+    # [live 2026-12-08] the HA-link cross-connects carry NO label —
+    # a label there collides at the Edge HA group create (400 duplicate)
     assert _tuples(ec01, "rtr3") == [
-        ("169.254.1.1", 30, 100, "19", "169.254.1.2")]
+        ("169.254.1.1", 30, 100, "", "169.254.1.2")]
     assert _tuples(ec01, "rtr4") == [
         ("169.254.1.6", 30, 101, "", "0.0.0.0")]
 
@@ -337,7 +339,7 @@ def test_multi_lan_multi_wan_builds(built: tuple[dict, dict]) -> None:
     assert _tuples(ec02, "rtr6") == [
         ("192.168.93.31", 24, 93, "18", "192.168.93.1")]
     assert _tuples(ec02, "rtr3") == [
-        ("169.254.1.5", 30, 101, "18", "169.254.1.6")]
+        ("169.254.1.5", 30, 101, "", "169.254.1.6")]
     assert _tuples(ec02, "rtr4") == [
         ("169.254.1.2", 30, 100, "", "0.0.0.0")]
 
