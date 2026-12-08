@@ -921,6 +921,59 @@ def _cluster_read(io: StageIO, ne_pk_source: str, code: str) -> Any:
         return None
 
 
+def _cluster_pair_in_list(payload: Any,
+                          ne_pks: Mapping[str, str] | Sequence[str]
+                          ) -> tuple[str, Any] | None:
+    """The cluster (in a ``GET /cluster?cached=false`` full-list reply)
+    whose members are BOTH pair nePks — pure payload matching, no I/O,
+    so the verify stage can reuse it without stamping orch_deploy's
+    ledger.  ``ne_pks`` may be the stage's mapping (orch_deploy) or the
+    plain sequence (verify's ctx)."""
+    if not isinstance(payload, dict):
+        return None
+    if isinstance(ne_pks, Mapping):
+        wanted = {str(pk) for pk in ne_pks.values()}
+    else:
+        wanted = {str(pk) for pk in ne_pks}
+    for name, cluster in payload.items():
+        if not isinstance(cluster, dict):
+            continue
+        for key in _CLUSTER_MEMBER_KEYS:
+            value = cluster.get(key)
+            if isinstance(value, dict) and value:
+                if wanted.issubset({str(k) for k in value}):
+                    return str(name), cluster
+                break
+            if isinstance(value, list) and value:
+                if wanted.issubset({str(v) for v in value}):
+                    return str(name), cluster
+                break
+    return None
+
+
+def _cluster_pair_read(io: StageIO, ne_pk_source: str,
+                       ne_pks: Mapping[str, str]) -> tuple[str, Any] | None:
+    """``GET /cluster?cached=false`` — the cluster whose members are
+    BOTH pair nePks, wherever the Orchestrator named it.
+
+    [Live calibration 2026-12-08, run b430bfc5] the live init created
+    the cluster under the auto-name ``Cluster__1`` — NEVER the site
+    code — so a ``clusterName=<code>`` gate reads ``{}`` forever while
+    the real cluster (21.NE/22.NE, members present) sits in the full
+    list beside PITT1/SPR1/ORL1.  Matching is by MEMBER IDENTITY
+    (the deterministic nePks), never by name; the returned tuple
+    carries the actual cluster name for the detail record.
+    """
+    from ..http import NotFound  # lazy: dry-run never loads pipeline.http
+
+    try:
+        payload = _call(io, ne_pk_source, "GET", "/cluster",
+                        params={"cached": "false"})
+    except NotFound:
+        return None
+    return _cluster_pair_in_list(payload, ne_pks)
+
+
 def _edge_ha_groups_read(io: StageIO, ne_pk_source: str,
                          method: str, path: str) -> Any:
     """``GET /edge-ha/groups`` — 404 tolerated as "no groups yet".
@@ -1323,10 +1376,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "reason": "not edge_ha — no cluster init, nothing to push",
     }
     if ctx.is_edge_ha:
-        read = _cluster_read(io, aggregate_source, ctx.code)
-        members_before = _cluster_members_present(read)
+        pair = _cluster_pair_read(io, aggregate_source, ne_pks)
+        members_before = pair is not None
         cluster_detail = {
-            "clusterName": ctx.code,
+            "clusterName": (pair[0] if pair else None),
+            "clusterName_expected": ctx.code,
+            "matched_by": "members",
             "members_present_before": members_before,
             "initialized": False,
         }
@@ -1382,34 +1437,37 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "reason": "cluster init pushed (formation starts on "
                           "the push)",
             }
-            # Formation is async: retry the members readback within the
+            # Formation is async: retry the pair readback within the
             # settle budget before refusing (live evidence: the first
-            # init's immediate readback showed none).
+            # init's immediate readback showed none — and the orch
+            # names the cluster Cluster__N, so matching is by members).
             deadline = time.monotonic() + CLUSTER_SETTLE_BUDGET_S
-            verify: Any = {}
-            members_after = False
+            pair_after: tuple[str, Any] | None = None
             while True:
-                verify = _cluster_read(io, aggregate_source, ctx.code)
-                members_after = _cluster_members_present(verify)
-                if members_after:
+                pair_after = _cluster_pair_read(
+                    io, aggregate_source, ne_pks)
+                if pair_after is not None:
                     break
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(CLUSTER_SETTLE_INTERVAL_S)
+            members_after = pair_after is not None
             cluster_detail.update({
                 "initialized": True,
                 "members_present_after": members_after,
-                "inSync": (verify.get("inSync")
-                           if isinstance(verify, dict) else None),
+                "clusterName": (pair_after[0] if pair_after else None),
+                "inSync": (pair_after[1].get("inSync")
+                           if pair_after and isinstance(pair_after[1], dict)
+                           else None),
             })
             if not members_after:
                 raise ValueError(
-                    f"cluster init for {ctx.code} did not populate members "
-                    f"within {CLUSTER_SETTLE_BUDGET_S:.0f}s (init pushed "
-                    "via saveChanges) — GET "
-                    f"/cluster?clusterName={ctx.code} still shows none "
-                    "(a false/true reply is not the gate; the readback "
-                    "is)"
+                    f"cluster init for {ctx.code} did not populate "
+                    f"members within {CLUSTER_SETTLE_BUDGET_S:.0f}s "
+                    "(init pushed via saveChanges) — no cluster in GET "
+                    "/cluster?cached=false carries BOTH pair nePks "
+                    "(the orch names created clusters Cluster__N, never "
+                    "the site code; matching is by members)"
                 )
 
     return {

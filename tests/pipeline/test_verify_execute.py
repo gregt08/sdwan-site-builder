@@ -65,7 +65,7 @@ MIST_ORG = "org-uuid-chunk11"
 APPROVED_URL = ORCH_BASE + "/appliance/approved"
 GROUP_TREE_URL = ORCH_BASE + "/gms/group"
 REGIONS_URL = ORCH_BASE + "/regions/appliances"
-CLUSTER_URL = ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
+CLUSTER_URL = ORCH_BASE + "/cluster?cached=false"
 VRRP_URL = ORCH_BASE + "/appliance/rest"
 OVERLAY_URL = ORCH_BASE + "/gms/overlays/association"
 IDS_URL = ORCH_BASE + "/ids/state"
@@ -292,8 +292,10 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
             for pk in ctx.ne_pks}),              # 3 regions readback
     ]
     if ctx.is_edge_ha:
-        outcomes.append(ok({"clusterName": ctx.code, "inSync": True,
-                            "members": list(ctx.ne_pks)}))  # 4 cluster
+        outcomes.append(ok({ctx.code: {"clusterName": ctx.code,
+                                       "inSync": True,
+                                       "members": list(ctx.ne_pks)}})
+                          )  # 4 cluster
     for appliance in ctx.appliances:
         rows = orch_deploy.build_vrrp(ctx, appliance, payloads[appliance])
         if rows:
@@ -391,7 +393,7 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         assert check["expected"] == by_id[check["id"]]["expected"]
     # observed values are the live readbacks, never guesses
     assert checks[2]["observed"] == \
-        "GET /cluster?clusterName=SPR1 shows cluster members"
+        "cluster 'SPR1' carries both pair nePks in GET /cluster?cached=false"
     assert checks[2]["inSync"] is True
     assert checks[3]["observed"]["ec01"]["config_identical"] is True
     assert checks[4]["observed"]["site_pks_associated_per_overlay"] == \
@@ -479,8 +481,8 @@ def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
         ok(GROUP_TREE),
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ("19.NE", "20.NE")}),
-        ok({"clusterName": "SPR1", "inSync": True,
-            "members": ["19.NE", "20.NE"]}),
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": ["19.NE", "20.NE"]}}),
         ok([]),   # vrrp ec01 readback
         ok([]),   # vrrp ec02 readback
         ok({oid: ["19.NE", "20.NE"] for oid in ("1", "2", "3", "4", "5")}),
@@ -926,8 +928,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),  # GET /edge-ha/groups (present)
         ok(True),                                         # cluster init
         ok({"result": True}),                             # saveChanges (PUSH)
-        ok({"clusterName": "SPR1", "inSync": True,
-            "members": ["19.NE", "20.NE"]}),              # cluster verify
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": ["19.NE", "20.NE"]}}),    # cluster verify
         # ---- preconfig_ztp (chunk 5): list-gate ok, validate fails ----
         ok([]),
         http_error(500, b"orch exploded"),

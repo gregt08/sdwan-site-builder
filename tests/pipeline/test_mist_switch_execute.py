@@ -281,8 +281,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
              "parentId": "6.Network"}]),                    # group tree
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ctx.ne_pks}),                         # regions
-        ok({"clusterName": ctx.code, "inSync": True,
-            "members": list(ctx.ne_pks)}),                  # cluster
+        ok({ctx.code: {"clusterName": ctx.code, "inSync": True,
+                       "members": list(ctx.ne_pks)}}),      # cluster
         *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
           for app in ctx.appliances),                       # vrrp x2
         ok({oid: list(ctx.ne_pks)

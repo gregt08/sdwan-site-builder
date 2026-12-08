@@ -204,8 +204,14 @@ def approved_rows(ec01_pk: str = "19.NE",
     ]
 
 
+#: [live 2026-12-08, run b430bfc5] the cluster list readback is keyed
+#: by the orch-assigned NAME (live: Cluster__1; fakes use SPR1) — the
+#: gate matches by MEMBER nePks, never by name.
 CLUSTER_PRESENT: dict[str, Any] = {
-    "clusterName": "SPR1", "inSync": True, "members": ["19.NE", "20.NE"],
+    "SPR1": {
+        "clusterName": "SPR1", "inSync": True,
+        "members": ["19.NE", "20.NE"],
+    },
 }
 
 #: Phase-9.1 fast path: every active interface already carries an ECOS
@@ -301,11 +307,11 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert seen[10]["url"] == ORCH_BASE + "/appliance/rest?nePk=20.NE&url=vrrp"
     assert seen[12]["url"] == ORCH_BASE + "/interfaceState?nePk=19.NE&cached=false"
     assert seen[13]["url"] == ORCH_BASE + "/interfaceState?nePk=20.NE&cached=false"
-    assert seen[14]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
+    assert seen[14]["url"] == ORCH_BASE + "/cluster?cached=false"
     assert seen[15]["url"] == ORCH_BASE + "/edge-ha/groups"
     assert seen[16]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
     assert seen[17]["url"] == ORCH_BASE + "/appliance/saveChanges"
-    assert seen[18]["url"] == seen[14]["url"]
+    assert seen[18]["url"] == seen[14]["url"]   # pair read, name-agnostic
 
     # bodies: the deployment payloads exactly as the artifacts record
     # them; the wizard envelope's wizardData; the one-element ARRAY vrrp
@@ -356,7 +362,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         {"appliance": "ec02", "readback_identical": False, "posted": True},
     ]
     assert detail["cluster"] == {
-        "clusterName": "SPR1", "members_present_before": False,
+        "clusterName": "SPR1", "clusterName_expected": "SPR1",
+        "matched_by": "members", "members_present_before": False,
         "ha_group_present_before": True,
         "initialized": True, "members_present_after": True, "inSync": True,
     }
@@ -398,7 +405,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
                                       # GET /edge-ha/groups (present)
         ok(True),                      # init
         ok({"result": True}),          # saveChanges (the PUSH)
-        ok(CLUSTER_PRESENT),           # verify
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": ["31.NE", "32.NE"]}}),   # verify
     )
     io = make_io(tmp_path, fake)
     ctx = make_ctx()
@@ -463,7 +471,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
                                       # GET /edge-ha/groups (present)
         ok(True),                      # init
         ok({"result": True}),          # saveChanges (the PUSH)
-        ok(CLUSTER_PRESENT),           # verify
+        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
+                     "members": ["31.NE", "32.NE"]}}),   # verify
     )
     io = make_io(tmp_path, fake)
     result = orch_deploy.run(make_ctx(), io)
