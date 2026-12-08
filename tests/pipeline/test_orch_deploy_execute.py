@@ -208,6 +208,22 @@ CLUSTER_PRESENT: dict[str, Any] = {
     "clusterName": "SPR1", "inSync": True, "members": ["19.NE", "20.NE"],
 }
 
+#: Phase-9.1 fast path: every active interface already carries an ECOS
+#: MAC and the pool is empty -> the stage skips the write entirely.
+ASSIGNED_IFSTATE: dict[str, Any] = {
+    "ifInfo": [
+        {"ifname": "mgmt0", "mac": "02:00:00:00:00:01", "admin": True,
+         "mtu": 1500, "comboPortConfig": 0},
+        {"ifname": "lan0", "mac": "02:00:00:00:00:02", "admin": True,
+         "mtu": 1500, "comboPortConfig": 0},
+        {"ifname": "wan0", "mac": "02:00:00:00:00:03", "admin": True,
+         "mtu": 1500, "comboPortConfig": 0},
+        {"ifname": "wan1", "mac": "02:00:00:00:00:04", "admin": True,
+         "mtu": 1500, "comboPortConfig": 0},
+    ],
+    "availMACs": [],
+}
+
 
 def drifted_readback(ctx: BuildContext, appliance: Appliance) -> list[dict[str, Any]]:
     """The DESIRED vrrp rows as a live readback would show them — runtime
@@ -239,7 +255,9 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok({"actionGroupId": "ag-2"}),  # 9 wizard ec02
         ok([]),                         # 10 vrrp GET ec02 -> POST
         ok({"result": True}),           # 11 vrrp POST ec02
-        ok({}),                         # 12 cluster GET (absent)
+        ok(ASSIGNED_IFSTATE),           # 12 MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),           # 13 MAC read ec02 (assigned)
+        ok({}),                         # 14 cluster GET (absent)
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
                                         # 13 GET /edge-ha/groups (present)
         ok(True),                       # 14 initForEdgeHA
@@ -269,6 +287,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "GET",                                   # appliance join read
         "POST", "POST", "POST", "GET", "POST",   # ec01
         "POST", "POST", "POST", "GET", "POST",   # ec02
+        "GET", "GET",                            # MAC reads (phase 9.1)
         "GET", "GET", "POST", "POST", "GET",     # gate, groups, init, save, verify
     ]
     assert seen[0]["url"] == ORCH_BASE + "/appliance/approved"
@@ -280,11 +299,13 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert seen[6]["url"] == seen[5]["url"]
     assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=20.NE"
     assert seen[10]["url"] == ORCH_BASE + "/appliance/rest?nePk=20.NE&url=vrrp"
-    assert seen[12]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
-    assert seen[13]["url"] == ORCH_BASE + "/edge-ha/groups"
-    assert seen[14]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
-    assert seen[15]["url"] == ORCH_BASE + "/appliance/saveChanges"
-    assert seen[16]["url"] == seen[12]["url"]
+    assert seen[12]["url"] == ORCH_BASE + "/interfaceState?nePk=19.NE&cached=false"
+    assert seen[13]["url"] == ORCH_BASE + "/interfaceState?nePk=20.NE&cached=false"
+    assert seen[14]["url"] == ORCH_BASE + "/cluster?clusterName=SPR1&cached=false"
+    assert seen[15]["url"] == ORCH_BASE + "/edge-ha/groups"
+    assert seen[16]["url"] == ORCH_BASE + "/cluster/initForEdgeHA"
+    assert seen[17]["url"] == ORCH_BASE + "/appliance/saveChanges"
+    assert seen[18]["url"] == seen[14]["url"]
 
     # bodies: the deployment payloads exactly as the artifacts record
     # them; the wizard envelope's wizardData; the one-element ARRAY vrrp
@@ -296,13 +317,13 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert json.loads(seen[8]["body"]) == io.read_json("deploy-ec02.json")
     assert json.loads(seen[9]["body"]) == io.read_json("wizard-ec02.json")["body"]
     assert json.loads(seen[11]["body"]) == io.read_json("vrrp-ec02.json")
-    assert json.loads(seen[14]["body"]) == ["192.168.254.11",
+    assert json.loads(seen[16]["body"]) == ["192.168.254.11",
                                            "192.168.254.12"]
-    assert json.loads(seen[15]["body"]) == {"nePks": ["19.NE", "20.NE"]}
+    assert json.loads(seen[17]["body"]) == {"nePks": ["19.NE", "20.NE"]}
 
     # ledger: contiguous seqs, all ok, per-appliance stamps
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 18))
+    assert [call["seq"] for call in calls] == list(range(1, 20))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation read
     assert "nePk_source" not in calls[1]          # the appliance join read
@@ -370,6 +391,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok({"actionGroupId": "ag-2"}),  # wizard ec02
         ok([]),                        # vrrp GET ec02
         ok({"result": True}),          # vrrp POST ec02
+        ok(ASSIGNED_IFSTATE),         # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),         # MAC read ec02 (assigned)
         ok({}),                        # cluster GET absent
         ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
                                       # GET /edge-ha/groups (present)
@@ -389,7 +412,7 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert seen[2]["url"] == ORCH_BASE + "/deployment/validate?nePk=31.NE"
     assert seen[7]["url"] == ORCH_BASE + "/deployment/validate?nePk=32.NE"
     # saveChanges carries the reconciled pair
-    assert json.loads(seen[15]["body"]) == {"nePks": ["31.NE", "32.NE"]}
+    assert json.loads(seen[17]["body"]) == {"nePks": ["31.NE", "32.NE"]}
     # stamps: reconciled everywhere after the approved read
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled" for call in calls[2:])
@@ -433,6 +456,8 @@ def test_execute_tag_fallback_matches_factory_hostname_rows(
         ok({"actionGroupId": "ag-2"}),  # wizard ec02
         ok([]),                        # vrrp GET ec02
         ok({"result": True}),          # vrrp POST ec02
+        ok(ASSIGNED_IFSTATE),         # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),         # MAC read ec02 (assigned)
         ok({}),                        # cluster GET absent
         ok({"0": {"appliances": [{"nePk": "31.NE"}, {"nePk": "32.NE"}]}}),
                                       # GET /edge-ha/groups (present)
@@ -502,13 +527,15 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ok({"result": True}),           # apply ec02
         ok({"actionGroupId": "ag-2"}),  # wizard ec02
         ok(drifted_readback(ctx, "ec02")),  # vrrp GET: identical
+        ok(ASSIGNED_IFSTATE),           # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),           # MAC read ec02 (assigned)
         ok(CLUSTER_PRESENT),            # cluster GET: members present
     )
     io = make_io(tmp_path, fake)
     result = orch_deploy.run(ctx, io)
 
     assert result.ok, result.summary
-    assert len(fake.seen) == 11
+    assert len(fake.seen) == 13
     urls = [call["url"] for call in fake.seen]
     # zero VRRP POSTs, zero cluster init, zero saveChanges
     assert not any("url=vrrp" in url and fake.seen[i]["method"] == "POST"
@@ -528,6 +555,85 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert "init + saveChanges skipped" in result.summary
 
 
+def test_execute_interface_mac_assignment_lands(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-08, run 589cf141] Phase 9 step 1:
+    hypervisor MACs alone leave ECOS mac:'Unassigned' on every active
+    interface (21.NE live) and the HA/LAN silent.  The stage assigns
+    the pool in ECOS order (mgmt0, lan0, wan0, wan1), writes
+    networkInterfaces with respAfterSet, and verifies the readback."""
+    unassigned = {
+        "ifInfo": [
+            {"ifname": "mgmt0", "mac": "Unassigned", "admin": True,
+             "mtu": 1500, "comboPortConfig": 0},
+            {"ifname": "lan0", "mac": "Unassigned", "admin": True,
+             "mtu": 1500, "comboPortConfig": 0},
+            {"ifname": "wan0", "mac": "Unassigned", "admin": True,
+             "mtu": 1500, "comboPortConfig": 0},
+            {"ifname": "wan1", "mac": "Unassigned", "admin": True,
+             "mtu": 1500, "comboPortConfig": 0},
+        ],
+        "availMACs": ["52:01:00:01:16:00", "52:01:00:01:16:01",
+                      "52:01:00:01:16:02", "52:01:00:01:16:03"],
+    }
+    after = {
+        "ifInfo": [
+            {"ifname": "mgmt0", "mac": "52:01:00:01:16:00"},
+            {"ifname": "lan0", "mac": "52:01:00:01:16:01"},
+            {"ifname": "wan0", "mac": "52:01:00:01:16:02"},
+            {"ifname": "wan1", "mac": "52:01:00:01:16:03"},
+        ],
+        "availMACs": [],
+    }
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([]),                                  # GET /appliance join list
+        ok({"err": None}),
+        ok({"result": True}),
+        ok({"actionGroupId": "ag-1"}),
+        ok([]),
+        ok({"result": True}),
+        ok({"err": None}),
+        ok({"result": True}),
+        ok({"actionGroupId": "ag-2"}),
+        ok([]),
+        ok({"result": True}),
+        ok(unassigned),                          # MAC read ec01
+        ok({"result": True}),                    # networkInterfaces POST ec01
+        ok(after),                               # MAC verify ec01
+        ok(unassigned),                          # MAC read ec02
+        ok({"result": True}),                    # networkInterfaces POST ec02
+        ok(after),                               # MAC verify ec02
+        ok({}),                                  # cluster gate
+        ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
+        ok(True),                                # init
+        ok({"result": True}),                    # save (PUSH)
+        ok(CLUSTER_PRESENT),                     # verify
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_deploy.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    seen = fake.seen
+    mac_posts = [c for c in seen
+                 if "url=networkInterfaces" in c["url"]
+                 and c["method"] == "POST"]
+    assert len(mac_posts) == 2
+    body = json.loads(mac_posts[0]["body"])
+    assert body["respAfterSet"] is True
+    assert [(e["ifname"], e["mac"]) for e in body["ifInfo"]] == [
+        ("mgmt0", "52:01:00:01:16:00"),
+        ("lan0", "52:01:00:01:16:01"),
+        ("wan0", "52:01:00:01:16:02"),
+        ("wan1", "52:01:00:01:16:03"),
+    ]
+    detail = deploy_detail(tmp_path)
+    assert [d["assigned"] for d in detail["interface_macs"]] == \
+        [True, True]
+    assert detail["interface_macs"][0]["macs"]["wan1"] == \
+        "52:01:00:01:16:03"
+
+
 def test_execute_cluster_init_readback_gate(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """First run: group absent -> create -> init (IP body) -> verify
@@ -536,7 +642,10 @@ def test_execute_cluster_init_readback_gate(
     # expire the async settle loop at once: one readback, then refuse
     monkeypatch.setattr(orch_deploy, "CLUSTER_SETTLE_BUDGET_S", 0.0)
     fake = FakeTransport().add(
-        *happy_outcomes()[:13],   # approved .. cluster gate
+        *happy_outcomes()[:12],   # approved .. vrrp POST ec02
+        ok(ASSIGNED_IFSTATE),       # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),       # MAC read ec02 (assigned)
+        ok({}),                   # cluster gate (absent)
         ok(None),                 # GET /edge-ha/groups: absent (404)
         ok(True),                 # group create POST
         ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),
@@ -767,6 +876,8 @@ def test_execute_preconfig_lane_skips_wizard(tmp_path: Path) -> None:
         ok({"err": None}),                  # validate ec02
         ok({"result": True}),               # apply ec02
         ok(drifted_readback(ctx, "ec02")),   # vrrp GET: identical
+        ok(ASSIGNED_IFSTATE),               # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),               # MAC read ec02 (assigned)
         ok(CLUSTER_PRESENT),                # cluster present
     )
     io = make_io(tmp_path, fake)
@@ -775,7 +886,7 @@ def test_execute_preconfig_lane_skips_wizard(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert not any("applianceWizard" in url for url in urls)
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 11
     detail = deploy_detail(tmp_path)
     assert detail["wizard"] == {"skipped": "preconfig_ztp lane"}
     assert "wizard skipped (preconfig_ztp lane)" in result.summary

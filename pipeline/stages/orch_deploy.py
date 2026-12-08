@@ -105,6 +105,9 @@ _WAN_MAX_BW = {"inbound": 500000, "outbound": 100000}
 #: Real nePks look like ``19.NE`` (probe log: ``GET /deployment?nePk=19.NE``).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
 
+#: An ECOS interface MAC (six hex pairs) — "Unassigned"/"" never match.
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+
 #: Envelope keys a ``GET /appliance/approved`` payload may wrap its row
 #: list in (shape half-verified [U] — the row list is the obvious
 #: reading; tolerant so an unexpected live shape degrades legibly).
@@ -953,6 +956,103 @@ def _edge_ha_group_for(groups: Any,
     return None
 
 
+def _assign_interface_macs(io: StageIO, ne_pk_source: str,
+                           ctx: BuildContext, appliance: Appliance,
+                           ne_pk: str) -> dict[str, Any]:
+    """Phase 9 step 1 — assign the ECOS interface MACs.
+
+    [Live calibration 2026-12-08] hypervisor MACs alone leave ECOS
+    ``mac: "Unassigned"`` on every interface (21.NE live: all four
+    Unassigned with the pool ``availMACs`` untouched) and the HA/LAN
+    silent — a working site (13.NE) shows every ACTIVE interface
+    carrying an ECOS-assigned MAC and an empty pool.  The write
+    (skill appliance-lifecycle §Interface MAC assignment):
+    ``POST /appliance/rest?nePk=&url=networkInterfaces`` with
+    ``ifInfo`` entries carrying ONLY the intended fields plus
+    ``respAfterSet: true``.
+
+    Targets are ``mgmt0`` plus the deployment's own distinct ifNames
+    (ORO1: lan0, wan0, wan1); the pool is consumed in that order —
+    mgmt0=eth0, lan0=eth1, wan0=eth2, wan1=eth3 — the same positional
+    pattern the working source consumed its pool in.  Idempotent: all
+    targets already carrying MACs -> zero writes.
+    """
+    targets = ["mgmt0"]
+    for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
+        name = str(mif.get("ifName") or "")
+        if name and name not in targets:
+            targets.append(name)
+
+    state = _call(io, ne_pk_source, "GET", "/interfaceState",
+                  params={"nePk": ne_pk, "cached": "false"})
+    if not isinstance(state, dict):
+        raise ValueError(
+            f"interfaceState readback for {appliance} ({ne_pk}) is not "
+            f"a dict — cannot verify ECOS interface MACs"
+        )
+    info = {
+        str(e.get("ifname")): e
+        for e in (state.get("ifInfo") or [])
+        if isinstance(e, dict)
+    }
+    missing = [t for t in targets
+               if not _MAC_RE.match(str(info.get(t, {}).get("mac") or ""))]
+    pool = [str(m) for m in (state.get("availMACs") or [])
+            if _MAC_RE.match(str(m))]
+    detail: dict[str, Any] = {
+        "appliance": appliance, "nePk": ne_pk,
+        "targets": targets, "assigned": not missing,
+    }
+    if not missing:
+        detail["macs"] = {
+            t: str(info.get(t, {}).get("mac")) for t in targets}
+        detail["skip_reason"] = "every active interface already " \
+                                "carries an ECOS MAC (zero writes)"
+        return detail
+    if len(pool) < len(missing):
+        raise ValueError(
+            f"cannot assign ECOS interface MACs for {appliance} "
+            f"({ne_pk}): {len(missing)} interface(s) Unassigned "
+            f"({', '.join(missing)}) but only {len(pool)} MAC(s) in "
+            "the availMACs pool — the stage never guesses a MAC"
+        )
+    entries = []
+    for i, name in enumerate(missing):
+        current = info.get(name, {})
+        entries.append({
+            "ifname": name,
+            "admin": bool(current.get("admin", True)),
+            "mtu": int(current.get("mtu") or 1500),
+            "mac": pool[i],
+            "comboPortConfig": current.get("comboPortConfig") or 0,
+        })
+    _call(io, ne_pk_source, "POST", "/appliance/rest",
+          params={"nePk": ne_pk, "url": "networkInterfaces"},
+          json={"ifInfo": entries, "respAfterSet": True})
+    verify = _call(io, ne_pk_source, "GET", "/interfaceState",
+                   params={"nePk": ne_pk, "cached": "false"})
+    vinfo = {
+        str(e.get("ifname")): e
+        for e in ((verify or {}).get("ifInfo") or [])
+        if isinstance(e, dict)
+    }
+    assigned = {e["ifname"]: e["mac"] for e in entries}
+    not_landed = [
+        f"{name}: expected {mac}, readback "
+        f"{vinfo.get(name, {}).get('mac') or 'Unassigned'}"
+        for name, mac in assigned.items()
+        if not _MAC_RE.match(str(vinfo.get(name, {}).get("mac") or ""))
+        or str(vinfo[name]["mac"]).upper() != mac.upper()
+    ]
+    if not_landed:
+        raise ValueError(
+            f"ECOS interface MAC assignment for {appliance} ({ne_pk}) "
+            "did not land: " + "; ".join(not_landed)
+        )
+    detail.update({"assigned": True, "macs": assigned})
+    return detail
+
+
 def _build_edge_ha_group_body(ctx: BuildContext,
                               ne_pks: Mapping[str, str]) -> dict[str, Any]:
     """The Edge HA group create body, derived from the pair's OWN
@@ -1185,6 +1285,19 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "posted": True,
             })
 
+    # ---- edge_ha lane: ECOS interface MACs (phase 9 step 1) ----------
+    # Hypervisor MACs alone leave ECOS Unassigned and the HA/LAN silent
+    # (live 2026-12-08: 21.NE/22.NE all-Unassigned; the working source
+    # carries assigned MACs and an empty pool).  Runs for every
+    # edge_ha manifest BEFORE the cluster lane; idempotent fast path
+    # when the MACs are already assigned.
+    mac_detail: list[dict[str, Any]] = []
+    if ctx.is_edge_ha:
+        for appliance in ctx.appliances:
+            mac_detail.append(_assign_interface_macs(
+                io, sources[appliance], ctx, appliance,
+                ne_pks[appliance]))
+
     # ---- cluster init (edge_ha) + saveChanges --------------------------
     cluster_detail: dict[str, Any] | None = None
     save_detail: dict[str, Any] = {
@@ -1289,6 +1402,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "vrrp": vrrp_detail,
         "cluster": cluster_detail,
         "saveChanges": save_detail,
+        "interface_macs": mac_detail,
     }
 
 
