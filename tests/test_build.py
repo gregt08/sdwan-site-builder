@@ -932,7 +932,10 @@ def test_view_status_ui_contract() -> None:
     # a superseded panel's poll never paints over the reopened one
     assert "stopBuildPolling()" in fn
     # running -> the EXISTING poll loop re-attaches (no second system)
-    assert "pollBuild(code, String(latest.build_id), 1, execute)" in fn
+    # …with the RESUME budget: a reopened execute run polls for up to an
+    # hour (cold-boot budget alone is 30 min), not the 2-minute default.
+    assert "pollBuild(code, String(latest.build_id), 1, execute," in fn
+    assert "BUILD_POLL_RESUME_MAX" in fn
     # finished -> final panel rendered from GET /api/build/{id} directly
     assert '"/api/build/"' in fn
     assert "buildPanelHTML" in fn
