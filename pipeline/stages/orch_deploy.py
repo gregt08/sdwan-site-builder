@@ -478,14 +478,18 @@ def _ha_rtrs(ctx: BuildContext, appliance: Appliance,
              labels: list[str]) -> list[dict[str, Any]]:
     """rtr3 (wan-side) + rtr4 (lan-side) wan1 cross-connect entries.
 
-    edge_ha only — ``spr1/plan.json::wan1_ha_links`` copy_verbatim values,
-    with the label NAME of the appliance's second WAN label mapped to its ID
-    (rtr3) and ``""`` on rtr4, exactly as the proven payloads.
+    edge_ha only — the wan1 cross-connects are the PAIR LINK, and the
+    live Edge HA group create REJECTS labels on them ([2026-12-08, run
+    77f7ac20] ``400: Duplicate wan label: 19`` — ec01's rtr3 label
+    collided with ec02's real wan0 label).  The manual recipe (skill
+    pipeline phase 9 step 2 / pitfalls #5) is explicit: clear labels
+    from the HA-link subinterfaces ONLY, leaving the real WAN labels
+    (wan0's 18/19 per the mirrored manifest lists) intact.
     """
     wan_link = ctx.ha_link(appliance, "wan")
     lan_link = ctx.ha_link(appliance, "lan")
     peer: Appliance = "ec02" if appliance == "ec01" else "ec01"
-    rtr3_label = ctx.label_id(labels[1]) if len(labels) > 1 else ""
+    rtr3_label = ""
     rtr3 = {
         "devNum": "rtr3",
         "ifName": "wan1",

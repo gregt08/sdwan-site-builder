@@ -321,7 +321,7 @@
               "dhcp": false,
               "lanSide": false,
               "wanSide": true,
-              "label": "19",
+              "label": "",
               "harden": 0,
               "behindNAT": "none",
               "maxBW": {
@@ -803,7 +803,7 @@
               "dhcp": false,
               "lanSide": false,
               "wanSide": true,
-              "label": "19",
+              "label": "",
               "harden": 0,
               "behindNAT": "none",
               "maxBW": {
