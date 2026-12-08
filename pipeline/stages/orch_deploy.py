@@ -1239,6 +1239,18 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             # a nePk body returns true but leaves the pair Stand-alone.
             _call(io, aggregate_source, "POST", "/cluster/initForEdgeHA",
                   json=[mgmt_ips[app] for app in ctx.appliances])
+            # [Live calibration 2026-12-08, runs 5f64b382/77f7ac20]
+            # saveChanges is the PUSH that makes the appliances act on
+            # the init (phase 9.5: "to push it") — formation STARTS only
+            # after the push, so it fires BEFORE the members readback,
+            # never gated on it.
+            _call(io, aggregate_source, "POST", "/appliance/saveChanges",
+                  json={"nePks": [ne_pks[app] for app in ctx.appliances]})
+            save_detail = {
+                "fired": True,
+                "reason": "cluster init pushed (formation starts on "
+                          "the push)",
+            }
             # Formation is async: retry the members readback within the
             # settle budget before refusing (live evidence: the first
             # init's immediate readback showed none).
@@ -1262,18 +1274,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             if not members_after:
                 raise ValueError(
                     f"cluster init for {ctx.code} did not populate members "
-                    f"within {CLUSTER_SETTLE_BUDGET_S:.0f}s — GET "
+                    f"within {CLUSTER_SETTLE_BUDGET_S:.0f}s (init pushed "
+                    "via saveChanges) — GET "
                     f"/cluster?clusterName={ctx.code} still shows none "
                     "(a false/true reply is not the gate; the readback "
                     "is)"
                 )
-            # saveChanges pushes the init (proven phase 9.5 step 5).
-            _call(io, aggregate_source, "POST", "/appliance/saveChanges",
-                  json={"nePks": [ne_pks[app] for app in ctx.appliances]})
-            save_detail = {
-                "fired": True,
-                "reason": "cluster init landed — pushed",
-            }
 
     return {
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
