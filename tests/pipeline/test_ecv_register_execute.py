@@ -1496,3 +1496,119 @@ def test_build_fast_path_runs_clean_and_stops_before_orch_group(
     # config + discovered + approved pre-checks (2026-12-08)
     assert report["landed_calls"] == 3
     no_secrets_anywhere(json.dumps(report))
+
+
+# ------------------------------------------- [2026-12-09] ALP1 settle fixes
+class SilentThenReadyConsole:
+    """The ALP1 world (live evidence 2026-12-09): the first N opens hit a
+    MID-BOOT console — nudge, then pure silence (TimeoutError carrying
+    the wrapper title escape, exactly the real client's shape).  The
+    next open lands on the settled box ALREADY AUTHENTICATED at its
+    operator prompt (the tty outlived the earlier session)."""
+
+    def __init__(self, silent_opens: int, scripts: dict[int, list[str]],
+                 ports: dict[str, int]) -> None:
+        self.silent_opens = silent_opens
+        self.scripts = dict(scripts)
+        self.ports = ports
+        self.opens: list[int] = []
+        self.sessions: list[Any] = []
+
+    def __call__(self, host: str, port: int, *,
+                 connect_timeout: float = 10.0) -> Any:
+        self.opens.append(int(port))
+        if len(self.opens) <= self.silent_opens:
+            session: Any = _SilentSession(f"ec{len(self.opens)}")
+        else:
+            node = next(n for n, p in self.ports.items() if p == port)
+            appliance = "ecv" + node.split("ecv")[1]
+            script = list(self.scripts[int(port)])
+            # the settled console is past login: first read -> operator
+            script = [line for line in script
+                      if "login:" not in line and "Password:" not in line]
+            session = FakeSession(script)
+        self.sessions.append(session)
+        return session
+
+
+class _SilentSession:
+    """Nudge, then nothing — the mid-boot console."""
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+        self.sent: list[str] = []
+        self.closed = False
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        raise TimeoutError(
+            "console never showed " + repr([pattern])
+            + " (last output: '\\x1b]0;alpharetta-taylor-ecv0"
+            + self.tag + "\\x07\\r\\n\\r\\n')")
+
+    read_until_any = read_until
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_silent_midboot_console_settles_then_adopts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[ALP1 2026-12-09] a console that answers NOTHING right after
+    eve_start is mid-boot, not credential-broken: the stage keeps
+    nudging within the settle budget, then ADOPTS the authenticated
+    prompt without ever sending admin/admin."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    # real monotonic + zero interval: three silent opens burn ~0s wall
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
+    fake = FakeTransport().add(*happy_outcomes())
+    console = SilentThenReadyConsole(
+        silent_opens=3,
+        scripts={NODE_PORTS["Spring-Taylor-ecv01"]:
+                 fresh_console_script("ecv01", "SPR1-EC01"),
+                 NODE_PORTS["Spring-Taylor-ecv02"]:
+                 fresh_console_script("ecv02", "SPR1-EC02")},
+        ports={n: NODE_PORTS[n] for n in
+               ("Spring-Taylor-ecv01", "Spring-Taylor-ecv02")})
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    monkeypatch.setattr(ecv_register, "ssh_exec", FakeSsh())
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    # ec01 burned 3 silent opens before adopting; ec01+ec02 together
+    assert len(console.opens) >= 5
+    # the ADOPTED sessions never saw a credential
+    for session in console.sessions[3:]:
+        assert "admin" not in session.sent
+        assert session.sent[:1] == [""]        # nudge only on connect
+    # settle sleeps were taken (one per silent open)
+    assert sleeps.count(0.0) >= 3
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
+def test_silent_console_never_settles_fails_as_boot_not_credentials(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A console that stays silent past the settle budget fails naming
+    the BOOT problem — never 'fix the credential source' (the old
+    2x20s window mislabeled ALP1's mid-boot silence as credentials)."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.0)
+    fake = FakeTransport().add(ok(portal_config()), ok([]))
+    console = SilentThenReadyConsole(
+        silent_opens=99, scripts={}, ports={})
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    monkeypatch.setattr(ecv_register, "ssh_exec", FakeSsh())
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "never answered" in result.summary
+    assert "NOT a credential verdict" in result.summary
+    assert "fix the credential source" not in result.summary
+    # the very first silent open raised — no credential ever attempted
+    assert all("admin" not in (s.sent or []) for s in console.sessions)
