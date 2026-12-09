@@ -438,6 +438,44 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------- failing check (legible)
+def test_execute_cluster_read_falls_back_to_cached_on_500(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-09, ORO1 run 32867a69] the uncached
+    full-list rebuild 500s tenant-wide whenever ANY cluster is orphaned
+    (dead members left behind by a lab deletion; no REST removal
+    route).  verify falls back to the CACHED map — one extra GET — and
+    the cluster check still passes against it."""
+    ctx = make_ctx()
+    base = verify_outcomes(ctx)
+    # the cluster outcome is index 4 (right after the four reconcile /
+    # group / region reads) on an edge_ha ctx — splice in the 500.
+    cluster_ok_outcome = base[4]
+    assert ctx.is_edge_ha
+    outcomes = base[:4] + [
+        http_error(500, b"There was an internal server error."),
+        cluster_ok_outcome,                    # the CACHED map reply
+    ] + base[5:]
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted outcome consumed, in order
+    dispatch = edge_ha_dispatch(ctx)
+    expected = dispatch[:5] + [ORCH_BASE + "/cluster?cached=true"] \
+        + dispatch[5:]
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", url) for url in expected]
+
+    checks = verify_detail(tmp_path)["checks"]
+    cluster_check = next(c for c in checks if c["id"] == "orch-cluster")
+    assert cluster_check["status"] == "pass"
+    assert cluster_check["observed"] == (
+        f"cluster '{ctx.code}' carries both pair nePks in "
+        "GET /cluster?cached=true")
+    assert cluster_check["inSync"] is True
+
+
 def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
     """AC2: live state != expected -> the check is RECORDED as fail with
     observed vs expected, the stage keeps collecting every remaining

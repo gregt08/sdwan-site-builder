@@ -449,13 +449,23 @@ def _execute(ctx: BuildContext, io: StageIO,
         # gate).  NOT orch_deploy._cluster_pair_read: that helper stamps
         # its ledger records with the orch_deploy stage name, and a
         # verify check must attribute its own reads.
-        from ..http import NotFound  # lazy: dry-run never loads it
+        from ..http import NotFound, ServerError  # lazy: dry-run never loads it
 
+        cached_fallback = False
         try:
             payload = _call(io, aggregate, "GET", "/cluster",
                             params={"cached": "false"})
         except NotFound:
             payload = None
+        except ServerError:
+            # [Live calibration 2026-12-09, ORO1 run 32867a69] the
+            # uncached full-list rebuild 500s tenant-wide when ANY
+            # cluster is orphaned (dead members left by a lab
+            # deletion) — the CACHED map keeps serving, so read it and
+            # match members there; same rule as orch_deploy's gate.
+            cached_fallback = True
+            payload = _call(io, aggregate, "GET", "/cluster",
+                            params={"cached": "true"})
         # [Live 2026-12-09, ORO1 verify] match by the RECONCILED pair
         # — the build-time guesses (19/20.NE for ORO1) match SPR1's
         # live cluster and the check false-positives.
@@ -464,10 +474,11 @@ def _execute(ctx: BuildContext, io: StageIO,
         record(
             "orch-cluster", "pass" if members else "fail",
             (f"cluster '{pair[0]}' carries both pair nePks in "
-             "GET /cluster?cached=false"
-             if members else
-             "no cluster in GET /cluster?cached=false carries BOTH "
-             "pair nePks"),
+            f"GET /cluster?cached={'true' if cached_fallback else 'false'}"
+            if members else
+            "no cluster in GET /cluster?cached="
+            f"{'true (cached fallback)' if cached_fallback else 'false'} "
+            "carries BOTH pair nePks"),
             inSync=(pair[1].get("inSync")
                     if pair and isinstance(pair[1], dict) else None),
         )
