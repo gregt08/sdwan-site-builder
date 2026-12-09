@@ -1247,3 +1247,11 @@ def test_network_fence_is_active_in_this_module() -> None:
     if family is not None:
         s = socket.socket(family, socket.SOCK_STREAM)
         s.close()
+
+
+def test_index_served_no_cache(client: TestClient) -> None:
+    """[Greg 2026-12-09] a stale tab survived a deploy (old banner text
+    kept firing); the form doc must revalidate every load."""
+    res = client.get("/")
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-cache"

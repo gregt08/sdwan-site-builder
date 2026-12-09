@@ -108,7 +108,11 @@ async def harden(request: Any, call_next: Any) -> Any:
 # ------------------------------------------------------------------ pages/API
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+    # [Greg 2026-12-09] a stale tab survived a deploy and kept serving the
+    # old banner; the form is a single unversioned HTML doc, so it must
+    # revalidate on every load — never heuristic browser caching.
+    return FileResponse(STATIC_DIR / "index.html", media_type="text/html",
+                        headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")
