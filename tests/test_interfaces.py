@@ -1004,3 +1004,34 @@ def test_two_sites_lans_share_one_vlan_rejected(tmp_path: Path) -> None:
         assert "interfaces" in errs, (idx, errs)
         assert any("more than one site" in m for m in errs["interfaces"]), (
             idx, errs["interfaces"])
+
+
+def test_frontend_blank_cards_never_block_a_save() -> None:
+    """[Greg 2026-12-09] "Not saved — fix the validation errors below"
+    with NO visible errors: the failures sat on untouched BLANK cards the
+    stepper left behind.  The form must skip blanks and name the cards."""
+    html = (PROJECT_ROOT / "app" / "static" / "index.html").read_text(
+        encoding="utf-8")
+
+    # per-site payload split so a submission can pick specific cards
+    assert "function payloadOf(s)" in html
+    assert "return sites.map(payloadOf);" in html
+
+    # blank-card detection + the submitted-card index map
+    assert "function blankSite(s)" in html
+    assert "function submittedCards()" in html
+    assert "!(sites.length > 1 && blankSite(sites[i]))" in html
+
+    # both flows submit the live cards only and map results back by index
+    assert "{ sites: idx.map(i => payloadOf(sites[i])) }" in html
+    assert html.count("applyResult(data, idx);") == 2
+
+    # applyResult understands the card-index map and clears skipped cards
+    assert "function applyResult(data, idx)" in html
+    assert "idx.forEach((cardIndex, k) =>" in html
+    assert "if (idx.indexOf(i) === -1){ s.errors = {}; s.warnings = {}; }" in html
+
+    # the banners NAME the failing/blank cards instead of a blind "below"
+    assert "blank card(s) skipped." in html
+    assert "validation errors on " in html
+    assert "Not saved — fix the validation errors below." not in html

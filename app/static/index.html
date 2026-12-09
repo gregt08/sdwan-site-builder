@@ -1055,8 +1055,8 @@ cardsEl.addEventListener("click", e => {
 });
 
 /* ------------------------------------------------------------------ payload */
-function payload(){
-  return sites.map(s => {
+function payloadOf(s){
+  {
     const ifaces = Array.isArray(s.interfaces) ? s.interfaces : [];
     // >=1 interface row -> interface mode (issue #15): the legacy LAN /
     // VLAN / appliance-IP fields are sent blank (the server ignores them and
@@ -1124,15 +1124,48 @@ function payload(){
       tags.ec02 = String(s.tag2).trim();
     if (Object.keys(tags).length) out.appliance_tags = tags;
     return out;
-  });
+  };
 }
 
-function applyResult(data){
-  sites.forEach((s, i) => {
-    s.errors = (data.errors && data.errors[i]) || {};
-    s.warnings = (data.warnings && data.warnings[i]) || {};
-    renderMsgs(i);
+function payload(){
+  return sites.map(payloadOf);
+}
+
+/**
+ * [Greg 2026-12-09] "Not saved — fix the validation errors below" with NO
+ * visible errors: the failing cards were the untouched BLANK ones the site
+ * stepper leaves behind, not the card the user is looking at.  With more
+ * than one card, fully-blank cards are never submitted; every banner names
+ * the cards it is talking about.
+ */
+function blankSite(s){
+  const ifaces = Array.isArray(s.interfaces) ? s.interfaces : [];
+  return !String(s.name || "").trim() && !String(s.code || "").trim() &&
+         !String(s.address || "").trim() && !String(s.lan || "").trim() &&
+         !ifaces.length;
+}
+
+/** Card indexes that take part in a validate/save submission. */
+function submittedCards(){
+  const idx = sites.map((_s, i) => i)
+    .filter(i => !(sites.length > 1 && blankSite(sites[i])));
+  return idx.length ? idx : sites.map((_s, i) => i);
+}
+
+
+function applyResult(data, idx){
+  // idx: the card indexes that took part in the submission, in order.
+  // Response key k belongs to card idx[k]; cards skipped out of the
+  // submission (blanks) clear any stale errors.
+  idx = idx || sites.map((_s, i) => i);
+  idx.forEach((cardIndex, k) => {
+    sites[cardIndex].errors = (data.errors && data.errors[k]) || {};
+    sites[cardIndex].warnings = (data.warnings && data.warnings[k]) || {};
   });
+  sites.forEach((s, i) => {
+    if (idx.indexOf(i) === -1){ s.errors = {}; s.warnings = {}; }
+  });
+  sites.forEach((_s, i) => renderMsgs(i));
 }
 
 async function postJSON(url, body){
@@ -1315,15 +1348,25 @@ async function doValidate(){
   // validator does not report the site as conflicting with itself.
   const editCode = sites.length === 1 && sites[0].editing
     ? String(sites[0].editing) : null;
+  const idx = submittedCards();
+  const skipped = sites.length - idx.length;
   const { data } = await postJSON(
     "/api/validate" + (editCode ? "?exclude=" + encodeURIComponent(editCode) : ""),
-    { sites: payload() });
-  applyResult(data);
-  if (data.valid) setGlobal("✓ All " + sites.length + " site(s) valid — ready to save.", "ok");
+    { sites: idx.map(i => payloadOf(sites[i])) });
+  applyResult(data, idx);
+  if (data.valid) setGlobal("✓ All " + idx.length + " site(s) valid — ready to save."
+    + (skipped ? " (" + skipped + " blank card(s) skipped.)" : ""), "ok");
   else {
-    const n = Object.keys(data.errors || {}).length;
-    setGlobal("✗ Validation failed for " + n + " site(s) — see the highlighted fields.", "bad");
+    const bad = idx.filter((cardIndex, k) => data.errors && data.errors[k]);
+    const names = bad.map(cardIndex => {
+      const s = sites[cardIndex];
+      return "card " + (cardIndex + 1) + " (" + (String(s.name || "").trim() || "blank") + ")";
+    });
+    setGlobal("✗ Validation failed for " + bad.length + " site(s) — "
+      + (names.length ? names.join(", ") + " — see the highlighted fields."
+                       : "see the highlighted fields."), "bad");
   }
+  renderStatuses();
 }
 
 async function doSave(){
@@ -1332,10 +1375,12 @@ async function doSave(){
   // the normal batch create via POST /api/sites.
   const editCode = sites.length === 1 && sites[0].editing
     ? String(sites[0].editing) : null;
+  const idx = editCode ? sites.map((_s, i) => i) : submittedCards();
+  const skipped = editCode ? 0 : sites.length - idx.length;
   const { ok, data } = await postJSON(
     editCode ? "/api/sites/" + encodeURIComponent(editCode) : "/api/sites",
-    { sites: payload() });
-  applyResult(data);
+    { sites: idx.map(i => payloadOf(sites[i])) });
+  applyResult(data, idx);
   sites.forEach(s => { s.status = ""; });
   if (ok && editCode){
     sites[0].status = "Updated ✓";
@@ -1345,14 +1390,25 @@ async function doSave(){
     refreshSaved();
     loadOptions();
   } else if (ok && data.saved){
-    data.saved.forEach(x => { if (sites[x.index]) sites[x.index].status = "Saved ✓"; });
+    data.saved.forEach(x => {
+      const cardIndex = idx[x.index];
+      if (cardIndex !== undefined && sites[cardIndex]) sites[cardIndex].status = "Saved ✓";
+    });
     const w = Object.keys(data.warnings || {}).length;
-    setGlobal("Saved " + data.saved.length + " site(s)." + (w ? " " + w + " site(s) have warnings." : ""), "ok");
+    setGlobal("Saved " + data.saved.length + " site(s)."
+      + (skipped ? " (" + skipped + " blank card(s) skipped.)" : "")
+      + (w ? " " + w + " site(s) have warnings." : ""), "ok");
     refreshSaved();
     // a new saved site joined the occupied union -> refresh free /24s
     loadOptions();
   } else {
-    setGlobal("Not saved — fix the validation errors below.", "bad");
+    const bad = idx.filter((cardIndex, k) => data.errors && data.errors[k]);
+    const names = bad.map(cardIndex => {
+      const s = sites[cardIndex];
+      return "card " + (cardIndex + 1) + " (" + (String(s.name || "").trim() || "blank") + ")";
+    });
+    setGlobal("Not saved — validation errors on " + (names.length ? names.join(", ") : "the highlighted fields")
+      + ". Fix those fields and save again.", "bad");
   }
   renderStatuses();
 }
