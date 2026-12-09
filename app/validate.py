@@ -354,7 +354,13 @@ def _validate_interfaces(
         if parse_err:
             msgs.append(f"{where}: {parse_err}")
             continue  # unusable subnet — every check below needs it
-        assert net is not None
+        # [Greg 2026-12-09] a DHCP WAN row may carry NO subnet (row
+        # building yields net=None with no parse error): all addressing
+        # checks are skipped for it — label and VLAN checks still run.
+        if net is None:
+            assert iface.dhcp, (
+                "non-DHCP row without a subnet must never parse clean"
+            )
 
         # -------------------------------------------------- addressing rules
         if iface.dhcp and iface.vrrp:
@@ -384,40 +390,49 @@ def _validate_interfaces(
                 )
 
         # -------------------------------------------------- subnet conflicts
-        cidr = str(net)
-        if iface.role == "lan":
-            for reserved_net, meta in reserved_nets:
-                if net.overlaps(reserved_net):
-                    msgs.append(f"{where}: {conflict_message(meta, cidr)}")
-            if lan_counts.get(cidr, 0) > 1:
-                msgs.append(
-                    f"{where}: LAN {cidr} is used by more than one site in "
-                    "this submission"
-                )
-        for entry in saved:
-            if not entry.get("cidr"):
-                continue
-            try:
-                saved_net = ipaddress.ip_network(entry["cidr"], strict=False)
-            except ValueError:
-                continue
-            if net.overlaps(saved_net):
-                msgs.append(
-                    f"{where}: "
-                    + conflict_message(
-                        {
-                            "source": "saved",
-                            "label": entry["code"],
-                            "cidr": str(saved_net),
-                        },
-                        cidr,
+        if net is not None:
+            # (a DHCP WAN with no subnet has nothing to conflict with)
+            cidr = str(net)
+            if iface.role == "lan":
+                for reserved_net, meta in reserved_nets:
+                    if net.overlaps(reserved_net):
+                        msgs.append(
+                            f"{where}: {conflict_message(meta, cidr)}"
+                        )
+                if lan_counts.get(cidr, 0) > 1:
+                    msgs.append(
+                        f"{where}: LAN {cidr} is used by more than one site "
+                        "in this submission"
                     )
-                )
-        # live occupied union (issue #18): UniFi / Orchestrator networks —
-        # reserved entries are already reported by the loop above (LAN only).
-        for extra_net, meta in extra_nets:
-            if net.overlaps(extra_net):
-                msgs.append(f"{where}: {conflict_message(meta, cidr)}")
+            for entry in saved:
+                if not entry.get("cidr"):
+                    continue
+                try:
+                    saved_net = ipaddress.ip_network(
+                        entry["cidr"], strict=False
+                    )
+                except ValueError:
+                    continue
+                if net.overlaps(saved_net):
+                    msgs.append(
+                        f"{where}: "
+                        + conflict_message(
+                            {
+                                "source": "saved",
+                                "label": entry["code"],
+                                "cidr": str(saved_net),
+                            },
+                            cidr,
+                        )
+                    )
+            # live occupied union (issue #18): UniFi / Orchestrator
+            # networks — reserved entries are already reported by the
+            # loop above (LAN only).
+            for extra_net, meta in extra_nets:
+                if net.overlaps(extra_net):
+                    msgs.append(
+                        f"{where}: {conflict_message(meta, cidr)}"
+                    )
 
         # ------------------------------------------------------------- VLAN
         vlan = iface.vlan
@@ -466,17 +481,21 @@ def _validate_interfaces(
         # --------------------------------------------------------- addresses
         # Appliance IPs are derived (:func:`interface_addresses`); only a LAN
         # gateway override is user input, and it must stay a usable host.
-        addrs = dict(interface_addresses(iface))
-        if iface.role == "lan":
-            gateway, gw_err = _resolve_ip(iface.gateway, net, 1)
-            if gw_err:
-                msgs.append(f"{where}: Gateway: {gw_err}")
-            elif gateway is not None:
-                addrs["gateway"] = gateway
-        if standalone:
-            addrs.pop("ec02_ip", None)  # no second appliance to address
-        for field, ip in addrs.items():
-            owners.setdefault(ip, []).append((number, iface.role, field))
+        if net is not None:
+            # (a DHCP WAN with no subnet has no derived addresses)
+            addrs = dict(interface_addresses(iface))
+            if iface.role == "lan":
+                gateway, gw_err = _resolve_ip(iface.gateway, net, 1)
+                if gw_err:
+                    msgs.append(f"{where}: Gateway: {gw_err}")
+                elif gateway is not None:
+                    addrs["gateway"] = gateway
+            if standalone:
+                addrs.pop("ec02_ip", None)  # no second appliance
+            for field, ip in addrs.items():
+                owners.setdefault(ip, []).append(
+                    (number, iface.role, field)
+                )
 
     if not has_lan:
         msgs.append("at least one LAN interface is required")
@@ -574,7 +593,13 @@ def validate_submission(
                 if iface.role == "lan":
                     iface_net, iface_msg = parse_lan(iface.cidr)
                 else:
-                    iface_net, iface_msg = parse_wan(iface.cidr)
+                    if iface.dhcp and not str(iface.cidr or "").strip():
+                        # [Greg 2026-12-09] a DHCP WAN needs NO subnet —
+                        # the lease learns its addressing; a PROVIDED
+                        # cidr is still validated.
+                        iface_net, iface_msg = None, None
+                    else:
+                        iface_net, iface_msg = parse_wan(iface.cidr)
                 rows.append((iface, iface_net, iface_msg))
         parsed_ifaces.append(rows)
 
