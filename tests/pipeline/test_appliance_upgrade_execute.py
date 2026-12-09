@@ -1,4 +1,7 @@
-"""appliance_upgrade — the ECOS firmware gate before preconfig applies.
+"""appliance_upgrade — the managed ECOS firmware upgrade, an explicit
+``--stages`` opt-in OUT of both default lanes since the 2026-12-09 ZTP
+lane redesign (the upgrade rides the preconfig's softwareVersion pin
+now; the app's Build button can never fire this stage).
 
 Worlds: the dry-run plan, the no-pinned-target skip, the already-at-
 target idempotent skip, the full live-proven upgrade flow (release

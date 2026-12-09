@@ -10,10 +10,11 @@ build runs inside the server thread with no subprocess.
 
 The default stage set follows the manifest's ``deployment_lane`` (issue
 #19): ``wizard`` = the proven run order plus ``eve_start`` (the scripted
-lab boot via the EVE web API); ``preconfig_ztp`` = every stage in
-``STAGE_ORDER`` (adds the EC preconfig YAML stage and the Mist switch
-template).  ``--lane`` overrides the manifest; ``--stages`` always
-selects explicit stages in any lane.
+lab boot); ``preconfig_ztp`` = every stage in ``STAGE_ORDER`` MINUS the
+out-of-lane opt-ins (2026-12-09 ZTP lane redesign: ``preconfig_ztp``
+stages at discovery — right after ``ecv_register``, before approval —
+and ``appliance_upgrade`` is ``--stages``-only).  ``--lane`` overrides
+the manifest; ``--stages`` always selects explicit stages in any lane.
 
 Examples::
 
@@ -109,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
                              f"lane's set; wizard: "
                              f"{','.join(stages_for_lane('wizard'))}; "
                              f"preconfig_ztp: every stage in "
-                             f"{','.join(STAGE_ORDER)})")
+                             f"{','.join(stages_for_lane('preconfig_ztp'))})")
     parser.add_argument("--lane", default=None,
                         help=f"deployment lane override: {', '.join(LANES)} "
                              f"(wins over the manifest's deployment_lane; "

@@ -54,9 +54,23 @@ ENV: dict[str, str] = {
 
 ORCH_BASE = "https://orch.example/gms/rest"
 
+GROUP_URL = ORCH_BASE + "/gms/group"
 LIST_URL = ORCH_BASE + "/gms/appliance/preconfiguration"
 VALIDATE_URL = LIST_URL + "/validate"
 CREATE_URL = LIST_URL
+
+#: Group-tree readback carrying the Spring node under 6.Network — the
+#: ``_ensure_group`` FAST PATH (one read, zero writes).  [ZTP lane
+#: redesign 2026-12-09: preconfig_ztp runs before orch_group, and the
+#: live validator rejects a YAML whose group has no tree node — the
+#: stage ensures the group exists before its first validate POST.]
+GROUP_TREE: list[dict[str, Any]] = [
+    {"id": "0.Network", "name": "Root", "parentId": ""},
+    {"id": "6.Network", "name": "Spokes", "parentId": "0.Network"},
+    {"id": "16.Network", "name": "Spring", "parentId": "6.Network"},
+]
+#: Same tree WITHOUT the Spring node — the ensure must create it.
+GROUPLESS_TREE: list[dict[str, Any]] = GROUP_TREE[:2]
 
 
 # ------------------------------------------------------------- fixtures
@@ -208,13 +222,15 @@ PRECONFIG_ROWS: list[dict[str, Any]] = [
 
 
 def happy_outcomes() -> tuple[Any, ...]:
-    """Empty preconfig list, both appliances staged: the full 5-call run."""
+    """Group already exists (ensure fast-path) and an empty preconfig
+    list, both appliances staged: the full 6-call run."""
     return (
-        ok([]),                    # 1 GET  list-gate
-        ok({"err": None}),         # 2 POST validate ec01
-        ok({"id": 501}),           # 3 POST create  ec01
-        ok({"err": None}),         # 4 POST validate ec02
-        ok({"id": 502}),           # 5 POST create  ec02
+        ok(GROUP_TREE),          # 1 GET  group ensure (present, no write)
+        ok([]),                  # 2 GET  list-gate
+        ok({"err": None}),       # 3 POST validate ec01
+        ok({"id": 501}),         # 4 POST create  ec01
+        ok({"err": None}),       # 5 POST validate ec02
+        ok({"id": 502}),         # 6 POST create  ec02
     )
 
 
@@ -227,11 +243,12 @@ def test_execute_validate_empty_body_200_is_success(
     manifest = spring_manifest()
     ctx = BuildContext.from_manifest(manifest)
     fake = FakeTransport().add(
-        ok([]),                    # 1 GET  list-gate
-        ("return", 200, b""),      # 2 POST validate ec01: EMPTY 200
-        ok({"id": 501}),           # 3 POST create  ec01
-        ("return", 200, b""),      # 4 POST validate ec02: EMPTY 200
-        ok({"id": 502}),           # 5 POST create  ec02
+        ok(GROUP_TREE),          # 1 GET  group ensure (present)
+        ok([]),                  # 2 GET  list-gate
+        ("return", 200, b""),    # 3 POST validate ec01: EMPTY 200
+        ok({"id": 501}),         # 4 POST create  ec01
+        ("return", 200, b""),    # 5 POST validate ec02: EMPTY 200
+        ok({"id": 502}),         # 6 POST create  ec02
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -247,9 +264,10 @@ def test_execute_validate_empty_body_200_is_success(
 
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
-    """AC1: exact call sequence per appliance (list-gate GET -> validate
-    POST -> create POST), create FORM asserting the manifest tag and an
-    EMPTY serialNum, configData round-tripping the rendered YAML."""
+    """AC1: exact call sequence (group-ensure GET -> list-gate GET ->
+    validate POST -> create POST per appliance), create FORM asserting
+    the manifest tag and an EMPTY serialNum, configData round-tripping
+    the rendered YAML."""
     fake = FakeTransport().add(*happy_outcomes())
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(make_ctx(), io)
@@ -258,19 +276,21 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert fake.outcomes == []  # every scripted call consumed, in order
     seen = fake.seen
     assert [call["method"] for call in seen] == [
-        "GET", "POST", "POST", "POST", "POST",
+        "GET", "GET", "POST", "POST", "POST", "POST",
     ]
     assert [call["url"] for call in seen] == [
-        LIST_URL, VALIDATE_URL, CREATE_URL, VALIDATE_URL, CREATE_URL,
+        GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
+        VALIDATE_URL, CREATE_URL,
     ]
 
     # the stage's existing naming: preconfigs are named after hostnames
     assert (tmp_path / "out" / "preconfig-ec01.yaml").exists()
 
     for index, (appliance, tag, preconfig_id) in enumerate(
-            (("ec01", "SPR1-EC01", 501), ("ec02", "SPR1-EC02", 502)), start=1):
-        validate_form = form_of(seen[index * 2 - 1])
-        create_form = form_of(seen[index * 2])
+            (("ec01", "SPR1-EC01", 501), ("ec02", "SPR1-EC02", 502)),
+            start=1):
+        validate_form = form_of(seen[index * 2])
+        create_form = form_of(seen[index * 2 + 1])
         for form in (validate_form, create_form):
             # the pyedgeconnect 0.16.0a1 FORM contract, field for field
             assert set(form) == set(preconfig_ztp.FORM_FIELDS)
@@ -290,15 +310,23 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
                 f"(sdwan-site-builder lane=preconfig_ztp)"
             )
 
-    # ledger: 5 calls, all ok, validate response ids lifted from "err"
+    # ledger: 6 calls, all ok, validate response ids lifted from "err"
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 6))
+    assert [call["seq"] for call in calls] == list(range(1, 7))
     assert all(call["ok"] for call in calls)
-    assert calls[1]["path"] == "/gms/appliance/preconfiguration/validate"
-    assert calls[2]["path"] == "/gms/appliance/preconfiguration"
+    assert calls[1]["path"] == "/gms/appliance/preconfiguration"
+    assert calls[2]["path"] == "/gms/appliance/preconfiguration/validate"
+    assert calls[3]["path"] == "/gms/appliance/preconfiguration"
 
-    # execute-only artifact records the tag-based staging
+    # execute-only artifact records the tag-based staging AND the group
+    # ensure (fast path: the Spring node already existed, no write)
     detail = detail_of(tmp_path)
+    assert detail["group"] == {
+        "name": "Spring", "parent": "6.Network", "existed": True,
+        "note": ("ensured by preconfig_ztp (staged at discovery, "
+                 "2026-12-09 redesign); orch_group reconciles the "
+                 "id and approves"),
+    }
     assert detail["list_gate"] == {"preconfigs": 0,
                                    "route": "/gms/appliance/preconfiguration"}
     assert detail["appliances"] == [
@@ -317,22 +345,89 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert "serialNum" not in json.dumps(detail)
 
 
+# ------------------------------------------------- group ensure (2026-12-09)
+def test_execute_group_ensure_creates_an_absent_group(tmp_path: Path) -> None:
+    """[ZTP lane redesign] the stage runs BEFORE orch_group, so the
+    group its YAML names may not exist.  [Live calibration 2026-12-09]
+    the validator rejects such a YAML (400 "Appliance group does not
+    exist"), so the stage ENSURES the group first: tree read (absent)
+    -> POST /gms/group/new with orch_group's exact recipe (name under
+    parent 6.Network) -> tree re-read proving the node landed -> the
+    preconfig staging then proceeds.  The created reply's id is never
+    needed — existence is re-read from the tree."""
+    fake = FakeTransport().add(
+        ok(GROUPLESS_TREE),       # 1 GET  tree: Spring absent
+        ok(None),                 # 2 POST /gms/group/new (live: null body)
+        ok(GROUP_TREE),           # 3 GET  tree re-read: Spring present
+        ok([]),                   # 4 GET  list-gate
+        ok({"err": None}),        # 5 POST validate ec01
+        ok({"id": 501}),          # 6 POST create  ec01
+        ok({"err": None}),        # 7 POST validate ec02
+        ok({"id": 502}),          # 8 POST create  ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    seen = fake.seen
+    assert [(call["method"], call["url"]) for call in seen[:3]] == [
+        ("GET", GROUP_URL),
+        ("POST", ORCH_BASE + "/gms/group/new"),
+        ("GET", GROUP_URL),
+    ]
+    create_body = json.loads(seen[1]["body"].decode("utf-8"))
+    # orch_group's own recipe, verbatim: the title under "6.Network"
+    assert create_body == {"name": "Spring", "parentId": "6.Network"}
+    detail = detail_of(tmp_path)
+    assert detail["group"]["existed"] is False
+    # the ledger lifted the create's response id when one was present
+    assert io.calls[1]["response_id"] is None   # null live body scripted
+
+
+def test_execute_group_ensure_failure_refuses_to_stage(tmp_path: Path) -> None:
+    """A create that never lands (still absent on the re-read) refuses
+    to stage — the validator would reject the YAML anyway, and a blind
+    validate POST would waste the run.  Zero preconfig calls leave."""
+    fake = FakeTransport().add(
+        ok(GROUPLESS_TREE),       # 1 GET  tree: Spring absent
+        ok(None),                 # 2 POST /gms/group/new
+        ok(GROUPLESS_TREE),       # 3 GET  tree re-read: STILL absent
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "group ensure failed" in result.summary
+    assert "'Spring' is still absent" in result.summary
+    # exactly the ensure's three calls — no list-gate, no validate POST
+    assert [call["url"] for call in fake.seen] == [
+        GROUP_URL, ORCH_BASE + "/gms/group/new", GROUP_URL,
+    ]
+    assert fake.outcomes == []
+    assert not (tmp_path / "out" / "preconfig-execute.json").exists()
+
+
 # --------------------------------------------------------- idempotency
 def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
     """AC2 + AC5: pre-seeded same-name preconfigs -> validate/create
     skipped, stage ok, skip reason recorded — and the dispatch list is
     asserted EXACTLY (zero POSTs, not just success)."""
-    fake = FakeTransport().add(ok(PRECONFIG_ROWS))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),          # group ensure fast-path (one read)
+        ok(PRECONFIG_ROWS),
+    )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    # exact dispatch list: one GET, nothing else
+    # exact dispatch list: two GETs (group + list), nothing else
     assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL),
         ("GET", LIST_URL),
     ]
     assert fake.outcomes == []
-    assert len(io.calls) == 1 and io.calls[0]["ok"]
+    assert len(io.calls) == 2 and all(call["ok"] for call in io.calls)
     detail = detail_of(tmp_path)
     assert detail["list_gate"]["preconfigs"] == 2
     assert detail["appliances"] == [
@@ -354,6 +449,7 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
     """One preconfig already staged, one not -> exactly one validate +
     create pair, the existing one skipped with its reason."""
     fake = FakeTransport().add(
+        ok(GROUP_TREE),          # group ensure fast-path
         ok(PRECONFIG_ROWS[:1]),   # only ec01's preconfig exists
         ok({"err": None}),        # validate ec02
         ok({"id": 502}),          # create  ec02
@@ -363,7 +459,7 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
 
     assert result.ok, result.summary
     assert [call["method"] for call in fake.seen] == [
-        "GET", "POST", "POST",
+        "GET", "GET", "POST", "POST",
     ]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
@@ -380,15 +476,17 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
 def test_execute_list_gate_matches_case_insensitive(tmp_path: Path) -> None:
     """A differently-cased preconfig name still gates ([U] row shape —
     Orchestrator names are matched like chunk 3 matched tags)."""
-    fake = FakeTransport().add(ok([
-        {"name": "spring-taylor-ec01"},
-        {"name": "SPRING-TAYLOR-EC02"},
-    ]))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),
+        ok([
+            {"name": "spring-taylor-ec01"},
+            {"name": "SPRING-TAYLOR-EC02"},
+        ]))
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert [call["method"] for call in fake.seen] == ["GET"]
+    assert [call["method"] for call in fake.seen] == ["GET", "GET"]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
 
@@ -408,11 +506,12 @@ def test_execute_derived_default_tags_when_manifest_omits_them(
     assert fake.outcomes == []  # every scripted call consumed, in order
     seen = fake.seen
     assert [call["url"] for call in seen] == [
-        LIST_URL, VALIDATE_URL, CREATE_URL, VALIDATE_URL, CREATE_URL,
+        GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
+        VALIDATE_URL, CREATE_URL,
     ]
     for index, (appliance, tag) in enumerate(
             (("ec01", "SPR1-EC01"), ("ec02", "SPR1-EC02")), start=1):
-        for form in map(form_of, seen[index * 2 - 1: index * 2 + 1]):
+        for form in map(form_of, seen[index * 2: index * 2 + 2]):
             assert form["tag"] == tag           # derived default
             assert form["serialNum"] == ""      # never a serial
 
@@ -432,10 +531,10 @@ def test_execute_partial_tag_derives_only_the_missing_one(
 
     assert result.ok, result.summary
     seen = fake.seen
-    assert form_of(seen[1])["tag"] == "CUSTOM-EC01"     # explicit wins
-    assert form_of(seen[2])["tag"] == "CUSTOM-EC01"
-    assert form_of(seen[3])["tag"] == "SPR1-EC02"       # derived default
-    assert form_of(seen[4])["tag"] == "SPR1-EC02"
+    assert form_of(seen[2])["tag"] == "CUSTOM-EC01"     # explicit wins
+    assert form_of(seen[3])["tag"] == "CUSTOM-EC01"
+    assert form_of(seen[4])["tag"] == "SPR1-EC02"       # derived default
+    assert form_of(seen[5])["tag"] == "SPR1-EC02"
 
 
 # ------------------------------------------------------------ validate
@@ -445,6 +544,7 @@ def test_execute_validate_failure_stops_before_create(
     create POST is never dispatched and the stage fails with the
     validate reason surfaced."""
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([]),
         ok({"err": ["Template Group 'SEC' does not exist on Orchestrator"]}),
     )
@@ -455,8 +555,10 @@ def test_execute_validate_failure_stops_before_create(
     assert result.summary.startswith("ValueError:")
     assert "SEC" in result.summary               # the reason surfaced
     assert "create POST was not sent" in result.summary
-    # only the list-gate + the failing validate ever left the building
-    assert [call["method"] for call in fake.seen] == ["GET", "POST"]
+    # only the ensure + list-gate + the failing validate left the building
+    assert [call["method"] for call in fake.seen] == [
+        "GET", "GET", "POST",
+    ]
     assert fake.outcomes == []  # ec02's validate was never dispatched
     assert not (tmp_path / "out" / "preconfig-execute.json").exists()
 
@@ -464,6 +566,7 @@ def test_execute_validate_failure_stops_before_create(
 def test_execute_validate_err_dict_shape(tmp_path: Path) -> None:
     """A dict-shaped err (another [U] spelling) also stops the create."""
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([]),
         ok({"err": {"templateGroups": "unknown group 'PEER-PRIORITY'"}}),
     )
@@ -472,13 +575,14 @@ def test_execute_validate_err_dict_shape(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "PEER-PRIORITY" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
 
 
 def test_execute_validate_unrecognized_shape_stops_before_create(
         tmp_path: Path) -> None:
     """A non-dict validate reply is refused — never create blind."""
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([]),
         ok("OK"),   # a bare string: not a shape the contract names
     )
@@ -487,7 +591,7 @@ def test_execute_validate_unrecognized_shape_stops_before_create(
 
     assert result.ok is False
     assert "unrecognized shape" in result.summary
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
 
 
 # ------------------------------------------------ transport-level failure
@@ -499,9 +603,10 @@ def test_execute_failure_mid_validate_via_run_build(
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     fake = FakeTransport().add(
-        ok([]),                        # 1 landed (list-gate)
-        http_error(500, b"orch exploded"),   # 2 fails
-        ok({"id": 501}),               # create — never reached
+        ok(GROUP_TREE),              # 1 group ensure (landed)
+        ok([]),                      # 2 landed (list-gate)
+        http_error(500, b"orch exploded"),   # 3 fails
+        ok({"id": 501}),             # create — never reached
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
@@ -518,13 +623,13 @@ def test_execute_failure_mid_validate_via_run_build(
     assert "HTTP 500" in stage["summary"]
     # the in-stage catch keeps the artifact list in the failing result
     assert "preconfig-ec01.yaml" in stage["artifacts"]
-    assert report["landed_calls"] == 1
+    assert report["landed_calls"] == 2
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == [1, 2]
-    assert [call["ok"] for call in calls] == [True, False]
-    assert calls[1]["status"] == "500"
-    assert "orch exploded" in str(calls[1]["error"])
+    assert [call["seq"] for call in calls] == [1, 2, 3]
+    assert [call["ok"] for call in calls] == [True, True, False]
+    assert calls[2]["status"] == "500"
+    assert "orch exploded" in str(calls[2]["error"])
     # the create POST was never dispatched
     assert len(fake.outcomes) == 1
     # no secret VALUE ever reaches the report
@@ -535,7 +640,7 @@ def test_execute_happy_path_via_run_build(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """End-to-end execute smoke through run_build's env->provider
     injection (stage selected explicitly, earlier stages not needed):
-    exit 0, all five calls landed ok, report carries the detail."""
+    exit 0, all six calls landed ok, report carries the detail."""
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     fake = FakeTransport().add(*happy_outcomes())
@@ -548,7 +653,7 @@ def test_execute_happy_path_via_run_build(
 
     assert exit_code == 0 and report["ok"] is True
     assert report["dry_run"] is False
-    assert report["landed_calls"] == 5
+    assert report["landed_calls"] == 6
     assert report["failed_calls"] == 0
     assert all(call["ok"] for call in report["calls"])
     by_name = {stage["name"]: stage for stage in report["stages"]}

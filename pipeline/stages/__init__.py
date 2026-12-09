@@ -36,14 +36,34 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: Portal account key/name plus the derived ``CODE-EC0n`` site TAG, then
 #: discovery is polled until rows carrying the tags appear — appliance
 #: approval needs those tags, so both lanes run it.
+#:
+#: [ZTP lane redesign, Greg 2026-12-09 — "preconfig as soon as they are
+#: discovered"] ``preconfig_ztp`` stages immediately after ``ecv_register``
+#: (boxes discovered, tags written), BEFORE ``orch_group`` approves, so the
+#: Orchestrator's approval-time auto-apply drives the full ZTP flow — the
+#: ECOS image upgrade rides the preconfig's ``applianceInfo.softwareVersion``
+#: pin, not a separate upgrade stage.  [Live calibration 2026-12-09, probe
+#: against the lab orch] the preconfig VALIDATOR answers 400
+#: "Appliance group does not exist: <name>" when the YAML's ``group:`` has
+#: no tree node yet, so preconfig_ztp's execute block ENSURES the group
+#: exists before its first validate POST (create-if-absent, orch_group's
+#: own gated create then fast-paths to ``existing`` and only approves).
+#: The wizard lane never runs preconfig_ztp, so its golden run is
+#: untouched: orch_group still creates the group there.
 STAGE_ORDER: tuple[str, ...] = (
     "eve_lab",
     "eve_start",
     "ecv_register",
+    "preconfig_ztp",
     "orch_group",
+    # appliance_upgrade (2026-12-08) was REMOVED from both default lanes
+    # 2026-12-09: it duplicated what the early-staged preconfig already
+    # does (the upgrade rides softwareVersion at approval).  It stays in
+    # STAGE_ORDER as an explicit ``--stages`` opt-in only — see
+    # OPT_IN_STAGES below and the module docstring in
+    # pipeline/stages/appliance_upgrade.py.
     "appliance_upgrade",
     "orch_deploy",
-    "preconfig_ztp",
     "orch_extras",
     "swg_enable",
     "mist_site",
@@ -61,17 +81,16 @@ STAGE_ORDER: tuple[str, ...] = (
 DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 
 #: Stages only the ``preconfig_ztp`` lane runs by default:
-#: ``appliance_upgrade`` (2026-12-08) — the EC-Vs are UPGRADED to the
-#: manifest's pinned ``ecos_version`` right after they come online
-#: (managed), BEFORE the preconfig/deployment apply; a box without the
-#: endpoint (9.6.4.1) cannot even register to Mist.
 #: ``vex_console_apply`` (2026-12-09) — the fully automated vEX bring-up
 #: + Mist join (Greg: "Nothing should be manual"); it sits between
 #: ``console_plan`` and ``verify`` and the wizard lane keeps its golden
-#: 9-stage run untouched.  A manifest without ``ecos_version`` skips the
-#: upgrade stage legibly.
-LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",
-                                         "vex_console_apply",
+#: 9-stage run untouched.  ``swg_enable`` (2026-12-09) — the automated
+#: HPE SSE association (Greg: "should automatically build those SWG
+#: tunnels"): gated on ``hpe_sse`` and positioned after orch_extras, so
+#: the wizard lane keeps its golden 9-stage run untouched.
+#: ``appliance_upgrade`` LEFT this tuple 2026-12-09 (ZTP lane redesign)
+#: and became an out-of-lane opt-in — see OPT_IN_STAGES.
+LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
                                          # swg_enable (2026-12-09) — the
                                          # automated HPE SSE association
                                          # (Greg: "should automatically
@@ -82,6 +101,24 @@ LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",
                                          # 9-stage run untouched.
                                          "swg_enable")
 
+#: Out-of-lane opt-in stages (ZTP lane redesign, 2026-12-09): loadable via
+#: an explicit ``--stages`` list, absent from BOTH default lanes.
+#: ``appliance_upgrade`` — the managed pre-deploy ECOS upgrade — was
+#: removed from the default ``preconfig_ztp`` lane because it duplicated
+#: what the early-staged preconfig already does: the preconfig's
+#: ``applianceInfo.softwareVersion`` pin (manifest ``ecos_version``) makes
+#: the Orchestrator upgrade the box when approval auto-applies the staged
+#: YAML (Aruba VSG "Deploy with Pre-Configuration").  The 2026-12-08
+#: "9.6.4.1 has no Mist registration endpoint" evidence came from the
+#: WIZARD-lane deployment apply, NOT the ZTP preconfig lane, so it never
+#: justified a default pre-deploy upgrade stage.  The module stays as a
+#: recovery tool: it fast-paths to a zero-write skip when every box
+#: already runs the target (the common case once the preconfig upgrade
+#: has landed), and the app's Build button can never fire it (the app
+#: always uses the lane default) — only an explicit CLI
+#: ``--stages appliance_upgrade`` does.
+OPT_IN_STAGES: tuple[str, ...] = ("appliance_upgrade",)
+
 
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """Default stage set for a deployment lane.
@@ -89,16 +126,19 @@ def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     ``wizard`` (default) = the proven run order plus ``eve_start`` (the
     scripted lab boot) and ``ecv_register`` (console registration +
     discovery poll); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
-    (adds the declarative EC preconfig, the Mist switch template and the
-    automated vEX Mist join).
+    MINUS the out-of-lane opt-ins (adds the declarative EC preconfig —
+    staged at discovery, before approval — the Mist switch template and
+    the automated vEX Mist join).
     An unknown/absent lane falls back to the wizard set, so historical
     manifests keep building exactly as before.
     """
     if lane == "preconfig_ztp":
-        return STAGE_ORDER
+        return tuple(name for name in STAGE_ORDER
+                     if name not in OPT_IN_STAGES)
     return tuple(name for name in STAGE_ORDER
                  if name not in DECLARATIVE_STAGES
-                 and name not in LANE_ZTP_ONLY_STAGES)
+                 and name not in LANE_ZTP_ONLY_STAGES
+                 and name not in OPT_IN_STAGES)
 
 
 class NetworkDisabled(RuntimeError):

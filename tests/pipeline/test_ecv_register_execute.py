@@ -56,6 +56,8 @@ from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import (
     DECLARATIVE_STAGES,
+    LANE_ZTP_ONLY_STAGES,
+    OPT_IN_STAGES,
     STAGE_ORDER,
     StageIO,
     stages_for_lane,
@@ -1397,16 +1399,27 @@ def test_orch_group_tag_of_reads_live_verified_site_carrier() -> None:
 
 
 def test_stage_order_position_both_lanes() -> None:
-    """The stage sits after eve_start, before orch_group, in BOTH
-    lanes."""
+    """The stage sits after eve_start in BOTH lanes.  [ZTP lane redesign
+    2026-12-09] the canonical order continues: preconfig_ztp stages at
+    discovery (right after ecv_register) and BEFORE orch_group approves;
+    in the wizard lane orch_group directly follows (preconfig_ztp is
+    lane-excluded there)."""
     assert STAGE_ORDER.index("ecv_register") \
         == STAGE_ORDER.index("eve_start") + 1
-    assert STAGE_ORDER.index("ecv_register") \
-        == STAGE_ORDER.index("orch_group") - 1
+    assert STAGE_ORDER.index("preconfig_ztp") \
+        == STAGE_ORDER.index("ecv_register") + 1
+    assert STAGE_ORDER.index("orch_group") \
+        == STAGE_ORDER.index("preconfig_ztp") + 1
     wizard = stages_for_lane("wizard")
     assert "ecv_register" in wizard
     assert "ecv_register" in stages_for_lane("preconfig_ztp")
     assert "ecv_register" not in DECLARATIVE_STAGES
+    # the wizard lane's golden composition is untouched: the redesign
+    # only reordered within the canonical vocabulary
+    assert list(wizard) == [name for name in STAGE_ORDER
+                            if name not in DECLARATIVE_STAGES
+                            and name not in LANE_ZTP_ONLY_STAGES
+                            and name not in OPT_IN_STAGES]
 
 
 # --------------------------------------------------- build-level wiring
