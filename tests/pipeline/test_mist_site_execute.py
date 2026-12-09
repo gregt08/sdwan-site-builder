@@ -651,24 +651,63 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
 
+def test_execute_existing_site_drift_is_converged_by_put(
+        tmp_path: Path) -> None:
+    """[Live 2026-12-08, run f0760a99] a drifted existing site is
+    CONVERGED with a PUT (address split changed the manifest after the
+    first create) — the readback gate then verifies the UPDATE."""
+    ctx = make_ctx()
+    stale = site_row(ctx, address="500 Old Address Ln")
+    fresh = site_row(ctx)  # the manifest-shape row after the PUT
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok([YODER_ROW, stale]),
+        ok(True),             # PUT /sites/{id} — the converge
+        ok([YODER_ROW, fresh]),  # re-GET after the PUT
+        ok(True),             # broadcastCli
+        ok({"registrationCode": JWT_EC01}),  # code ec01
+        ok(True),             # apply ec01
+        ok({"registrationCode": JWT_EC02}),  # code ec02
+        ok(True),             # apply ec02
+        ok(INVENTORY_ASSIGNED),  # inventory — all assigned
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    detail = mist_detail(tmp_path)
+    assert detail["site"]["updated"] is True
+    assert "DRIFTED" in detail["site"]["skip_reason"]
+    # the PUT addressed the site and carried the manifest's address
+    put = next(call for call in fake.seen if call["method"] == "PUT")
+    assert str(SITE_ID) in put["url"]
+    import json as _json
+    assert _json.loads(put["body"])["address"] == ctx.manifest["site"]["address"]
+
+
 def test_execute_existing_site_mismatch_fails_naming_field(
         tmp_path: Path) -> None:
-    """AC4 (existing-row half): the readback-compare applies to the
-    EXISTING row too — an old site with a drifted address fails."""
+    """AC4 (existing-row half): the readback-compare applies AFTER the
+    converge PUT too — a site still drifted after the update fails,
+    naming the field."""
     ctx = make_ctx()
     stale = site_row(ctx, address="500 Old Address Ln")
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
         ok([YODER_ROW, stale]),
-        ok(True),   # broadcastCli — never reached
+        ok(True),             # PUT /sites/{id} — the converge attempt
+        ok([YODER_ROW, stale]),  # re-GET: the drift SURVIVED the PUT
     )
     io = make_io(tmp_path, fake)
     result = mist_site.run(ctx, io)
 
     assert result.ok is False
     assert "address" in result.summary
-    assert len(fake.seen) == 3
+    assert "readback-compare FAILED" in result.summary
+    # three reads + one write: reconcile x2, sites GET, PUT, sites GET
+    assert len(fake.seen) == 5
 
 
 # ------------------------------------------------------- reconciliation
