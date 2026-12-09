@@ -51,10 +51,29 @@ Decisions (issue #19 plan):
   Spring-shaped manifest);
 - interface NAMES follow ``orch_deploy._vrrp_interface``:
   ``lan0.<vlan>`` / ``wan0.<vlan>`` / ``wan1.<vlan>``;
-- businessIntentOverlays omitted (overlay names are not manifest-derivable —
-  association stays post-approval in ``orch_extras``), and VRRP / DHCP
-  failover / cluster init are documented in the YAML header as post-approval
-  steps instead of being emitted here.
+- businessIntentOverlays come from the optional manifest key
+  ``business_intent_overlays`` (the VSG's standard four are a manifest
+  away); empty -> omitted, and ``orch_extras`` still reconciles
+  associations post-approval.  VRRP / ipSlaRule / region / location /
+  contact / softwareVersion render from manifest data (the 2026-12-08
+  "as much as possible" expansion); the LAN DHCP server + failover stay
+  in ``orch_deploy``'s proven deployment POST (dhcpInfo is
+  live-REJECTED by the preconfig validator).
+
+[2026-12-09 expansion, Greg — "as much as possible needs to be added to
+the preconfig"] the render now also carries the redundant-site sections
+the live orch accepts: ``deploymentInfo.haConfig`` (Edge HA, edge_ha
+only, peered by ``haPeerHostname`` — an EC-V serial is portal-assigned
+and can never be staged) and the site summary route on
+``segmentLocalRoutes[].routes`` (the segment form deliberately — the
+orch's own field reference says top-level ``localRoutes`` is IGNORED
+when both are present).  [Live probe batteries A-J] the edge_ha render
+DROPS the manual HA cross-connect interfaces the deployment-REST shape
+stages — the validator rejects cross-connect interface labels in a
+haConfig YAML ("Interface Label of HA Peer must be specified"), and the
+Orchestrator builds the HA links itself at approval from the haConfig
+pool.  ``orch_deploy`` / ``orch_extras`` keep their writes this change;
+pruning is gated on the NEXT cold run's readbacks (skill rule 19).
 
 No network: the artifacts are the request bodies a live run would POST.
 """
@@ -109,6 +128,11 @@ USE_DEFAULT_ACCOUNT = True
 BOOST = 0
 #: Never auto-apply: staging only, approval stays manual (issue #19).
 AUTO_APPLY = False
+#: Base interface the lab's Edge-HA cross-connects ride (the four-port
+#: inline-router layout's rtr3/rtr4 subinterfaces are ``wan1.<vlan>`` —
+#: ``orch_deploy._ha_rtrs``; the preconfig schema's haInterface enum
+#: includes ``wan1``).
+HA_INTERFACE = "wan1"
 
 FORM_FIELDS: tuple[str, ...] = (
     "name", "serialNum", "tag", "comment", "autoApply", "configData",
@@ -182,9 +206,17 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     - ``wan0.<vlan>`` — Untrusted, primary WAN segment (both peers share it,
       the label NAME differs per appliance — the 18/19 rule);
     - ``traditional_ha``: one extra ``wan0.<vlan>`` per additional WAN label;
-    - ``edge_ha``: both cross-connects as ``wan1.<vlan>`` — the wan-side one
-      carries the second WAN label and the WAN bandwidth (proven rtr3
-      ``maxBW``), the lan-side one has neither (proven rtr4 ``maxBW {}``).
+    - ``edge_ha``: NO cross-connect entries — [live validator calibration
+      2026-12-09, probe battery J1-J4] a YAML that stages haConfig AND
+      carries the HA cross-connect subinterfaces (the deployment-REST
+      shape, labels included) is rejected 400 "Deployment HAConfig -
+      haInterfaceOrder:... is invalid, Interface Label of HA Peer must
+      be specified", while the VSG redundant-site shape (haConfig only,
+      no manual cross-connects) validates 200.  The Orchestrator builds
+      the HA links itself at approval from haIpPool/haSubnetMask/
+      haVlanStart — whose derived values (169.254.1.0/24, 30, 100)
+      reproduce the lab's pre-wired L2 vlans 100/101 and match the live
+      clusters' own parameters (GET /edge-ha/groups).
     """
     lan_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     labels = ctx.wan_labels(appliance)
@@ -243,28 +275,6 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
                     next_hop=link.nexthop,
                     comment=f"WAN {label}",
                 ))
-
-    if ctx.is_edge_ha:
-        peer: Appliance = "ec02" if appliance == "ec01" else "ec01"
-        wan_link = ctx.ha_link(appliance, "wan")
-        interfaces.append(_wan_interface(
-            name=f"wan1.{wan_link.vlan}",
-            ip_address_mask=f"{wan_link.ip(appliance)}/{wan_link.network.prefixlen}",
-            label=labels[1] if len(labels) > 1 else "",
-            next_hop=wan_link.ip(peer),
-            comment="EdgeHA wan-side cross-connect",
-        ))
-        lan_link = ctx.ha_link(appliance, "lan")
-        interfaces.append(_wan_interface(
-            name=f"wan1.{lan_link.vlan}",
-            ip_address_mask=f"{lan_link.ip(appliance)}/{lan_link.network.prefixlen}",
-            # [live 2026-12-08] the validator demands a next-hop and
-            # non-zero bandwidth here too (proven rtr4 maxBW {} was a
-            # deployment-REST fact, not a preconfig-schema fact).
-            next_hop=lan_link.ip(peer),
-            in_totals=False,
-            comment="EdgeHA lan-side cross-connect",
-        ))
     return interfaces
 
 
@@ -328,6 +338,110 @@ def _ip_sla_rules(ctx: BuildContext, appliance: Appliance
             "up_priority": 100,
         })
     return rules
+
+
+def _ha_config(ctx: BuildContext, appliance: Appliance
+              ) -> dict[str, Any] | None:
+    """The VSG ``deploymentInfo.haConfig`` for Edge HA (edge_ha only).
+
+    [Greg 2026-12-09 — "as much as possible needs to be added to the
+    preconfig"] the redundant-site YAML stages the HA pair itself, so
+    approval-time auto-apply can land the cluster with the rest of the
+    site config.  Every operand is derived from the deployment's OWN
+    pair data (zero-touch, skill rule 14):
+
+    - ``haPeerHostname`` — the PEER's hostname.  [Live field reference
+      2026-12-09: ``GET /gms/appliance/preconfiguration/default``, the
+      orch's own commented template] virtual appliances "may not have
+      serial number — please use haPeerHostname instead of haPeerSerial
+      to peer": an EC-V's serial is Cloud-Portal-assigned at
+      registration and can never be staged ahead of time, so the
+      hostname is the ONLY peer identity a preconfig can carry.
+    - ``haIpPool`` — the /24 supernet of the pair's own cross-connect
+      links (the proven 169.254.1.0/30 + 169.254.1.4/30 both live in
+      169.254.1.0/24); ``haSubnetMask`` — the links' own /30 prefixlen
+      (the ``vlanMask: 30`` semantics of the live cluster recipe).
+    - ``haVlanStart`` — the first cross-connect VLAN (100).
+    - ``haInterface`` — ``wan1`` (the cross-connects' base interface).
+    - ``haInterfaceOrder`` — "all wan side labels of either side
+      appliance" (field reference wording): both peers' PRIMARY WAN
+      labels, in a canonical order derived once (ec01's primary first)
+      so the string reads IDENTICALLY on both appliances' YAML — the
+      field reference's NOTE demands exactly that for the four shared
+      fields.
+    - ``haPeerInterfaceInfo`` — the PEER's own WAN label with the
+      standard lab shaping (500000 in / 100000 out) and the built-in
+      Default segment.  [Evidenced model, fits the VSG doc, the orch's
+      own template, and the live Orlando deployment] each box's own WAN
+      carries its primary label and the cross-connects are haConfig-
+      owned, so the peer info carries the PEER'S primary alone — never
+      this box's own label (the probe battery proved the validator
+      rejects a peer-info entry set that collides with cross-connect
+      interface labels; with the cross-connects gone the doc shape
+      validates 200).
+
+    The four NOTE fields (haIpPool / haSubnetMask / haVlanStart /
+    haInterfaceOrder) must read IDENTICALLY on both appliances' YAML —
+    they are derived from the same ctx data, so they agree by
+    construction.
+    """
+    if not ctx.is_edge_ha:
+        return None
+    peer: Appliance = "ec02" if appliance == "ec01" else "ec01"
+    links = ctx.ha_links
+    pool = links[0].network.supernet(new_prefix=24)
+    # canonical order: ec01's primary first, ec02's primary second —
+    # derived from the same ctx data on both sides, so the string (one
+    # of the four must-match NOTE fields) is identical on both YAMLs.
+    order: list[str] = []
+    for app in ("ec01", "ec02"):
+        own = ctx.wan_labels(app)
+        if own and own[0] not in order:
+            order.append(own[0])
+    peer_own = ctx.wan_labels(peer)
+    return {
+        "ha_peer_hostname": ctx.hostnames[peer],
+        "ha_ip_pool": str(pool),
+        "ha_subnet_mask": links[0].network.prefixlen,
+        "ha_vlan_start": min(link.vlan for link in links),
+        "ha_interface": HA_INTERFACE,
+        "ha_interface_order": ",".join(order),
+        "ha_peer_interface_info": [
+            {
+                "interface_label": label,
+                "outbound": WAN_MAX_BW["outbound"],
+                "inbound": WAN_MAX_BW["inbound"],
+                "segment": LAN_SEGMENT,
+            }
+            for label in peer_own[:1]
+        ],
+    }
+
+
+def _local_route_entries(ctx: BuildContext) -> list[dict[str, Any]]:
+    """The site summary route for ``segmentLocalRoutes[].routes``.
+
+    [VSG "Route Settings" best practice] a summary route with
+    ``advertise: true`` shares the site's LAN block precisely, instead
+    of the blanket ``advertiseLocalLanSubnets`` auto-share — the
+    manifest's single lab /24 IS its own summary.  Emitted on the
+    segment form (NOT the top-level ``localRoutes`` section): [live
+    field reference, orch's own template] "if segmentLocalRoutes and
+    localRoutes are present in the same YAML file, then
+    segmentLocalRoutes takes precedence and the localRoutes module is
+    ignored" — so the render carries exactly one local-routes section.
+    """
+    return [{
+        "route_ip_subnet": str(ctx.lan_net),
+        "interface_name": f"lan0.{ctx.lan_vlan}",
+        "metric": 50,
+        "advertise": True,
+        "advertise_to_bgp": False,
+        "advertise_to_ospf": False,
+        "tag": "ANY",
+        "zone": "",
+        "comment": "Site summary route",
+    }]
 
 
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
@@ -399,10 +513,19 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         # failover stay in the proven deployment POST.
         "vrrp_entries": _vrrp_entries(ctx, appliance),
         "ip_sla_rules": _ip_sla_rules(ctx, appliance),
-        # Upstream sums the shaped WAN interfaces (wan1 + wan2 + 2 HA WAN);
-        # the lan-side HA cross-connect stays out of the totals (live
-        # 2026-12-08: the validator accepts the spr1 totals with the
-        # lan-side bandwidths present but uncounted).
+        # [Greg 2026-12-09 — "as much as possible needs to be added to
+        # the preconfig"] the redundant-site sections the live orch
+        # accepts: Edge HA (edge_ha renders only) and the site summary
+        # route on the segment form (see _local_route_entries for why
+        # the top-level localRoutes section is deliberately NOT used).
+        # Render-only additions — no new execute HTTP calls, so the
+        # replay order in the scripted suites stays byte-stable.
+        "ha_config": _ha_config(ctx, appliance),
+        "local_route_entries": _local_route_entries(ctx),
+        # [2026-12-09 edge_ha reshape] with the HA cross-connects owned
+        # by haConfig (no manual wan1 entries), the appliance totals
+        # count only the REAL WANs — the shaped wan0 entry (edge_ha
+        # 500000/100000; traditional_ha one per WAN label).
         "total_inbound": sum(entry["inbound_bandwidth"] for entry in shaped),
         "total_outbound": sum(entry["outbound_bandwidth"] for entry in shaped),
         "interfaces": interfaces,
