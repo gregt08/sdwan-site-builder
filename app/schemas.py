@@ -403,7 +403,15 @@ def interface_addresses(iface: InterfaceInput) -> dict[str, str]:
     Both the manifest build and ``app.validate``'s per-site duplicate-IP
     check read this one function so they can never disagree.
     """
-    net = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
+    # [ALP1 2026-12-09] a DHCP WAN row may carry a BLANK cidr (the
+    # address comes from the wire) — the empty shape keeps both the
+    # manifest build and validate's duplicate-IP check alive.
+    cidr_text = str(iface.cidr or "").strip()
+    if not cidr_text:
+        if iface.role == "lan":
+            return {"gateway": "", "ec01_ip": "", "ec02_ip": ""}
+        return {"nexthop": "", "ec01_ip": "", "ec02_ip": ""}
+    net = ipaddress.ip_network(cidr_text, strict=False)
     base = net.network_address
     if iface.role == "lan":
         return {
@@ -608,14 +616,20 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         list(site.interfaces or []), site.deployment_type
     )
     for iface, iface_name in zip(site.interfaces or [], iface_names):
-        inet = ipaddress.ip_network(str(iface.cidr).strip(), strict=False)
+        # [ALP1 2026-12-09] a DHCP WAN row may carry a BLANK cidr (the
+        # address comes from the wire) — ip_network('') would crash the
+        # save.  Carry the blank through; the derived-address helpers
+        # already return their empty shape for such a row.
+        cidr_text = str(iface.cidr or "").strip()
+        inet = (ipaddress.ip_network(cidr_text, strict=False)
+                if cidr_text else None)
         addrs = interface_addresses(iface)
         if iface.role == "lan":
             entry: dict[str, Any] = {
                 "role": "lan",
                 "name": iface_name,
                 "vlan": iface.vlan,
-                "cidr": str(inet),
+                "cidr": str(inet) if inet is not None else "",
                 "dhcp": bool(iface.dhcp),
                 "gateway": addrs["gateway"],
                 "ec01_ip": addrs["ec01_ip"],
@@ -627,7 +641,7 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
                 "role": "wan",
                 "name": iface_name,
                 "vlan": iface.vlan,
-                "cidr": str(inet),
+                "cidr": str(inet) if inet is not None else "",
                 "dhcp": bool(iface.dhcp),
                 "label": str(iface.label or "").strip(),
                 "nexthop": addrs["nexthop"],

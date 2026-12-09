@@ -512,6 +512,19 @@ def _validate_interfaces(
     if not has_lan:
         msgs.append("at least one LAN interface is required")
 
+    # [ALP1 2026-12-09, run 5a51fd91] the orchestrator refuses an
+    # inline-router deployment with no WAN side ("Must provide both LAN
+    # side and WAN side interfaces for inline router mode") — a spec the
+    # orch will certainly reject must fail HERE, before any live call.
+    # The legacy field path can't hit this (wan_labels derive the WAN
+    # side); only interface mode can, and its rows are the truth.
+    if rows and not any(iface.role == "wan"
+                       for iface, _net, _err in rows):
+        msgs.append(
+            "at least one WAN interface is required — the orchestrator "
+            "refuses a LAN-only inline-router deployment"
+        )
+
     # --------------------------------------- per-site duplicate addresses
     # Two rows on one subnet (or a gateway override landing on a derived
     # host) collide here — every derived address of the site is checked.
