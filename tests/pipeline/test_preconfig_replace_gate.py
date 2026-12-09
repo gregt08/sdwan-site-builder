@@ -183,6 +183,75 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     assert "no configData to diff" in detail["appliances"][0]["reason"]
 
 
+def test_execute_replaces_a_row_on_autoapply_flag_mismatch(
+        tmp_path: Path) -> None:
+    """[live 2026-12-10, rows 9/10 after build c0844a20] a row whose
+    YAML is IDENTICAL to the fresh render but whose explicit
+    autoApply flag is False (the pre-zero-touch era) is REPLACED —
+    the orch has no update verb, and a skip would silently leave
+    apply-upon-discovery OFF (approval alone never applies)."""
+    ctx = make_ctx()
+    fresh = render(ctx)
+    stale = staged_row(ctx, "ec01", 71, fresh)
+    stale["autoApply"] = False  # explicit flag, content identical
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),
+        ok([stale, staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]),
+        ok(None),               # DELETE stale ec01 row
+        ok({"err": None}),      # validate ec01 (replaced)
+        ok({"id": 81}),         # create ec01 (autoApply=true form)
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    dispatch = [(call["method"], call["url"]) for call in fake.seen]
+    assert dispatch == [
+        ("GET", GROUP_URL),
+        ("GET", LIST_URL),
+        ("DELETE", ORCH_BASE
+         + "/gms/appliance/preconfiguration?preconfigId=71"),
+        ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
+        ("POST", LIST_URL),
+    ]
+    detail = detail_of(tmp_path)
+    ec01 = detail["appliances"][0]
+    assert ec01["action"] == "replaced"
+    assert "autoApply flag differs" in ec01["reason"]
+    assert "REPLACED" in result.summary
+    # the re-created form carries the zero-touch flag
+    create = fake.seen[4]
+    form = json.loads(create["body"])
+    assert form["autoApply"] is True
+    # ec02's row carries no explicit flag -> historical skip, no write
+    assert detail["appliances"][1]["action"] == "skipped"
+
+
+def test_execute_skips_when_content_and_autoapply_both_match(
+        tmp_path: Path) -> None:
+    """Identical YAML AND an explicit autoApply=True (matching
+    AUTO_APPLY) -> the plain list-gate skip, zero writes."""
+    ctx = make_ctx()
+    fresh = render(ctx)
+    rows = [staged_row(ctx, "ec01", 71, fresh),
+            staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]
+    for row in rows:
+        row["autoApply"] = True
+    fake = FakeTransport().add(ok(GROUP_TREE), ok(rows))
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL), ("GET", LIST_URL),
+    ]
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0]["action"] == "skipped"
+    assert "content identical" in detail["appliances"][0]["reason"]
+
+
 def test_execute_replaced_row_without_id_refuses(
         tmp_path: Path) -> None:
     """A diff proven but the row carries no id -> a legible refusal
