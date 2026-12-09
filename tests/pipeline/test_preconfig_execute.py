@@ -682,10 +682,11 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
         "preconfig-create-ec01.json", "preconfig-ec02.yaml",
         "preconfig-validate-ec02.json", "preconfig-create-ec02.json",
     ]
-    # the exact pre-execute summary string
+    # the exact pre-execute summary string (autoApply=true: the orch
+    # applies the tag-matched row at discovery — zero-touch, 2026-12-09)
     assert result.summary == (
         "preconfig_ztp: 2 preconfig YAML(s) + validate/create form-data "
-        "(autoApply=false)"
+        "(autoApply=true)"
     )
     assert io.calls == []
     assert not (tmp_path / "out" / "preconfig-execute.json").exists()

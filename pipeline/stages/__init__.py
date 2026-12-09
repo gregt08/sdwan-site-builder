@@ -37,24 +37,32 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: discovery is polled until rows carrying the tags appear — appliance
 #: approval needs those tags, so both lanes run it.
 #:
-#: [ZTP lane redesign, Greg 2026-12-09 — "preconfig as soon as they are
-#: discovered"] ``preconfig_ztp`` stages immediately after ``ecv_register``
-#: (boxes discovered, tags written), BEFORE ``orch_group`` approves, so the
-#: Orchestrator's approval-time auto-apply drives the full ZTP flow — the
-#: ECOS image upgrade rides the preconfig's ``applianceInfo.softwareVersion``
-#: pin, not a separate upgrade stage.  [Live calibration 2026-12-09, probe
-#: against the lab orch] the preconfig VALIDATOR answers 400
-#: "Appliance group does not exist: <name>" when the YAML's ``group:`` has
-#: no tree node yet, so preconfig_ztp's execute block ENSURES the group
-#: exists before its first validate POST (create-if-absent, orch_group's
-#: own gated create then fast-paths to ``existing`` and only approves).
+#: [ZTP lane redesign v2, Greg 2026-12-09 — "first build out the
+#: preconfig, then create the eve lab, then start it, then apply
+#: preconfig upon discovery"] ``preconfig_ztp`` is the FIRST stage:
+#: the render is manifest-only (no discovery input) and the stage's
+#: ``_ensure_group`` creates the appliance group itself, so the staged
+#: rows exist BEFORE the lab boots.  With ``autoApply=true`` (the
+#: vendor-documented semantics: auto-provision an appliance when
+#: discovered with matching criteria) the Orchestrator itself applies
+#: the preconfig UPON DISCOVERY during ``ecv_register``'s poll —
+#: zero human clicks, no scripted apply step needed.  ``orch_group``
+#: then tolerates the auto-approved boxes (absent from the discovered
+#: list is recorded, not fatal) and the ECOS image upgrade rides the
+#: preconfig's ``applianceInfo.softwareVersion`` pin, not a separate
+#: upgrade stage.  [Live calibration 2026-12-09, probe against the lab
+#: orch] the preconfig VALIDATOR answers 400 "Appliance group does not
+#: exist: <name>" when the YAML's ``group:`` has no tree node yet, so
+#: preconfig_ztp's execute block ENSURES the group exists before its
+#: first validate POST (create-if-absent, orch_group's own gated create
+#: then fast-paths to ``existing`` and only approves).
 #: The wizard lane never runs preconfig_ztp, so its golden run is
 #: untouched: orch_group still creates the group there.
 STAGE_ORDER: tuple[str, ...] = (
+    "preconfig_ztp",
     "eve_lab",
     "eve_start",
     "ecv_register",
-    "preconfig_ztp",
     "orch_group",
     # appliance_upgrade (2026-12-08) was REMOVED from both default lanes
     # 2026-12-09: it duplicated what the early-staged preconfig already
@@ -253,7 +261,8 @@ class StageIO:
              json: Any = None,
              form: Mapping[str, Any] | None = None,
              timeout: float | None = None,
-             id_field: str | None = None) -> Any:
+             id_field: str | None = None,
+             retries: int = 0) -> Any:
         """One provider-addressed execute call, recorded in the ledger.
 
         Passthrough to the injected ``ExecuteHttp`` (same signature as
@@ -282,7 +291,7 @@ class StageIO:
         try:
             return dispatch(stage, provider, method, path, params=params,
                             json=json, form=form, timeout=timeout,
-                            id_field=id_field)
+                            id_field=id_field, retries=retries)
         finally:
             # Adopt whatever records the call created (success or typed
             # error) — the ledger is the evidence, io.calls the mirror.

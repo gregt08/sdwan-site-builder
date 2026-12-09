@@ -1,11 +1,14 @@
 """Stage 4 — preconfiguration YAML + validate/create API artifacts (issue #19).
 
-The ZTP route: configuration is staged on the Orchestrator BEFORE appliance
-approval; a discovered appliance picks the preconfig up at approval.
-[Lane position, Greg 2026-12-09 — "preconfig as soon as they are
-discovered"] the stage runs IMMEDIATELY after ``ecv_register`` (boxes
-discovered, tags written) and BEFORE ``orch_group``, so approval auto-applies
-the staged YAML — ECOS image upgrade included, via
+The ZTP route: configuration is staged on the Orchestrator BEFORE the lab
+even boots; a discovered appliance picks the preconfig up at discovery.
+[Lane position v2, Greg 2026-12-09 — "first build out the preconfig, then
+create the eve lab, then start it, then apply preconfig upon discovery"]
+the stage runs FIRST (before ``eve_lab``): the render is manifest-only,
+``_ensure_group`` creates the appliance group itself, and with
+``autoApply=True`` the Orchestrator applies the tag-matched row UPON
+DISCOVERY (during ``ecv_register``'s poll) — the orch approves and
+provisions with zero human clicks, ECOS image upgrade included, via
 ``applianceInfo.softwareVersion`` (the separate ``appliance_upgrade``
 stage left the default lane the same day; see OPT_IN_STAGES).  The
 group ensure (``_ensure_group``) exists because the live validator
@@ -44,7 +47,8 @@ in the execute block (plus ``preconfig-execute.json``).
 
 Decisions (issue #19 plan):
 - one preconfig per appliance — ec01/ec02 differ in LAN/WAN addresses;
-- ``autoApply=false``: staging only, approval stays manual;
+- ``autoApply=True`` (2026-12-09, Greg's zero-touch directive): the orch
+  provisions the tag-matched appliance at discovery — see AUTO_APPLY;
 - zones Trusted/Untrusted (``spr1/payload-ec0N.json::sysConfig.zones`` 1/2),
   WAN shaping in 500000 / out 100000 (``modeIfs maxBW``), licensing level
   from ``manifest.base_license_tier.bandwidth`` (ecTierBW 1000000000 for the
@@ -126,8 +130,17 @@ LAN_SEGMENT = "Default"
 #: ``spr1/payload-ec0N.json::sysConfig.license``: useDefaultAccount/boost.
 USE_DEFAULT_ACCOUNT = True
 BOOST = 0
-#: Never auto-apply: staging only, approval stays manual (issue #19).
-AUTO_APPLY = False
+#: Auto-apply ON (Greg 2026-12-09: "apply preconfig upon discovery", zero
+#: human interaction).  Vendor semantics (pyedgeconnect create_preconfig
+#: docstring): "Auto Apply will immediately provision an appliance when
+#: discovered with matching criteria.  False will require manual
+#: approval" — so True is the zero-touch shape: the orch applies (and
+#: approves) the tag-matched staged row at DISCOVERY, inside
+#: ecv_register's poll.  Live-evidenced 2026-12-09: rows with
+#: autoApply=false are NEVER applied by approval alone (build c0844a20's
+#: readbacks: rows 9/10 taskstatus 0 / completionstatus False after a
+#: green approve) — false was the manual era, true is the design.
+AUTO_APPLY = True
 #: Base interface the lab's Edge-HA cross-connects ride (the four-port
 #: inline-router layout's rtr3/rtr4 subinterfaces are ``wan1.<vlan>`` —
 #: ``orch_deploy._ha_rtrs``; the preconfig schema's haInterface enum
@@ -613,7 +626,8 @@ def build_create_artifact(ctx: BuildContext, appliance: Appliance,
         path="/gms/appliance/preconfiguration",
         form=build_form_data(ctx, appliance, yaml_text),
         note=("pyedgeconnect create_preconfig(): saves the staged YAML; "
-              f"autoApply={str(AUTO_APPLY).lower()} so approval stays manual; "
+              f"autoApply={str(AUTO_APPLY).lower()} — the orch applies the "  # noqa: E501
+              f"tag-matched row at discovery; "
               "configData is base64 of the yaml_artifact "
               "(decode round-trip asserted by the tests)"),
     )

@@ -285,6 +285,52 @@ def test_timeout_maps_to_transport_error() -> None:
         client.call("orch_group", "orch", "GET", "/gms/group")
 
 
+def test_transport_retry_recovers_and_ledgers_each_attempt(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live calibration 2026-12-09, build c0844a20] a read timeout on
+    the idempotent deployment POST killed an otherwise-green run —
+    retries=2 re-attempts TRANSPORT failures only and each attempt is
+    its own ledger row."""
+    monkeypatch.setattr("pipeline.http._TRANSPORT_RETRY_SLEEP_S", 0.0)
+    client, fake, ledger = make_client()
+    fake.add(TimeoutError("timed out"),                 # attempt 1
+             urllib.error.URLError("reset"),            # attempt 2
+             ("return", 200, b'{"result": true}'))      # attempt 3 lands
+    payload = client.call("orch_deploy", "orch", "POST", "/appliance/rest",
+                          params={"nePk": "29.NE", "url": "deployment"},
+                          json={"sysConfig": {}}, retries=2)
+    assert payload == {"result": True}
+    assert len(fake.seen) == 3                      # all three attempts hit
+    transport_rows = [r for r in ledger.records
+                      if r["status"] == "transport-error"]
+    assert len(transport_rows) == 2                 # each failure its own row
+    assert ledger.records[-1]["status"] == "200" and ledger.records[-1]["ok"]
+
+
+def test_transport_retry_exhausts_and_raises(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    client, fake, ledger = make_client()
+    monkeypatch.setattr("pipeline.http._TRANSPORT_RETRY_SLEEP_S", 0.0)
+    fake.add(TimeoutError("t1"), TimeoutError("t2"), TimeoutError("t3"))
+    with pytest.raises(TransportError):
+        client.call("orch_deploy", "orch", "POST", "/appliance/rest",
+                    params={"nePk": "29.NE", "url": "deployment"},
+                    json={}, retries=2)
+    assert len(fake.seen) == 3                      # no attempt past the budget
+    assert all(r["status"] == "transport-error" for r in ledger.records)
+
+
+def test_transport_retry_never_touches_http_errors() -> None:
+    """An HTTP status is a real answer — HTTPError never retries, even
+    with budget left."""
+    client, fake, ledger = make_client()
+    fake.add(http_error(500, b"boom"), ("return", 200, b"[]"))
+    with pytest.raises(HttpError):
+        client.call("orch_deploy", "orch", "GET", "/appliance/approved",
+                    retries=3)
+    assert len(fake.seen) == 1                      # one attempt, no retry
+
+
 # -------------------------------------------------------------------- ledger
 def test_ledger_records_every_call_once_in_order() -> None:
     client, fake, ledger = make_client()

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -317,12 +318,22 @@ class ExecuteHttp:
              json: Any = None,
              form: Mapping[str, Any] | None = None,
              timeout: float | None = None,
-             id_field: str | None = None) -> Any:
+             id_field: str | None = None,
+             retries: int = 0) -> Any:
         """One provider-addressed call, recorded in the ledger.
 
         ``json`` and ``form`` are mutually exclusive.  ``id_field`` names the
         response key to lift into the ledger record as ``response_id``
         (groupId, discoveryId, actionGroupId, site_id, ...).
+
+        ``retries`` (default 0) re-attempts TRANSPORT failures only
+        (URLError / socket timeout — never an HTTP status, which is a
+        real answer from the orch).  Each attempt is its own ledger row,
+        so the replay/history shows the retry exactly as it happened.
+        Opt in ONLY for idempotent calls (config writes the orch
+        re-accepts, e.g. the deployment POST) — never for row-creating
+        POSTs such as preconfig create, where a blind retry could
+        double-stage a row.
         """
         prov = self.providers.get(provider)
         if prov is None:
@@ -354,30 +365,33 @@ class ExecuteHttp:
             data = urllib.parse.urlencode(dict(form)).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
 
-        seq = self.ledger.begin(stage, provider, method, path, params)
-        request = urllib.request.Request(  # noqa: S310 - base comes from env config
-            url, data=data, headers=headers, method=method.upper()
-        )
-        try:
-            status, payload = self._transport(
-                request, timeout if timeout is not None else self.default_timeout
+        # [Live calibration 2026-12-09, build c0844a20] a read timeout on
+        # the idempotent deployment POST killed an otherwise-green run —
+        # opt-in bounded transport retry (see the retries docstring).
+        for attempt in range(retries + 1):
+            seq = self.ledger.begin(stage, provider, method, path, params)
+            request = urllib.request.Request(  # noqa: S310 - base from env config
+                url, data=data, headers=headers, method=method.upper()
             )
-        except urllib.error.HTTPError as exc:  # FIRST: subclasses URLError
-            snippet = _read_snippet(exc)
-            err = _map_http_error(exc.code, method.upper(), url, snippet)
-            self.ledger.finish(seq, status=str(exc.code), ok=False,
-                               error=str(err))
-            raise err from exc
-        except urllib.error.URLError as exc:
-            err = TransportError(method.upper(), url, scrub(exc.reason))
-            self.ledger.finish(seq, status="transport-error", ok=False,
-                               error=str(err))
-            raise err from exc
-        except TimeoutError as exc:  # socket.timeout is a TimeoutError alias
-            err = TransportError(method.upper(), url, scrub(exc))
-            self.ledger.finish(seq, status="transport-error", ok=False,
-                               error=str(err))
-            raise err from exc
+            try:
+                status, payload = self._transport(
+                    request, timeout if timeout is not None else self.default_timeout
+                )
+                break
+            except urllib.error.HTTPError as exc:  # FIRST: subclasses URLError
+                snippet = _read_snippet(exc)
+                err = _map_http_error(exc.code, method.upper(), url, snippet)
+                self.ledger.finish(seq, status=str(exc.code), ok=False,
+                                   error=str(err))
+                raise err from exc
+            except urllib.error.URLError as exc:
+                err = TransportError(method.upper(), url, scrub(exc.reason))
+                self._retry_or_raise(seq, retries, attempt, err, exc)
+            except TimeoutError as exc:  # socket.timeout is a TimeoutError alias
+                err = TransportError(method.upper(), url, scrub(exc))
+                self._retry_or_raise(seq, retries, attempt, err, exc)
+        else:  # pragma: no cover - loop always breaks or raises
+            raise AssertionError("unreachable retry loop exit")
 
         response = _parse_payload(payload)
         response_id = None
@@ -392,6 +406,22 @@ class ExecuteHttp:
         self.ledger.finish(seq, status=str(status), ok=True,
                            response_id=response_id)
         return response
+
+    def _retry_or_raise(self, seq: int, retries: int, attempt: int,
+                        err: "TransportError",
+                        exc: Exception) -> None:
+        """Close a transport-failed ledger row; re-raise when the retry
+        budget is spent, else sleep briefly and let the loop re-begin."""
+        self.ledger.finish(seq, status="transport-error", ok=False,
+                           error=str(err))
+        if attempt >= retries:
+            raise err from exc
+        time.sleep(_TRANSPORT_RETRY_SLEEP_S * (attempt + 1))
+
+
+#: Backoff between transport retries — linear (2s, 4s for the two extra
+#: attempts a retries=2 call gets); bounded so a dead orch fails fast.
+_TRANSPORT_RETRY_SLEEP_S = 2.0
 
 
 def _read_snippet(exc: urllib.error.HTTPError) -> str:

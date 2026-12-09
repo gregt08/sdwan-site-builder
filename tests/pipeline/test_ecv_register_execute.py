@@ -1400,16 +1400,18 @@ def test_orch_group_tag_of_reads_live_verified_site_carrier() -> None:
 
 def test_stage_order_position_both_lanes() -> None:
     """The stage sits after eve_start in BOTH lanes.  [ZTP lane redesign
-    2026-12-09] the canonical order continues: preconfig_ztp stages at
-    discovery (right after ecv_register) and BEFORE orch_group approves;
-    in the wizard lane orch_group directly follows (preconfig_ztp is
-    lane-excluded there)."""
+    v2, Greg 2026-12-09] preconfig_ztp moved to the FRONT of STAGE_ORDER
+    ("first build out the preconfig, then create the eve lab, then start
+    it, then apply preconfig upon discovery") — the staged rows exist
+    before the lab boots, and with autoApply=true the orch applies them
+    at the discovery this stage polls; in the wizard lane orch_group
+    directly follows (preconfig_ztp is lane-excluded there)."""
     assert STAGE_ORDER.index("ecv_register") \
         == STAGE_ORDER.index("eve_start") + 1
     assert STAGE_ORDER.index("preconfig_ztp") \
-        == STAGE_ORDER.index("ecv_register") + 1
+        < STAGE_ORDER.index("eve_lab")
     assert STAGE_ORDER.index("orch_group") \
-        == STAGE_ORDER.index("preconfig_ztp") + 1
+        == STAGE_ORDER.index("ecv_register") + 1
     wizard = stages_for_lane("wizard")
     assert "ecv_register" in wizard
     assert "ecv_register" in stages_for_lane("preconfig_ztp")
