@@ -48,23 +48,29 @@ STAGE_ORDER: tuple[str, ...] = (
     "mist_site",
     "mist_switch_template",
     "console_plan",
+    "vex_console_apply",
     "verify",
 )
 
 #: Stages only the ``preconfig_ztp`` lane runs by default.  The ``wizard``
 #: lane keeps its exact golden-asserted run — 9 stages today (STAGE_ORDER
-#: is 11; ``eve_start`` + ``ecv_register`` joined the lane with the #33
+#: is 13; ``eve_start`` + ``ecv_register`` joined the lane with the #33
 #: scripted EC-V activation) — so these two must never join its default
 #: set.
 DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 
-#: Stages only the ``preconfig_ztp`` lane runs by default (2026-12-08):
-#: ``appliance_upgrade`` — the EC-Vs are UPGRADED to the manifest's
-#: pinned ``ecos_version`` right after they come online (managed), BEFORE
-#: the preconfig/deployment apply; a box without the endpoint (9.6.4.1)
-#: cannot even register to Mist.  The wizard lane keeps its golden
-#: stage set; a manifest without ``ecos_version`` skips the stage legibly.
-LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",)
+#: Stages only the ``preconfig_ztp`` lane runs by default:
+#: ``appliance_upgrade`` (2026-12-08) — the EC-Vs are UPGRADED to the
+#: manifest's pinned ``ecos_version`` right after they come online
+#: (managed), BEFORE the preconfig/deployment apply; a box without the
+#: endpoint (9.6.4.1) cannot even register to Mist.
+#: ``vex_console_apply`` (2026-12-09) — the fully automated vEX bring-up
+#: + Mist join (Greg: "Nothing should be manual"); it sits between
+#: ``console_plan`` and ``verify`` and the wizard lane keeps its golden
+#: 9-stage run untouched.  A manifest without ``ecos_version`` skips the
+#: upgrade stage legibly.
+LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",
+                                         "vex_console_apply")
 
 
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:
@@ -73,8 +79,9 @@ def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     ``wizard`` (default) = the proven run order plus ``eve_start`` (the
     scripted lab boot) and ``ecv_register`` (console registration +
     discovery poll); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
-    (adds the declarative EC preconfig + Mist switch template).  An
-    unknown/absent lane falls back to the wizard set, so historical
+    (adds the declarative EC preconfig, the Mist switch template and the
+    automated vEX Mist join).
+    An unknown/absent lane falls back to the wizard set, so historical
     manifests keep building exactly as before.
     """
     if lane == "preconfig_ztp":
