@@ -136,7 +136,7 @@ def build_site_vars(ctx: BuildContext) -> dict[str, Any]:
     return {
         "method": "PUT",
         "base": ctx.mist_base,
-        "path": f"/orgs/{ctx.mist_org_id}/sites/<SITE_ID>",
+        "path": "/sites/<SITE_ID>",
         "mode": "get-merge-put",
         "body": {
             "vars": {SITE_VLAN_VAR: str(ctx.lan_vlan)},
@@ -353,7 +353,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     # ---- GET-merge-PUT of the site vars (never PUT without fresh GET) -
     current = _require_site_row(
-        io.call(STAGE, "mist", "GET", _org_path(ctx, f"/sites/{site_id}")),
+        # [Live 2026-12-09, run 0710d815] site-DETAIL endpoints are
+        # TOP-LEVEL /sites/{id} — the org-scoped form 404s (mist_site's
+        # PUT hit the same wall, run ca35ed82).
+        io.call(STAGE, "mist", "GET", f"/sites/{site_id}"),
         str(site_id))
     current_vars = current.get("vars")
     if current_vars is None:
@@ -382,7 +385,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "(no PUT)"
         )
     else:
-        io.call(STAGE, "mist", "PUT", _org_path(ctx, f"/sites/{site_id}"),
+        io.call(STAGE, "mist", "PUT", f"/sites/{site_id}",
                 json=merged)
         site_detail["put"] = True
 
