@@ -89,7 +89,9 @@ def test_networktemplates_payload_shape() -> None:
     assert payload["path"] == f"/orgs/{ctx.mist_org_id}/networktemplates"
     assert payload["path"].endswith("/networktemplates")  # NOT /templates
 
-    template = payload["body"]["network_template"]
+    # [Live 2026-12-09, run a2cede1c] the create body is FLAT — the
+    # nested network_template envelope 400s "name cannot be empty".
+    template = payload["body"]
     assert template["name"] == "SPR1-vEX-Baseline"  # CODE-vEX-Baseline
 
     # LAB-CORE is the literal shared uplink VLAN; the site network reads the
@@ -111,7 +113,7 @@ def test_networktemplates_payload_shape() -> None:
     assert usages["access-spr1"] == {"port_network": "SPR1", "stp_edge": True}
 
     # survives the JSON round trip into an artifact byte-for-byte
-    assert json.loads(json.dumps(payload))["body"]["network_template"][
+    assert json.loads(json.dumps(payload))["body"][
         "networks"]["SPR1"]["vlan_id"] == "{{site_vlan}}"
     assert "{{site_vlan}}" in payload["note"]
 
