@@ -920,18 +920,37 @@ def scrub_local(exc: BaseException) -> str:
     return scrub(exc)
 
 
+#: [2026-12-09 live evidence, ALP1] a console that answers NOTHING
+#: right after eve_start started the node is mid-boot/first-boot settle,
+#: NOT a credential problem: hours later the same port nudge-adopts at
+#: its prompt on poll 1.  Silence therefore gets its own budget (a
+#: nudge every CONSOLE_SETTLE_INTERVAL_S); the strict LOGIN_ATTEMPTS
+#: limit applies ONLY once a prompt is actually visible.
+CONSOLE_SETTLE_BUDGET_S = 600.0
+CONSOLE_SETTLE_INTERVAL_S = 15.0
+
+
 def _console_login(host: str, port: int, appliance: Appliance):
     """R4 — console session at a shell prompt, admin/admin, at most
     :data:`LOGIN_ATTEMPTS` attempts.
 
-    A rejected login (the password prompt never appears — the console
-    loops back to ``login:``) is retried ONCE, then the stage STOPS
-    with a loud refusal naming the credential problem.  Factory
-    credentials only: an enrolled box needs its stored appliance
-    credential, which this stage will never guess (pitfalls #21).
+    Two failure KINDS, two budgets (2026-12-09):
+
+    - **silence** (no prompt after the nudge, connect refused, reset) —
+      the node was likely started moments ago by ``eve_start``; retried
+      with a nudge every :data:`CONSOLE_SETTLE_INTERVAL_S` for up to
+      :data:`CONSOLE_SETTLE_BUDGET_S`.  Silence is never a credential
+      verdict, so it never burns a login attempt.
+    - **rejection** (a prompt IS visible but the factory login loops
+      back to ``login:``) — retried ONCE, then the stage STOPS with a
+      loud refusal naming the credential problem.  Factory credentials
+      only: an enrolled box needs its stored appliance credential,
+      which this stage will never guess (pitfalls #21).
     """
+    deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
-    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+    rejections = 0
+    while True:
         session = None
         try:
             session = open_console(host, port)
@@ -943,6 +962,31 @@ def _console_login(host: str, port: int, appliance: Appliance):
             first = session.read_until_any(
                 [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
                 CONSOLE_READ_TIMEOUT_S)
+        except Exception as exc:
+            # silence / refused / reset — a mid-boot console, not a
+            # credential failure: settle-retry within the budget.
+            last = (f"{type(exc).__name__}: "
+                    + (_console_tail(exc)
+                       or "console silent (no prompt after the nudge)"))
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - best-effort
+                    pass
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    f"console for {appliance} (port {port}) never "
+                    f"answered {CONSOLE_SETTLE_BUDGET_S:.0f}s of nudges "
+                    f"({last}) — silence is NOT a credential verdict: "
+                    "eve_start started this node moments ago and a "
+                    "first-boot EC-V can take minutes to settle at its "
+                    "prompt.  If it stays silent: check qemu CPU on the "
+                    "EVE host (150-180% = spin, pitfalls #25; one "
+                    "stop->start is the documented recovery)"
+                )
+            time.sleep(CONSOLE_SETTLE_INTERVAL_S)
+            continue
+        try:
             if PROMPT_OP in first:
                 # Already authenticated at OPERATOR level: an earlier
                 # session's login persists on the guest tty (live
@@ -982,16 +1026,19 @@ def _console_login(host: str, port: int, appliance: Appliance):
                     session.close()
                 except Exception:  # pragma: no cover - best-effort
                     pass
-            if attempt < LOGIN_ATTEMPTS:
+            rejections += 1
+            if rejections < LOGIN_ATTEMPTS:
                 time.sleep(CONSOLE_PACE_S)
-    raise ValueError(
-        f"console login for {appliance} (port {port}) failed after "
-        f"{LOGIN_ATTEMPTS} attempts with the FACTORY credential "
-        f"admin/admin ({last}) — the box may already be enrolled and "
-        "needs its stored appliance credential. NO other credential "
-        "will be tried: fix the credential source and re-run "
-        "(pitfalls #21)"
-    )
+                continue
+            raise ValueError(
+                f"console login for {appliance} (port {port}) failed after "
+                f"{LOGIN_ATTEMPTS} attempts with the FACTORY credential "
+                f"admin/admin ({last}) — the box may already be enrolled and "
+                "needs its stored appliance credential. NO other credential "
+                "will be tried: fix the credential source and re-run "
+                "(pitfalls #21)"
+            )
+    # unreachable: every path returns or raises
 
 
 def _execute_summary(base: str, detail: dict[str, Any]) -> str:
