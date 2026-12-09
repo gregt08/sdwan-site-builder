@@ -568,10 +568,38 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 f"cannot record site_id for the downstream stages"
             )
         row = existing
-        site_detail: dict[str, Any] = {
-            "name": ctx.name, "site_id": site_id, "created": False,
-            "skip_reason": "same-name site exists (guarded create)",
-        }
+        # [Live 2026-12-08, run f0760a99] a same-name site whose fields
+        # DRIFTED from the manifest (the address split changed the
+        # manifest after the first create) is CONVERGED back with a
+        # PUT before the readback gate — the stage never fails on
+        # drift it can fix, and never silently tolerates it either.
+        drift = _site_readback_mismatches(row, body)
+        if drift:
+            io.call(STAGE, "mist", "PUT",
+                    _org_path(ctx, f"/sites/{site_id}"),
+                    json={key: body.get(key) for key in (
+                        "name", "address", "country_code", "timezone",
+                        "notes", "latlng") if body.get(key) is not None})
+            rows = _site_rows(
+                io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
+            row = _find_site(rows, ctx.name)
+            if row is None:
+                raise ValueError(
+                    f"site {ctx.name!r} vanished between the update PUT "
+                    f"and its readback — refusing to continue"
+                )
+            site_detail: dict[str, Any] = {
+                "name": ctx.name, "site_id": site_id, "created": False,
+                "updated": True,
+                "skip_reason": (
+                    "same-name site existed and DRIFTED from the manifest "
+                    f"— converged with PUT ({', '.join(drift)})"),
+            }
+        else:
+            site_detail: dict[str, Any] = {
+                "name": ctx.name, "site_id": site_id, "created": False,
+                "skip_reason": "same-name site exists (guarded create)",
+            }
     else:
         io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
                 json=body, id_field="id")
