@@ -606,6 +606,48 @@ def test_execute_cluster_read_retries_transport_errors(
     assert "init + saveChanges skipped" in result.summary
 
 
+def test_execute_cluster_read_falls_back_to_cached_on_500(
+        tmp_path: Path) -> None:
+    """[Live calibration 2026-12-09, ORO1 run 32867a69] the uncached
+    full-list rebuild 500s SERVER-SIDE whenever ANY tenant cluster is
+    orphaned (Cluster__1 -> dead 21/22.NE after a lab deletion; no REST
+    removal route exists).  A 500 is tenant debris, not a verdict on
+    THIS pair: the read falls back to the CACHED map and the fast-path
+    skip still lands."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok([]),                         # GET /appliance join list
+        ok({"err": None}),              # validate ec01 (full-replace runs)
+        ok({"result": True}),           # apply ec01
+        ok({"actionGroupId": "ag-1"}),  # wizard ec01
+        ok(drifted_readback(ctx, "ec01")),  # vrrp GET: identical
+        ok({"err": None}),              # validate ec02
+        ok({"result": True}),           # apply ec02
+        ok({"actionGroupId": "ag-2"}),  # wizard ec02
+        ok(drifted_readback(ctx, "ec02")),  # vrrp GET: identical
+        ok(ASSIGNED_IFSTATE),           # MAC read ec01 (assigned)
+        ok(ASSIGNED_IFSTATE),           # MAC read ec02 (assigned)
+        http_error(500, b"There was an internal server error."),
+        ok(CLUSTER_PRESENT),            # cached fallback: members present
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_deploy.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted outcome consumed
+    uncached = [call for call in fake.seen
+                if call["url"].endswith("/cluster?cached=false")]
+    cached = [call for call in fake.seen
+              if call["url"].endswith("/cluster?cached=true")]
+    assert len(uncached) == 1 and len(cached) == 1
+    assert all(call["timeout"] == 90.0 for call in uncached + cached)
+
+    detail = deploy_detail(tmp_path)
+    assert detail["cluster"]["skipped"] == "members present"
+    assert "init + saveChanges skipped" in result.summary
+
+
 def test_execute_interface_mac_assignment_lands(
         tmp_path: Path) -> None:
     """[Live calibration 2026-12-08, run 589cf141] Phase 9 step 1:

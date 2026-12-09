@@ -1039,9 +1039,19 @@ def _cluster_pair_read(io: StageIO, ne_pk_source: str,
     carries an explicit 90s timeout and retries transport errors
     (only those; HTTP status errors still propagate) before reporting
     "absent", and the caller's settle loop keeps re-reading.
+
+    [Live calibration 2026-12-09, ORO1 run 32867a69] the uncached
+    rebuild 500s SERVER-SIDE whenever ANY tenant cluster is orphaned
+    (Cluster__1 -> dead 21.NE/22.NE left behind when the lab's VMs
+    were deleted; no REST removal route exists — DELETE 405s, the UI
+    SDK has no cluster delete — and single-cluster + CACHED reads keep
+    answering).  A full-list 500 is tenant debris, not a verdict on
+    THIS pair: fall back to the CACHED map and match members there.
+    The orch refreshes that cache after cluster writes (the morning
+    formation landed in it), so the caller's settle loop converges.
     """
     from time import sleep  # local: keep module import surface small
-    from ..http import NotFound, TransportError
+    from ..http import NotFound, ServerError, TransportError
 
     last_error: TransportError | None = None
     for _attempt in range(3):
@@ -1050,6 +1060,10 @@ def _cluster_pair_read(io: StageIO, ne_pk_source: str,
                              params={"cached": "false"}, timeout=90.0)
         except NotFound:
             return None
+        except ServerError:
+            payload = _call(io, ne_pk_source, "GET", "/cluster",
+                             params={"cached": "true"}, timeout=90.0)
+            return _cluster_pair_in_list(payload, ne_pks)
         except TransportError as exc:
             last_error = exc
             sleep(5.0)
