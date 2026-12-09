@@ -103,7 +103,13 @@ class TelnetConsole:
             if index != -1:
                 end = index + len(pattern)
                 span, self._buf = self._buf[:end], self._buf[end:]
-                return span.strip()
+                # [ALP1 2026-12-09] LEADING whitespace only: the span
+                # ends inside the pattern, and a pattern like '> ' or
+                # ' #' carries its own trailing space — the caller's
+                # membership test needs it.  span.strip() ate it and the
+                # live stage fell into the credential branch at an
+                # already-authenticated console.
+                return span.lstrip()
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"console never showed {pattern!r} within "
@@ -131,7 +137,9 @@ class TelnetConsole:
                 index, pattern = hit
                 end = index + len(pattern)
                 span, self._buf = self._buf[:end], self._buf[end:]
-                return span.strip()
+                # [ALP1 2026-12-09] leading whitespace only — see
+                # read_until: the pattern's trailing space is semantic.
+                return span.lstrip()
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"console never showed any of {patterns!r} within "
