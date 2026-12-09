@@ -1081,6 +1081,9 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
              "licenseRequest": {"fx": orch_extras.build_license_grant(
                  ctx, app)["body"]["license"]["fx"]}}
             for app in ctx.appliances]),                    # license
+        ok({"enabled": [                                   # hpe sse
+            {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}
+            for pk in ctx.ne_pks]}),
         ok([YODER_ROW, site_row(ctx)]),                     # sites
         ok([{"mac": MAC01, "site_id": SITE_ID, "model": "ECV"},
             {"mac": MAC02, "site_id": SITE_ID, "model": "ECV"},
@@ -1122,7 +1125,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
-    assert report["landed_calls"] == 70
+    assert report["landed_calls"] == 71
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1131,11 +1134,11 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "11 check(s): 10 pass, 0 fail, 1 skipped" \
+    assert "12 check(s): 11 pass, 0 fail, 1 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 70
+    assert len(fake.seen) == 71   # +1: verify orch-swg SSE read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))

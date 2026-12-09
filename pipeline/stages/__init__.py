@@ -45,6 +45,7 @@ STAGE_ORDER: tuple[str, ...] = (
     "orch_deploy",
     "preconfig_ztp",
     "orch_extras",
+    "swg_enable",
     "mist_site",
     "mist_switch_template",
     "console_plan",
@@ -70,7 +71,16 @@ DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 #: 9-stage run untouched.  A manifest without ``ecos_version`` skips the
 #: upgrade stage legibly.
 LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("appliance_upgrade",
-                                         "vex_console_apply")
+                                         "vex_console_apply",
+                                         # swg_enable (2026-12-09) — the
+                                         # automated HPE SSE association
+                                         # (Greg: "should automatically
+                                         # build those SWG tunnels"): gated
+                                         # on ``hpe_sse`` and positioned
+                                         # after orch_extras, so the
+                                         # wizard lane keeps its golden
+                                         # 9-stage run untouched.
+                                         "swg_enable")
 
 
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:

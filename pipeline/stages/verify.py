@@ -85,11 +85,15 @@ from .orch_extras import (
     _license_staged,
     _match_license_row,
     _overlay_map,
+    _sse_enabled,
     build_license_grant,
 )
 from .orch_group import GROUP_PARENT_ID, _find_group, _region_map
 
 STAGE = "verify"
+
+#: The org-wide HPE SSE association read (the ``orch-swg`` check).
+ASSOCIATION_PATH = "/thirdPartyServices/axis/applianceAssociation"
 
 
 def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
@@ -140,6 +144,17 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "expected": "tier display "
                         f"{((ctx.manifest.get('base_license_tier') or {}).get('display'))}, "
                         "adv_sec reqValue 1 when enabled",
+        },
+        {
+            "id": "orch-swg",
+            "area": "orchestrator",
+            "check": "appliances associated with HPE SSE (SWG tunnels)",
+            "how": "GET /thirdPartyServices/axis/applianceAssociation "
+                   "(the org-wide '.enabled' list)",
+            "expected": f"nePks {', '.join(ctx.ne_pks)} in the 'enabled' "
+                        "list when hpe_sse is on; check skipped otherwise "
+                        "(the orch builds the <CODE>_gtwan location and "
+                        "its IPsec tunnels asynchronously)",
         },
         {
             "id": "lab-identity",
@@ -556,6 +571,29 @@ def _execute(ctx: BuildContext, io: StageIO,
         license_ok = license_ok and staged
     record("orch-license", "pass" if license_ok else "fail",
            license_observed)
+
+    # ---- 8. HPE SSE association (orch-swg, flag-gated) ------------------
+    # [Greg directive 2026-12-09] swg_enable writes the association; the
+    # verify leg only READS it back — both site nePks in the org-wide
+    # '.enabled' list.  Flag off (or absent) -> the check is SKIPPED with
+    # zero HTTP calls, exactly like the stage itself.
+    if ctx.manifest.get("hpe_sse"):
+        enabled_rows = _sse_enabled(_call(
+            io, aggregate, "GET", ASSOCIATION_PATH))
+        known = {str(row.get("nePk")) for row in enabled_rows
+                 if isinstance(row, dict)}
+        missing = [pk for pk in site_pks if pk not in known]
+        record(
+            "orch-swg", "pass" if not missing else "fail",
+            {"site_pks_associated": {pk: pk in known for pk in site_pks},
+             "enabled_rows": len(enabled_rows),
+             "missing": missing},
+        )
+    else:
+        record(
+            "orch-swg", "skipped", None,
+            reason="hpe_sse not enabled in the manifest (flag off)",
+        )
 
     # ---- 8-10. Mist checks (mist_onboarding gates the whole group) -----
     if ctx.manifest.get("mist_onboarding", True):
