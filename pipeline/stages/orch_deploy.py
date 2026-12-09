@@ -956,7 +956,8 @@ def _validate_deployment(io: StageIO, ne_pk_source: str, appliance: Appliance,
 
     for attempt in range(1, _VALIDATE_ATTEMPTS + 1):
         response = _call(io, ne_pk_source, "POST", "/deployment/validate",
-                         params={"nePk": ne_pk}, json=payload, id_field="err")
+                         params={"nePk": ne_pk}, json=payload, id_field="err",
+                         retries=2)
         if not isinstance(response, dict):
             raise ValueError(
                 f"deployment validate for {appliance} ({ne_pk}) returned "
@@ -1418,8 +1419,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         if payload is None:  # pragma: no cover - guarded by appliances
             continue
         attempts = _validate_deployment(io, source, appliance, ne_pk, payload)
+        # [Live calibration 2026-12-09, build c0844a20] the read timeout
+        # on THIS POST killed an otherwise-green run — it is idempotent
+        # (the orch re-accepts a re-apply of the same deployment body),
+        # so it carries the shim's bounded transport retry.
         _call(io, source, "POST", "/appliance/rest",
-              params={"nePk": ne_pk, "url": "deployment"}, json=payload)
+              params={"nePk": ne_pk, "url": "deployment"}, json=payload,
+              retries=2)
         deployment_detail.append({
             "appliance": appliance, "nePk": ne_pk,
             "validate_attempts": attempts, "applied": True,
@@ -1428,7 +1434,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             wizard = build_wizard(ctx, appliance, payload)
             response = _call(io, source, "POST", "/gms/applianceWizard/apply",
                              params={"nePk": ne_pk}, json=wizard["body"],
-                             id_field="actionGroupId")
+                             id_field="actionGroupId", retries=2)
             action_group_id = None
             if isinstance(response, dict):
                 action_group_id = response.get("actionGroupId")

@@ -129,11 +129,13 @@ def test_stages_for_lane_contract() -> None:
     ztp = list(stages_for_lane("preconfig_ztp"))
     assert ztp == [name for name in STAGE_ORDER
                    if name not in OPT_IN_STAGES]
-    assert list(stages_for_lane("preconfig_ztp"))[:3] == WIZARD_STAGES[:3]
-    # preconfig stages IMMEDIATELY after discovery, BEFORE orch_group
-    # approves (approval auto-applies the staged YAML)
-    assert ztp[3] == "preconfig_ztp"
-    assert ztp.index("preconfig_ztp") == ztp.index("orch_group") - 1
+    # [ZTP lane redesign v2, Greg 2026-12-09: "first build out the
+    # preconfig, then create the eve lab, then start it, then apply
+    # preconfig upon discovery"] the staged rows exist BEFORE the lab
+    # boots; with autoApply=true the orch applies them at discovery
+    assert ztp[0] == "preconfig_ztp"
+    assert ztp.index("preconfig_ztp") < ztp.index("eve_lab")
+    assert ztp.index("preconfig_ztp") < ztp.index("orch_group")
     assert "appliance_upgrade" not in ztp
     assert "appliance_upgrade" not in stages_for_lane("wizard")
     # unknown/absent lane -> wizard set (historical manifests keep building)
@@ -401,11 +403,15 @@ def test_config_data_base64_round_trips(
         decoded = base64.b64decode(form["configData"]).decode("utf-8")
         assert decoded == text
         assert yaml.safe_load(decoded) == yaml.safe_load(text)
-        assert form["autoApply"] is False  # staging only, approval stays manual
+        # [2026-12-09 zero-touch] autoApply=true: the orch applies the
+        # tag-matched row at discovery (Greg: "apply preconfig upon
+        # discovery") — live evidence: false rows were never applied
+        # by approval alone (build c0844a20 readbacks).
+        assert form["autoApply"] is True
         assert form["name"] == ctx.hostnames[appliance]
         assert form["serialNum"] == "" and form["tag"] == ""
         assert f"lane={ctx.lane}" in form["comment"]
-    assert "autoApply=false" in create["note"]
+    assert "autoApply=true" in create["note"]
 
 
 def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
@@ -506,7 +512,7 @@ def test_preconfig_artifact_files_round_trip(tmp_path: Path) -> None:
                 assert base64.b64decode(data) == yaml_bytes, \
                     f"{kind}/{deployment_type}/{appliance}: configData " \
                     "does not decode to the written YAML"
-                assert art["data"]["autoApply"] is False
+                assert art["data"]["autoApply"] is True  # zero-touch apply
 
 
 def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:

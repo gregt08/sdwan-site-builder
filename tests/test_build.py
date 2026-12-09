@@ -194,10 +194,13 @@ def test_build_by_index_and_lane_override(client: TestClient,
     assert final["status"] == "ok", final
     assert final["lane"] == "preconfig_ztp"
     # preconfig_ztp lane = STAGE_ORDER minus the out-of-lane opt-ins
-    # (13 stages; preconfig stages at discovery, appliance_upgrade gone)
+    # (13 stages; preconfig stages FIRST — Greg 2026-12-09: "first build
+    # out the preconfig, then create the eve lab, then start it, then
+    # apply preconfig upon discovery" — appliance_upgrade gone)
     names = [s["name"] for s in final["stages"]]
-    assert names == ["eve_lab", "eve_start", "ecv_register",
-                     "preconfig_ztp", "orch_group",
+    assert names == ["preconfig_ztp",
+                     "eve_lab", "eve_start", "ecv_register",
+                     "orch_group",
                      "orch_deploy",
                      "orch_extras", "swg_enable", "mist_site",
                      "mist_switch_template", "console_plan",

@@ -889,13 +889,14 @@ def test_lane_stage_sets() -> None:
                         "appliance_upgrade", "vex_console_apply",
                         "swg_enable"))
     assert stages_for_lane(None) == stages_for_lane("wizard")
-    # canonical order pins preconfig between ecv_register (discovery)
-    # and orch_group (approval) — staged at discovery, applied at
-    # approval; mist_switch_template between mist_site and console_plan.
-    assert PRECONFIG_STAGES.index("preconfig_ztp") \
-        == PRECONFIG_STAGES.index("ecv_register") + 1
+    # canonical order pins preconfig FIRST (2026-12-09 v2: "first build
+    # out the preconfig, then create the eve lab, then start it, then
+    # apply preconfig upon discovery") — the staged rows exist before
+    # the lab boots and the orch applies them at discovery;
+    # mist_switch_template between mist_site and console_plan.
+    assert PRECONFIG_STAGES.index("preconfig_ztp") == 0
     assert PRECONFIG_STAGES.index("orch_group") \
-        == PRECONFIG_STAGES.index("preconfig_ztp") + 1
+        == PRECONFIG_STAGES.index("ecv_register") + 1
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
 
@@ -959,10 +960,12 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
         seed_path="none", echo=False, stop_on_failure=True)
 
     assert exit_code == 1 and report["ok"] is False
-    assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "preconfig_ztp"]
+    # [ZTP lane redesign v2] preconfig_ztp is the FIRST stage: the run
+    # stops right there, before the lab even builds.
+    assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_group", "orch_deploy", "orch_extras", "swg_enable",
+        "eve_lab", "eve_start", "ecv_register", "orch_group",
+        "orch_deploy", "orch_extras", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
@@ -970,39 +973,21 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
 
 def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """preconfig_ztp lane, EXECUTE mode: the lane runs to preconfig_ztp
-    (BEFORE orch_group — staged at discovery), the stage fails at its
+    """preconfig_ztp lane, EXECUTE mode: preconfig_ztp is the FIRST stage
+    (2026-12-09 v2 — staged before the lab boots), the stage fails at its
     validate POST, and the skipped list is exactly the canonical
-    remainder of the full lane set — preconfig_ztp itself never in it,
-    mist_switch_template in it."""
+    remainder of the full lane set — nothing after it ever runs, so no
+    eve/console seam is exercised at all."""
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     set_eve_env(monkeypatch, tmp_path)
-    # eve_start now runs in this lane (execute mode): script its seams —
-    # the lab is already up, so it lands 10 records and ZERO start calls
-    fake_eve_start_world(monkeypatch)
-    monkeypatch.setattr(eve_lab, "ssh_connect", FakeEve())
     manifest = spring_manifest()
     manifest["deployment_lane"] = "preconfig_ztp"
     fake = FakeTransport().add(
-        # ---- ecv_register (#33 follow-up): portal config + a discovery
-        # pre-check that already carries both tags (idempotent fast
-        # path — ZERO console writes, so no console/ps seams needed) ----
-        ok({"registration": {"key": "fake-portal-key-chunk11-aaaaaaaaaa",
-                             "account": "Fake Portal Account chunk11",
-                             "group": "fakegroup1"}}),
-        ok([{"id": 91, "applianceInfo": {"site": "SPR1-EC01",
-                                         "serial": "1111222233334444",
-                                         "hostname": "Spring-Taylor-EC01"}},
-            {"id": 92, "applianceInfo": {"site": "SPR1-EC02",
-                                         "serial": "5555666677778888",
-                                         "hostname": "Spring-Taylor-EC02"}}]),
-        # ---- approved pre-check (2026-12-08 reconciliation): empty ----
-        ok([]),
-        # ---- preconfig_ztp (2026-12-09 redesign: staged at discovery,
-        # BEFORE orch_group): group ensure fast-path (Spring already in
-        # the tree -> ONE read, no create), list-gate ok, then the
-        # validate POST explodes ----
+        # ---- preconfig_ztp runs FIRST: group ensure fast-path (Spring
+        # already in the tree -> ONE read, no create), list-gate ok,
+        # then the validate POST explodes (an HTTP status NEVER
+        # retries — the budget is transport-only) ----
         ok([{"id": "0.Network", "name": "Root", "parentId": ""},
             {"id": "6.Network", "name": "Spokes", "parentId": "0.Network"},
             {"id": "16.Network", "name": "Spring",
@@ -1017,35 +1002,24 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         dry_run=False, seed_path="none", echo=False)
 
     assert exit_code == 1 and report["ok"] is False
-    assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "preconfig_ztp"]
+    assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_group", "orch_deploy", "orch_extras", "swg_enable",
+        "eve_lab", "eve_start", "ecv_register", "orch_group",
+        "orch_deploy", "orch_extras", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
     by_name = {stage["name"]: stage for stage in report["stages"]}
     assert by_name["preconfig_ztp"]["ok"] is False
     assert by_name["preconfig_ztp"]["summary"].startswith("ServerError:")
-    # 8 eve ssh interactions + 10 eve_start records (lab already up:
-    # login, node map, STEM, 3 port greps, 3 telnet probes, logout)
-    # + 3 ecv_register records (portal config + idempotent discovery
-    # + approved pre-check: rows already carry the tags, zero console
-    # writes)
-    # + the preconfig section's gate GETs landed (group ensure + list)
-    # before the validate POST failed
-    assert report["landed_calls"] == 23
+    # the two gate GETs landed (group ensure + list) before the validate
+    # POST failed — no eve/console record exists at all
+    assert report["landed_calls"] == 2
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    # eve's own ledger numbers its ssh records 1-8; eve_start's ledger
-    # numbers its records 1-10; the HTTP ledger restarts at 1 per
-    # run_build — the flatten keeps the evidence, not a contiguous seq.
-    assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
-    assert [call["stage"] for call in calls[8:18]] == ["eve_start"] * 10
-    assert [call["stage"] for call in calls[18:21]] == ["ecv_register"] * 3
-    assert [call["seq"] for call in calls[18:]] == list(range(1, 7))
-    assert calls[23]["stage"] == "preconfig_ztp"
-    assert calls[23]["ok"] is False
+    assert [call["stage"] for call in calls] == ["preconfig_ztp"] * 3
+    assert [call["seq"] for call in calls] == [1, 2, 3]
+    assert calls[2]["ok"] is False
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
-    assert len(fake.seen) == 6
+    assert len(fake.seen) == 3
