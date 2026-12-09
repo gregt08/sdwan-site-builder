@@ -805,12 +805,36 @@ def _tree_ne_pk(appliance_rows: Sequence[Mapping[str, Any]],
             or _ne_pk_by_hostname(appliance_rows, manifest_hostname))
 
 
-def _expected_mgmt_ips(ctx: BuildContext) -> dict[str, str]:
-    """Per-appliance management IP from the optional execute-only manifest
-    mapping ``appliance_mgmt_ips`` (mgmt0 is DHCP in the lab, so the
-    addresses are operator-supplied exactly like ``appliance_tags``)."""
+def _expected_mgmt_ips(ctx: BuildContext) -> tuple[dict[str, str], str]:
+    """Per-appliance management IP: the optional execute-only manifest
+    mapping ``appliance_mgmt_ips`` first, then the DERIVED LAN
+    appliance addresses as the default.
+
+    [ORO1 live precedent, 2026-12-09] the first fully-green edge_ha pair
+    ran with ``ec01 = <lan>.2`` / ``ec02 = <lan>.3`` — in this lab mgmt0
+    rides the LAN bridge, and the old 'operator-supplied' rule was a
+    real-world DHCP-mgmt concern, never a lab one.  A zero-touch build
+    therefore never blocks on this key; an explicit mapping still wins
+    per-appliance.  Returns ``(ips, source)`` where *source* is
+    ``manifest``, ``derived-lan-default`` or ``mixed``.
+    """
     raw = ctx.manifest.get("appliance_mgmt_ips") or {}
-    return {app: str(raw.get(app) or "").strip() for app in ctx.appliances}
+    lan = ctx.manifest.get("lan") or {}
+    sources: set[str] = set()
+    out: dict[str, str] = {}
+    for app in ctx.appliances:
+        ip = str(raw.get(app) or "").strip()
+        source = "manifest"
+        if not ip:
+            fallback = str(lan.get(f"{app}_ip") or "").strip()
+            if fallback:
+                ip = fallback
+                source = "derived-lan-default"
+        sources.add(source if ip else source)
+        out[app] = ip
+    if len(sources) == 1:
+        return out, sources.pop()
+    return out, ("mixed" if all(out.values()) else "incomplete")
 
 
 def _err_clear(err: Any) -> bool:
@@ -1274,17 +1298,18 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     ``POST /appliance/saveChanges``.
     """
     # ---- pre-call validation: fail BEFORE any live write, never partial
-    mgmt_ips = _expected_mgmt_ips(ctx)
+    mgmt_ips, mgmt_ip_source = _expected_mgmt_ips(ctx)
     if ctx.is_edge_ha:
         missing = [app for app, ip in mgmt_ips.items() if not ip]
         if missing:
             raise ValueError(
-                f"execute needs manifest 'appliance_mgmt_ips' for "
+                f"execute could not determine the MANAGEMENT IP for "
                 f"{', '.join(missing)} — cluster init takes the pair's "
                 f"MANAGEMENT IP addresses (a nePk body returns true but "
-                f"leaves the pair Stand-alone; mgmt0 is DHCP in the lab, "
-                f"so the addresses are operator-supplied, see "
-                f"docs/execute-plan.md stage 3)"
+                f"leaves the pair Stand-alone).  Neither the execute-only "
+                f"'appliance_mgmt_ips' mapping nor the derived LAN "
+                f"appliance addresses (lan.ec01_ip / lan.ec02_ip) are "
+                f"present — check the manifest's lan block"
             )
 
     # ---- nePk reconciliation (biggest first-execute risk) --------------
@@ -1520,6 +1545,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     return {
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+        "mgmt_ips": {"source": mgmt_ip_source,
+                     "ips": {app: mgmt_ips[app]
+                             for app in ctx.appliances}},
         "deployment": deployment_detail,
         "wizard": (wizard_detail if wizard_detail
                    else {"skipped": "preconfig_ztp lane"}),

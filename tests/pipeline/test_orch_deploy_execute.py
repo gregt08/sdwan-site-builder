@@ -803,18 +803,51 @@ def test_execute_failure_mid_apply_via_run_build(
 
 def test_execute_missing_mgmt_ips_fails_before_any_call(
         tmp_path: Path) -> None:
-    """edge_ha without the execute-only appliance_mgmt_ips mapping ->
-    legible failure BEFORE any live call (never cluster-init nePks)."""
+    """edge_ha with NEITHER the execute-only appliance_mgmt_ips mapping
+    NOR the derived LAN appliance addresses -> legible failure BEFORE any
+    live call (never cluster-init nePks)."""
     fake = FakeTransport()  # nothing scripted: any call would 200 b"{}"
     io = make_io(tmp_path, fake)
-    result = orch_deploy.run(make_ctx(with_mgmt=False), io)
+    ctx = make_ctx(with_mgmt=False)
+    ctx.manifest["lan"].pop("ec01_ip")   # after parse: the lan block
+    ctx.manifest["lan"].pop("ec02_ip")   # is optional at STAGE level
+    result = orch_deploy.run(ctx, io)
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "appliance_mgmt_ips" in result.summary
-    assert "management ip" in result.summary.lower()
+    assert "MANAGEMENT IP" in result.summary
+    assert "lan.ec01_ip" in result.summary
     assert fake.seen == []          # zero dispatches, zero sockets
     assert io.calls == []
+
+
+def test_mgmt_ips_default_to_derived_lan_addresses(
+        tmp_path: Path) -> None:
+    """[ALP1 2026-12-09] zero-touch: with NO appliance_mgmt_ips mapping
+    the pair's cluster-init body carries the DERIVED LAN addresses —
+    the ORO1 live precedent (ec01 <lan>.2 / ec02 <lan>.3) — and the
+    artifact records the source."""
+    fake = FakeTransport().add(
+        ok(approved_rows()),              # approved read
+        ok([]),                           # tree join (ec01 by hostname)
+        ok(approved_rows()),              # second approved read (ec02)
+        ok([]),                           # tree join
+        # deployment lane (preconfig): validate -> apply per appliance,
+        # wizard skipped, vrrp rows empty; cluster gate finds members so
+        # init is skipped — the MGMT BODY never posts in that world, so
+        # pin the derivation through _expected_mgmt_ips directly.
+    )
+    ctx = make_ctx(with_mgmt=False)
+    ips, source = orch_deploy._expected_mgmt_ips(ctx)
+    assert ips == {"ec01": "192.168.248.2", "ec02": "192.168.248.3"}
+    assert source == "derived-lan-default"
+
+    # an explicit mapping still wins per-appliance
+    manifest = spring_manifest(with_mgmt=True)
+    ctx = BuildContext.from_manifest(manifest)
+    ips, source = orch_deploy._expected_mgmt_ips(ctx)
+    assert ips == {"ec01": "192.168.254.11", "ec02": "192.168.254.12"}
+    assert source == "manifest"
 
 
 # ------------------------------------------------------------ validate
