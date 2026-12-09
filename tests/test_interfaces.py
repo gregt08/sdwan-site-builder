@@ -367,6 +367,49 @@ def test_reject_dhcp_plus_vrrp(tmp_path: Path) -> None:
                for m in errs["interfaces"])
 
 
+def test_dhcp_wan_without_subnet_is_valid(tmp_path: Path) -> None:
+    """[Greg 2026-12-09] a DHCP WAN needs NO subnet — the lease learns
+    its addressing, so a blank cidr on a dhcp:true WAN row validates.
+    The WAN label check still applies (tunnels need the label)."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+         "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "", "dhcp": True,
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert errs == {}, f"DHCP WAN without a subnet must validate: {errs}"
+
+
+def test_dhcp_wan_with_garbage_cidr_still_fails(tmp_path: Path) -> None:
+    """A PROVIDED cidr is validated even with dhcp:true — garbage is
+    garbage; only the blank-cidr case is optional."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+         "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "not-a-cidr", "dhcp": True,
+         "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("is not a valid IPv4 network" in m
+               for m in errs["interfaces"])
+
+
+def test_plain_wan_still_requires_subnet(tmp_path: Path) -> None:
+    """The other direction of the contract: without dhcp:true the WAN
+    subnet stays required (nothing relearned it from a lease)."""
+    site = iface_site(interfaces=[
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
+         "vrrp": True},
+        {"role": "wan", "vlan": 92, "cidr": "", "label": "LOCAL_INET"},
+    ])
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("WAN subnet is required" in m
+               for m in errs["interfaces"])
+
+
 def test_reject_duplicate_ip_within_site(tmp_path: Path) -> None:
     # two LAN rows on the SAME subnet -> derived .1/.2/.3 collide twice
     site = iface_site(interfaces=[

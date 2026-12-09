@@ -130,6 +130,45 @@ def unifi_fetcher(rows):
     return fetch
 
 
+# ------------------------------------------------------ orch base URL
+def test_fetch_orchestrator_full_url_host_never_doubles_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """[Live 2026-12-09] ORCH_HOST in the CT .env is a FULL URL
+    (https://...) exactly as pipeline.http treats it — the adapter must
+    not prepend https:// again ("https://https://..." fails every call
+    and the badge sits offline while the pipeline keeps working)."""
+    import os
+
+    import app.options as options_mod
+
+    seen: list[str] = []
+
+    class _Shim:
+        def __init__(self, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def request(self, method, url, **kwargs):
+            seen.append(url)
+            return [{"regionName": "Default"}]
+
+    monkeypatch.setenv("ORCH_HOST", "https://orch.example.com")
+    monkeypatch.setenv("ORCH_API_KEY", "test-key")
+    monkeypatch.setattr(options_mod, "HttpShim", _Shim)
+    out = options_mod.fetch_orchestrator()
+    assert seen, "the adapter must call at least one endpoint"
+    for url in seen:
+        assert url.startswith("https://orch.example.com/gms/rest"), url
+        assert "https://https://" not in url, url
+    assert out.get("regions") == ["Default"]
+
+    # the bare-host form still gets the https:// prefix as before
+    monkeypatch.setenv("ORCH_HOST", "orch.example.com")
+    seen.clear()
+    options_mod.fetch_orchestrator()
+    assert seen[0].startswith("https://orch.example.com/gms/rest"), seen[0]
+
+
 # ------------------------------------------------- polling / cache / status
 def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch):
     """First call fetches, the TTL window does not, expiry refetches, and a

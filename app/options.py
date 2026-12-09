@@ -271,7 +271,13 @@ def fetch_orchestrator() -> dict[str, Any]:
 
     shim = HttpShim(dry_run=False)  # reuse the pipeline's HTTP client
     headers = {"X-Auth-Token": key, "Accept": "application/json"}
-    base = f"https://{host}{ORCH_BASE_PATH}"
+    # [Live 2026-12-09] ORCH_HOST in the CT .env is a FULL URL
+    # (https://...), exactly as pipeline.http treats it — the old
+    # unconditional https:// prefix built "https://https://..." and
+    # every endpoint failed instantly (badge stuck offline while the
+    # pipeline kept working).
+    base = (host if "://" in host else f"https://{host}") \
+        .rstrip("/") + ORCH_BASE_PATH
     out: dict[str, Any] = {}
     failed: list[str] = []
     connection_dead = False
