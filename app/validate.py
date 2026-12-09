@@ -341,6 +341,12 @@ def _validate_interfaces(
     vlan_in_site = Counter(
         iface.vlan for iface, _net, _err in rows if iface.vlan is not None
     )
+    #: [Greg 2026-12-09] WAN rows deliberately ride shared house VLANs
+    #: (e.g. the UniFi LAB-DMZ transit) — VLAN uniqueness is a LAN rule.
+    vlan_lan_in_site = Counter(
+        iface.vlan for iface, _net, _err in rows
+        if iface.role == "lan" and iface.vlan is not None
+    )
     label_authority = live_list(options, "wan_labels", [])
     #: ip -> [(row number, role, field)] for the per-site duplicate check
     owners: dict[str, list[tuple[int, str, str]]] = {}
@@ -441,42 +447,48 @@ def _validate_interfaces(
         elif not 1 <= vlan <= 4094:
             msgs.append(f"{where}: VLAN id must be between 1 and 4094")
         else:
-            if vlan_in_site[vlan] > 1:
+            # [Greg 2026-12-09] WANs may deliberately ride shared house
+            # VLANs (UniFi transit like LAB-DMZ); uniqueness is a LAN rule.
+            # A WAN sharing a VLAN with this site's OWN LAN is still broken.
+            if vlan_in_site[vlan] > 1 and vlan_lan_in_site[vlan] >= 1:
                 msgs.append(
                     f"{where}: VLAN {vlan} is used by more than one interface "
                     "of this site"
                 )
-            if len(vlan_sites.get(vlan, ())) > 1:
-                msgs.append(
-                    f"{where}: VLAN {vlan} is used by more than one site in "
-                    "this submission"
-                )
+            if iface.role != "lan":
+                pass  # WAN rows may share house VLANs by design
             else:
-                saved_owner = next(
-                    (entry for entry in saved if entry.get("vlan") == vlan),
-                    None,
-                )
-                if saved_owner is not None:
+                if len(vlan_sites.get(vlan, ())) > 1:
                     msgs.append(
-                        f"{where}: VLAN {vlan} already used by saved site "
-                        f"{saved_owner['code']}"
+                        f"{where}: VLAN {vlan} is used by more than one site in "
+                        "this submission"
                     )
                 else:
-                    unifi_owner = next(
-                        (
-                            entry
-                            for entry in occupied
-                            if entry.get("source") == "unifi"
-                            and entry.get("vlan") == vlan
-                        ),
+                    saved_owner = next(
+                        (entry for entry in saved if entry.get("vlan") == vlan),
                         None,
                     )
-                    if unifi_owner is not None:
-                        unifi_label = unifi_owner.get("label") or "unnamed"
+                    if saved_owner is not None:
                         msgs.append(
-                            f"{where}: VLAN {vlan} already used by UniFi "
-                            f"network {unifi_label}"
+                            f"{where}: VLAN {vlan} already used by saved site "
+                            f"{saved_owner['code']}"
                         )
+                    else:
+                        unifi_owner = next(
+                            (
+                                entry
+                                for entry in occupied
+                                if entry.get("source") == "unifi"
+                                and entry.get("vlan") == vlan
+                            ),
+                            None,
+                        )
+                        if unifi_owner is not None:
+                            unifi_label = unifi_owner.get("label") or "unnamed"
+                            msgs.append(
+                                f"{where}: VLAN {vlan} already used by UniFi "
+                                f"network {unifi_label}"
+                            )
 
         # --------------------------------------------------------- addresses
         # Appliance IPs are derived (:func:`interface_addresses`); only a LAN
@@ -606,15 +618,18 @@ def validate_submission(
     code_counts = Counter(s.code for s in sites if s.code)
     # Effective VLANs: the interface rows in interface mode, the legacy field
     # otherwise (interface mode replaces the legacy VLAN block entirely).
-    effective_vlans: list[list[int]] = [
-        [iface.vlan for iface, _net, _err in rows if iface.vlan is not None]
+    # LAN-only variants drive the uniqueness checks: WANs may share a house
+    # VLAN (UniFi transit) across sites and across the HA pair.
+    effective_lan_vlans: list[list[int]] = [
+        [iface.vlan for iface, _net, _err in rows
+         if iface.role == "lan" and iface.vlan is not None]
         if site.interfaces is not None
         else ([site.vlan] if site.vlan is not None else [])
         for site, rows in zip(sites, parsed_ifaces)
     ]
-    vlan_counts = Counter(v for vlans in effective_vlans for v in vlans)
+    vlan_counts = Counter(v for vlans in effective_lan_vlans for v in vlans)
     vlan_sites: dict[int, set[int]] = {}
-    for site_index, vlans in enumerate(effective_vlans):
+    for site_index, vlans in enumerate(effective_lan_vlans):
         for vlan_id in vlans:
             vlan_sites.setdefault(vlan_id, set()).add(site_index)
     # LAN subnets owned per site: interface LAN rows + legacy single LANs.

@@ -908,3 +908,99 @@ def test_branch_artifacts_match_origin_main_oracle(
     vrrp = orch_deploy.build_vrrp(ctx, "ec01", deploy)
     assert deploy == oracle["nameless_multi_interface"]["deploy"]
     assert vrrp == oracle["nameless_multi_interface"]["vrrp"]
+
+
+# ------------------------------------------------- (h) WAN VLAN exemptions
+# [Greg 2026-12-09] "Vlan 92 is already used ... I want the wan interface
+# to be on that Vlan" — WAN rows deliberately ride shared house VLANs
+# (the UniFi LAB-DMZ transit feeds every site's WAN).  VLAN uniqueness is
+# a LAN-segment invariant; the WAN checks keep only the own-site-LAN
+# collision, which is a genuine misconfiguration.
+
+def _occupied_unifi(vlan: int, label: str) -> dict:
+    return {"source": "unifi", "vlan": vlan, "label": label}
+
+
+def test_wan_row_on_unifi_vlan_is_allowed(tmp_path: Path) -> None:
+    """The exact case from the live form: DHCP WAN on VLAN 92 while
+    UniFi owns 92 as LAB-DMZ-INET_LOCAL — must validate clean."""
+    errors, _warnings = validate_submission(
+        [iface_site()], tmp_path, options=None,
+        occupied=[_occupied_unifi(92, "LAB-DMZ-INET_LOCAL")],
+    )
+    errs = errors.get("0") or {}
+    assert "interfaces" not in errs, errs
+
+
+def test_lan_row_on_unifi_vlan_still_rejected(tmp_path: Path) -> None:
+    rows = [dict(r) for r in INTERFACES]
+    rows[0]["vlan"] = 92                      # a LAN on the shared transit
+    site = iface_site(interfaces=rows)
+    errors, _warnings = validate_submission(
+        [site], tmp_path, options=None,
+        occupied=[_occupied_unifi(92, "LAB-DMZ-INET_LOCAL")],
+    )
+    errs = errors.get("0") or {}
+    assert "interfaces" in errs, errs
+    assert any("UniFi network LAB-DMZ-INET_LOCAL" in m
+               for m in errs["interfaces"]), errs["interfaces"]
+
+
+def test_two_wan_rows_share_one_vlan(tmp_path: Path) -> None:
+    """edge_ha: both WANs ride the same house VLAN — no collision."""
+    rows = [dict(r) for r in INTERFACES]
+    rows[3]["vlan"] = 92                      # second WAN joins the first
+    site = iface_site(interfaces=rows)
+    errs = iface_errors(site, tmp_path)
+    assert "interfaces" not in errs, errs
+
+
+def test_wan_plus_lan_same_vlan_still_rejected(tmp_path: Path) -> None:
+    """A WAN sharing the site's OWN LAN VLAN is broken and stays flagged."""
+    rows = [dict(r) for r in INTERFACES]
+    rows[2]["vlan"] = 40                      # WAN onto the LAN vlan
+    site = iface_site(interfaces=rows)
+    errs = iface_errors(site, tmp_path)
+    assert_iface_keyed(errs)
+    assert any("VLAN 40 is used by more than one interface" in m
+               for m in errs["interfaces"]), errs["interfaces"]
+
+
+def test_two_sites_wans_share_one_vlan(tmp_path: Path) -> None:
+    """Every site's WAN plugs the same transit — not a cross-site clash."""
+    rows = [dict(r) for r in INTERFACES]
+    rows[3]["vlan"] = 92
+    other = iface_site(interfaces=rows)
+    # the second site keeps its OWN LAN segments; only the WAN matches
+    other_rows = []
+    for row in rows:
+        row = dict(row)
+        if row["role"] == "lan":
+            v = row["vlan"] + 100
+            row["vlan"] = v
+            row["cidr"] = f"192.168.{v}.0/24"
+        other_rows.append(row)
+    other = iface_site(interfaces=other_rows)
+    other = other.model_copy(update={"code": "MLT2", "name": "Multi-Too"})
+    errors, _warnings = validate_submission(
+        [iface_site(), other], tmp_path, options=None, occupied=None,
+    )
+    for idx in ("0", "1"):
+        errs = errors.get(idx) or {}
+        assert "interfaces" not in errs, (idx, errs)
+
+
+def test_two_sites_lans_share_one_vlan_rejected(tmp_path: Path) -> None:
+    """Two sites claiming the SAME LAN segment is still a hard error."""
+    rows = [dict(r) for r in INTERFACES]
+    rows[1]["vlan"] = 40                      # second LAN onto the first
+    site = iface_site(interfaces=rows)
+    other = site.model_copy(update={"code": "MLT2", "name": "Multi-Too"})
+    errors, _warnings = validate_submission(
+        [site, other], tmp_path, options=None, occupied=None,
+    )
+    for idx in ("0", "1"):
+        errs = errors.get(idx) or {}
+        assert "interfaces" in errs, (idx, errs)
+        assert any("more than one site" in m for m in errs["interfaces"]), (
+            idx, errs["interfaces"])
