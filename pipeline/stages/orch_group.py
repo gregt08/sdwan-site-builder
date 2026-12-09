@@ -45,6 +45,7 @@ block (``dry_run=False``), which additionally writes
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Iterator, Mapping
 
 from ..ctx import Appliance, BuildContext
@@ -275,6 +276,66 @@ def _expected_tags(ctx: BuildContext) -> dict[str, str]:
     return ctx.expected_tags
 
 
+#: [ALP1 live evidence 2026-12-09] approving a JUST-registered box can
+#: answer HTTP 400 'Unable to Connect to the appliance null: null: null
+#: ... PortalWS: DH key exchange is not completed' — the orch reaches a
+#: fresh appliance through the CLOUD-RELAY portal websocket, and that
+#: relay is still negotiating right after registration (the discovered
+#: row even carries ``ip: ""`` until the box reports one).  That is a
+#: SETTLE condition, not a refusal: retry within a budget.  Every other
+#: error fails at once — a genuine approval error must never spin.
+APPROVE_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "dh key exchange",
+    "portalwebsocketexception",
+    "unable to connect to the appliance",
+)
+APPROVE_RETRY_BUDGET_S = 300.0
+APPROVE_RETRY_INTERVAL_S = 15.0
+
+
+def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
+                         discovery_id: Any, group_id: str,
+                         latitude: Any, longitude: Any) -> Any:
+    """POST the approve, settling through the portal-relay handshake.
+
+    Each attempt is ledger-recorded (``io.call`` records before it
+    raises), so the full retry history rides the report's call log.
+    Raises the underlying :class:`~pipeline.http.HttpCallError` for any
+    non-transient failure, or a legible :class:`ValueError` when the
+    budget expires on the relay error alone.
+    """
+    from ..http import HttpCallError
+
+    deadline = time.monotonic() + APPROVE_RETRY_BUDGET_S
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return io.call(
+                STAGE, "orch", "POST", "/appliance/discovered/approve",
+                params={"id": discovery_id},
+                json={"id": group_id, "latitude": latitude,
+                      "longitude": longitude, "networkRole": 0},
+                id_field="nePk",
+            )
+        except HttpCallError as exc:
+            text = str(exc).lower()
+            if not any(marker in text for marker in
+                       APPROVE_TRANSIENT_MARKERS):
+                raise
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    f"approve for {appliance} (tag {tag}, discovery id "
+                    f"{discovery_id!r}) kept failing for "
+                    f"{APPROVE_RETRY_BUDGET_S:.0f}s with the portal-relay "
+                    f"error ({exc}) — the orch never finished its "
+                    "cloud-relay handshake to the just-registered box "
+                    "(PortalWS: DH key exchange).  Check portal "
+                    "connectivity from the orch, then re-run"
+                ) from exc
+            time.sleep(APPROVE_RETRY_INTERVAL_S)
+
+
 def _execute(ctx: BuildContext, io: StageIO, region: str,
              region_id: int) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 3); every request goes
@@ -356,13 +417,9 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
                 f"discovered row for {appliance} (tag "
                 f"{tags[appliance]}) carries no discovery id"
             )
-        response = io.call(
-            STAGE, "orch", "POST", "/appliance/discovered/approve",
-            params={"id": discovery_id},
-            json={"id": group_id, "latitude": latitude,
-                  "longitude": longitude, "networkRole": 0},
-            id_field="nePk",
-        )
+        response = _approve_with_settle(
+            io, appliance, tags[appliance], discovery_id, group_id,
+            latitude, longitude)
         ne_pk = _ne_pk_from_response(response)
         if ne_pk is None:
             raise ValueError(
