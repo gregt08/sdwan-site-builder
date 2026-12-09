@@ -15,12 +15,20 @@
 #   interface names lan0/wan0/wan1.<vlan>  orch_deploy._vrrp_interface
 #
 # Deliberately NOT in this document — staged post-approval by other stages:
-#   VRRP instances        -> orch_deploy vrrp-<appliance>.json
 #   DHCP failover on lan0 -> orch_deploy deploy-<appliance>.json
-#   edge-HA cluster init  -> orch_deploy cluster-init.json
-#   businessIntentOverlays-> orch_extras overlay-association.json
-#     (overlay names are not manifest-derivable, so no BIO section here)
+#     (dhcpInfo is LIVE-REJECTED by the preconfig validator; the
+#      deployment POST's proven dhcpd-server shape carries it)
+#   edge-HA MAC assignment / cluster init -> orch_deploy (ECOS-side MACs
+#     are genuinely OUTSIDE preconfig; cluster-init stays until the next
+#     cold run's readbacks prove haConfig formed the pair at approval)
+#   HA cross-connect interfaces -> NOT staged on the edge_ha lane: the
+#     validator rejects cross-connect labels in a haConfig YAML (probe
+#     battery J, 2026-12-09); haConfig builds the links from its pool
 #   bgpSystemConfig / loopbackInterface — no manifest input today
+#
+# The orch's own commented field reference lives at
+# GET /gms/appliance/preconfiguration/default (fetched live
+# 2026-12-09) — its 38 sections are the accepted vocabulary.
 
 applianceInfo:
   hostname: {{ hostname | quote }}
@@ -100,17 +108,57 @@ deploymentInfo:
       outboundMaxBandwidth: {{ intf.outbound_bandwidth }}
 {% endif %}
 {% endfor %}
+{% if ha_config %}
+# [Edge HA, VSG redundant-site shape; live field reference 2026-12-09]
+# haConfig is NESTED under deploymentInfo, at the SAME level as
+# deploymentInterfaces (VSG "Edge HA Configuration Location").  The
+# four NOTE fields (haIpPool/haSubnetMask/haVlanStart/haInterfaceOrder)
+# must read identically on both peers' YAML.  Virtual EC-Vs peer by
+# HOSTNAME — a serial is Cloud-Portal-assigned at registration and can
+# never be staged ahead of time.
+  haConfig:
+    haPeerHostname: {{ ha_config.ha_peer_hostname | quote }}
+    haIpPool: {{ ha_config.ha_ip_pool | quote }}
+    haSubnetMask: {{ ha_config.ha_subnet_mask }}
+    haVlanStart: {{ ha_config.ha_vlan_start }}
+    haInterface: {{ ha_config.ha_interface | quote }}
+    haInterfaceOrder: {{ ha_config.ha_interface_order | quote }}
+    haPeerInterfaceInfo:
+{% for info in ha_config.ha_peer_interface_info %}
+      - interfaceLabel: {{ info.interface_label | quote }}
+        outbound: {{ info.outbound }}
+        inbound: {{ info.inbound }}
+        segment: {{ info.segment | quote }}
+{% endfor %}
+{% endif %}
 
 # Routes page for the lab LAN segment (upstream key: segmentLocalRoutes).
+# [VSG Route Settings best practice] the site's LAN block rides an
+# explicit summary route with advertise: true instead of the blanket
+# advertiseLocalLanSubnets auto-share.  The SEGMENT form is used
+# deliberately: the orch's own field reference says top-level
+# localRoutes is IGNORED when segmentLocalRoutes is present.
 segmentLocalRoutes:
   - segment: {{ lan_segment | quote }}
     useSharedSubnetInfo: true
-    advertiseLocalLanSubnets: true
+    advertiseLocalLanSubnets: false
     advertiseLocalWanSubnets: false
     localMetric: 50
     localCommunities: ""
     filterRoutesWithLocalASN: true
     redistToSDwanFabricRouteMap: default_rtmap_to_subsh
+    routes:
+{% for route in local_route_entries %}
+      - routeIpSubnet: {{ route.route_ip_subnet | quote }}
+        interfaceName: {{ route.interface_name | quote }}
+        metric: {{ route.metric }}
+        advertise: {{ route.advertise | lower }}
+        advertiseToBgp: {{ route.advertise_to_bgp | lower }}
+        advertiseToOspf: {{ route.advertise_to_ospf | lower }}
+        tag: {{ route.tag | quote }}
+        zone: {{ route.zone | quote }}
+        comment: {{ route.comment | quote }}
+{% endfor %}
 
 # [Live 2026-12-08, run 3395986f] the VSG doc lists dhcpInfo (server
 # + dhcpHA), but this orch's preconfig validator REJECTS it verbatim:

@@ -160,9 +160,13 @@ def test_ctx_lane_defaults_to_wizard_and_lands_in_plan(tmp_path: Path) -> None:
 
 # ------------------------------------------------------------- YAML rendering
 #: Interface names per deployment type / appliance (orch_deploy naming).
+#: [2026-12-09 edge_ha reshape] the preconfig render stages NO manual HA
+#: cross-connect interfaces — haConfig owns them (live probe battery J:
+#: cross-connect labels in a haConfig YAML draw 400 "Interface Label of
+#: HA Peer must be specified"; the doc shape validates 200).
 EXPECTED_INTERFACES: dict[tuple[str, str], list[str]] = {
-    ("edge_ha", "ec01"): ["lan0.248", "wan0.92", "wan1.100", "wan1.101"],
-    ("edge_ha", "ec02"): ["lan0.248", "wan0.92", "wan1.101", "wan1.100"],
+    ("edge_ha", "ec01"): ["lan0.248", "wan0.92"],
+    ("edge_ha", "ec02"): ["lan0.248", "wan0.92"],
     ("traditional_ha", "ec01"): ["lan0.248", "wan0.92", "wan0.93"],
     ("traditional_ha", "ec02"): ["lan0.248", "wan0.92", "wan0.93"],
     ("standalone", "ec01"): ["lan0.248", "wan0.92"],
@@ -180,7 +184,9 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     is SHARED across site labs — a DHCP wan link renders the
     live-validated DHCP spelling: EMPTY ipAddressMask, NO nextHop,
     ``intf_mode: dhcpv4`` (the orch validator rejects dhcpClient/dhcp/
-    addressingMode; static entries keep omitting the field entirely)."""
+    addressingMode; static entries keep omitting the field entirely).
+    [2026-12-09 edge_ha reshape] the render carries NO wan1 cross-connect
+    entries at all (haConfig owns the HA links)."""
     from pipeline.ctx import WanLink
     ctx = make_ctx(deployment_type="edge_ha",
                   deployment_lane="preconfig_ztp")
@@ -191,15 +197,13 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
                              nexthop="192.168.92.1", dhcp=True),)
     text = preconfig_ztp.render_preconfig(ctx, "ec01")
     doc = yaml.safe_load(text)
-    entry = next(e for e in doc["deploymentInfo"]["deploymentInterfaces"]
-                 if e["interfaceName"] == "wan0.92")
+    interfaces = doc["deploymentInfo"]["deploymentInterfaces"]
+    entry = next(e for e in interfaces if e["interfaceName"] == "wan0.92")
     assert entry["ipAddressMask"] == ""
     assert "nextHop" not in entry or entry["nextHop"] == ""
     assert entry["intf_mode"] == "dhcpv4"
-    # static entries (HA cross-connects) omit the field entirely
-    assert "intf_mode" not in next(
-        e for e in doc["deploymentInfo"]["deploymentInterfaces"]
-        if e["interfaceName"] == "wan1.100")
+    # no manual HA cross-connects — haConfig owns them
+    assert not [e for e in interfaces if e["interfaceName"].startswith("wan1.")]
 
 
 @pytest.mark.parametrize(
@@ -260,9 +264,10 @@ def test_rendered_yaml_is_valid_and_shaped(
     with_bw = [i for i in interfaces if "inboundMaxBandwidth" in i]
     assert all(i["inboundMaxBandwidth"] == 500000 for i in with_bw)
     assert all(i["outboundMaxBandwidth"] == 100000 for i in with_bw)
-    # [live 2026-12-08] the validator demands non-zero bandwidth on EVERY
-    # wan interface (the lan-side HA cross-connect included), but the
-    # appliance totals keep counting only the real WANs.
+    # [live 2026-12-09, ship validation] the edge_ha totals count ONLY
+    # the real WAN — the HA cross-connects are haConfig-owned now (the
+    # validator rejects cross-connect labels in a haConfig YAML), so
+    # edge_ha shapes exactly like standalone: one shaped wan0 entry.
     if deployment_type == "standalone":
         counted = 1
         assert len(with_bw) == 1
@@ -270,8 +275,8 @@ def test_rendered_yaml_is_valid_and_shaped(
         counted = 2
         assert len(with_bw) == 2  # one per WAN label
     else:
-        counted = 2
-        assert len(with_bw) == 3  # + lan-side HA subif (uncounted)
+        counted = 1
+        assert len(with_bw) == 1  # the real WAN only — no cross-connects
     assert deployment["totalInboundBandwidth"] == 500000 * counted
     assert deployment["totalOutboundBandwidth"] == 100000 * counted
 
@@ -282,9 +287,85 @@ def test_rendered_yaml_is_valid_and_shaped(
     routes = doc["segmentLocalRoutes"]
     assert routes and routes[0]["segment"] == "Default"
     assert routes[0]["useSharedSubnetInfo"] is True
+    # [VSG Route Settings best practice + live 2026-12-09] the LAN
+    # block rides an explicit summary route with advertise: true and
+    # the blanket advertiseLocalLanSubnets auto-share is OFF; the
+    # SEGMENT form only (top-level localRoutes is ignored when
+    # segmentLocalRoutes is present — the orch's own field reference).
+    assert routes[0]["advertiseLocalLanSubnets"] is False
+    assert "localRoutes" not in doc  # top-level form deliberately unused
+    summary = routes[0]["routes"][0]
+    assert summary["routeIpSubnet"] == "192.168.248.0/24"
+    assert summary["interfaceName"] == "lan0.248"
+    assert summary["advertise"] is True
+    assert summary["advertiseToBgp"] is False
+    assert summary["advertiseToOspf"] is False
     licensing = doc["ecLicensing"]
     assert licensing == {"useDefaultAccount": True, "bandwidthLevel": 1000000000,
                          "boost": 0}
+
+
+# ------------------------------------------- Edge HA haConfig (2026-12-09)
+def test_edge_ha_renders_ha_config() -> None:
+    """[Live-validated 2026-12-09, ship probe SHIP-ec01/ec02 -> 200]
+    the edge_ha YAML nests deploymentInfo.haConfig: peered by
+    HOSTNAME (an EC-V serial is portal-assigned, never stageable), the
+    four NOTE fields identical on both peers, and haPeerInterfaceInfo
+    carrying the PEER's own WAN label alone."""
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    docs = {app: yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+            for app in ("ec01", "ec02")}
+    for app, doc in docs.items():
+        ha = doc["deploymentInfo"]["haConfig"]
+        peer = "ec02" if app == "ec01" else "ec01"
+        assert ha["haPeerHostname"] == ctx.hostnames[peer]
+        assert "haPeerSerial" not in ha  # EC-V: serial is portal-assigned
+        assert ha["haIpPool"] == "169.254.1.0/24"
+        assert ha["haSubnetMask"] == 30
+        assert ha["haVlanStart"] == 100
+        assert ha["haInterface"] == "wan1"
+        # peer-owns model: the PEER's primary WAN label alone
+        peer_primary = ctx.wan_labels(peer)[0]
+        assert [e["interfaceLabel"] for e in ha["haPeerInterfaceInfo"]] == [
+            peer_primary]
+        entry = ha["haPeerInterfaceInfo"][0]
+        assert entry["outbound"] == 100000
+        assert entry["inbound"] == 500000
+        assert entry["segment"] == "Default"
+    # the four NOTE fields must read IDENTICALLY on both peers
+    for field in ("haIpPool", "haSubnetMask", "haVlanStart", "haInterface",
+                  "haInterfaceOrder"):
+        assert (docs["ec01"]["deploymentInfo"]["haConfig"][field]
+                == docs["ec02"]["deploymentInfo"]["haConfig"][field])
+    assert docs["ec01"]["deploymentInfo"]["haConfig"]["haInterfaceOrder"] \
+        == "LOCAL_INET,LOCAL_INET2"
+    # and the peer hostnames cross
+    assert (docs["ec01"]["deploymentInfo"]["haConfig"]["haPeerHostname"]
+            != docs["ec02"]["deploymentInfo"]["haConfig"]["haPeerHostname"])
+
+
+@pytest.mark.parametrize("deployment_type", ["traditional_ha", "standalone"])
+def test_non_edge_ha_has_no_ha_config(deployment_type: str) -> None:
+    """haConfig is the Edge HA section — traditional_ha and standalone
+    renders must not carry it (and keep no cross-connect entries)."""
+    ctx = make_ctx(deployment_type, deployment_lane="preconfig_ztp")
+    for appliance in ctx.appliances:
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        assert "haConfig" not in doc["deploymentInfo"]
+        assert not [e for e in doc["deploymentInfo"]["deploymentInterfaces"]
+                    if e["interfaceName"].startswith("wan1.")]
+
+
+def test_manifest_overlays_render_when_present() -> None:
+    """[Live 2026-12-09, control variant A -> 200] a manifest carrying
+    business_intent_overlays renders the businessIntentOverlays section
+    (the VSG: without overlays the gateway builds NO tunnels)."""
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp",
+                   business_intent_overlays=[
+                       "RealTime", "CriticalApps", "BulkApps", "DefaultOverlay"])
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    assert doc["businessIntentOverlays"]["overlays"] == [
+        "RealTime", "CriticalApps", "BulkApps", "DefaultOverlay"]
 
 
 # -------------------------------------------------- form data / base64 round-trip
