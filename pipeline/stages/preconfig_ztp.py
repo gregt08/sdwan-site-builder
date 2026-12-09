@@ -2,6 +2,14 @@
 
 The ZTP route: configuration is staged on the Orchestrator BEFORE appliance
 approval; a discovered appliance picks the preconfig up at approval.
+[Lane position, Greg 2026-12-09 — "preconfig as soon as they are
+discovered"] the stage runs IMMEDIATELY after ``ecv_register`` (boxes
+discovered, tags written) and BEFORE ``orch_group``, so approval auto-applies
+the staged YAML — ECOS image upgrade included, via
+``applianceInfo.softwareVersion`` (the separate ``appliance_upgrade``
+stage left the default lane the same day; see OPT_IN_STAGES).  The
+group ensure (``_ensure_group``) exists because the live validator
+rejects a YAML whose group has no tree node yet (probe 2026-12-09).
 ``generate_preconfig`` upstream is a docs-side Jinja render (not an API
 call), so this stage renders one YAML per appliance and stages the two
 form-data POSTs that ``pyedgeconnect`` 0.16.0a1 issues:
@@ -61,6 +69,15 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
+# [ZTP lane redesign 2026-12-09] the group recipe lives in ONE place —
+# orch_group owns the parent constants and the tree matcher, this stage
+# reuses them for its pre-staging group ensure (same precedent as
+# appliance_upgrade importing orch_deploy's join helpers).
+from .orch_group import (
+    GROUP_PARENT_ID,
+    GROUP_PARENT_NE_PK,
+    _find_group,
+)
 
 STAGE = "preconfig_ztp"
 
@@ -356,9 +373,10 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         ],
         # [Aruba VSG "Deploy with Pre-Configuration", 2026-12-08]
         # applianceInfo.softwareVersion pins the ECOS the preconfig
-        # targets — rides the SAME manifest key as the appliance_upgrade
-        # stage's ecos_version pin, so the YAML and the upgrade gate
-        # can never disagree.
+        # targets — rides the SAME manifest key (``ecos_version``) the
+        # retired default-lane appliance_upgrade stage used, so the pin
+        # is the single source of truth: approval auto-applies the
+        # staged YAML and the Orchestrator upgrades the box to it.
         "software_version": str(
             ctx.manifest.get("ecos_version") or "").strip(),
         # [VSG, verbatim] "If the overlays are missing from the
@@ -610,6 +628,52 @@ def _preconfig_id(response: Any) -> str | int | None:
     return None
 
 
+def _ensure_group(ctx: BuildContext, io: StageIO) -> bool:
+    """Ensure the YAML's ``group:`` exists on the Orchestrator tree.
+
+    [ZTP lane redesign, Greg 2026-12-09 — "preconfig as soon as they are
+    discovered"] this stage now runs BEFORE ``orch_group`` approves, so
+    the group its YAML names may not exist yet.  [Live calibration
+    2026-12-09, validate-only probe against the lab orch] the preconfig
+    VALIDATOR rejects a YAML whose group has no tree node — HTTP 400
+    ``"Appliance group does not exist: <name>"`` — so the group must be
+    created BEFORE the first validate POST, not at approval time.
+
+    Decision (minimal split, documented per the redesign card): the
+    ensure lives HERE rather than in a split-out group-create stage,
+    because a new stage would change the wizard lane's golden
+    composition (its approval needs the group too), while this gate
+    touches only the lane that already runs this stage.  The recipe is
+    orch_group's own — same parent (``6.Network``), same
+    create-if-absent + tree-readback shape — so ``orch_group`` running
+    afterwards finds the node, marks it ``existing`` and only approves.
+    The create reply body is null live, but this gate never needs the
+    id: existence is re-read from the tree.
+
+    Fast path: the group already exists -> ONE read, zero writes (an
+    idempotent re-run lands here, and so does any re-stage after a
+    manual group create).  Returns ``True`` when the group already
+    existed, ``False`` when this call created it.
+    """
+    tree = io.call(STAGE, "orch", "GET", "/gms/group")
+    if _find_group(tree, ctx.title, GROUP_PARENT_ID) is not None:
+        return True
+    io.call(
+        STAGE, "orch", "POST", "/gms/group/new",
+        json={"name": ctx.title, "parentId": GROUP_PARENT_NE_PK},
+        id_field="id",
+    )
+    tree = io.call(STAGE, "orch", "GET", "/gms/group")
+    if _find_group(tree, ctx.title, GROUP_PARENT_ID) is None:
+        raise ValueError(
+            f"group ensure failed — '{ctx.title}' is still absent from "
+            f"the tree readback after POST /gms/group/new (parent "
+            f"{GROUP_PARENT_NE_PK}); refusing to stage preconfig YAML "
+            f"against a group the Orchestrator will reject"
+        )
+    return False
+
+
 def _execute(ctx: BuildContext, io: StageIO,
              rendered: dict[Appliance, str]) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 5); every request goes
@@ -634,6 +698,12 @@ def _execute(ctx: BuildContext, io: StageIO,
             f"be staged ahead of time); see the stage 2 amendment and "
             f"stage 4 in docs/execute-plan.md"
         )
+
+    # ---- group ensure: the validator rejects an uncreated group -------
+    # (2026-12-09 redesign — see _ensure_group; runs before the list-gate
+    # so the call order is deterministic: tree read [-> create -> tree
+    # re-read] -> preconfig list -> per-appliance validate/create)
+    group_existed = _ensure_group(ctx, io)
 
     # ---- list-gate: same-name preconfig, then a CONTENT diff --------
     # [Greg 2026-12-08] a same-name row is no longer a blind skip: the
@@ -725,6 +795,14 @@ def _execute(ctx: BuildContext, io: StageIO,
         entries.append(entry)
 
     return {
+        "group": {
+            "name": ctx.title,
+            "parent": GROUP_PARENT_NE_PK,
+            "existed": group_existed,
+            "note": ("ensured by preconfig_ztp (staged at discovery, "
+                     "2026-12-09 redesign); orch_group reconciles the "
+                     "id and approves"),
+        },
         "list_gate": {
             "preconfigs": len(row_list),
             "route": "/gms/appliance/preconfiguration",

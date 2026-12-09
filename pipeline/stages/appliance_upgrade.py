@@ -1,11 +1,27 @@
 """Appliance ECOS firmware upgrade — managed boxes, before any preconfig.
 
-[Greg directive 2026-12-08] the appliances are UPGRADED when they first
-come online (managed), THEN the preconfig/deployment is applied — a
-9.6.4.1 box has no Mist registration endpoint (the apply 404s "Cannot
-POST /rest/json/mist/registration"), and the working sites run
-9.7.2.1_110353.  The stage sits between ``orch_group`` (approval — the
-nePks exist) and ``orch_deploy`` (the first box-side config write).
+[OUT OF THE DEFAULT LANES since 2026-12-09, ZTP lane redesign (Greg:
+"i thought upgrade would be handled by preconfig… the preconfig would
+upgrade them as well")] — this stage left the default ``preconfig_ztp``
+lane because it duplicated what the early-staged preconfig already
+does: ``preconfig_ztp`` (now running right after ``ecv_register``) pins
+``ecos_version`` into ``applianceInfo.softwareVersion``, and the
+Orchestrator upgrades the box when approval auto-applies the staged
+YAML.  The module stays loadable via an explicit
+``--stages appliance_upgrade`` (see ``OPT_IN_STAGES``) as a recovery
+tool — it fast-paths to a zero-write skip when every box already runs
+the target, so it can never double-upgrade a box the preconfig already
+brought current.  The app's Build button always fires the lane default
+and can never reach this stage.
+
+Historical context (kept for the recovery recipe, live-proven
+2026-12-08 against the lab orch, run a4396234 era): the stage ran
+between ``orch_group`` (approval — the nePks exist) and
+``orch_deploy`` (the first box-side config write) after the 2026-12-08
+directive — a 9.6.4.1 box had no Mist registration endpoint (the
+wizard-lane apply 404'd "Cannot POST /rest/json/mist/registration"),
+and the working sites run 9.7.2.1_110353.  That endpoint evidence came
+from the WIZARD-lane deployment apply, never the ZTP preconfig lane.
 
 Flow (live-proven 2026-12-08 against the lab orch, run a4396234 era):
 1. reconcile nePks (the chunk-4 two-list join, imported from

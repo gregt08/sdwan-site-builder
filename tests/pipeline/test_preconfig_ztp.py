@@ -24,6 +24,7 @@ from pipeline.ctx import Appliance, BuildContext  # noqa: E402
 from pipeline.manifest import LANES, load_manifest  # noqa: E402
 from pipeline.stages import (  # noqa: E402
     DECLARATIVE_STAGES,
+    OPT_IN_STAGES,
     STAGE_ORDER,
     StageIO,
     preconfig_ztp,
@@ -118,11 +119,23 @@ def write_manifest(tmp_path: Path, manifest: dict[str, Any],
 
 # ------------------------------------------------------------- lane contract
 def test_stages_for_lane_contract() -> None:
-    """Wizard keeps its 9 stages; preconfig_ztp adds the declarative two."""
+    """Wizard keeps its 9 stages; preconfig_ztp adds the declarative two
+    (staged at discovery) and drops the out-of-lane upgrade opt-in."""
     assert list(stages_for_lane("wizard")) == WIZARD_STAGES
     assert set(stages_for_lane("wizard")).isdisjoint(DECLARATIVE_STAGES)
-    assert list(stages_for_lane("preconfig_ztp")) == list(STAGE_ORDER)
+    # [ZTP lane redesign 2026-12-09] the lane is STAGE_ORDER MINUS the
+    # out-of-lane opt-ins (appliance_upgrade): upgrade rides the
+    # preconfig's softwareVersion pin now.
+    ztp = list(stages_for_lane("preconfig_ztp"))
+    assert ztp == [name for name in STAGE_ORDER
+                   if name not in OPT_IN_STAGES]
     assert list(stages_for_lane("preconfig_ztp"))[:3] == WIZARD_STAGES[:3]
+    # preconfig stages IMMEDIATELY after discovery, BEFORE orch_group
+    # approves (approval auto-applies the staged YAML)
+    assert ztp[3] == "preconfig_ztp"
+    assert ztp.index("preconfig_ztp") == ztp.index("orch_group") - 1
+    assert "appliance_upgrade" not in ztp
+    assert "appliance_upgrade" not in stages_for_lane("wizard")
     # unknown/absent lane -> wizard set (historical manifests keep building)
     assert list(stages_for_lane(None)) == WIZARD_STAGES
     assert list(stages_for_lane("nonsense")) == WIZARD_STAGES
@@ -422,7 +435,9 @@ def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:
     assert code == 0, report
     assert report["ok"] is True
     assert report["deployment_lane"] == "preconfig_ztp"
-    assert report["stages_run"] == list(STAGE_ORDER)
+    # the lane is every canonical stage EXCEPT the out-of-lane opt-ins
+    assert report["stages_run"] == [name for name in STAGE_ORDER
+                                    if name not in OPT_IN_STAGES]
 
     # declarative artifacts present
     assert {"preconfig-ec01.yaml", "preconfig-ec02.yaml",
@@ -446,7 +461,8 @@ def test_lane_cli_override_wins_over_manifest(tmp_path: Path) -> None:
     )
     assert code == 0, report
     assert report["deployment_lane"] == "preconfig_ztp"
-    assert report["stages_run"] == list(STAGE_ORDER)
+    assert report["stages_run"] == [name for name in STAGE_ORDER
+                                    if name not in OPT_IN_STAGES]
     assert "preconfig-ec01.yaml" in produced and "wizard-ec01.json" not in produced
 
     code, report, produced = _run_cli(

@@ -17,10 +17,11 @@ Covers the chunk-11 acceptance criteria:
    no execute artifact;
 3. ``stages_skipped`` semantics across both lanes AND both modes:
    wizard lane excludes preconfig_ztp/mist_switch_template,
-   preconfig_ztp lane runs every stage in canonical order (preconfig
-   between orch_deploy and orch_extras, mist_switch_template before
-   console_plan) — skipped lists carry exactly the remaining stages of
-   the lane's own set;
+   preconfig_ztp lane runs every canonical stage EXCEPT the
+   out-of-lane opt-ins (2026-12-09 redesign: preconfig staged at
+   discovery between ecv_register and orch_group, upgrade opt-in gone;
+   mist_switch_template before console_plan) — skipped lists carry
+   exactly the remaining stages of the lane's own set;
 4. console_plan execute keeps ``calls: []`` (no calls key) and its
    summary says "runbook only";
 5. dry-run parity — checklist artifact + summary byte-identical to the
@@ -45,7 +46,8 @@ from pipeline import build_site
 from pipeline import http as http_module
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
-from pipeline.stages import StageIO, stages_for_lane, STAGE_ORDER
+from pipeline.stages import (OPT_IN_STAGES, StageIO, stages_for_lane,
+                             STAGE_ORDER)
 from pipeline.stages import console_plan, eve_lab, orch_deploy, orch_extras
 from pipeline.stages import verify
 from test_eve_execute import FakeEve, set_eve_env  # the chunk-9 ssh seam
@@ -765,7 +767,11 @@ WIZARD_STAGES = [
     "eve_lab", "eve_start", "ecv_register", "orch_group", "orch_deploy",
     "orch_extras", "mist_site", "console_plan", "verify",
 ]
-PRECONFIG_STAGES = list(STAGE_ORDER)
+# [ZTP lane redesign 2026-12-09] the preconfig lane = STAGE_ORDER minus
+# the out-of-lane opt-ins: preconfig_ztp moved to discovery (before
+# orch_group), appliance_upgrade left the default lanes entirely.
+PRECONFIG_STAGES = [name for name in STAGE_ORDER
+                    if name not in OPT_IN_STAGES]
 
 
 def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -834,9 +840,10 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_lane_stage_sets() -> None:
-    """The lane definition: preconfig_ztp lane runs EVERY stage in
-    canonical order (incl. mist_switch_template); wizard lane excludes
-    BOTH declarative stages."""
+    """The lane definition: preconfig_ztp lane runs every canonical stage
+    EXCEPT the out-of-lane opt-ins (incl. mist_switch_template), with
+    preconfig staged at discovery; wizard lane excludes BOTH declarative
+    stages AND the upgrade opt-in."""
     assert list(stages_for_lane("preconfig_ztp")) == PRECONFIG_STAGES
     assert stages_for_lane("wizard") == tuple(
         name for name in STAGE_ORDER
@@ -844,10 +851,13 @@ def test_lane_stage_sets() -> None:
                         "appliance_upgrade", "vex_console_apply",
                         "swg_enable"))
     assert stages_for_lane(None) == stages_for_lane("wizard")
-    # canonical order pins preconfig between orch_deploy and orch_extras,
-    # mist_switch_template between mist_site and console_plan.
+    # canonical order pins preconfig between ecv_register (discovery)
+    # and orch_group (approval) — staged at discovery, applied at
+    # approval; mist_switch_template between mist_site and console_plan.
     assert PRECONFIG_STAGES.index("preconfig_ztp") \
-        == PRECONFIG_STAGES.index("orch_deploy") + 1
+        == PRECONFIG_STAGES.index("ecv_register") + 1
+    assert PRECONFIG_STAGES.index("orch_group") \
+        == PRECONFIG_STAGES.index("preconfig_ztp") + 1
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
 
@@ -894,9 +904,11 @@ def test_dry_run_stop_on_failure_wizard_lane_skips(
 
 def test_dry_run_stop_on_failure_preconfig_lane_skips(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """preconfig_ztp lane, dry-run mode: the skipped list carries the
-    canonical remainder INCLUDING mist_switch_template — the lane's
-    ordering semantics (preconfig right after orch_deploy)."""
+    """preconfig_ztp lane, dry-run mode: a failing preconfig stops the
+    run right after discovery (the stage sits BEFORE orch_group now) and
+    the skipped list carries the canonical remainder INCLUDING
+    mist_switch_template — the lane's ordering semantics (preconfig
+    staged at discovery, approval never reached)."""
     def boom(ctx: Any, io: Any) -> None:
         raise RuntimeError("boom")
 
@@ -910,21 +922,21 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
 
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group", "appliance_upgrade",
-                                    "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_extras", "swg_enable", "mist_site", "mist_switch_template",
-        "console_plan", "vex_console_apply", "verify",
+        "orch_group", "orch_deploy", "orch_extras", "swg_enable",
+        "mist_site", "mist_switch_template", "console_plan",
+        "vex_console_apply", "verify",
     ]
 
 
 def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """preconfig_ztp lane, EXECUTE mode: the lane runs to preconfig_ztp
-    (after orch_group/orch_deploy), the stage fails, and the skipped
-    list is exactly the canonical remainder of the full lane set —
-    preconfig_ztp itself never in it, mist_switch_template in it."""
+    (BEFORE orch_group — staged at discovery), the stage fails at its
+    validate POST, and the skipped list is exactly the canonical
+    remainder of the full lane set — preconfig_ztp itself never in it,
+    mist_switch_template in it."""
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     set_eve_env(monkeypatch, tmp_path)
@@ -949,45 +961,14 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
                                          "hostname": "Spring-Taylor-EC02"}}]),
         # ---- approved pre-check (2026-12-08 reconciliation): empty ----
         ok([]),
-        # ---- orch_group (chunk 3): 8 calls ----
+        # ---- preconfig_ztp (2026-12-09 redesign: staged at discovery,
+        # BEFORE orch_group): group ensure fast-path (Spring already in
+        # the tree -> ONE read, no create), list-gate ok, then the
+        # validate POST explodes ----
         ok([{"id": "0.Network", "name": "Root", "parentId": ""},
-            {"id": "6.Network", "name": "Network", "parentId": "0.Network"},
-            {"id": "13.Network", "name": "Orlando", "parentId": "6.Network"}]),
-        ok({"id": "16.Network"}),
-        ok([{"id": 91, "tag": "SPR1-EC01", "model": "ECV"},
-            {"id": 92, "tag": "SPR1-EC02", "model": "ECV"}]),
-        ok({"nePk": "19.NE"}),
-        ok({"nePk": "20.NE"}),
-        ok([]),
-        ok({"result": True}),
-        ok({"19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
-            "20.NE": {"regionId": 1, "regionName": "NorthAmerica"}}),
-        # ---- orch_deploy (chunk 4), preconfig lane: NO wizard calls ----
-        ok(approved_rows()),
-        ok([]),                                           # GET /appliance join
-        ok({"err": None}), ok({"result": True}),          # ec01 validate/apply
-        ok([]), ok({"result": True}),                     # ec01 vrrp read/post
-        ok({"err": None}), ok({"result": True}),          # ec02 validate/apply
-        ok([]), ok({"result": True}),                     # ec02 vrrp read/post
-        ok({"ifInfo": [
-            {"ifname": "mgmt0", "mac": "02:00:00:00:00:01"},
-            {"ifname": "lan0", "mac": "02:00:00:00:00:02"},
-            {"ifname": "wan0", "mac": "02:00:00:00:00:03"},
-            {"ifname": "wan1", "mac": "02:00:00:00:00:04"},
-        ], "availMACs": []}),   # MAC read ec01 (assigned -> skip)
-        ok({"ifInfo": [
-            {"ifname": "mgmt0", "mac": "02:00:00:00:00:01"},
-            {"ifname": "lan0", "mac": "02:00:00:00:00:02"},
-            {"ifname": "wan0", "mac": "02:00:00:00:00:03"},
-            {"ifname": "wan1", "mac": "02:00:00:00:00:04"},
-        ], "availMACs": []}),   # MAC read ec02 (assigned -> skip)
-        ok({}),                                           # cluster gate
-        ok({"0": {"appliances": [{"nePk": "19.NE"}, {"nePk": "20.NE"}]}}),  # GET /edge-ha/groups (present)
-        ok(True),                                         # cluster init
-        ok({"result": True}),                             # saveChanges (PUSH)
-        ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
-                     "members": ["19.NE", "20.NE"]}}),    # cluster verify
-        # ---- preconfig_ztp (chunk 5): list-gate ok, validate fails ----
+            {"id": "6.Network", "name": "Spokes", "parentId": "0.Network"},
+            {"id": "16.Network", "name": "Spring",
+             "parentId": "6.Network"}]),
         ok([]),
         http_error(500, b"orch exploded"),
     )
@@ -999,12 +980,11 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
 
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group", "appliance_upgrade",
-                                    "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_extras", "swg_enable", "mist_site", "mist_switch_template",
-        "console_plan", "vex_console_apply", "verify",
+        "orch_group", "orch_deploy", "orch_extras", "swg_enable",
+        "mist_site", "mist_switch_template", "console_plan",
+        "vex_console_apply", "verify",
     ]
     by_name = {stage["name"]: stage for stage in report["stages"]}
     assert by_name["preconfig_ztp"]["ok"] is False
@@ -1014,12 +994,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     # + 3 ecv_register records (portal config + idempotent discovery
     # + approved pre-check: rows already carry the tags, zero console
     # writes)
-    # + 8 orch_group + 13 preconfig-lane orch_deploy + the preconfig
-    # gate GET landed; the validate POST failed
-    # +1: orch_deploy GET /appliance join read (2026-12-08)
-    # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
-    # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
-    assert report["landed_calls"] == 47
+    # + the preconfig section's gate GETs landed (group ensure + list)
+    # before the validate POST failed
+    assert report["landed_calls"] == 23
     assert report["failed_calls"] == 1
     calls = report["calls"]
     # eve's own ledger numbers its ssh records 1-8; eve_start's ledger
@@ -1028,9 +1005,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert [call["stage"] for call in calls[:8]] == ["eve_lab"] * 8
     assert [call["stage"] for call in calls[8:18]] == ["eve_start"] * 10
     assert [call["stage"] for call in calls[18:21]] == ["ecv_register"] * 3
-    assert [call["seq"] for call in calls[18:]] == list(range(1, 31))
-    assert calls[47]["stage"] == "preconfig_ztp"
-    assert calls[47]["ok"] is False
+    assert [call["seq"] for call in calls[18:]] == list(range(1, 7))
+    assert calls[23]["stage"] == "preconfig_ztp"
+    assert calls[23]["ok"] is False
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
-    assert len(fake.seen) == 30
+    assert len(fake.seen) == 6

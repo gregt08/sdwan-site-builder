@@ -16,12 +16,23 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
   `stages_run / stages / stages_skipped / artifacts / ok / dry_run`. Stage exceptions are caught into
   `StageResult(name, False, [], err)`; with `stop_on_failure=True` later stages go to `stages_skipped`.
 - `pipeline/stages/__init__.py`:
-  - `STAGE_ORDER = (eve_lab, orch_group, orch_deploy, preconfig_ztp, orch_extras, mist_site,
-    mist_switch_template, console_plan, verify)`; `wizard` lane drops `preconfig_ztp` + `mist_switch_template`.
+  - `STAGE_ORDER = (eve_lab, eve_start, ecv_register, preconfig_ztp, orch_group, appliance_upgrade,
+    orch_deploy, orch_extras, swg_enable, mist_site, mist_switch_template, console_plan,
+    vex_console_apply, verify)`; `wizard` lane drops `preconfig_ztp` + `mist_switch_template` +
+    the `LANE_ZTP_ONLY_STAGES` + the out-of-lane opt-ins.
     **[Amended 2026-12-07, issue #33 follow-up: `eve_start` (scripted lab boot via the EVE web API)
     and `ecv_register` (scripted EC-V console registration + discovery poll) joined BOTH lanes —
-    the order is now `eve_lab → eve_start → ecv_register → orch_group → …` (11 stages; see the
+    the order is now `eve_lab → eve_start → ecv_register → …` (see the
     ecv-activation spec §1 and the `ecv_register` section below).]**
+    **[Amended 2026-12-09, ZTP lane redesign (Greg: "preconfig as soon as they are discovered"):
+    `preconfig_ztp` moved to IMMEDIATELY after `ecv_register` and BEFORE `orch_group` — the
+    staged YAML is what approval auto-applies, image upgrade included via
+    `applianceInfo.softwareVersion`. The preconfig validator rejects a YAML whose group has no
+    tree node (live probe 2026-12-09: 400 "Appliance group does not exist"), so `preconfig_ztp`
+    ENSURES the group first (create-if-absent; `orch_group` then fast-paths to `existing` and
+    only approves). `appliance_upgrade` left BOTH default lanes the same day — it duplicated the
+    preconfig's upgrade pin; it remains loadable only via an explicit `--stages` list
+    (`OPT_IN_STAGES`), and the wizard lane's golden composition is untouched.]**
   - `HttpShim.request(method, url, headers, body, timeout=30)` — dry-run raises `NetworkDisabled`;
     live path is `urllib` with JSON body only (no query params, no form-urlencoded). **Error mapping gap:**
     `urllib.error.HTTPError` is a subclass of `URLError`, so today a 4xx/5xx collapses into
@@ -212,11 +223,17 @@ waits for is exactly what orch_group approves by.
   — site lookup by name for id plumbing is viable.
 
 ### Cross-cutting dependency notes
-- **Lane-order conflict to resolve:** in the `preconfig_ztp` lane, preconfiguration must be **staged before
-  appliance approval** (ZTP premise), but `STAGE_ORDER` puts `preconfig_ztp` after `orch_group`/`orch_deploy`.
-  Execute mode must therefore (a) split `orch_group` into group+region (before) and approve (after), or
-  (b) reorder execute-only: group-create → preconfig stage → approve → deploy. Recommend (a) with an
-  explicit `execute_order` used only when `dry_run=False`; dry-run artifact order stays untouched.
+- **Lane-order conflict — RESOLVED 2026-12-09 (ZTP lane redesign, Greg: "preconfig as soon as
+  they are discovered"):** `preconfig_ztp` now sits between `ecv_register` and `orch_group` in
+  `STAGE_ORDER` itself, so the canonical order IS the ZTP order (dry-run and execute agree; no
+  execute-only reordering was needed). The preconfig validator rejects a YAML whose `group:` has
+  no tree node (live probe: 400 "Appliance group does not exist"), so `preconfig_ztp`'s execute
+  block ensures the group exists before its first validate POST — the minimal split chosen over
+  a split-out group-create stage, which would have changed the wizard lane's golden composition.
+  `orch_group` running afterwards finds the group (`existing`), skips its own create and only
+  approves; approval auto-applies the staged YAML (upgrade included via
+  `applianceInfo.softwareVersion`). The wizard lane never runs `preconfig_ztp`, so its golden
+  run is untouched.
 - nePk: pipeline pre-allocates `19.NE/20.NE` from `ne_pk_start=19`; live Orchestrator already has
   10–20.NE in use. Approve assigns the real nePk → **execute must reconcile nePk from
   `GET /appliance/approved` after approval** before wizard/deployment/VRRP calls (payload nePks are
@@ -250,10 +267,14 @@ New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
 
 ### (3) Ordering / dependencies
 - Dry-run order: unchanged (`STAGE_ORDER`) — golden tests must stay byte-identical.
-- Execute order: `eve_lab → eve_start → ecv_register → orch_group(create,region) → [preconfig_ztp if lane] → orch_group(approve)`
-  → orch_deploy → orch_extras → mist_site → mist_switch_template → console_plan → verify`. **[Amended
+- Execute order: `eve_lab → eve_start → ecv_register → [preconfig_ztp if lane: group-ensure → stage YAML
+  by tag] → orch_group (create-if-missing → approve → region) → orch_deploy → orch_extras → mist_site →
+  mist_switch_template → console_plan → verify` (the vEX/swg preconfig-lane stages sit at their
+  canonical positions; `appliance_upgrade` is out-of-lane opt-in only since 2026-12-09). **[Amended
   2026-12-07: eve_start (lab boot) and ecv_register (console registration + discovery poll) precede
   orch_group in both lanes — approval matches by the tag ecv_register assigns.]**
+  **[Amended 2026-12-09, ZTP lane redesign: preconfig_ztp stages at DISCOVERY (before orch_group)
+  so approval auto-applies the staged YAML — see the resolved lane-order note above.]**
   Dependencies: group before approve; approve (real nePk) before deploy; deploy before extras;
   mist_site (site_id) before mist_switch_template vars; mist chain independent of the orch chain
   except ECV registration needs nePks → run mist_site after orch approve.

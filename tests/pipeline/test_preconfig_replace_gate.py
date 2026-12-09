@@ -26,7 +26,8 @@ from pipeline.ctx import BuildContext
 from pipeline.stages import StageIO
 
 from test_orch_extras_execute import FakeTransport, make_ctx, make_io, ok
-from test_preconfig_execute import LIST_URL, ORCH_BASE, detail_of
+from test_preconfig_execute import (GROUP_TREE, GROUP_URL, LIST_URL,
+                                    ORCH_BASE, detail_of)
 
 
 def b64(text: str) -> str:
@@ -101,6 +102,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     assert stale_yaml != fresh  # the diff is real
 
     fake = FakeTransport().add(
+        ok(GROUP_TREE),         # group ensure fast-path (one read)
         ok([staged_row(ctx, "ec01", 71, stale_yaml)]),
         ok(None),               # DELETE stale ec01 row (200 empty = fine)
         ok({"err": None}),      # validate ec01 (replaced)
@@ -115,6 +117,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     assert fake.outcomes == []
     dispatch = [(call["method"], call["url"]) for call in fake.seen]
     assert dispatch == [
+        ("GET", GROUP_URL),
         ("GET", LIST_URL),
         ("DELETE", ORCH_BASE
          + "/gms/appliance/preconfiguration?preconfigId=71"),
@@ -124,7 +127,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
         ("POST", LIST_URL),
     ]
     # the DELETE addressed the STALE row's id
-    delete = fake.seen[1]
+    delete = fake.seen[2]
     assert "preconfigId=71" in delete["url"]
     detail = detail_of(tmp_path)
     ec01 = detail["appliances"][0]
@@ -140,6 +143,7 @@ def test_execute_skips_when_staged_content_is_identical(
     ctx = make_ctx()
     fresh = render(ctx)
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([staged_row(ctx, "ec01", 71, fresh),
             staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]),
     )
@@ -149,6 +153,7 @@ def test_execute_skips_when_staged_content_is_identical(
     assert result.ok, result.summary
     assert fake.outcomes == []
     assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL),
         ("GET", LIST_URL),
     ]
     detail = detail_of(tmp_path)
@@ -162,6 +167,7 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     gate never deletes content it cannot prove is stale."""
     ctx = make_ctx()
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([staged_row(ctx, "ec01", 71, None),
             staged_row(ctx, "ec02", 72, None)]),
     )
@@ -171,7 +177,7 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     assert result.ok, result.summary
     assert fake.outcomes == []
     dispatch = [(call["method"], call["url"]) for call in fake.seen]
-    assert dispatch == [("GET", LIST_URL)]
+    assert dispatch == [("GET", GROUP_URL), ("GET", LIST_URL)]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
     assert "no configData to diff" in detail["appliances"][0]["reason"]
@@ -188,6 +194,7 @@ def test_execute_replaced_row_without_id_refuses(
     row = staged_row(ctx, "ec01", 71, stale_yaml)
     del row["id"]  # no id on the row
     fake = FakeTransport().add(
+        ok(GROUP_TREE),
         ok([row, staged_row(ctx, "ec02", 72, stale_yaml)]),
     )
     io = make_io(tmp_path, fake)
