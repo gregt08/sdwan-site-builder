@@ -323,7 +323,12 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
     return {
         "hostname": ctx.hostnames[appliance],
         "group": ctx.title,              # group-create.json body name
-        "site": ctx.name,                # Mist site name
+        # [Greg 2026-12-09: "the site name is the long name it should
+        # be ORO1"] — applianceInfo.site is the orch appliance-tree
+        # "site" field; the whole fleet keys it by CODE (YOD1, SPR1,
+        # SUN1, TOW1), and the orch_deploy tag join uppercases it.
+        # The long name stays on the Mist site + hostnames.
+        "site": ctx.code,
         "network_role": "non-hub",       # upstream default (lab ECs are spokes)
         "region": str(ctx.manifest.get("region") or "Default"),
         # [Greg 2026-12-08: "the address in the YAML file is not

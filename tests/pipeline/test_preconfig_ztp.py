@@ -211,7 +211,9 @@ def test_rendered_yaml_is_valid_and_shaped(
     info = doc["applianceInfo"]
     assert info["hostname"] == f"Spring-Taylor-{appliance.upper()}"
     assert info["group"] == "Spring"            # group-create.json name
-    assert info["site"] == "Spring-Taylor"
+    # [Greg 2026-12-09] applianceInfo.site is the CODE, matching the
+    # fleet's orch rows (YOD1/SPR1/SUN1/TOW1) — never the long name.
+    assert info["site"] == "SPR1"
     assert info["networkRole"] == "non-hub"
     assert info["region"] == "NorthAmerica"
     loc = info["location"]
