@@ -1,0 +1,405 @@
+"""swg_enable execute — the HPE SSE association that builds SWG tunnels.
+
+[Greg directive 2026-12-09] "when I check HPESSE enable in the interface,
+it should automatically build those SWG tunnels".  This file pins the
+stage's own contracts (verify's ``orch-swg`` read is covered separately
+in test_verify_execute.py):
+
+1. flag off (hpe_sse absent/false) -> stage skips with ZERO calls and no
+   artifact — the checkbox is the whole gate;
+2. dry run -> the plan artifact, zero calls;
+3. connectivity preflight (subscription is org-global baseline) -> a
+   not-connected orch refuses legibly BEFORE any write;
+4. nePk reconciliation BEFORE the association write — an approved list
+   without this site's rows refuses; the nePk is never guessed;
+5. read-merge-write SAFETY: every other site's row rides back VERBATIM
+   (row body and lastUpdateTime untouched) and only the site's missing
+   nePks are appended (priority 1, fresh lastUpdateTime);
+6. fast path: both site nePks already associated -> NO POST at all;
+7. the locations readback tolerates the orch's async tunnel build — an
+   empty array is "orchestration pending", never a failure, and a
+   deployed readback is reported with its gtwan rows.
+
+No network, no secrets: the transport is faked at pipeline.http and
+every fake value is an obvious placeholder.
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipeline.ctx import Appliance, BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import StageIO
+from pipeline.stages import swg_enable
+
+ENV: dict[str, str] = {
+    "ORCH_HOST": "https://orch.example/",
+    "ORCH_API_KEY": "fake-orch-key-swg",
+}
+
+ORCH_BASE = "https://orch.example/gms/rest"
+APPROVED_URL = ORCH_BASE + "/appliance/approved"
+TREE_URL = ORCH_BASE + "/appliance"
+CONNECTIVITY_URL = ORCH_BASE + "/thirdPartyServices/axis/connectivity"
+ASSOCIATION_URL = ORCH_BASE + "/thirdPartyServices/axis/applianceAssociation"
+INTERFACES_URL = ORCH_BASE + "/thirdPartyServices/axis/interfaces"
+LOCATIONS_URL = ORCH_BASE + "/thirdPartyServices/axis/locations"
+
+#: The seven org-wide rows already enabled for OTHER sites (Towson /
+#: Yoder / Sunnyvale / Spring) — verbatim from the live lab read.
+OTHER_SITE_ROWS: list[dict[str, Any]] = [
+    {"nePk": "14.NE", "priority": 1, "lastUpdateTime": 1796329090109},
+    {"nePk": "15.NE", "priority": 1, "lastUpdateTime": 1796329090109},
+    {"nePk": "16.NE", "priority": 1, "lastUpdateTime": 1796329090109},
+    {"nePk": "17.NE", "priority": 1, "lastUpdateTime": 1796433000000},
+    {"nePk": "18.NE", "priority": 1, "lastUpdateTime": 1796433000000},
+    {"nePk": "19.NE", "priority": 1, "lastUpdateTime": 1796496600000},
+    {"nePk": "20.NE", "priority": 1, "lastUpdateTime": 1796496600000},
+]
+NEW_NOW_MS = 1796789678132
+
+
+def orono_manifest(**overrides: Any) -> dict[str, Any]:
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": "2026-12-09T00:00:00Z",
+        "site": {
+            "name": "Orono-Taylor", "code": "ORO1",
+            "address": "168 College Ave", "city": "Orono",
+            "state": "Maine", "zip": "04469",
+            "country_code": "US", "timezone": "America/New_York",
+            "lat": 44.9015188, "lng": -68.6617222,
+            "geocode_needed": False, "notes": "",
+        },
+        "lan": {"cidr": "192.168.25.0/24", "vlan": 25,
+                "gateway": "192.168.25.1",
+                "ec01_ip": "192.168.25.2", "ec02_ip": "192.168.25.3"},
+        "edge_ha": True,
+        "deployment_type": "edge_ha",
+        "region": "NorthAmerica",
+        "ids_mode": "ips_lookaside",
+        "mist_onboarding": True,
+        "hpe_sse": True,
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def make_ctx(**manifest_overrides: Any) -> BuildContext:
+    return BuildContext.from_manifest(orono_manifest(**manifest_overrides))
+
+
+#: The RECONCILED live nePks the approved rows carry (the build-time
+#: 19/20.NE guesses from_manifest allocates must NOT collide with the
+#: scripted other-site rows — reconciliation is the whole point).
+SITE_NEPKS = {"ec01": "21.NE", "ec02": "22.NE"}
+
+
+def approved_rows(ctx: BuildContext) -> list[dict[str, Any]]:
+    return [
+        {"nePk": SITE_NEPKS[app], "uuid": "uuid-" + app,
+         "applianceInfo": {"hostname": ctx.hostnames[app],
+                           "tags": [ctx.expected_tags[app]]}}
+        for app in ctx.appliances
+    ]
+
+
+class FakeTransport:
+    """Records (method, url, body); replays scripted outcomes in order."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+        self.outcomes: list[Any] = []
+
+    def add(self, *outcomes: Any) -> "FakeTransport":
+        self.outcomes.extend(outcomes)
+        return self
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        self.seen.append({
+            "method": request.get_method(),
+            "url": request.full_url,
+            "body": request.data,
+        })
+        if not self.outcomes:
+            return 200, b"{}"
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        _tag, status, body = outcome
+        return status, body
+
+
+def ok(payload: Any) -> tuple[str, int, bytes]:
+    return ("return", 200, json.dumps(payload).encode("utf-8"))
+
+
+def make_io(tmp_path: Path, fake: FakeTransport,
+            dry_run: bool = False) -> StageIO:
+    ledger = CallLedger()
+    providers = {
+        "orch": Provider(name="orch", base=ORCH_BASE,
+                         headers={"X-Auth-Token": ENV["ORCH_API_KEY"]}),
+    }
+    return StageIO(dry_run=dry_run, out_dir=tmp_path / "out",
+                   http=ExecuteHttp(providers, ledger, transport=fake))
+
+
+def connectivity_ok() -> tuple[str, int, bytes]:
+    return ok({"connectivity": 1})
+
+
+def association_rows(*rows: dict[str, Any]) -> tuple[str, int, bytes]:
+    return ok({"enabled": list(rows)})
+
+
+def interfaces_configured() -> tuple[str, int, bytes]:
+    return ok([
+        {"labelId": "18", "something": "configured"},
+        {"labelId": "19", "something": "configured"},
+    ])
+
+
+def locations(rows: Any) -> tuple[str, int, bytes]:
+    return ok(rows)
+
+
+@pytest.fixture(autouse=True)
+def deterministic_now(monkeypatch: pytest.MonkeyPatch):
+    """New-row timestamps are deterministic; no test touches real time."""
+    monkeypatch.setattr(time, "time", lambda: NEW_NOW_MS / 1000.0)
+
+
+# ============================================================== the gate
+def test_flag_off_skips_with_zero_calls(tmp_path: Path) -> None:
+    fake = FakeTransport()
+    ctx = make_ctx(hpe_sse=False)
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is True
+    assert "skipped" in (result.summary or "")
+    assert fake.seen == []
+    assert not (tmp_path / "out" / "swg-enable.json").exists()
+
+
+def test_flag_absent_behaves_like_off(tmp_path: Path) -> None:
+    manifest = orono_manifest()
+    manifest.pop("hpe_sse")
+    fake = FakeTransport()
+    result = swg_enable.run(
+        BuildContext.from_manifest(manifest), make_io(tmp_path, fake))
+    assert result.ok is True and fake.seen == []
+
+
+def test_dry_run_writes_the_plan_only(tmp_path: Path) -> None:
+    fake = FakeTransport()
+    result = swg_enable.run(make_ctx(), make_io(tmp_path, fake, dry_run=True))
+
+    assert result.ok is True
+    assert fake.seen == []
+    plan = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert plan["hpe_sse"] is True
+    assert plan["gtwan_location"] == "ORO1_gtwan"
+
+
+# ========================================================= the preflight
+def test_not_connected_refuses_before_any_write(tmp_path: Path) -> None:
+    fake = FakeTransport().add(
+        ok({"connectivity": 0}),                     # subscription down
+    )
+    result = swg_enable.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert "connectivity" in (result.summary or "")
+    assert "not connected" in (result.summary or "")
+    # nothing was written — the ONE call is the preflight read
+    assert [c["method"] for c in fake.seen] == ["GET"]
+    assert fake.seen[0]["url"] == CONNECTIVITY_URL
+
+
+def test_unreadable_connectivity_refuses(tmp_path: Path) -> None:
+    fake = FakeTransport().add(ok({"unexpected": "shape"}))
+    result = swg_enable.run(make_ctx(), make_io(tmp_path, fake))
+    assert result.ok is False and "not connected" in (result.summary or "")
+
+
+# ====================================================== the reconciliation
+def test_missing_approved_row_refuses_before_the_write(
+        tmp_path: Path) -> None:
+    """An approved list without this site's rows is a loud refusal —
+    the association is never written onto a guessed nePk."""
+    ctx = make_ctx()
+    foreign = [{"nePk": "19.NE", "uuid": "u19",
+                "applianceInfo": {"hostname": "Spring-Taylor-EC01"}}]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(foreign),                                 # approved: no Orono
+        ok([]),                                      # tree join: empty
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert "not found in GET /appliance/approved" in (result.summary or "")
+    urls = [c["url"] for c in fake.seen]
+    assert ASSOCIATION_URL not in urls               # the write never ran
+
+
+# ================================================== the read-merge-write
+def test_union_preserves_other_sites_verbatim(tmp_path: Path) -> None:
+    """THE safety property: existing rows ride back untouched — same
+    bodies, same lastUpdateTime — and only the site's missing nePks
+    are appended with priority 1 and a fresh timestamp."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),                      # approved
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),   # tree join
+        association_rows(*OTHER_SITE_ROWS),          # current: 7 rows
+        ok({}),                                      # the POST ack
+        interfaces_configured(),
+        locations([]),                               # orch builds async
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is True, result.summary
+
+    posts = [c for c in fake.seen if c["method"] == "POST"
+             and c["url"] == ASSOCIATION_URL]
+    assert len(posts) == 1
+    body = json.loads(posts[0]["body"] or b"{}")
+    posted = body["enabled"]
+
+    # every other site's row, byte-identical
+    assert posted[:len(OTHER_SITE_ROWS)] == OTHER_SITE_ROWS
+    # then the two site rows, appended, deterministic timestamps
+    assert posted[len(OTHER_SITE_ROWS):] == [
+        {"nePk": site_pks[0], "priority": 1, "lastUpdateTime": NEW_NOW_MS},
+        {"nePk": site_pks[1], "priority": 1, "lastUpdateTime": NEW_NOW_MS},
+    ]
+    assert len(posted) == len(OTHER_SITE_ROWS) + len(site_pks)
+
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["association"]["added"] == site_pks
+    assert detail["association"]["preserved_other_sites"] is True
+    assert detail["locations"]["state"] == "orchestration pending"
+    assert "orchestration pending" in (result.summary or "")
+
+
+def test_already_associated_is_a_fast_path_no_write(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    current = OTHER_SITE_ROWS + [
+        {"nePk": pk, "priority": 1, "lastUpdateTime": 1796000000000}
+        for pk in site_pks
+    ]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*current),                   # both present already
+        interfaces_configured(),
+        locations([]),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is True
+
+    methods = [(c["method"], c["url"]) for c in fake.seen]
+    assert ("POST", ASSOCIATION_URL) not in methods  # NO write
+    assert ("GET", ASSOCIATION_URL) in methods       # the read happened
+    assert "already associated (no write)" in (result.summary or "")
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["association"]["posted"] is False
+
+
+def test_deployed_locations_report_the_gtwan_rows(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    rows = [
+        {"nepk": site_pks[0], "appliance": "Orono-Taylor-EC01",
+         "labelId": "18", "tunnelId": "tunnel-ec01-18",
+         "locationName": "ORO1_gtwan", "popIps": "198.55.41.1"},
+        {"nepk": site_pks[1], "appliance": "Orono-Taylor-EC02",
+         "labelId": "18", "tunnelId": "tunnel-ec02-18",
+         "locationName": "ORO1_gtwan", "popIps": "198.55.41.5"},
+        {"nepk": site_pks[1], "appliance": "Orono-Taylor-EC02",
+         "labelId": "19", "tunnelId": "tunnel-ec02-19",
+         "locationName": "ORO1_gtwan", "popIps": "198.55.41.5"},
+    ]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS,
+                         *({"nePk": pk, "priority": 1,
+                            "lastUpdateTime": 1796000000000}
+                           for pk in site_pks)),
+        interfaces_configured(),
+        locations(rows),                             # the orch caught up
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is True
+    assert "3 row(s) (3 x ORO1_gtwan)" in (result.summary or "")
+
+    # the locations read is a bare nePk array, exactly the live shape
+    loc_post = [c for c in fake.seen if c["method"] == "POST"
+                and c["url"] == LOCATIONS_URL][0]
+    assert json.loads(loc_post["body"] or b"null") == site_pks
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["locations"]["state"] == "deployed"
+    assert detail["locations"]["gtwan_rows"] == 3
+
+
+def test_unreadable_locations_shape_refuses_legibly(
+        tmp_path: Path) -> None:
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS),
+        ok({}),
+        interfaces_configured(),
+        ok({"not": "a list"}),                        # unreadable readback
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is False
+    assert "unreadable shape" in (result.summary or "")
+
+
+def test_empty_interfaces_read_is_flagged_not_written(
+        tmp_path: Path) -> None:
+    """Org-global config is baseline: an empty read is FLAGGED for the
+    operator, never configured from this stage."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS),
+        ok({}),
+        ok([]),                                      # interfaces empty
+        locations([]),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is True
+    assert "interfaces read empty/unset (flagged, not written)" in (
+        result.summary or "")
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["interfaces"]["configured"] is False
+    assert detail["interfaces"]["read_only"] is True
+    assert "flag" in detail["interfaces"]
+    # nothing but the (flagged) read ever touches the interfaces path
+    ifc_calls = [c for c in fake.seen if c["url"] == INTERFACES_URL]
+    assert [c["method"] for c in ifc_calls] == ["GET"]
