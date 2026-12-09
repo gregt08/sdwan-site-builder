@@ -575,8 +575,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         # drift it can fix, and never silently tolerates it either.
         drift = _site_readback_mismatches(row, body)
         if drift:
-            io.call(STAGE, "mist", "PUT",
-                    _org_path(ctx, f"/sites/{site_id}"),
+            # [Live 2026-12-09, run ca35ed82] Mist's site UPDATE is the
+            # top-level /sites/{site_id} — the org-scoped orgs/{org}/
+            # sites/{id} form 404s (only DEVICE paths are org-scoped).
+            io.call(STAGE, "mist", "PUT", f"/sites/{site_id}",
                     json={key: body.get(key) for key in (
                         "name", "address", "country_code", "timezone",
                         "notes", "latlng") if body.get(key) is not None})

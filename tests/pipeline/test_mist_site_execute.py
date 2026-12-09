@@ -681,7 +681,7 @@ def test_execute_existing_site_drift_is_converged_by_put(
     assert "DRIFTED" in detail["site"]["skip_reason"]
     # the PUT addressed the site and carried the manifest's address
     put = next(call for call in fake.seen if call["method"] == "PUT")
-    assert str(SITE_ID) in put["url"]
+    assert put["url"].endswith(f"/sites/{SITE_ID}")
     import json as _json
     assert _json.loads(put["body"])["address"] == ctx.manifest["site"]["address"]
 
