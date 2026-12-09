@@ -193,12 +193,12 @@ def test_build_by_index_and_lane_override(client: TestClient,
     final = wait_build(client, resp.json()["build_id"])
     assert final["status"] == "ok", final
     assert final["lane"] == "preconfig_ztp"
-    # preconfig_ztp lane = every stage in STAGE_ORDER (11 stages)
+    # preconfig_ztp lane = every stage in STAGE_ORDER (12 stages)
     names = [s["name"] for s in final["stages"]]
     assert names == ["eve_lab", "eve_start", "ecv_register", "orch_group",
                      "appliance_upgrade", "orch_deploy", "preconfig_ztp",
                      "orch_extras", "mist_site", "mist_switch_template",
-                     "console_plan", "verify"]
+                     "console_plan", "vex_console_apply", "verify"]
     assert loaded == names  # every stage really went through load_stage
     # index 1 in code-sorted order = RVB2
     assert final["code"] == "RVB2"

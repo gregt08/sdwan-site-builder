@@ -139,6 +139,17 @@ class TelnetConsole:
                 )
             self._buf += self._recv_some()
 
+    def send_text(self, text: str) -> None:
+        """Raw console text with NO line terminator.
+
+        The burst-typing seam for LONG lines (``vex_console_apply``): a
+        multi-hundred-char key line is sent in short chunks so the console
+        never overruns, then the caller terminates it with
+        :meth:`send_line` ``("")`` (a bare CRLF).  Plain callers keep using
+        :meth:`send_line`, which is unchanged.
+        """
+        self._sock.sendall(text.encode("utf-8"))
+
     def send_line(self, text: str) -> None:
         """One paced console line (CRLF-terminated)."""
         self._sock.sendall(text.encode("utf-8") + b"\r\n")

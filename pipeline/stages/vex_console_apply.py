@@ -1,0 +1,746 @@
+"""Stage — ``vex_console_apply``: fully automated vEX bring-up + Mist join.
+
+Greg's directive (2026-12-09): "The virtual EX joining to mist should be
+automated not manual. Nothing should be manual."  ORO1's first fully-green
+run (888273e9) still adopted the vEX by hand over the telnet console; this
+stage drives that console from the pipeline.
+
+Position: after ``console_plan`` (which STAGES the runbook) and before
+``verify`` (whose ``mist-vex-connected`` check reads the inventory this
+stage converges) — preconfig_ztp lane ONLY (``LANE_ZTP_ONLY_STAGES``), so
+the proven wizard/golden run is untouched.
+
+Three paths, chosen from the live Mist inventory (identity = MAC/model/
+site, NEVER the hostname pre-rename — a VJUNOS row is the box):
+
+1. **fast path (the re-run case):** a VJUNOS row already assigned to this
+   site AND named ``{Site}-vEX`` AND ``connected`` -> ZERO writes (two
+   GETs).  ORO1's adopted vEX lands here.
+2. **converge:** a VJUNOS row for this site that is unnamed and/or
+   unconnected -> ``PUT`` rename (TOP-LEVEL ``/sites/{site_id}/devices/
+   00000000-0000-0000-1000-<mac12>``; the org-scoped form 404s, PR #99)
+   then poll until it is named AND connected (``connected`` dips false for
+   one redial cycle then returns true).  A row already assigned here is
+   never re-assigned; a row assigned to ANOTHER site is never stolen.
+3. **claim / cold adopt:** no row for this site ->
+   - a fresh *unassigned* VJUNOS row (``site_id`` null, not named for
+     another site) is the box that already phoned home: claim it with
+     ``PUT /orgs/{org}/inventory`` ``{"op": "assign", "site_id": ...,
+     "macs": [...], "disable_auto_config": true}`` + rename + poll;
+   - otherwise the box has never joined: fetch the PER-GENERATION
+     outbound-ssh blob (``GET /orgs/{org}/ocdevices/outbound_ssh_cmd``,
+     provider ``mist`` — the Token header is injected by ``pipeline.http``
+     and this stage never reads env), purge any stale stanza, apply the
+     fresh lines with burst typing, ``commit check`` + ``commit``, then
+     poll for the NEW unassigned VJUNOS row and converge it (assign,
+     rename, poll).
+
+Secrets (hard rules, same as ``mist_site`` / ``ecv_register``):
+
+* the blob is a per-generation secret — its lines live in locals and the
+  telnet stream ONLY: never written to an artifact, never logged, never
+  put in a ledger record (the ledger stores method + path, never bodies);
+* console output that may echo a secret line is redacted BEFORE it can
+  reach a summary or an error (:func:`_redact`);
+* the ``delete system phone-home`` line the blob carries syntax-errors on
+  vJunos-switch (no such statement) — it is a no-op and is SKIPPED.
+
+Seams (module-level, monkeypatched by the test suite; the root conftest
+socket fence stays untouched):
+
+* :func:`ssh_exec` — the read-only ``ps`` console-port discovery
+  (delegates to ``eve_start.ssh_exec``; ports change every boot, so they
+  are re-read every run and never cached);
+* :func:`open_console` — the telnet session (the IAC-aware in-repo
+  :class:`pipeline.telnet_console.TelnetConsole`), full interface
+  ``send_line`` / ``send_text`` / ``read_until`` / ``read_until_any`` /
+  ``close``.
+
+Dry run (zero calls, byte-identical across runs): writes
+``vex-adopt-plan.json`` only.  Execute writes the same plan plus
+``vex-adopt-execute.json`` after the live work.
+"""
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from ..ctx import BuildContext
+from . import StageIO, StageResult
+from .console_plan import is_long_line
+from .eve_start import _NAME_RE, _PORT_RE
+from .mist_site import (
+    PURGE_COMMANDS,
+    _find_site,
+    _inventory_rows,
+    _mac12,
+    _org_path,
+    _site_rows,
+)
+
+STAGE = "vex_console_apply"
+
+#: Mist inventory rows for the virtual EX (``model`` value, live-verified).
+VEX_MODEL = "vJUNOS"
+#: Device id pattern for the top-level device PUT (PR #99: the org-scoped
+#: form 404s) — ``00000000-0000-0000-1000-<mac12>``.
+DEVICE_ID_PREFIX = "00000000-0000-0000-1000-"
+
+# ----------------------------------------------------------- console model
+#: Live constants (ORO1 vEX, 2026-12-09): telnet on the EVE host, the
+#: ``root`` lab login, prompt landmarks ``root@<site>-vEX>`` / ``#``.
+CONSOLE_USER = "root"
+CONSOLE_PASSWORD = "root"
+LOGIN_PROMPT = "login:"
+PASSWORD_PROMPT = "Password:"
+PROMPT_SHELL = ">"
+PROMPT_CONF = "#"
+CONSOLE_READ_TIMEOUT_S = 20.0
+LOGIN_ATTEMPTS = 2
+
+#: Burst typing (live-calibrated): the encrypted-password / ssh-rsa /
+#: outbound-ssh secret lines are LONG — 12 chars per 0.5 s, then a settle
+#: before anything else is sent (the vJunos parser corrupts the command
+#: that immediately follows a long key).
+BURST_CHARS = 12
+BURST_DELAY_S = 0.5
+LONG_LINE_CHARS = 80
+SETTLE_SHORT_S = 2.0
+SETTLE_LONG_S = 4.0
+SETTLE_COMMIT_S = 8.0
+
+#: Inventory polls (``connected`` flips within ~2 min / one redial cycle;
+#: a cold phone-home after commit can take longer).
+POLL_INTERVAL_S = 15.0
+POLL_BUDGET_S = 300.0
+COLD_ROW_POLL_BUDGET_S = 600.0
+
+#: The qemu_wrapper ps line (``-t <node name> … -C <port>``), re-read
+#: every run — console ports change on every boot (pitfalls #3).
+_PS_NAME_RE = re.compile(r"-t\s+(\S+)")
+
+#: A blob line the vJunos-switch parser rejects (skipped, never sent).
+PHONE_HOME_MARK = "phone-home"
+
+#: Reply markers that mean a console line was rejected.  Purge deletes are
+#: tolerated as no-ops on a clean box (their replies are never inspected);
+#: blob set-lines and commits ARE gated on this.
+_REJECT_RE = re.compile(
+    r"syntax error|error:|\binvalid\b|unknown (?:command|statement)",
+    re.IGNORECASE,
+)
+#: A line whose TEXT carries credential material — dropped from any
+#: captured console string before it can reach a record or a summary.
+_SECRET_LINE_RE = re.compile(
+    r"password|secret|ssh-rsa|ssh-ecdsa|device-id", re.IGNORECASE
+)
+#: Any long token-shaped run (key material, hashes) inside a kept line.
+_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+
+
+# ------------------------------------------------------------- plan (pure)
+def _plan(ctx: BuildContext) -> dict[str, Any]:
+    """The dry-run adopt plan — context-derived, zero network."""
+    return {
+        "site": ctx.code,
+        "target": ctx.vex_hostname,
+        "lane": "preconfig_ztp only (wizard lane keeps its golden run)",
+        "identity": ("VJUNOS inventory row matched by MAC/model/site — "
+                     "never by hostname before the rename"),
+        "fast_path": {
+            "when": ("a VJUNOS row is assigned to this site, named "
+                     f"{ctx.vex_hostname} (casefold) and connected"),
+            "writes": 0,
+            "calls": ["GET /orgs/{org}/sites", "GET /orgs/{org}/inventory"],
+        },
+        "converge": {
+            "when": "a VJUNOS row for this site is unnamed and/or unconnected",
+            "writes": [
+                f"PUT /sites/<SITE_ID>/devices/{DEVICE_ID_PREFIX}<mac12> "
+                '({"name": <vex_hostname>})  — TOP-LEVEL path; the org-scoped '
+                "form 404s (PR #99)",
+            ],
+            "poll": {"interval_s": POLL_INTERVAL_S,
+                     "budget_s": POLL_BUDGET_S,
+                     "wait_for": "name == vex_hostname AND connected"},
+            "never": "re-purge or re-adopt an already-connected vEX; steal a "
+                     "row assigned to another site",
+        },
+        "cold_path": {
+            "when": "no VJUNOS row for this site and no claimable "
+                    "unassigned row (the box never phoned home)",
+            "blob": {
+                "method": "GET",
+                "path": f"/orgs/{ctx.mist_org_id}/ocdevices/outbound_ssh_cmd",
+                "response_shape": {"cmd": "<set/delete lines>"},
+                "per_generation": True,
+                "secret": "lines live in locals + the telnet stream ONLY — "
+                          "never an artifact, never a log line, never a "
+                          "ledger body (the ledger records path only)",
+                "skip_lines": [f"… {PHONE_HOME_MARK} … (syntax-errors on "
+                               "vJunos-switch; no-op)"],
+            },
+            "console": {
+                "host": "EVE_HOST (eve_lab._ssh_env)",
+                "port": "ps -eo args | grep qemu_wrapper -> -t {name}-vEX "
+                        "-C <port> (re-read every run, never cached)",
+                "sequence": [
+                    "login root/root (tolerates an already-authenticated "
+                    "console)",
+                    "configure",
+                    f"purge first: {'; '.join(PURGE_COMMANDS)} (per-line "
+                    "rejections tolerated as no-ops on a clean box)",
+                    "apply the fresh blob lines (long lines burst-typed: "
+                    f"{BURST_CHARS} chars / {BURST_DELAY_S}s)",
+                    "commit check", "commit",
+                ],
+            },
+            "then": ("poll GET /orgs/{org}/inventory for the NEW unassigned "
+                     "VJUNOS row -> assign -> rename -> poll connected"),
+        },
+        "env_required": ["MIST_TOKEN", "MIST_ORG_ID", "EVE_HOST",
+                         "EVE_SSH_USER", "EVE_SSH_KEY"],
+    }
+
+
+# --------------------------------------------------------- execute seams
+def ssh_exec(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
+    """One ssh command on the EVE host — the live seam (tests monkeypatch).
+
+    Delegates to :func:`eve_start.ssh_exec`, so exactly one ssh
+    implementation exists in the repo.
+    """
+    from . import eve_start
+
+    return eve_start.ssh_exec(command, timeout=timeout)
+
+
+def open_console(host: str, port: int, *, connect_timeout: float = 10.0):
+    """Open the vEX telnet console — the live seam (tests monkeypatch).
+
+    Default implementation is the IAC-aware in-repo client
+    (:class:`pipeline.telnet_console.TelnetConsole`).
+    """
+    from ..telnet_console import TelnetConsole
+
+    return TelnetConsole(host, int(port), connect_timeout=connect_timeout)
+
+
+# ------------------------------------------------------------- redaction
+def _redact(text: Any) -> str:
+    """Console/error text with every credential-bearing line removed.
+
+    Two layers (the ``ecv_register`` echo-suppression rule, adapted):
+    a line mentioning password/secret/key/device-id material is DROPPED
+    outright, and any long token-shaped run left in a kept line is blanked.
+    Never raises — a redaction failure must never swallow the original
+    failure path.
+    """
+    try:
+        kept: list[str] = []
+        for raw_line in str(text).splitlines():
+            if not raw_line.strip():
+                continue
+            if _SECRET_LINE_RE.search(raw_line):
+                continue
+            kept.append(_LONG_TOKEN_RE.sub("<REDACTED>", raw_line))
+        return "\n".join(kept)
+    except Exception:  # pragma: no cover - defensive
+        return "<console output redacted>"
+
+
+def _console_failure(exc: BaseException, *, host: str, port: Any) -> ValueError:
+    """A console ``TimeoutError``/``OSError`` -> a redacted :class:`ValueError`.
+
+    ``TelnetConsole.read_until``'s TimeoutError embeds the raw console tail;
+    at blob-apply time that tail can carry an echoed secret line, so it is
+    redacted HERE — before it can reach a summary, a ledger error field or
+    ``report.json`` — and re-raised as the ValueError ``run()`` maps to a
+    failed StageResult.
+    """
+    tail = _redact(exc) or f"{type(exc).__name__} (console output redacted)"
+    return ValueError(
+        f"console interaction with the vEX at {host}:{port} failed: "
+        f"{tail} "
+        "— the console tail is redacted before it can reach any record"
+    )
+
+
+# ----------------------------------------------------------- pure helpers
+def _is_vex_row(row: dict[str, Any]) -> bool:
+    return str(row.get("model") or "").strip().casefold() == VEX_MODEL.casefold()
+
+
+def _row_name(row: dict[str, Any]) -> str:
+    return str(row.get("name") or "").strip()
+
+
+def _named_for(row: dict[str, Any], ctx: BuildContext) -> bool:
+    """The row already carries THIS site's vEX hostname (casefold)."""
+    return _row_name(row).casefold() == ctx.vex_hostname.strip().casefold()
+
+
+def _connected(row: dict[str, Any]) -> bool:
+    value = row.get("connected")
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1"}
+    return bool(value)
+
+
+def _require_mac(row: dict[str, Any]) -> str:
+    mac = _mac12(row.get("mac"))
+    if not mac:
+        raise ValueError(
+            "a vJUNOS inventory row carries no readable MAC "
+            f"(model={row.get('model')!r}, name={row.get('name')!r}) — "
+            "the assign/rename address the box BY MAC and this stage never "
+            "guesses one"
+        )
+    return mac
+
+
+def _blob_lines(payload: Any) -> list[str]:
+    """The fresh outbound-ssh blob as console lines (secret stays local).
+
+    Loud refusal on an unreadable shape — sending a half-read blob to the
+    console would be worse than not adopting at all.  The
+    ``delete system phone-home`` line is SKIPPED (it syntax-errors on
+    vJunos-switch and is a no-op).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(
+            "GET /orgs/{org}/ocdevices/outbound_ssh_cmd answered an "
+            f"unusable shape ({type(payload).__name__}) — refusing to drive "
+            "a console from an unreadable blob (values never recorded)"
+        )
+    cmd = payload.get("cmd")
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise ValueError(
+            "GET /orgs/{org}/ocdevices/outbound_ssh_cmd carries no 'cmd' "
+            f"string (keys: {sorted(payload)}) — no fresh stanza to apply "
+            "(values never recorded)"
+        )
+    lines: list[str] = []
+    for raw in cmd.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if PHONE_HOME_MARK in line:
+            continue
+        lines.append(line)
+    if not lines:
+        raise ValueError(
+            "the fresh outbound-ssh blob contained no applicable lines "
+            "(only blanks / the phone-home no-op) — refusing to purge the "
+            "box with nothing to apply (values never recorded)"
+        )
+    return lines
+
+
+def _is_long_line(line: str) -> bool:
+    return is_long_line(line) or len(line) > LONG_LINE_CHARS
+
+
+# ------------------------------------------------------------- polling
+def _poll_ready(io: StageIO, ctx: BuildContext, site_id: str, mac: str,
+                *, budget: float, interval: float) -> tuple[dict[str, Any], int]:
+    """Poll inventory until the box is named for this site AND connected.
+
+    Budget/expiry are parameters so gate tests can pin them to 0 — the
+    sleeps are REAL seconds in tests (the suite's rule).
+    """
+    attempts = 0
+    deadline = time.monotonic() + budget
+    last: dict[str, Any] | None = None
+    while True:
+        attempts += 1
+        rows = _inventory_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+        last = next((r for r in rows
+                     if _mac12(r.get("mac")) == mac), None)
+        if last is not None and _named_for(last, ctx) and _connected(last):
+            return last, attempts
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(interval)
+    raise ValueError(
+        f"vEX {mac} never became named+connected within {budget:.0f}s "
+        f"({attempts} poll(s)) — last readback: "
+        f"name={(last or {}).get('name')!r}, connected="
+        f"{(last or {}).get('connected')!r}, site_id="
+        f"{(last or {}).get('site_id')!r} (a missing row means the box "
+        "never phoned home; nothing is renamed or approved blind)"
+    )
+
+
+def _poll_new_row(io: StageIO, ctx: BuildContext, known_macs: set[str],
+                  *, budget: float, interval: float
+                  ) -> tuple[dict[str, Any], int]:
+    """Poll for the NEW unassigned VJUNOS row the committed box phones in.
+
+    ``VJUNOS + unassigned + fresh`` (MAC not seen before the console work,
+    ``site_id`` null, never named for ANOTHER site) — that row's MAC is the
+    identity for the assign/rename.
+    """
+    attempts = 0
+    deadline = time.monotonic() + budget
+    while True:
+        attempts += 1
+        rows = _inventory_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+        for row in rows:
+            if not _is_vex_row(row) or row.get("site_id"):
+                continue
+            mac = _mac12(row.get("mac"))
+            if not mac or mac in known_macs:
+                continue
+            name = _row_name(row)
+            if name and name.casefold() != ctx.vex_hostname.strip().casefold():
+                continue  # some other site's named row — never claimed
+            return row, attempts
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(interval)
+    raise ValueError(
+        f"no NEW unassigned {VEX_MODEL} row appeared in GET "
+        f"/orgs/{{org}}/inventory within {budget:.0f}s "
+        f"({attempts} poll(s)) of the console commit — the box never "
+        "phoned home (check its outbound-ssh reachability); nothing is "
+        "assigned blind"
+    )
+
+
+# ------------------------------------------------------------ console work
+def _send(session: Any, line: str, *, long_line: bool = False) -> None:
+    """One console write, paced the way the live box needs.
+
+    A LONG line is burst-typed (``send_text`` chunks of :data:`BURST_CHARS`
+    then the CRLF the bursts withheld) when the client exposes the raw-text
+    seam; every other client gets one ``send_line``.  The settle after the
+    write is what keeps the vJunos parser from corrupting the next line.
+    """
+    send_text = getattr(session, "send_text", None)
+    if long_line and send_text is not None:
+        for start in range(0, len(line), BURST_CHARS):
+            send_text(line[start:start + BURST_CHARS])
+            time.sleep(BURST_DELAY_S)
+        session.send_line("")  # the terminator the bursts withheld
+    else:
+        session.send_line(line)
+    time.sleep(SETTLE_LONG_S if long_line else SETTLE_SHORT_S)
+
+
+def _expect(session: Any, *, host: str, port: Any) -> str:
+    """Read to the configure prompt; a timeout/OSError is redacted first."""
+    try:
+        return session.read_until(PROMPT_CONF, CONSOLE_READ_TIMEOUT_S)
+    except (TimeoutError, OSError) as exc:
+        raise _console_failure(exc, host=host, port=port) from None
+
+
+def _login(session: Any, *, host: str, port: Any) -> None:
+    """Get to a prompt: login root/root, or adopt an already-open console.
+
+    An idle getty prints its prompt ONCE, so the session is nudged with a
+    bare newline first (the ``eve_start``/``ecv_register`` rule).
+    """
+    session.send_line("")
+    try:
+        span = session.read_until_any(
+            [LOGIN_PROMPT, PROMPT_SHELL, PROMPT_CONF],
+            CONSOLE_READ_TIMEOUT_S)
+    except (TimeoutError, OSError) as exc:
+        raise _console_failure(exc, host=host, port=port) from None
+    if LOGIN_PROMPT not in span:
+        return  # already authenticated (an earlier session's login persists)
+    try:
+        session.send_line(CONSOLE_USER)
+        session.read_until_any([PASSWORD_PROMPT, LOGIN_PROMPT],
+                               CONSOLE_READ_TIMEOUT_S)
+        session.send_line(CONSOLE_PASSWORD)
+        session.read_until_any([PROMPT_SHELL, PROMPT_CONF],
+                               CONSOLE_READ_TIMEOUT_S)
+    except (TimeoutError, OSError) as exc:
+        raise _console_failure(exc, host=host, port=port) from None
+
+
+def _discover_port(ctx: BuildContext) -> int:
+    """The vEX console port from ``ps`` — re-read every run, never cached."""
+    status, out, err = ssh_exec("ps -eo args | grep qemu_wrapper | "
+                                "grep -v grep")
+    if status != 0:
+        raise ValueError(
+            f"ps console-port probe failed (exit {status}) on the EVE host: "
+            f"{_redact(err or out)}"
+        )
+    for line in out.splitlines():
+        name_match = _PS_NAME_RE.search(line)
+        port_match = _PORT_RE.search(line)
+        if not name_match or not port_match:
+            continue
+        name = name_match.group(1)
+        if _NAME_RE["vex"].search(name) and ctx.name.lower() in name.lower():
+            return int(port_match.group(1))
+    raise ValueError(
+        f"no running qemu_wrapper console line matches the vEX node "
+        f"({ctx.name}-vEX, site {ctx.name!r}) in ps — the node is not "
+        "running: run eve_start first (console ports are re-read from ps "
+        "every run and never cached)"
+    )
+
+
+def _drive_console(ctx: BuildContext, host: str, port: int,
+                   blob_lines: list[str]) -> dict[str, Any]:
+    """Login -> configure -> purge -> fresh blob -> commit, on the console.
+
+    Only the COLD path reaches here: an already-connected vEX is never
+    re-purged (rule 4).  Every captured string is redacted before it can
+    leave this function.
+    """
+    session = None
+    try:
+        try:
+            session = open_console(host, int(port))
+            _login(session, host=host, port=port)
+            _send(session, "configure")
+            _expect(session, host=host, port=port)
+            # ---- purge first: stale Mist stanza (tolerate rejections) --
+            for command in PURGE_COMMANDS:
+                _send(session, command)
+                _expect(session, host=host, port=port)
+            # ---- apply the FRESH blob (secret lines: sent, never kept) -
+            applied = 0
+            secret_lines = 0
+            for line in blob_lines:
+                long_line = _is_long_line(line)
+                if _SECRET_LINE_RE.search(line):
+                    secret_lines += 1
+                _send(session, line, long_line=long_line)
+                reply = _expect(session, host=host, port=port)
+                if _REJECT_RE.search(reply):
+                    raise ValueError(
+                        f"the vEX console rejected blob line "
+                        f"{applied + 1}/{len(blob_lines)} "
+                        f"({len(line)} chars, content redacted): "
+                        f"{_redact(reply)[:200]}"
+                    )
+                applied += 1
+            # ---- commit in the same session after every set-line -------
+            _send(session, "commit check")
+            reply = _expect(session, host=host, port=port)
+            if _REJECT_RE.search(reply):
+                raise ValueError(
+                    "commit check FAILED on the vEX console: "
+                    f"{_redact(reply)[:300]}")
+            _send(session, "commit")
+            reply = _expect(session, host=host, port=port)
+            if _REJECT_RE.search(reply):
+                raise ValueError(
+                    "commit FAILED on the vEX console: "
+                    f"{_redact(reply)[:300]}")
+            time.sleep(SETTLE_COMMIT_S)
+            return {
+                "console": f"{host}:{port}",
+                "purged": len(PURGE_COMMANDS),
+                "blob_lines": len(blob_lines),
+                "blob_lines_applied": applied,
+                "secret_lines": secret_lines,
+                "committed": True,
+                "note": ("blob line TEXTS never recorded — counts only "
+                         "(per-generation secret)"),
+            }
+        except (TimeoutError, OSError) as exc:
+            raise _console_failure(exc, host=host, port=port) from None
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # pragma: no cover - best-effort
+                pass
+
+
+# ------------------------------------------------------------- mutations
+def _assign(io: StageIO, ctx: BuildContext, site_id: str, mac: str) -> None:
+    io.call(STAGE, "mist", "PUT", _org_path(ctx, "/inventory"),
+            json={"op": "assign", "site_id": site_id, "macs": [mac],
+                  "disable_auto_config": True})
+
+
+def _rename(io: StageIO, ctx: BuildContext, site_id: str, mac: str) -> None:
+    io.call(STAGE, "mist", "PUT",
+            f"/sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac}",
+            json={"name": ctx.vex_hostname})
+
+
+# -------------------------------------------------------------- execute
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Live converge (two GETs on the happy re-run path, writes only when
+    the box actually needs them).
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded)
+    or :class:`ValueError` (legible refusal / loud failure diagnostics).
+    """
+    sites = _site_rows(io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
+    site = _find_site(sites, ctx.name)
+    if site is None or not site.get("id"):
+        seen = ", ".join(sorted({str(r.get("name") or "<no name>")
+                                 for r in sites})) or "<empty>"
+        raise ValueError(
+            f"no Mist site named {ctx.name!r} in GET /orgs/{{org}}/sites "
+            f"(names seen: {seen}) — mist_site must land before this stage "
+            "adopts the vEX into it"
+        )
+    site_id = str(site["id"])
+
+    rows = _inventory_rows(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+    vex_rows = [row for row in rows if _is_vex_row(row)]
+    known_macs = {mac for mac in (_mac12(r.get("mac")) for r in vex_rows)
+                  if mac}
+    base: dict[str, Any] = {
+        "site": ctx.code, "site_id": site_id, "model": VEX_MODEL,
+        "target": ctx.vex_hostname, "writes": [],
+    }
+
+    assigned = [row for row in vex_rows
+                if str(row.get("site_id") or "") == site_id]
+    if assigned:
+        # Prefer the row already carrying our name; otherwise the only one.
+        row = next((r for r in assigned if _named_for(r, ctx)), assigned[0])
+        mac = _require_mac(row)
+        if _named_for(row, ctx) and _connected(row):
+            return {
+                **base, "mode": "fast-path", "mac": mac,
+                "vex": {"name": _row_name(row), "connected": True,
+                        "site_id": str(row.get("site_id") or "")},
+                "skip_reason": (
+                    "vEX already assigned, named and connected — zero "
+                    "writes (the normal re-run)"),
+            }
+        # Converge: assign is already done for this row; rename and/or poll.
+        detail = {**base, "mode": "converge", "mac": mac}
+        if not _named_for(row, ctx):
+            _rename(io, ctx, site_id, mac)
+            detail["writes"].append("rename")
+        ready, attempts = _poll_ready(
+            io, ctx, site_id, mac,
+            budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
+        detail["poll_attempts"] = attempts
+        detail["vex"] = {"name": _row_name(ready), "connected": True,
+                         "site_id": str(ready.get("site_id") or "")}
+        return detail
+
+    foreign = [row for row in vex_rows if str(row.get("site_id") or "")]
+    if foreign:
+        owners = sorted({str(row.get("site_id")) for row in foreign})
+        raise ValueError(
+            f"the only {VEX_MODEL} inventory row(s) are assigned to "
+            f"other site(s) {owners} — this site has no vEX row and this "
+            "stage never steals one (unassign it first if it is really "
+            "this box)"
+        )
+
+    claimable = [row for row in vex_rows
+                 if not row.get("site_id")
+                 and (not _row_name(row) or _named_for(row, ctx))]
+    if claimable:
+        # The box phoned home but was never assigned: claim it — no console.
+        row = claimable[0]
+        mac = _require_mac(row)
+        detail = {**base, "mode": "claim", "mac": mac}
+        _assign(io, ctx, site_id, mac)
+        detail["writes"].append("assign")
+        _rename(io, ctx, site_id, mac)
+        detail["writes"].append("rename")
+        ready, attempts = _poll_ready(
+            io, ctx, site_id, mac,
+            budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
+        detail["poll_attempts"] = attempts
+        detail["vex"] = {"name": _row_name(ready), "connected": True,
+                         "site_id": str(ready.get("site_id") or "")}
+        return detail
+
+    return _cold_adopt(ctx, io, site_id, known_macs, base)
+
+
+def _cold_adopt(ctx: BuildContext, io: StageIO, site_id: str,
+                known_macs: set[str], base: dict[str, Any]) -> dict[str, Any]:
+    """The never-adopted box: fresh blob -> console -> commit -> converge."""
+    # The blob is a PER-GENERATION secret: fetched here, held in locals,
+    # sent to the console, then dropped.  Never logged, never written.
+    blob = io.call(STAGE, "mist", "GET",
+                   _org_path(ctx, "/ocdevices/outbound_ssh_cmd"))
+    lines = _blob_lines(blob)
+    del blob
+
+    from . import eve_lab  # lazy: dry-run never loads the ssh transport
+
+    host, _user, _key_path = eve_lab._ssh_env()
+    port = _discover_port(ctx)
+    console_detail = _drive_console(ctx, host, port, lines)
+    del lines
+
+    row, attempts = _poll_new_row(
+        io, ctx, known_macs,
+        budget=COLD_ROW_POLL_BUDGET_S, interval=POLL_INTERVAL_S)
+    mac = _require_mac(row)
+    detail = {**base, "mode": "cold-adopt", "mac": mac,
+              "console": console_detail, "row_poll_attempts": attempts}
+    _assign(io, ctx, site_id, mac)
+    detail["writes"].append("assign")
+    _rename(io, ctx, site_id, mac)
+    detail["writes"].append("rename")
+    ready, ready_attempts = _poll_ready(
+        io, ctx, site_id, mac,
+        budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
+    detail["poll_attempts"] = ready_attempts
+    detail["vex"] = {"name": _row_name(ready), "connected": True,
+                     "site_id": str(ready.get("site_id") or "")}
+    return detail
+
+
+# ------------------------------------------------------------- reporting
+def _summary(detail: dict[str, Any]) -> str:
+    mode = detail.get("mode")
+    if mode == "fast-path":
+        return (f"vEX {detail['vex']['name']!r} already assigned, named and "
+                "connected — zero writes (fast path)")
+    parts = [f"vEX converged via {mode}: mac {detail['mac']}"]
+    console = detail.get("console")
+    if console:
+        parts.append(
+            f"console {console['console']}: {console['purged']} purge "
+            f"delete(s), {console['blob_lines_applied']}/{console['blob_lines']}"
+            " fresh blob line(s) applied (text withheld), commit ok")
+    parts.append(f"writes: {', '.join(detail['writes']) or 'none'}")
+    parts.append(f"named+connected after {detail.get('poll_attempts', 0)} "
+                 "poll(s)")
+    return "; ".join(parts)
+
+
+def run(ctx: BuildContext, io: StageIO) -> StageResult:
+    """Write ``vex-adopt-plan.json`` (+ ``vex-adopt-execute.json`` live)."""
+    if not ctx.manifest.get("mist_onboarding", True):
+        return StageResult(STAGE, True, [], "mist_onboarding=false — stage "
+                           "skipped")
+    artifacts = [io.write_json("vex-adopt-plan.json", _plan(ctx))]
+    dry_summary = (
+        f"vEX adopt plan for {ctx.vex_hostname}: fast path = already "
+        "assigned+named+connected (zero writes); cold path fetches the "
+        "per-generation blob and drives the console (secrets never "
+        "recorded)")
+    if io.dry_run:
+        return StageResult(STAGE, True, artifacts, dry_summary)
+
+    from ..http import HttpCallError  # lazy: dry-run never loads it
+
+    try:
+        detail = _execute(ctx, io)
+    except (HttpCallError, ValueError) as exc:
+        # io.call already recorded the failed attempt in the ledger; the
+        # mapped (redacted) error text rides the summary, plan stays put.
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("vex-adopt-execute.json", detail))
+    return StageResult(STAGE, True, artifacts, _summary(detail))
