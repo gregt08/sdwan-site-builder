@@ -866,14 +866,36 @@ def _execute(ctx: BuildContext, io: StageIO,
             "tag": tags[appliance],
         }
         stale = existing_rows.get(name.lower())
-        if stale is not None and _staged_yaml(stale) is not None \
-                and _staged_yaml(stale) != rendered[appliance]:
-            # content changed -> replace the staged row (the orch has
-            # no update verb: DELETE then re-create is the only path)
+        stale_yaml = _staged_yaml(stale) if stale is not None else None
+        # [live 2026-12-10, rows 9/10 after build c0844a20] the row's
+        # autoApply FLAG is part of the diff: rows staged by the
+        # autoApply=false era carry YAML identical to the fresh render,
+        # and a name/content skip would silently leave apply-upon-
+        # discovery OFF (approval alone never applies — readbacks:
+        # taskstatus 0 / completionstatus False after a green approve).
+        # The orch has no update verb, so a flag mismatch REPLACES the
+        # row (delete + re-create).  Act only on an EXPLICIT autoApply
+        # key — readable metadata; rows whose shape leaves the flag
+        # unknown keep the historical skip (no blind deletes).
+        flag_mismatch = (
+            stale is not None and "autoApply" in stale
+            and bool(stale["autoApply"]) is not AUTO_APPLY
+        )
+        content_differs = (stale_yaml is not None
+                           and stale_yaml != rendered[appliance])
+        if content_differs or flag_mismatch:
+            # content or apply-mode changed -> replace the staged row
+            # (the orch has no update verb: DELETE then re-create is
+            # the only path)
             _delete_preconfig(io, stale)
             entry["action"] = "replaced"
-            entry["reason"] = "staged preconfig content differs from " \
-                               "the render (delete + re-create)"
+            entry["reason"] = (
+                "staged preconfig content differs from "
+                "the render (delete + re-create)" if content_differs
+                else "staged preconfig autoApply flag differs from "
+                     "the render's AUTO_APPLY (delete + re-create — "
+                     "the orch has no update verb)"
+            )
         elif stale is not None:
             entry["action"] = "skipped"
             entry["reason"] = (
@@ -958,8 +980,8 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     skipped = len(entries) - created - replaced
     if replaced and not created:
         return (f"content refresh: {replaced} preconfig(s) REPLACED "
-                f"(staged YAML differed from the render), {skipped} "
-                f"skipped (list-gate)")
+                f"(staged content or autoApply flag differed from the "
+                f"render), {skipped} skipped (list-gate)")
     if replaced:
         return (f"execute: {created} preconfig(s) staged, {replaced} "
                 f"REPLACED (content changed), {skipped} skipped "
