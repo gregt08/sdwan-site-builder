@@ -70,6 +70,7 @@ VRRP_URL = ORCH_BASE + "/appliance/rest"
 OVERLAY_URL = ORCH_BASE + "/gms/overlays/association"
 IDS_URL = ORCH_BASE + "/ids/state"
 LICENSE_URL = ORCH_BASE + "/license/portal/appliance"
+SSE_URL = ORCH_BASE + "/thirdPartyServices/axis/applianceAssociation"
 SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
 INVENTORY_URL = MIST_BASE + f"/orgs/{MIST_ORG}/inventory"
 
@@ -308,6 +309,9 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                                # ids state
         ok(staged_license_rows(ctx)),                          # license
+        ok({"enabled": [                                       # hpe sse
+            {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}
+            for pk in ctx.ne_pks]}),
     ])
     if ctx.manifest.get("mist_onboarding", True):
         outcomes.append(ok([YODER_ROW, site_row(ctx)]))        # sites
@@ -333,6 +337,7 @@ def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
         OVERLAY_URL,
         IDS_URL,
         LICENSE_URL,
+        SSE_URL,
         SITES_URL,
         INVENTORY_URL,
     ]
@@ -354,22 +359,22 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         ("GET", url) for url in edge_ha_dispatch(ctx)
     ]
 
-    # ---- ledger: 12 GETs, reconcile reads unstamped, rest stamped
+    # ---- ledger: 13 GETs, reconcile reads unstamped, rest stamped
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 13))
+    assert [call["seq"] for call in calls] == list(range(1, 14))
     assert all(call["ok"] for call in calls)
     assert all(call["method"] == "GET" for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation reads
     assert "nePk_source" not in calls[1]           # (approved list + tree)
     # orch records carry the stamp: aggregate for site-level checks,
     # per-appliance for the VRRP reads; the Mist calls carry no nePk.
-    assert all(call["nePk_source"] == "allocated" for call in calls[2:6])
+    assert all(call["nePk_source"] == "allocated" for call in calls[2:7])
     assert calls[5]["nePk_source"] == "allocated"   # vrrp ec01
     assert calls[6]["nePk_source"] == "allocated"   # vrrp ec02
     assert all(call["nePk_source"] == "allocated"
-               for call in calls[7:10])             # site-level aggregate
-    assert "nePk_source" not in calls[10]           # mist sites
-    assert "nePk_source" not in calls[11]           # mist inventory
+               for call in calls[7:11])             # site-level aggregate
+    assert "nePk_source" not in calls[11]           # mist sites
+    assert "nePk_source" not in calls[12]           # mist inventory
 
     # ---- per-check detail --------------------------------------------
     detail = verify_detail(tmp_path)
@@ -382,8 +387,8 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
     assert [c["id"] for c in checks] == [
         "orch-appliance-state", "orch-group-region", "orch-cluster",
         "orch-vrrp", "orch-tunnels", "orch-ids-state", "orch-license",
-        "mist-site-readback", "mist-ecv-connected", "mist-vex-connected",
-        "lab-identity",
+        "orch-swg", "mist-site-readback", "mist-ecv-connected",
+        "mist-vex-connected", "lab-identity",
     ]
     assert all(c["status"] == "pass" for c in checks[:-1])
     assert checks[-1]["status"] == "skipped"
@@ -408,15 +413,21 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         "19.NE": "staged (tier + adv_sec mirror the manifest)",
         "20.NE": "staged (tier + adv_sec mirror the manifest)",
     }
-    assert f"site_id {SITE_ID}" in checks[7]["observed"]
-    assert checks[8]["observed"] == {
+    # [Greg 2026-12-09] the HPE SSE association readback: both site nePks
+    # in the org-wide 'enabled' list (swg_enable's write, verified)
+    assert checks[7]["observed"] == {
+        "site_pks_associated": {"19.NE": True, "20.NE": True},
+        "enabled_rows": 2, "missing": [],
+    }
+    assert f"site_id {SITE_ID}" in checks[8]["observed"]
+    assert checks[9]["observed"] == {
         "ec01": f"site_id {SITE_ID}", "ec02": f"site_id {SITE_ID}"}
-    assert checks[9]["observed"] == \
+    assert checks[10]["observed"] == \
         f"row 'Spring-Taylor-vEX' found, site_id {SITE_ID}"
 
     assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
     assert result.summary == (
-        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "12 check(s): 11 pass, 0 fail, 1 skipped (read-only GETs only)")
     # no secret VALUE anywhere in the artifacts
     for path in (tmp_path / "out").glob("*.json"):
         text = path.read_text(encoding="utf-8")
@@ -441,10 +452,10 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert fake.outcomes == []          # EVERY check still ran
-    assert len(fake.seen) == 12         # no early exit after the failure
+    assert len(fake.seen) == 13         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
-        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "12 check(s): 10 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-group-region")
 
     detail = verify_detail(tmp_path)
@@ -593,14 +604,14 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert SITES_URL not in urls and INVENTORY_URL not in urls
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 11
     detail = verify_detail(tmp_path)
     ids = [c["id"] for c in detail["checks"]]
     assert "mist-site-readback" not in ids
     assert "mist-ecv-connected" not in ids
     assert "mist-vex-connected" not in ids
     assert result.summary == (
-        "8 check(s): 7 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "9 check(s): 8 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
@@ -616,14 +627,14 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     urls = [call["url"] for call in fake.seen]
     assert CLUSTER_URL not in urls
     assert all("url=vrrp" not in url for url in urls)
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 10
     detail = verify_detail(tmp_path)
     statuses = {c["id"]: c["status"] for c in detail["checks"]}
     assert "orch-cluster" not in statuses
     assert statuses["orch-vrrp"] == "skipped"
     assert statuses["mist-ecv-connected"] == "pass"
     assert result.summary == (
-        "10 check(s): 8 pass, 0 fail, 2 skipped (read-only GETs only)")
+        "11 check(s): 9 pass, 0 fail, 2 skipped (read-only GETs only)")
 
 
 def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
@@ -710,14 +721,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert result.artifacts == ["verify-checklist.json"]
     assert result.summary == (
-        "11 verification item(s) across "
+        "12 verification item(s) across "
         "orchestrator/cluster/vrrp/regions/tunnels/mist")
     assert io.calls == []
     assert not (tmp_path / "out" / "verify-execute.json").exists()
     checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
                            .read_text(encoding="utf-8"))
     assert checklist["live_probes"] == "out of scope — dry-run artifact only"
-    assert len(checklist["checks"]) == 11
+    assert len(checklist["checks"]) == 12
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
@@ -830,7 +841,8 @@ def test_lane_stage_sets() -> None:
     assert stages_for_lane("wizard") == tuple(
         name for name in STAGE_ORDER
         if name not in ("preconfig_ztp", "mist_switch_template",
-                        "appliance_upgrade", "vex_console_apply"))
+                        "appliance_upgrade", "vex_console_apply",
+                        "swg_enable"))
     assert stages_for_lane(None) == stages_for_lane("wizard")
     # canonical order pins preconfig between orch_deploy and orch_extras,
     # mist_switch_template between mist_site and console_plan.
@@ -902,7 +914,7 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
                                     "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_extras", "mist_site", "mist_switch_template",
+        "orch_extras", "swg_enable", "mist_site", "mist_switch_template",
         "console_plan", "vex_console_apply", "verify",
     ]
 
@@ -991,7 +1003,7 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
                                     "orch_deploy",
                                     "preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "orch_extras", "mist_site", "mist_switch_template",
+        "orch_extras", "swg_enable", "mist_site", "mist_switch_template",
         "console_plan", "vex_console_apply", "verify",
     ]
     by_name = {stage["name"]: stage for stage in report["stages"]}

@@ -581,6 +581,9 @@ def test_execute_build_happy_path_report(
              "licenseRequest": {"fx": orch_extras.build_license_grant(
                  ctx, app)["body"]["license"]["fx"]}}
             for app in ctx.appliances]),                       # license
+        ok({"enabled": [                                   # hpe sse
+            {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}
+            for pk in ctx.ne_pks]}),
         ok([{"id": "site-yoder", "name": "Yoder-Taylor"}, site_match]),  # sites
         ok([{"name": ctx.vex_hostname, "site_id": "site-spr1",
              "mac": "02:00:04:aa:bb:cc"}]),                    # inventory
@@ -608,10 +611,10 @@ def test_execute_build_happy_path_report(
     assert report["dry_run"] is False
     # 8 eve ssh interactions + 11 read-only verify GETs (the ecv check
     # skips: the chunk-9 manifest carries no appliance_macs)
-    assert report["landed_calls"] == 20
+    assert report["landed_calls"] == 21
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 8 + ["verify"] * 12   # +1: verify tree nePk join
+        ["eve_lab"] * 8 + ["verify"] * 13   # +SSE: verify orch-swg read
     assert all(call["method"] == "GET" for call in report["calls"][8:])
     stage = report["stages"][0]
     assert stage["ok"] is True
@@ -621,7 +624,7 @@ def test_execute_build_happy_path_report(
     assert "eve-lab-execute.json" in report["artifacts"]
     verify_stage = report["stages"][2]
     assert verify_stage["ok"] is True
-    assert "11 check(s): 9 pass, 0 fail, 2 skipped" in verify_stage["summary"]
+    assert "12 check(s): 10 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
     assert len(fake.execs) == 7 and len(fake.puts) == 1

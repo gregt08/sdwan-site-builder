@@ -193,12 +193,13 @@ def test_build_by_index_and_lane_override(client: TestClient,
     final = wait_build(client, resp.json()["build_id"])
     assert final["status"] == "ok", final
     assert final["lane"] == "preconfig_ztp"
-    # preconfig_ztp lane = every stage in STAGE_ORDER (12 stages)
+    # preconfig_ztp lane = every stage in STAGE_ORDER (13 stages)
     names = [s["name"] for s in final["stages"]]
     assert names == ["eve_lab", "eve_start", "ecv_register", "orch_group",
                      "appliance_upgrade", "orch_deploy", "preconfig_ztp",
-                     "orch_extras", "mist_site", "mist_switch_template",
-                     "console_plan", "vex_console_apply", "verify"]
+                     "orch_extras", "swg_enable", "mist_site",
+                     "mist_switch_template", "console_plan",
+                     "vex_console_apply", "verify"]
     assert loaded == names  # every stage really went through load_stage
     # index 1 in code-sorted order = RVB2
     assert final["code"] == "RVB2"
@@ -889,7 +890,7 @@ def test_appliance_tags_ui_contract() -> None:
     ec01_at = card.index('data-field="ec01_tag"')
     assert '"ha-only"' not in card[ec01_at:ec01_at + 400]
 
-    payload_fn = _function_source(script, "payload")
+    payload_fn = _function_source(script, "payloadOf")
     assert "out.appliance_tags = tags" in payload_fn
     assert 'String(s.tag1 || "")' in payload_fn
     # ec02 tag only rides for non-standalone — same appliance set the
