@@ -441,7 +441,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                             params={"cached": "false"})
         except NotFound:
             payload = None
-        pair = _cluster_pair_in_list(payload, ctx.ne_pks)
+        # [Live 2026-12-09, ORO1 verify] match by the RECONCILED pair
+        # — the build-time guesses (19/20.NE for ORO1) match SPR1's
+        # live cluster and the check false-positives.
+        pair = _cluster_pair_in_list(payload, ne_pks)
         members = pair is not None
         record(
             "orch-cluster", "pass" if members else "fail",
@@ -517,9 +520,11 @@ def _execute(ctx: BuildContext, io: StageIO,
         for pk in buckets[name]:
             if pk not in union:
                 union.append(pk)
-    payload_ne_pks = [str(pk) for pk in ids_raw.get("nePks") or []
-                      ] if isinstance(ids_raw, dict) else []
-    union_ok = sorted(payload_ne_pks) == sorted(union)
+    # [Live 2026-12-09, ORO1 verify] the live orch keeps the payload's
+    # nePks list EMPTY — the four bucket arrays are the source of truth;
+    # the gate is the site pair being present in the union (the old
+    # payload-equality assumed a fixture shape and could never pass).
+    union_ok = all(pk in union for pk in site_pks)
     bucket_of = {pk: next((name for name in _IDS_BUCKETS
                            if pk in buckets[name]), None)
                  for pk in site_pks}
