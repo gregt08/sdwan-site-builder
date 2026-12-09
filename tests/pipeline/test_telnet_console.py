@@ -287,3 +287,20 @@ def test_send_line_is_crlf_terminated_and_close_is_idempotent() -> None:
     client.close()
     client.close()          # close is best-effort, never raises
     assert wire.closed is True
+
+
+def test_read_span_preserves_the_trailing_prompt_space() -> None:
+    """[ALP1 2026-12-09 live evidence] the operator prompt is
+    ``silverpeak-9341c8 > `` — the stage's ``'> ' in first`` adopt test
+    needs the trailing space the pattern consumed.  ``span.strip()``
+    ate it, the adopt test failed, and the live stage fell into the
+    credential branch at an ALREADY-AUTHENTICATED console (sending
+    'admin' as a command).  The span keeps everything from its first
+    printable char through the end of the pattern."""
+    client, _wire = connect(
+        [b"\x1b]0;alpharetta-taylor-ecv01\x07\r\r\n"
+         b"\rsilverpeak-9341c8 > "])
+    first = client.read_until_any(["login:", "> ", " #"], timeout=1.0)
+    assert first.endswith("silverpeak-9341c8 > ")
+    assert "> " in first                 # the adopt test, live shape
+    assert "login:" not in first
