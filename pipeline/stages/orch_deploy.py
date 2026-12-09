@@ -123,6 +123,9 @@ _VRRP_ENVELOPE_KEYS: tuple[str, ...] = ("vrrp", "data", "rows", "instances")
 _VRRP_RUNTIME_KEYS: frozenset[str] = frozenset({
     "uptime", "masterip", "master_transitions", "vmac", "vipowner",
     "priorityState", "masterState",
+    # [Live 2026-12-09, ORO1 verify] the readback carries mode "master"
+    # while the desired row holds the empty POST default — runtime.
+    "mode",
 })
 
 #: Keys a ``GET /cluster?clusterName=`` readback may carry its members
