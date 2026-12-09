@@ -124,7 +124,9 @@ def test_site_vars_get_merge_put_artifact() -> None:
     artifact = mist_switch_template.build_site_vars(ctx)
     assert artifact["method"] == "PUT"
     assert artifact["mode"] == "get-merge-put"
-    assert artifact["path"] == f"/orgs/{ctx.mist_org_id}/sites/<SITE_ID>"
+    # [Live 2026-12-09, run 0710d815] site-detail endpoints are
+    # top-level — org-scoped 404s.
+    assert artifact["path"] == "/sites/<SITE_ID>"
     assert artifact["body"] == {"vars": {"site_vlan": "248"}}  # lan vlan as str
     assert "MERGE" in artifact["note"]           # never overwrite other vars
     assert "{{site_vlan}}" in artifact["note"]   # ties it to the template

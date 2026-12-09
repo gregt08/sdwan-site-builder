@@ -59,7 +59,9 @@ MIST_BASE = "https://api.mistsys.com/api/v1"
 
 TEMPLATES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/networktemplates"
 SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
-SITE_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites/" + "{site_id}"
+# [Live 2026-12-09, run 0710d815] site-DETAIL endpoints are
+# top-level /sites/{id} — org-scoped 404s.
+SITE_URL = MIST_BASE + "/sites/{site_id}"
 
 TEMPLATE_ID = "tpl-uuid-chunk8"
 TEMPLATE_NAME = "SPR1-vEX-Baseline"
