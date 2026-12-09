@@ -359,3 +359,69 @@ def test_execute_systeminfo_non_settle_error_fails_at_once(
     assert "HTTP 500" in result.summary
     assert sleeps == []                      # no settle retry at all
     assert len(fake.seen) == 3               # exactly one systemInfo GET
+
+
+# --------------------------------------------- live reply-shape calibrations
+def test_execute_client_key_object_shape_parses(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    """[Live 2026-12-09] POST /upgradeAppliances replies a JSON OBJECT
+    ``{"clientKey": "…"}`` — not a bare string.  The stage must accept
+    both shapes (the bare string stays covered by the flow tests)."""
+    ctx = pin_target(make_ctx(), "9.7.2.1_110353")
+    monkeypatch.setattr(appliance_upgrade.time, "sleep",
+                        lambda _s: None)
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(tree_rows()),
+        ok(system_info("9.6.4.1_107377")),
+        ok(system_info("9.6.4.1_107377")),
+        ok(RELEASE),
+        ok("one-time-portal-token"),
+        ok({"clientKey": "guid-obj-shape"}),   # the live orch's object
+        ok(COMPLETED_TASKS),
+        ok(system_info("9.7.2.1_110353")),
+        ok(system_info("9.7.2.1_110353")),
+    )
+    io = make_io(tmp_path, fake)
+    result = appliance_upgrade.run(ctx, io)
+
+    assert result.ok, result.summary
+    detail = detail_json(tmp_path)
+    assert detail["guid"] == "guid-obj-shape"
+    assert fake.outcomes == []
+
+
+def test_execute_completed_without_success_is_a_failure(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    """[Live 2026-12-09, clientKey 00dfd3f2…] a FAILED upgrade reports
+    taskStatus 'COMPLETED' with completionStatus FALSE and the failure
+    text in result — the poll must name it, never spin to expiry."""
+    ctx = pin_target(make_ctx(), "9.7.2.1_110353")
+    monkeypatch.setattr(appliance_upgrade.time, "sleep",
+                        lambda _s: None)
+    dead_task = [{"nepk": "19.NE", "taskStatus": "COMPLETED",
+                  "completionStatus": False,
+                  "result": "Failed to upgrade appliance: Failed to "
+                            "upgrade image.: ERROR: Cannot perform "
+                            "operation during image installation."}]
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(tree_rows()),
+        ok(system_info("9.6.4.1_107377")),
+        ok(system_info("9.6.4.1_107377")),
+        ok(RELEASE),
+        ok("token"),
+        ok("guid-1"),
+        ok(dead_task),
+    )
+    io = make_io(tmp_path, fake)
+    result = appliance_upgrade.run(ctx, io)
+
+    assert result.ok is False
+    assert "Cannot perform operation during image installation" \
+        in result.summary
+    assert "post-verify" not in result.summary  # failed in the poll,
+    # not after it — the ec01 post-verify systemInfo never dispatched
+    systeminfo_calls = [call for call in fake.seen
+                        if "/systemInfo?" in call["url"]]
+    assert len(systeminfo_calls) == 2  # only the two pre-check reads

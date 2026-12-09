@@ -111,6 +111,23 @@ def _system_version(payload: Any) -> str:
     return ""
 
 
+def _client_key(payload: Any) -> str:
+    """The dispatch guid from ``POST /upgradeAppliances``.
+
+    [Live calibration 2026-12-09, ORO1] the orch replies a JSON OBJECT —
+    ``{"clientKey": "00dfd3f2-…"}`` — while the raw-text fallback also
+    accepts a bare-string reply.  A 200 without a guid is still refused
+    (the stage cannot poll a task it cannot address).
+    """
+    if isinstance(payload, str):
+        return payload.strip()
+    if isinstance(payload, dict):
+        value = payload.get("clientKey")
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
 def _task_rows(payload: Any) -> list[dict[str, Any]]:
     """Normalize ``GET /action/status`` to its task-row list."""
     if isinstance(payload, list):
@@ -128,6 +145,13 @@ def _task_failure(rows: list[dict[str, Any]]) -> str | None:
         status = str(row.get("taskStatus") or "")
         if status in ("FAILED", "ERROR", "CANCELLED"):
             return str(row.get("result") or status)
+        # [Live calibration 2026-12-09, ORO1 clientKey 00dfd3f2…] the
+        # orch reports a FAILED upgrade as taskStatus "COMPLETED" with
+        # completionStatus FALSE and the failure text in ``result`` —
+        # without this arm the poll spins to expiry on a dead task.
+        if (status == "COMPLETED"
+                and not bool(row.get("completionStatus"))):
+            return str(row.get("result") or "completed without success")
     return None
 
 
@@ -289,7 +313,7 @@ def _run_body(ctx: BuildContext, io: StageIO) -> StageResult:
         )
 
     # ---- 3. dispatch the upgrade (install + reboot) ----------------------
-    guid = _call(io, "POST", "/upgradeAppliances", json={
+    payload = _call(io, "POST", "/upgradeAppliances", json={
         "nePks": [ne_pks[app] for app in stale],
         "version": target,
         "installOption": "install_reboot",
@@ -297,12 +321,13 @@ def _run_body(ctx: BuildContext, io: StageIO) -> StageResult:
         "usingUrl": False,
         "randomString": token.strip(),  # transit only — never recorded
     })
-    if not isinstance(guid, str) or not guid.strip():
+    guid = _client_key(payload)
+    if not guid:
         raise ValueError(
-            "POST /upgradeAppliances returned no clientKey guid — cannot "
-            "poll the upgrade task; inspect the orch action log"
+            f"POST /upgradeAppliances returned no clientKey guid (reply "
+            f"shape: {type(payload).__name__}) — cannot poll the upgrade "
+            "task; inspect the orch action log"
         )
-    guid = guid.strip()
 
     # ---- 4. poll the task rows until every stale box is done --------------
     rows: list[dict[str, Any]] = []
