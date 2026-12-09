@@ -661,9 +661,32 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # orch once, via the Mist UI / POST).  Missing -> legible failure,
     # never a guess.
     registration_detail: list[dict[str, Any]] = []
+    # [Live 2026-12-09, run 3796e178] an appliance that already PHONED
+    # HOME (its MAC sits in the org inventory) is ALREADY registered —
+    # the orch apply 500s "Device is already registered. Call DELETE
+    # /mist/release before re-registering."  Read the inventory FIRST
+    # and skip the apply for adopted MACs; a release+re-register is an
+    # operator decision, never a stage action.
+    adopted = set()
+    for inv_row in _inventory_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory"))):
+        row_mac = _mac12(inv_row.get("mac"))
+        if row_mac:
+            adopted.add(row_mac)
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
+        if macs[appliance] in adopted:
+            registration_detail.append({
+                "appliance": appliance, "nePk": ne_pk,
+                "code_received": False, "applied": False,
+                "skip_reason": (
+                    "MAC already in the org inventory — the appliance "
+                    "already adopted; the orch refuses a redundant "
+                    "apply (500 'already registered')"),
+                "nePk_source": source,
+            })
+            continue
         payload = io.call(STAGE, "orch", "GET", "/mist/registration-code")
         code = _registration_code(payload)
         if code is None:
