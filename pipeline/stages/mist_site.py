@@ -711,6 +711,24 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                   params={"nePk": ne_pk, "url": "mist/registration"},
                   json={"code": code})
         except HttpCallError as exc:
+            # [Live 2026-12-09, run 5d3f5bbc] the orch 500s with
+            # "Device is already registered. Call DELETE /mist/release
+            # before re-registering." when the apply is redundant — that
+            # response IS the readback proving the registration landed;
+            # record the skip (a release+re-register stays an operator
+            # decision) and let the inventory gate wait for the
+            # phone-home.
+            if "already registered" in str(exc):
+                registration_detail.append({
+                    "appliance": appliance, "nePk": ne_pk,
+                    "code_received": True, "applied": False,
+                    "skip_reason": (
+                        "the orch reports the device is ALREADY "
+                        "REGISTERED — the apply is redundant (500); "
+                        "the Mist phone-home may still be pending"),
+                    "nePk_source": source,
+                })
+                continue
             raise _scrub_apply_error(exc, code, io, before) from None
         registration_detail.append({
             "appliance": appliance, "nePk": ne_pk,

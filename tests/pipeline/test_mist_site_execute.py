@@ -797,6 +797,43 @@ def test_execute_missing_manifest_macs_fails_before_any_call(
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
 
+def test_execute_redundant_apply_500_is_a_skip(
+        tmp_path: Path) -> None:
+    """[Live 2026-12-09, run 5d3f5bbc] the orch 500s 'already
+    registered' on a redundant apply — that response proves the
+    registration landed; the stage records the skip and lets the
+    inventory gate wait for the phone-home."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),             # broadcastCli
+        ok(INVENTORY_PRE_REG),   # adopted-gate: MACs not phoned home
+        ok({"registrationCode": JWT_EC01}),
+        http_error(500, b"Device is already registered. Call DELETE "
+                        b"/mist/release before re-registering."),
+        ok({"registrationCode": JWT_EC02}),
+        http_error(500, b"Device is already registered. Call DELETE "
+                        b"/mist/release before re-registering."),
+        ok([]),               # inventory gate — MACs still pending
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False       # the inventory gate waits, honestly
+    assert "not in GET /orgs/{org}/inventory yet" in result.summary
+    detail_probe = (tmp_path / "out" / "mist-site-execute.json")
+    assert not detail_probe.exists()   # failed before the detail write
+    # both applies were consumed as SKIPS (no crash, no scrub needed)
+    assert fake.outcomes == []
+    # the 500 text rode the ledger (no code value inside to scrub)
+    assert all("already registered" in str(call.get("error") or "")
+               for call in io.calls if call.get("error"))
+
+
 def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
     """A MAC Mist does not know yet -> wait for the registration to land
     (re-run later); never PUT a MAC that is not in inventory."""
