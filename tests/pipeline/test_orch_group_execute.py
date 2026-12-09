@@ -570,3 +570,96 @@ def test_create_without_id_resolves_via_tree_readback(
     assert [call["url"].rsplit("/", 1)[-1] for call in fake.seen] == [
         "group", "new", "group", "discovered",
     ]
+
+
+# ------------------------------------- [ALP1 2026-12-09] portal-relay fix
+#: The exact live failure body from run dca56625 (HTTP 400 at the first
+#: approve of a JUST-registered box): the orch reaches a fresh appliance
+#: through the cloud-relay portal websocket, whose DH handshake is still
+#: negotiating seconds after registration.
+DH_BODY = (b"Unable to Connect to the appliance null: null: null "
+           b"Rest request was interrupted by PortalWebSocketException: "
+           b"[GET] /systemInfo?_=25326780 messageID: a9b15aa5 "
+           b"exception: PortalWS: DH key exchange is not completed")
+
+
+def test_approve_portal_relay_handshake_settles_and_succeeds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ALP1 world: the first approve 400s on the relay handshake,
+    the settle retry lands the nePk, and the run continues — the failed
+    attempt stays in the ledger as evidence."""
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_INTERVAL_S", 0.0)
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),                      # 1 group tree
+        ok({"id": "16.Network"}),           # 2 group create
+        ok(DISCOVERED_ROWS),                 # 3 discovered read
+        http_error(400, DH_BODY),            # 4 approve ec01: DH not ready
+        ok("19.NE"),                        # 5 settle retry: approved
+        ok("20.NE"),                        # 6 approve ec02
+        ok([]),                              # 7 discovered re-read
+        ok({"result": True}),                # 8 region POST
+        ok(REGION_MAP),                      # 9 region readback
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert "readback verified" in result.summary
+    # TWO approve POSTs for ec01 (the settle attempt + the success)
+    approve_urls = [call["url"] for call in fake.seen if "approve?" in call["url"]]
+    assert approve_urls == [
+        ORCH_BASE + "/appliance/discovered/approve?id=91",
+        ORCH_BASE + "/appliance/discovered/approve?id=91",
+        ORCH_BASE + "/appliance/discovered/approve?id=92",
+    ]
+    # the ledger records the failed settle attempt, then the success
+    failed = [call for call in io.calls if not call["ok"]]
+    assert len(failed) == 1
+    assert "DH key exchange" in failed[0]["error"]
+    assert [call["seq"] for call in io.calls] == list(range(1, 10))
+
+
+def test_approve_relay_never_settles_fails_legibly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relay handshake that never completes inside the budget is a
+    loud, NAMED failure — never a silent spin and never mislabeled."""
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_BUDGET_S", 0.0)
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),
+        ok({"id": "16.Network"}),
+        ok(DISCOVERED_ROWS),
+        http_error(400, DH_BODY),            # never settles
+        ok("19.NE"),                         # never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "portal-relay" in result.summary
+    assert "cloud-relay handshake" in result.summary
+    assert "Check portal connectivity" in result.summary
+    # the ec02 approve and the region POST never dispatched
+    assert fake.outcomes != []
+
+
+def test_approve_non_relay_error_fails_at_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 400 that is NOT the relay handshake (e.g. 'discovery id not
+    found') fails immediately — a genuine approval error must never
+    burn the settle budget."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(orch_group.time, "sleep",
+                        lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_BUDGET_S", 300.0)
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),
+        ok({"id": "16.Network"}),
+        ok(DISCOVERED_ROWS),
+        http_error(400, b"discovery id 91 not found"),
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert sleeps == []                      # no settle retry at all
+    assert len(fake.seen) == 4               # exactly one approve POST
