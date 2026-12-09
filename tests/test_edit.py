@@ -261,10 +261,16 @@ def test_edit_interface_mode_site_roundtrip(client: TestClient):
 
 def test_edit_interface_mode_keeps_own_lan(client: TestClient):
     base = site()
+    # [ALP1 2026-12-09] a LAN-only interface spec is now rejected (the
+    # orch refuses a LAN-only inline-router body) — the round-trip
+    # fixture carries a WAN row like every legal router-mode site.
     base["interfaces"] = [
         {"name": "lan0", "role": "lan", "vlan": 40,
          "cidr": "192.168.40.0/24", "dhcp": False, "gateway": None,
          "label": "", "vrrp": True, "vip": ""},
+        {"name": "wan0", "role": "wan", "vlan": 92,
+         "cidr": "", "dhcp": True, "gateway": None,
+         "label": "LOCAL_INET", "vrrp": False, "vip": ""},
     ]
     base.pop("vrrp", None)
     assert save(client, base).status_code == 200

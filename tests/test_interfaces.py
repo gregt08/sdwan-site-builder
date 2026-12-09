@@ -1035,3 +1035,23 @@ def test_frontend_blank_cards_never_block_a_save() -> None:
     assert "blank card(s) skipped." in html
     assert "validation errors on " in html
     assert "Not saved — fix the validation errors below." not in html
+
+
+def test_lan_only_interface_mode_is_rejected(tmp_path: Path) -> None:
+    """[ALP1 2026-12-09, run 5a51fd91] interface mode with ONLY a LAN
+    row: the orch refuses the deployment body ("Must provide both LAN
+    side and WAN side interfaces for inline router mode") — the spec
+    must fail validation BEFORE any live call."""
+    rows = [dict(r) for r in INTERFACES if r["role"] == "lan"]
+    site = iface_site(interfaces=rows)
+    errs = iface_errors(site, tmp_path)
+    assert "interfaces" in errs, errs
+    assert any("at least one WAN interface is required" in m
+               for m in errs["interfaces"]), errs["interfaces"]
+
+
+def test_wan_row_present_passes_the_router_mode_gate(
+        tmp_path: Path) -> None:
+    """The baseline (LAN + WAN rows) never trips the new gate."""
+    errs = iface_errors(iface_site(), tmp_path)
+    assert "interfaces" not in errs, errs

@@ -274,16 +274,30 @@ def _interface_wan_address(ctx: BuildContext, appliance: Appliance,
     Reuses the proven ``_wan_address`` shape; appliance IPs come from the
     manifest (nexthop ``.1``, ec01 ``.30``, ec02 ``.31``).
     """
-    net = ipaddress.ip_network(str(row.get("cidr")), strict=False)
-    ec01_ip = str(row.get("ec01_ip") or (net.network_address + 30))
-    ec02_ip = str(row.get("ec02_ip") or (net.network_address + 31))
+    # [ALP1 2026-12-09] a DHCP WAN row may carry a BLANK cidr — the
+    # wire provides the address.  The dhcpv4 shape below zeroes the
+    # statics anyway, so only the link's fallback fields need a blank
+    # shape (never a crashing ip_network('')).
+    cidr_text = str(row.get("cidr") or "").strip()
+    net = (ipaddress.ip_network(cidr_text, strict=False)
+           if cidr_text else None)
+    if net is not None:
+        ec01_ip = str(row.get("ec01_ip") or (net.network_address + 30))
+        ec02_ip = str(row.get("ec02_ip") or (net.network_address + 31))
+        subnet = str(net)
+        nexthop = str(row.get("nexthop") or (net.network_address + 1))
+    else:
+        ec01_ip = str(row.get("ec01_ip") or "")
+        ec02_ip = str(row.get("ec02_ip") or "")
+        subnet = ""
+        nexthop = str(row.get("nexthop") or "")
     link = WanLink(
         name=str(row.get("label") or ""),
         vlan=_interface_vlan(row),
-        subnet=str(net),
+        subnet=subnet,
         ec01_ip=ec01_ip,
         ec02_ip=ec02_ip,
-        nexthop=str(row.get("nexthop") or (net.network_address + 1)),
+        nexthop=nexthop,
     )
     address = _wan_address(
         appliance, link, ctx.label_id(_peer_label(ctx, appliance, link.name)),
