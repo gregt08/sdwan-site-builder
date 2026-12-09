@@ -17,7 +17,7 @@ from pipeline.ctx import BuildContext
 from pipeline.stages import StageIO
 
 from test_orch_extras_execute import (  # the shared seam
-    FakeTransport, make_ctx, make_io, ok,
+    FakeTransport, http_error, make_ctx, make_io, ok,
 )
 
 
@@ -265,3 +265,97 @@ def test_execute_join_uses_tag_fallback_and_tree(
     entries = detail["ne_pk"]["appliances"]
     assert [e["match_field"] for e in entries] == ["tag", "tag"]
     assert [e["nePk"] for e in entries] == ["19.NE", "20.NE"]
+
+
+# ------------------------------------------- the just-approved settle race
+#: The live ORO1 failure body (run 62cafbcbe032…, 2026-12-09): the orch
+#: 500s the systemInfo read while the box is still settling out of
+#: 'discovered' — seconds after orch_group approved it.
+DISCOVERED_500_BODY = (b"Internal error while fetching system info for "
+                       b"discovered appliance")
+
+
+def test_execute_systeminfo_settles_through_just_approved_race(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    """The ORO1 world: the first systemInfo read 500s on the
+    just-approved race, the settle retry lands the version, and the
+    upgrade proceeds — the failed attempt stays in the ledger."""
+    ctx = pin_target(make_ctx(), "9.7.2.1_110353")
+    monkeypatch.setattr(appliance_upgrade, "SYSTEMINFO_RETRY_INTERVAL_S",
+                        0.0)
+    monkeypatch.setattr(appliance_upgrade.time, "sleep",
+                        lambda _s: None)  # the poll loop never waits
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(tree_rows()),
+        http_error(500, DISCOVERED_500_BODY),  # ec01: still 'discovered'
+        ok(system_info("9.6.4.1_107377")),      # ec01 settle retry
+        ok(system_info("9.6.4.1_107377")),      # ec02 first read
+        ok(RELEASE),
+        ok("one-time-portal-token"),
+        ok("guid-4fc1135e"),
+        ok(COMPLETED_TASKS),
+        ok(system_info("9.7.2.1_110353")),      # post-verify ec01
+        ok(system_info("9.7.2.1_110353")),      # post-verify ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = appliance_upgrade.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert "upgraded 2 appliance(s) to 9.7.2.1_110353" in result.summary
+    assert fake.outcomes == []
+    # the ledger records the failed settle attempt, then the success
+    failed = [call for call in io.calls if not call["ok"]]
+    assert len(failed) == 1
+    assert "discovered appliance" in failed[0]["error"]
+    info_urls = [call["url"] for call in fake.seen
+                 if "/systemInfo?" in call["url"]]
+    assert len(info_urls) == 5  # 2 reads for ec01 (settle) + 1 ec02 + 2 post
+
+
+def test_execute_systeminfo_never_settles_fails_legibly(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    """A box the orch never reconciles out of 'discovered' inside the
+    budget is a loud, NAMED failure — never a silent spin."""
+    ctx = pin_target(make_ctx(), "9.7.2.1_110353")
+    monkeypatch.setattr(appliance_upgrade, "SYSTEMINFO_RETRY_BUDGET_S",
+                        0.0)
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(tree_rows()),
+        http_error(500, DISCOVERED_500_BODY),  # never settles
+        ok(system_info("9.6.4.1_107377")),     # never reached
+    )
+    io = make_io(tmp_path, fake)
+    result = appliance_upgrade.run(ctx, io)
+
+    assert result.ok is False
+    assert "just-approved settle error" in result.summary
+    assert "reconciling" in result.summary
+    # the version read for ec02 and every later call never dispatched
+    assert fake.outcomes != []
+
+
+def test_execute_systeminfo_non_settle_error_fails_at_once(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    """A 500 that is NOT the just-approved race (the orch itself is
+    broken) fails immediately — a genuine systemInfo error must never
+    burn the settle budget."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(appliance_upgrade.time, "sleep",
+                        lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(appliance_upgrade, "SYSTEMINFO_RETRY_BUDGET_S",
+                        300.0)
+    ctx = pin_target(make_ctx(), "9.7.2.1_110353")
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(tree_rows()),
+        http_error(500, b"orch exploded"),
+    )
+    io = make_io(tmp_path, fake)
+    result = appliance_upgrade.run(ctx, io)
+
+    assert result.ok is False
+    assert "HTTP 500" in result.summary
+    assert sleeps == []                      # no settle retry at all
+    assert len(fake.seen) == 3               # exactly one systemInfo GET

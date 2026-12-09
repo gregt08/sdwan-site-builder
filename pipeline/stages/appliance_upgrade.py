@@ -51,6 +51,17 @@ if TYPE_CHECKING:  # pragma: no cover
 
 STAGE = "appliance_upgrade"
 
+#: GET /systemInfo on a JUST-APPROVED box can 500 — the orch's own
+#: message labels the box "discovered" while its approval is still
+#: settling internally (live ORO1 run 62cafbcbe032…, 2026-12-09: the
+#: call 500'd seconds after orch_group approved, and the SAME call
+#: answered 200 on a live probe minutes later).  That is a SETTLE
+#: condition, not a refusal: retry within a budget.  Every other error
+#: fails at once — a genuine systemInfo failure must never spin.
+SYSTEMINFO_TRANSIENT_MARKERS: tuple[str, ...] = ("discovered appliance",)
+SYSTEMINFO_RETRY_BUDGET_S = 300.0
+SYSTEMINFO_RETRY_INTERVAL_S = 15.0
+
 #: Poll cadence for the upgrade task (image download + install + reboot
 #: of an HA pair takes tens of minutes live).
 _POLL_SECONDS = 30
@@ -122,6 +133,41 @@ def _task_failure(rows: list[dict[str, Any]]) -> str | None:
 
 def _call(io: StageIO, method: str, path: str, **kwargs: Any) -> Any:
     return io.call(STAGE, "orch", method, path, **kwargs)
+
+
+def _system_info_with_settle(io: StageIO, appliance: Appliance,
+                             ne_pk: str) -> Any:
+    """``GET /systemInfo?nePk=…``, settling through the just-approved race.
+
+    Each attempt is ledger-recorded (``io.call`` records before it
+    raises), so the full retry history rides the report's call log.
+    Raises the underlying :class:`~pipeline.http.HttpCallError` for any
+    non-transient failure, or a legible :class:`ValueError` when the
+    budget expires on the settle marker alone.
+    """
+    from ..http import HttpCallError
+
+    deadline = time.monotonic() + SYSTEMINFO_RETRY_BUDGET_S
+    while True:
+        try:
+            return _call(io, "GET", "/systemInfo",
+                          params={"nePk": ne_pk})
+        except HttpCallError as exc:
+            text = str(exc).lower()
+            if not any(marker in text for marker in
+                       SYSTEMINFO_TRANSIENT_MARKERS):
+                raise
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    f"GET /systemInfo for {appliance} ({ne_pk}) kept "
+                    f"failing for {SYSTEMINFO_RETRY_BUDGET_S:.0f}s with "
+                    f"the just-approved settle error ({exc}) — the orch "
+                    "never finished reconciling the box out of "
+                    "'discovered'. Check the orch's portal relay to the "
+                    "box, then re-run (idempotent: boxes already at the "
+                    "target are skipped)"
+                ) from exc
+            time.sleep(SYSTEMINFO_RETRY_INTERVAL_S)
 
 
 def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
@@ -209,7 +255,7 @@ def _run_body(ctx: BuildContext, io: StageIO) -> StageResult:
     stale: list[Appliance] = []
     for appliance in ctx.appliances:
         version = _system_version(
-            _call(io, "GET", "/systemInfo", params={"nePk": ne_pks[appliance]}))
+            _system_info_with_settle(io, appliance, ne_pks[appliance]))
         current[appliance] = version
         if version != target:
             stale.append(appliance)
@@ -285,7 +331,7 @@ def _run_body(ctx: BuildContext, io: StageIO) -> StageResult:
     after: dict[Appliance, str] = {}
     for appliance in stale:
         version = _system_version(
-            _call(io, "GET", "/systemInfo", params={"nePk": ne_pks[appliance]}))
+            _system_info_with_settle(io, appliance, ne_pks[appliance]))
         after[appliance] = version
         if version != target:
             raise ValueError(
