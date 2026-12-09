@@ -100,27 +100,28 @@ def build_switch_template(ctx: BuildContext) -> dict[str, Any]:
         "method": "POST",
         "base": ctx.mist_base,
         "path": f"/orgs/{ctx.mist_org_id}/networktemplates",
+        # [Live 2026-12-09, run a2cede1c] POST /networktemplates
+        # takes the fields FLAT — the nested network_template envelope
+        # draws 400 "NetworkTemplate name cannot be empty".
         "body": {
-            "network_template": {
-                "name": template_name(ctx),
-                "networks": {
-                    LAB_CORE: {"vlan_id": LAB_CORE_VLAN},
-                    # Site VLAN filled from the site-scoped {{site_vlan}}
-                    # variable (mist-site-vars.json), never a literal.
-                    ctx.code: {"vlan_id": "{{site_vlan}}"},
+            "name": template_name(ctx),
+            "networks": {
+                LAB_CORE: {"vlan_id": LAB_CORE_VLAN},
+                # Site VLAN filled from the site-scoped {{site_vlan}}
+                # variable (mist-site-vars.json), never a literal.
+                ctx.code: {"vlan_id": "{{site_vlan}}"},
+            },
+            "port_usages": {
+                "trunk": {"all_networks": True},
+                "trunk-native-labcore": {
+                    "all_networks": True,
+                    "port_network": LAB_CORE,
                 },
-                "port_usages": {
-                    "trunk": {"all_networks": True},
-                    "trunk-native-labcore": {
-                        "all_networks": True,
-                        "port_network": LAB_CORE,
-                    },
-                    f"access-{ctx.code.lower()}": {
-                        "port_network": ctx.code,
-                        "stp_edge": True,
-                    },
+                f"access-{ctx.code.lower()}": {
+                    "port_network": ctx.code,
+                    "stp_edge": True,
                 },
-            }
+            },
         },
         "note": f"org-level template '{template_name(ctx)}'; the site network "
                 f"reads {{{{{SITE_VLAN_VAR}}}}} — set it with "

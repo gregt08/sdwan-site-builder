@@ -332,8 +332,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         f"Token {ENV['MIST_TOKEN']}"
 
     # ---- bodies -------------------------------------------------------
-    # the create body is exactly the dry-run artifact's (the stage's
-    # existing body shape — {"network_template": {...}})
+    # the create body is exactly the dry-run artifact's (FLAT — the
+    # nested network_template envelope 400s live, run a2cede1c)
     assert json.loads(seen[1]["body"]) == \
         mist_switch_template.build_switch_template(ctx)["body"]
     # the PUT body is the FRESH row with the stage var merged in — every
