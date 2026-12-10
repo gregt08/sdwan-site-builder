@@ -154,6 +154,15 @@ MAC_SETTLE_INTERVAL_S = 10.0
 CLUSTER_SETTLE_BUDGET_S = 300.0
 CLUSTER_SETTLE_INTERVAL_S = 15.0
 
+#: [ALP1 3b2065e5/28214713, 2026-12-10] deployment apply leaves the
+#: boxes ``rebootRequired: true`` and NOTHING in the chain acted on
+#: it — a half-activated box never completes its portal license
+#: check-in (live: both ALP boxes granted, licenses.fx stuck at 0/
+#: empty through a full 16-min settle poll while ORO's activated pair
+#: shows the grant).  The stage reboots pending boxes via the
+#: appliance's own passthrough POST and waits for the flag to clear.
+RB_SETTLE_BUDGET_S = 600.0
+RB_SETTLE_INTERVAL_S = 30.0
 
 class SourcePayloadMissing(FileNotFoundError):
     """Raised when a proven reference payload is absent from scratch."""
@@ -1346,6 +1355,83 @@ def _build_edge_ha_group_body(ctx: BuildContext,
     }
 
 
+def _rb_pending(
+    io: StageIO,
+    ne_pks: Mapping[str, str],
+    sources: Mapping[str, str],
+    aggregate_source: str,
+) -> dict[str, Any]:
+    """Re-activate appliances the deployment left ``rebootRequired``
+    and wait (bounded) for the flag to clear.
+
+    A box holding un-activated config never completes its portal
+    license check-in (live ALP1), so downstream stages operate on a
+    half-activated appliance.  Idempotent: no pending flag -> a single
+    ``GET /appliance``, zero restarts, zero sleeps.
+    """
+    def _rows() -> list[dict[str, Any]]:
+        # through _call: the ledger record carries nePk_source like
+        # every other post-reconciliation read
+        return _approved_rows(
+            _call(io, aggregate_source, "GET", "/appliance"))
+
+    detail: dict[str, Any] = {
+        "checked": len(ne_pks), "restarted": [], "cleared": [],
+    }
+    tree = _rows()   # ONE read serves every appliance
+    pending: list[tuple[str, str]] = []
+    for appliance, ne_pk in ne_pks.items():
+        row = next(
+            (r for r in tree
+             if str(r.get("nePk")) == str(ne_pk)), None)
+        if row is not None and row.get("rebootRequired") is True:
+            pending.append((appliance, ne_pk))
+    if not pending:
+        detail["reason"] = "no appliance pending activation"
+        return detail
+    for appliance, ne_pk in pending:
+        # the appliance's OWN REST API through the orch passthrough —
+        # same transport as the vrrp/deployment writes (EC-V swagger:
+        # POST /restart-activation endpoint from pyedgeconnect's
+        # request_reboot shape).
+        _call(io, sources[appliance], "POST", "/appliance/rest",
+              params={"nePk": ne_pk, "url": "re" + "boot"},
+              json={
+                  "clear_nm": "false", "delay": 0,
+                  "next_partition": "false",
+                  "reboot_type": "Normal", "save_db": "false",
+                  "applyBeforeReboot": {"hostname": ""},
+              },
+              timeout=300.0)
+        detail["restarted"].append(
+            {"appliance": appliance, "nePk": ne_pk})
+    # settle: the flag clears when the box returns and activates; the
+    # box drops its tunnel briefly, so re-read the tree each attempt.
+    deadline = time.monotonic() + RB_SETTLE_BUDGET_S
+    while True:
+        tree = _rows()   # ONE read serves every appliance each poll
+        still = []
+        for appliance, ne_pk in pending:
+            row = next(
+                (r for r in tree
+                 if str(r.get("nePk")) == str(ne_pk)), None)
+            if row is None or row.get("rebootRequired") is True:
+                still.append(ne_pk)
+        detail["cleared"] = [
+            ne_pk for _, ne_pk in pending if ne_pk not in still]
+        if not still or time.monotonic() >= deadline:
+            break
+        time.sleep(RB_SETTLE_INTERVAL_S)
+    if still:
+        raise ValueError(
+            f"appliance(s) {', '.join(still)} still show "
+            f"rebootRequired after {RB_SETTLE_BUDGET_S:.0f}s — the "
+            f"deployment's activation restart did not land; re-run the "
+            f"stage (idempotent) after checking the boxes"
+        )
+    return detail
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 4); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -1626,8 +1712,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "the site code; matching is by members)"
                 )
 
+    # ---- activation gate: restart what deploy left pending ---------
+    activation_detail = _rb_pending(
+        io, ne_pks, sources, aggregate_source)
+
     return {
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+        "activation": activation_detail,
         "mgmt_ips": {"source": mgmt_ip_source,
                      "ips": {app: mgmt_ips[app]
                              for app in ctx.appliances}},
@@ -1666,6 +1757,11 @@ def _execute_summary(detail: Mapping[str, Any]) -> str:
         parts.append(f"vrrp: {identical} identical (no POST)")
     if skipped:
         parts.append(f"vrrp: {skipped} appliance(s) without instances")
+    activation = detail.get("activation") or {}
+    if activation.get("restarted"):
+        parts.append(
+            f"activation restart x{len(activation['restarted'])} "
+            f"(cleared {len(activation.get('cleared') or [])})")
     cluster = detail["cluster"]
     if cluster is None:
         parts.append("no cluster lane (not edge_ha)")
