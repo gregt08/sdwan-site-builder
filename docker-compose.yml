@@ -30,6 +30,12 @@ services:
       # pre-seed it; the stage's fetch overwrites whatever is present.
       # The VALUE is scrubbed from every record/log/artifact either way.
       - CLOUD_PORTAL_ACCOUNT_KEY=${CLOUD_PORTAL_ACCOUNT_KEY:-}
+      # vEX cold-adopt (PR #128): the fleet root-authentication hash
+      # for blank vJunos boxes (the factory-settings commit rule — the
+      # Bitwarden vEX root credential, as a Junos encrypted-password
+      # hash). VALUE never recorded; the stage refuses a factory box
+      # without it rather than driving a console blind.
+      - VEX_ROOT_AUTH_HASH=${VEX_ROOT_AUTH_HASH:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik
