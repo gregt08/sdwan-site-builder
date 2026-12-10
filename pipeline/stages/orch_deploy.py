@@ -1423,9 +1423,15 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         # on THIS POST killed an otherwise-green run — it is idempotent
         # (the orch re-accepts a re-apply of the same deployment body),
         # so it carries the shim's bounded transport retry.
+        # [Live calibration 2026-12-10, build b95f7869/ALP1] the retry
+        # alone was not enough: on a fresh appliance the orch KEEPS
+        # WORKING past the 30s default read (the apply landed — readback
+        # showed the deployment — while all three 30s attempts timed out
+        # and the run died).  The apply POST gets a 300s read budget;
+        # retries stay as the backstop.
         _call(io, source, "POST", "/appliance/rest",
               params={"nePk": ne_pk, "url": "deployment"}, json=payload,
-              retries=2)
+              timeout=300.0, retries=2)
         deployment_detail.append({
             "appliance": appliance, "nePk": ne_pk,
             "validate_attempts": attempts, "applied": True,
