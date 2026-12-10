@@ -460,11 +460,28 @@ def _expect(session: Any, *, host: str, port: Any) -> str:
 
 
 def _login(session: Any, *, host: str, port: Any) -> None:
-    """Get to a prompt: login root/root, or adopt an already-open console.
+    """Get to a prompt: login root, or adopt an already-open console.
 
     An idle getty prints its prompt ONCE, so the session is nudged with a
     bare newline first (the ``eve_start``/``ecv_register`` rule).
+
+    [Live 2026-12-10, run 5f7bbcbe] the credential ladder is mandatory:
+    a BLANK box's factory root prompts ``Password:`` but accepts only the
+    EMPTY password (the stage's legacy ``root``/``root`` pair dies at
+    ``Login incorrect`` and the shell wait times out); a box the bringup
+    already committed answers with the FLEET password (the
+    ``VEX_ROOT_PASSWORD`` env var — the Bitwarden vEX root credential);
+    a legacy box may still take ``root``.  A no-password root drops
+    straight to the shell — the post-username read must recognize that
+    too instead of waiting for a ``Password:`` that never comes.
     """
+    candidates: list[str] = []
+    fleet_pw = os.environ.get(VEX_ROOT_PASSWORD_ENV, "").strip()
+    if fleet_pw:
+        candidates.append(fleet_pw)
+    candidates.append(CONSOLE_PASSWORD)
+    candidates.append("")  # the factory root (no password configured)
+
     session.send_line("")
     try:
         span = session.read_until_any(
@@ -476,11 +493,36 @@ def _login(session: Any, *, host: str, port: Any) -> None:
         return  # already authenticated (an earlier session's login persists)
     try:
         session.send_line(CONSOLE_USER)
-        session.read_until_any([PASSWORD_PROMPT, LOGIN_PROMPT],
-                               CONSOLE_READ_TIMEOUT_S)
-        session.send_line(CONSOLE_PASSWORD)
-        session.read_until_any([PROMPT_SHELL, PROMPT_CONF],
-                               CONSOLE_READ_TIMEOUT_S)
+        span = session.read_until_any(
+            [PASSWORD_PROMPT, LOGIN_PROMPT, PROMPT_SHELL, PROMPT_CONF],
+            CONSOLE_READ_TIMEOUT_S)
+        if PASSWORD_PROMPT in span:
+            for password in candidates:
+                session.send_line(password)
+                reply = session.read_until_any(
+                    [PROMPT_SHELL, PROMPT_CONF, LOGIN_PROMPT],
+                    CONSOLE_READ_TIMEOUT_S)
+                if LOGIN_PROMPT not in reply:
+                    return  # a prompt we can drive from
+                # rejected: the getty re-prompts for the USERNAME first
+                session.send_line(CONSOLE_USER)
+                span = session.read_until_any(
+                    [PASSWORD_PROMPT, LOGIN_PROMPT, PROMPT_SHELL,
+                     PROMPT_CONF],
+                    CONSOLE_READ_TIMEOUT_S)
+                if PASSWORD_PROMPT not in span:
+                    if LOGIN_PROMPT in span:
+                        raise ValueError(
+                            f"console login at {host}:{port} rejected "
+                            "the username — the getty re-prompted "
+                            "instead of asking for a password"
+                        )
+                    return  # a no-password root dropped to a prompt
+            raise ValueError(
+                f"console login at {host}:{port} rejected every root "
+                "password candidate (fleet, legacy, factory-empty) — "
+                "the box has a root password we do not hold"
+            )
     except (TimeoutError, OSError) as exc:
         raise _console_failure(exc, host=host, port=port) from None
 
@@ -531,6 +573,10 @@ AUTOIMG_SILENCE_COMMANDS: list[str] = [
 #: bringup sets it.  The fleet root-auth hash (the Bitwarden vEX root
 #: credential) rides the CT ``.env``; value never recorded.
 VEX_ROOT_AUTH_HASH_ENV = "VEX_ROOT_AUTH_HASH"
+#: The fleet root PLAINTEXT (optional): a box the bringup already
+#: committed answers the console login with this password.  Absent ->
+#: the ladder degrades to legacy/root + the factory-empty password.
+VEX_ROOT_PASSWORD_ENV = "VEX_ROOT_PASSWORD"
 
 
 def _root_auth_hash(env: dict[str, str] | None = None) -> str:

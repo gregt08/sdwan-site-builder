@@ -782,3 +782,111 @@ def test_root_auth_line_rides_the_first_session_and_never_leaks(
         blob = path.read_text()
         assert FAKE_ROOT_HASH not in blob, path
     assert FAKE_ROOT_HASH not in (result.summary or "")
+
+
+# ================================ the console login credential ladder (2026-12-10)
+class PasswordConsole(FakeConsole):
+    """Pattern-honest getty: asks ``Password:`` and accepts ONE password.
+
+    [Live 2026-12-10, run 5f7bbcbe] the live blank box prompts
+    ``Password:`` for root but only accepts the EMPTY factory password —
+    the old root/root pair died at ``Login incorrect`` and the stage
+    timed out waiting for a shell.
+    """
+
+    def __init__(self, *, accepts: str) -> None:
+        super().__init__(login_prompt=True)
+        self.accepts = accepts
+        self.login_tries: list[str] = []
+        self._pw_pending = False
+        self._awaiting_verdict = False
+        self._verdict_ok = False
+        self._prompted = False
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        if self._awaiting_verdict:
+            self._awaiting_verdict = False
+            if self._verdict_ok:
+                return "root@Orono-Taylor-vEX#"
+            return "Login incorrect\r\r\nOrono-Taylor-vEX login: "
+        if vex_console_apply.PASSWORD_PROMPT in patterns:
+            self._pw_pending = True
+            return "Password:"
+        if (vex_console_apply.LOGIN_PROMPT in patterns
+                and not self._prompted):
+            self._prompted = True
+            return "Orono-Taylor-vEX login:"
+        return super().read_until_any(patterns, timeout)
+
+    def send_line(self, text: str) -> None:
+        if self._pw_pending:
+            self.login_tries.append(text)
+            self._verdict_ok = text == self.accepts
+            self._pw_pending = False
+            self._awaiting_verdict = True
+        super().send_line(text)
+
+
+def test_blank_box_factory_root_ladder_lands_on_the_empty_password(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The factory box rejects root/root but accepts the EMPTY password —
+    the ladder must walk fleet -> legacy -> factory and reach the shell."""
+    monkeypatch.delenv(vex_console_apply.VEX_ROOT_PASSWORD_ENV,
+                       raising=False)
+    console = PasswordConsole(accepts="")  # factory root: empty password
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(), inv_outcome(), blob_outcome(),
+        inv_outcome(new_row),
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(ready),
+    )
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    # the ladder tried legacy root first, then landed on the empty one
+    assert console.login_tries == ["root", ""]
+
+
+def test_committed_box_takes_the_fleet_password_first(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A box the bringup already committed answers with the FLEET
+    password (VEX_ROOT_PASSWORD) — tried before the legacy pair."""
+    monkeypatch.setenv(vex_console_apply.VEX_ROOT_PASSWORD_ENV,
+                       "fleet-plaintext-fake")
+    console = PasswordConsole(accepts="fleet-plaintext-fake")
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(), inv_outcome(), blob_outcome(),
+        inv_outcome(new_row),
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(ready),
+    )
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert console.login_tries == ["fleet-plaintext-fake"]
+
+
+def test_unknown_root_password_refuses_loudly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(vex_console_apply.VEX_ROOT_PASSWORD_ENV,
+                       raising=False)
+    console = PasswordConsole(accepts="the-one-we-do-not-hold")
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    fake = FakeTransport().add(sites_outcome(), inv_outcome(), blob_outcome())
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert "rejected every root password candidate" in (result.summary or "")
