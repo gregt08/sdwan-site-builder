@@ -349,7 +349,7 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     part of ``REQUIRED_KEYS``: validation only rejects an INVALID value.
     """
     out = json.loads(json.dumps(data))  # deep copy, JSON-safe
-    out.setdefault("deployment_lane", "wizard")
+    out.setdefault("deployment_lane", "preconfig_ztp")
     deployment = out.get("deployment_type")
     if deployment not in DEPLOYMENT_TYPES:
         deployment = "edge_ha" if out.get("edge_ha") else "standalone"

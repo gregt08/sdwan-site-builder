@@ -61,9 +61,15 @@ STAGES_AFTER_ORCH_DEPLOY = [
 # ------------------------------------------------------------- fixtures
 def spring_manifest(*, with_tags: bool = True,
                     with_mgmt: bool = True,
-                    lane: str | None = None) -> dict[str, Any]:
+                    lane: str | None = "wizard") -> dict[str, Any]:
     """Spring-Taylor shaped manifest (same as the chunk-3 spec) plus the
-    execute-only ``appliance_mgmt_ips`` mapping cluster init consumes."""
+    execute-only ``appliance_mgmt_ips`` mapping cluster init consumes.
+
+    [2026-12-10] the factory pins the EXPLICIT wizard lane by default —
+    these tests exercise the wizard-apply mechanics and were written
+    when wizard was the default; the product default is now the ztp
+    lane (see test_preconfig_ztp's doctrine lock).  Pass ``lane=None``
+    to test the default-lane path, or ``"preconfig_ztp"`` for ztp."""
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "generated_utc": "2026-12-05T20:00:00Z",

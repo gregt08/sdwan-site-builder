@@ -43,6 +43,14 @@ WIZARD_STAGES = [
     "orch_extras", "mist_site", "console_plan", "verify",
 ]
 
+#: [2026-12-10] "All should use the same lane" — the zero-touch ZTP lane
+#: is THE default everywhere (wizard stays an explicit opt-in).
+ZTP_STAGES = [
+    "preconfig_ztp", "eve_lab", "eve_start", "ecv_register", "orch_group",
+    "orch_deploy", "orch_extras", "swg_enable", "mist_site",
+    "mist_switch_template", "console_plan", "vex_console_apply", "verify",
+]
+
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -159,11 +167,12 @@ def test_build_runs_real_pipeline_dry_run(client: TestClient,
     assert started["status"] == "running"
     assert started["dry_run"] is True
     assert started["finished_utc"] is None
-    assert [s["status"] for s in started["stages"]] == ["pending"] * 9
+    assert [s["status"] for s in started["stages"]] == ["pending"] * len(ZTP_STAGES)
 
     final = wait_build(client, started["build_id"])
     assert final["status"] == "ok", final
-    assert [s["name"] for s in final["stages"]] == WIZARD_STAGES
+    # [2026-12-10] the DEFAULT lane is the zero-touch ZTP lane
+    assert [s["name"] for s in final["stages"]] == ZTP_STAGES
     assert all(s["ok"] is True for s in final["stages"])
     assert all(s["status"] == "ok" for s in final["stages"])
     assert "plan.json" in final["artifacts"]
@@ -250,7 +259,9 @@ def test_status_shape_while_running(client: TestClient,
     assert final["status"] == "ok"
     assert set(final) == STATUS_KEYS
     assert final["finished_utc"]
-    assert final["stages"][0]["summary"] == "lab cloned"
+    # [2026-12-10] the ztp lane runs preconfig FIRST — the first stage
+    # to complete reports the staged preconfig, not the lab clone.
+    assert final["stages"][0]["summary"].startswith("preconfig_ztp")
     assert final["artifacts"][0] == "plan.json"
 
 
@@ -276,9 +287,11 @@ def test_failed_stage_stops_run(client: TestClient,
     assert "kaput in orch_group" in by_name["orch_group"]["summary"]
     assert by_name["orch_group"]["summary"].startswith("RuntimeError:")
     # the failure stops the run: later stages reported, never executed
+    # (ztp default lane: preconfig_ztp runs first, then the eve chain)
     assert by_name["orch_deploy"]["status"] == "skipped"
     assert by_name["verify"]["status"] == "skipped"
-    assert loaded == ["eve_lab", "eve_start", "ecv_register", "orch_group"]
+    assert loaded == ["preconfig_ztp", "eve_lab", "eve_start",
+                      "ecv_register", "orch_group"]
     # top-level scrubbed error names the failed stage's text
     assert final["error"] and "kaput in orch_group" in final["error"]
     # artifacts: plan + the stages that succeeded only
@@ -292,10 +305,12 @@ def test_failed_stage_stops_run(client: TestClient,
     report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
     assert report["ok"] is False
     assert report["dry_run"] is True
-    assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group"]
-    assert report["stages_skipped"] == ["orch_deploy", "orch_extras",
-                                        "mist_site", "console_plan", "verify"]
+    assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
+                                    "ecv_register", "orch_group"]
+    assert report["stages_skipped"] == [
+        "orch_deploy", "orch_extras", "swg_enable", "mist_site",
+        "mist_switch_template", "console_plan", "vex_console_apply",
+        "verify"]
 
 
 def test_response_never_contains_env_values(client: TestClient,
@@ -650,8 +665,8 @@ def test_execute_build_runs_pipeline_with_mocked_stages(
     assert final["dry_run"] is False
     assert set(final) == STATUS_KEYS
     assert all(s["status"] == "ok" for s in final["stages"])
-    # every stage really loaded, in the dry-run order
-    assert loaded == WIZARD_STAGES
+    # every stage really loaded, in the default (ztp) lane order
+    assert loaded == ZTP_STAGES
 
     out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
     assert len(out_dirs) == 1, out_dirs
@@ -689,14 +704,17 @@ def test_execute_stop_on_failure_skips_later_stages(
     # the failure stops the run: later stages reported, never dispatched
     assert by_name["orch_deploy"]["status"] == "skipped"
     assert by_name["verify"]["status"] == "skipped"
-    assert loaded == ["eve_lab", "eve_start", "ecv_register", "orch_group"]
+    assert loaded == ["preconfig_ztp", "eve_lab", "eve_start",
+                      "ecv_register", "orch_group"]
 
     out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
     report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
     assert report["dry_run"] is False
     assert report["ok"] is False
-    assert report["stages_skipped"] == ["orch_deploy", "orch_extras",
-                                        "mist_site", "console_plan", "verify"]
+    assert report["stages_skipped"] == [
+        "orch_deploy", "orch_extras", "swg_enable", "mist_site",
+        "mist_switch_template", "console_plan", "vex_console_apply",
+        "verify"]
     assert report["failed_calls"] == 0
 
 
@@ -786,7 +804,7 @@ def test_execute_tagless_site_derives_default_tags_and_builds(
     resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
     assert resp.status_code == 200, resp.text
     assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
-    assert loaded == WIZARD_STAGES
+    assert loaded == ZTP_STAGES
 
     # dry-run mode: the same request never touches the tag gate
     resp = client.post("/api/build", json={"code": "RVB1"})
@@ -816,9 +834,9 @@ def test_execute_partial_tags_derive_the_missing_one(
     resp = client.post("/api/build", json={"code": "RVB2", "execute": True})
     assert resp.status_code == 200, resp.text
     assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
-    # two full execute builds ran (RVB1 + RVB2), wizard lane each time
-    assert len(loaded) == 2 * len(WIZARD_STAGES)
-    assert loaded[-len(WIZARD_STAGES):] == WIZARD_STAGES
+    # two full execute builds ran (RVB1 + RVB2), default ztp lane each time
+    assert len(loaded) == 2 * len(ZTP_STAGES)
+    assert loaded[-len(ZTP_STAGES):] == ZTP_STAGES
 
 
 def test_execute_standalone_needs_only_ec01_tag(
@@ -840,12 +858,10 @@ def test_execute_standalone_needs_only_ec01_tag(
     resp = client.post("/api/build", json={"code": "STN1", "execute": True})
     assert resp.status_code == 200, resp.text
     assert wait_build(client, resp.json()["build_id"])["status"] == "ok"
-    # both builds ran: the explicit-tag RVB1 (full wizard lane) and the
-    # tagless STN1 (standalone lane, ec01 derived)
-    assert len(loaded) == 18
-    assert loaded[-9:] == ["eve_lab", "eve_start", "ecv_register",
-                           "orch_group", "orch_deploy", "orch_extras",
-                           "mist_site", "console_plan", "verify"]
+    # both builds ran: the explicit-tag RVB1 (full ztp lane) and the
+    # tagless STN1 (standalone site, still the ztp lane)
+    assert len(loaded) == 2 * len(ZTP_STAGES)
+    assert loaded[-len(ZTP_STAGES):] == ZTP_STAGES
 
 
 def test_execute_tags_check_falls_back_for_v1_manifests() -> None:

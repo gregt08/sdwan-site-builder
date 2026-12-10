@@ -220,7 +220,7 @@ def run_build(
     # --lane overrides the manifest's deployment_lane (validated in both
     # directions against LANES; normalize() already defaulted the field).
     effective_lane = lane if lane is not None else str(
-        manifest.get("deployment_lane") or "wizard"
+        manifest.get("deployment_lane") or "preconfig_ztp"
     )
     if effective_lane not in LANES:
         raise ValueError(f"deployment_lane: must be one of: {', '.join(LANES)}")
