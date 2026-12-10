@@ -809,6 +809,7 @@ def test_execute_failure_mid_run_via_run_build(
         ok({"result": True}),
         ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
                      "members": ["19.NE", "20.NE"]}}),
+        ok([]),                   # activation gate read (no pending)
         # ---- orch_extras ----
         ok(approved_rows()),              # 24 landed
         ok(tree_rows()),  # new: GET /appliance join
@@ -839,15 +840,16 @@ def test_execute_failure_mid_run_via_run_build(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance join read (2026-12-08, this PR)
-    assert report["landed_calls"] == 30
+    # +1: orch_deploy activation gate read (2026-12-10)
+    assert report["landed_calls"] == 31
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 32))
-    assert calls[30]["stage"] == "orch_extras"
-    assert calls[30]["ok"] is False
+    assert [call["seq"] for call in calls] == list(range(1, 33))
+    assert calls[31]["stage"] == "orch_extras"
+    assert calls[31]["ok"] is False
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_ORCH_EXTRAS
-    assert len(fake.seen) == 31
+    assert len(fake.seen) == 32
     # no secret VALUE ever reaches the report
     text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in text

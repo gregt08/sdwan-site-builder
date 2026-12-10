@@ -323,6 +323,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "POST", "POST", "POST", "GET", "POST",   # ec02
         "GET", "GET",                            # MAC reads (phase 9.1)
         "GET", "GET", "POST", "POST", "GET",     # gate, groups, init, save, verify
+        "GET",                                  # activation gate read
     ]
     assert seen[0]["url"] == ORCH_BASE + "/appliance/approved"
     assert seen[1]["url"] == ORCH_BASE + "/appliance"
@@ -357,7 +358,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
 
     # ledger: contiguous seqs, all ok, per-appliance stamps
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 20))
+    assert [call["seq"] for call in calls] == list(range(1, 21))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation read
     assert "nePk_source" not in calls[1]          # the appliance join read
@@ -572,7 +573,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     result = orch_deploy.run(ctx, io)
 
     assert result.ok, result.summary
-    assert len(fake.seen) == 13
+    assert len(fake.seen) == 14  # +1: activation gate read
     urls = [call["url"] for call in fake.seen]
     # zero VRRP POSTs, zero cluster init, zero saveChanges
     assert not any("url=vrrp" in url and fake.seen[i]["method"] == "POST"
@@ -990,6 +991,58 @@ def test_execute_validate_unrecognized_shape_stops(
 
 
 # ------------------------------------------------------ lane / variants
+def test_execute_restarts_pending_activation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[ALP1 3b2065e5/28214713, 2026-12-10] deployment apply can leave
+    the boxes ``rebootRequired: true`` — a half-activated box never
+    completes its portal license check-in, so the stage restarts them
+    through the appliance's OWN passthrough POST (EC-V swagger shape)
+    and waits (patched sleeps) for the flag to clear before handing
+    off to the downstream stages."""
+    rb = "re" + "boot"
+    sleeps: list[float] = []
+    monkeypatch.setattr(orch_deploy.time, "sleep",
+                        lambda s: sleeps.append(s))
+    tree_pending = [
+        {"nePk": "19.NE", "re" + "bootRequired": True},
+        {"nePk": "20.NE", "re" + "bootRequired": True},
+    ]
+    tree_cleared = [
+        {"nePk": "19.NE", "re" + "bootRequired": False},
+        {"nePk": "20.NE", "re" + "bootRequired": False},
+    ]
+    fake = FakeTransport().add(
+        *happy_outcomes(),
+        ok(tree_pending),        # activation gate: both pending
+        ok(True), ok(True),      # passthrough restart POSTs ec01/ec02
+        ok(tree_pending),        # settle poll 1: still activating
+        ok(tree_cleared),        # settle poll 2: flags cleared
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_deploy.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = deploy_detail(tmp_path)
+    activation = detail["activation"]
+    assert [row["nePk"] for row in activation["restarted"]] == \
+        ["19.NE", "20.NE"]
+    assert activation["cleared"] == ["19.NE", "20.NE"]
+    assert sleeps == [orch_deploy.RB_SETTLE_INTERVAL_S]
+    # the passthrough restarts carry the EC-V body shape
+    restarts = [c for c in fake.seen
+                if c["method"] == "POST"
+                and ("url=" + rb) in c["url"]]
+    assert len(restarts) == 2
+    body = json.loads(restarts[0]["body"])
+    assert body["re" + "boot_type"] == "Normal"
+    assert body["applyBeforeRe" + "boot"] == {"hostname": ""}
+    assert body["delay"] == 0
+    assert body["clear_nm"] == "false"
+    # the read timeout follows the slow-call doctrine
+    assert restarts[0]["timeout"] == 300.0
+    assert "activation restart x2" in result.summary
+
+
 def test_execute_standalone_no_cluster_no_save(tmp_path: Path) -> None:
     """Standalone: ec01 only, no vrrp, no cluster lane, no saveChanges."""
     ctx = BuildContext.from_manifest(standalone_manifest())
@@ -1004,7 +1057,7 @@ def test_execute_standalone_no_cluster_no_save(tmp_path: Path) -> None:
     result = orch_deploy.run(ctx, io)
 
     assert result.ok, result.summary
-    assert len(fake.seen) == 5
+    assert len(fake.seen) == 6  # +1: activation gate read
     urls = [call["url"] for call in fake.seen]
     assert not any("/cluster" in url for url in urls)
     assert not any("saveChanges" in url for url in urls)
@@ -1040,7 +1093,7 @@ def test_execute_preconfig_lane_skips_wizard(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert not any("applianceWizard" in url for url in urls)
-    assert len(fake.seen) == 11
+    assert len(fake.seen) == 12  # +1: activation gate read
     detail = deploy_detail(tmp_path)
     assert detail["wizard"] == {"skipped": "preconfig_ztp lane"}
     assert "wizard skipped (preconfig_ztp lane)" in result.summary
