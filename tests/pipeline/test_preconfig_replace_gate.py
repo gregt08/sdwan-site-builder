@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import pytest
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
         ok({"id": 81}),         # create ec01
         ok({"err": None}),      # validate ec02 (absent -> fresh create)
         ok({"id": 82}),         # create ec02
+        ok([]),                 # approved read (apply-health gate)
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -125,6 +127,7 @@ def test_execute_replaces_a_staged_row_on_content_diff(
         ("POST", LIST_URL),
         ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
         ("POST", LIST_URL),
+        ("GET", ORCH_BASE + "/appliance/approved"),
     ]
     # the DELETE addressed the STALE row's id
     delete = fake.seen[2]
@@ -214,6 +217,7 @@ def test_execute_replaces_a_row_on_autoapply_flag_mismatch(
          + "/gms/appliance/preconfiguration?preconfigId=71"),
         ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
         ("POST", LIST_URL),
+        ("GET", ORCH_BASE + "/appliance/approved"),
     ]
     detail = detail_of(tmp_path)
     ec01 = detail["appliances"][0]
@@ -273,3 +277,116 @@ def test_execute_replaced_row_without_id_refuses(
     assert "no id" in result.summary
     assert "blind DELETE" in result.summary
     assert fake.outcomes == []  # nothing after the list GET
+
+
+# --------------------------------------------- apply-health gate (2026-12-10)
+def _failed_apply_row(ctx: BuildContext, appliance: str, _id: int,
+                      yaml_text: str) -> dict[str, Any]:
+    """[Live 2026-12-10, ORO1 rows 11/12 — the UI preconfiguration
+    error] a same-name row with IDENTICAL content whose recorded APPLY
+    failed a section: taskstatus 2 (completed) + completionstatus
+    False + the section's own completionStatus False."""
+    row = staged_row(ctx, appliance, _id, yaml_text)
+    row["taskstatus"] = 2
+    row["completionstatus"] = False
+    row["result"] = [
+        {"name": "Applying routes", "taskStatus": 2,
+         "completionStatus": False,
+         "result": ("Failed to apply local routes to appliance: "
+                    "localRoute - Next Hop cannot be empty when "
+                    "interface is specified. Interface: lan0.25")},
+        {"name": "Applying VRRP", "taskStatus": 2,
+         "completionStatus": True,
+         "result": "Finished applying appliance VRRP."},
+    ]
+    return row
+
+
+def _green_apply_row(ctx: BuildContext, appliance: str, _id: int,
+                     yaml_text: str) -> dict[str, Any]:
+    row = staged_row(ctx, appliance, _id, yaml_text)
+    row["taskstatus"] = 2
+    row["completionstatus"] = True
+    row["result"] = [
+        {"name": "Applying routes", "taskStatus": 2,
+         "completionStatus": True,
+         "result": "Finished applying local routes to appliance"},
+        {"name": "Applying VRRP", "taskStatus": 2,
+         "completionStatus": True,
+         "result": "Finished applying appliance VRRP."},
+    ]
+    return row
+
+
+APPROVED = [{"nePk": "19.NE",
+             "applianceInfo": {"hostname": "Spring-Taylor-EC01"}}]
+
+
+def test_execute_heals_a_skip_row_whose_recorded_apply_failed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, ORO1] the list-gate proves CONTENT only — a
+    row can sit 'skipped' through any number of green runs while its
+    recorded apply carries a permanently-failing section (the UI's
+    preconfiguration error).  The apply-health gate detects the
+    unhealthy row, applies it to its DISCOVERED box explicitly, and
+    the settle-poll verifies every section green."""
+    monkeypatch.setattr(preconfig_ztp, "PRECONFIG_APPLY_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    fresh01, fresh02 = render(ctx, "ec01"), render(ctx, "ec02")
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),                       # group ensure fast-path
+        ok([_failed_apply_row(ctx, "ec01", 71, fresh01),
+            _green_apply_row(ctx, "ec02", 72, fresh02)]),
+        ok(APPROVED),                         # apply-health approved read
+        ok({"actionGroupId": "heal-1"}),      # apply dispatch ec01
+        ok([_green_apply_row(ctx, "ec01", 71, fresh01),
+            _green_apply_row(ctx, "ec02", 72, fresh02)]),  # settle read
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    # the heal dispatch: apply row 71 to its discovered nePk 19.NE
+    apply_call = next(call for call in fake.seen
+                      if "preconfiguration/apply" in call["url"])
+    assert "preconfigId=71" in apply_call["url"]
+    assert "nePk=19.NE" in apply_call["url"]
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0]["action"] == "skipped"  # content match
+    assert detail["appliances"][0]["apply"] == (
+        "applied green: all sections completionStatus true")
+    assert detail["applies"] == [
+        {"appliance": "ec01", "nePk": "19.NE", "preconfig_id": 71,
+         "healthy": True,
+         "note": "applied green: all sections completionStatus true"},
+    ]
+    # ec02's row was healthy -> never re-applied (true idempotence)
+
+
+def test_execute_fails_loudly_when_the_apply_stays_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A re-apply whose sections STILL fail -> the stage FAILS naming
+    the section (the UI's preconfiguration error becomes a legible run
+    failure instead of a silent 'ok' through three green runs)."""
+    monkeypatch.setattr(preconfig_ztp, "PRECONFIG_APPLY_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    fresh01, fresh02 = render(ctx, "ec01"), render(ctx, "ec02")
+    failed = _failed_apply_row(ctx, "ec01", 71, fresh01)
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),
+        ok([failed]),
+        ok({"err": None}),      # validate ec02 (absent -> fresh create)
+        ok({"id": 82}),          # create ec02
+        ok(APPROVED),
+        ok({"actionGroupId": "heal-2"}),      # apply dispatch
+        ok([failed]),                         # settle read: STILL red
+    )
+    io = make_io(tmp_path, fake)
+    result = preconfig_ztp.run(ctx, io)
+
+    assert result.ok is False
+    assert "UNHEALTHY" in result.summary
+    assert "Applying routes" in result.summary
+    assert "Next Hop cannot be empty" in result.summary
+    assert not (tmp_path / "out" / "preconfig-execute.json").exists()

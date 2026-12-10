@@ -286,22 +286,14 @@ def test_rendered_yaml_is_valid_and_shaped(
     assert doc["templateGroups"]["groups"] == [
         "Default Template Group", "SEC", "PEER-PRIORITY",
     ]
-    routes = doc["segmentLocalRoutes"]
-    assert routes and routes[0]["segment"] == "Default"
-    assert routes[0]["useSharedSubnetInfo"] is True
-    # [VSG Route Settings best practice + live 2026-12-09] the LAN
-    # block rides an explicit summary route with advertise: true and
-    # the blanket advertiseLocalLanSubnets auto-share is OFF; the
-    # SEGMENT form only (top-level localRoutes is ignored when
-    # segmentLocalRoutes is present — the orch's own field reference).
-    assert routes[0]["advertiseLocalLanSubnets"] is False
+    # [Live 2026-12-10, ORO1 rows 11/12] NO local-routes section at
+    # all: this orch's preconfig apply path cannot express a local
+    # route for a directly-connected subnet (every form fails the
+    # routes section — see _local_route_entries); only the ABSENT
+    # section applies green, and the working Spring reference carries
+    # zero configured local routes.
+    assert "segmentLocalRoutes" not in doc
     assert "localRoutes" not in doc  # top-level form deliberately unused
-    summary = routes[0]["routes"][0]
-    assert summary["routeIpSubnet"] == "192.168.248.0/24"
-    assert summary["interfaceName"] == "lan0.248"
-    assert summary["advertise"] is True
-    assert summary["advertiseToBgp"] is False
-    assert summary["advertiseToOspf"] is False
     licensing = doc["ecLicensing"]
     assert licensing == {"useDefaultAccount": True, "bandwidthLevel": 1000000000,
                          "boost": 0}

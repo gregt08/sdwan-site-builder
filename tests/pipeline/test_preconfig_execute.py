@@ -220,10 +220,16 @@ PRECONFIG_ROWS: list[dict[str, Any]] = [
     {"id": 72, "name": "Spring-Taylor-EC02"},
 ]
 
+#: [2026-12-10 apply-health gate] the approved-row read the create path
+#: performs after staging (no hostname match -> the boxes are not
+#: discovered yet -> autoApply at discovery owns the apply).
+APPROVED_URL = ORCH_BASE + "/appliance/approved"
+
 
 def happy_outcomes() -> tuple[Any, ...]:
     """Group already exists (ensure fast-path) and an empty preconfig
-    list, both appliances staged: the full 6-call run."""
+    list, both appliances staged: the full 7-call run (the 7th is the
+    apply-health gate's approved read — no match, fresh-build path)."""
     return (
         ok(GROUP_TREE),          # 1 GET  group ensure (present, no write)
         ok([]),                  # 2 GET  list-gate
@@ -231,6 +237,7 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok({"id": 501}),         # 4 POST create  ec01
         ok({"err": None}),       # 5 POST validate ec02
         ok({"id": 502}),         # 6 POST create  ec02
+        ok([]),                  # 7 GET  approved (apply-health gate)
     )
 
 
@@ -276,11 +283,11 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert fake.outcomes == []  # every scripted call consumed, in order
     seen = fake.seen
     assert [call["method"] for call in seen] == [
-        "GET", "GET", "POST", "POST", "POST", "POST",
+        "GET", "GET", "POST", "POST", "POST", "POST", "GET",
     ]
     assert [call["url"] for call in seen] == [
         GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
-        VALIDATE_URL, CREATE_URL,
+        VALIDATE_URL, CREATE_URL, APPROVED_URL,
     ]
 
     # the stage's existing naming: preconfigs are named after hostnames
@@ -310,9 +317,11 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
                 f"(sdwan-site-builder lane=preconfig_ztp)"
             )
 
-    # ledger: 6 calls, all ok, validate response ids lifted from "err"
+    # ledger: 7 calls, all ok, validate response ids lifted from "err"
+    # (the 7th is the apply-health gate's approved read — no hostname
+    # match, the fresh-build path: autoApply at discovery owns it)
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 7))
+    assert [call["seq"] for call in calls] == list(range(1, 8))
     assert all(call["ok"] for call in calls)
     assert calls[1]["path"] == "/gms/appliance/preconfiguration"
     assert calls[2]["path"] == "/gms/appliance/preconfiguration/validate"
@@ -331,9 +340,13 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
                                    "route": "/gms/appliance/preconfiguration"}
     assert detail["appliances"] == [
         {"appliance": "ec01", "name": "Spring-Taylor-EC01",
-         "tag": "SPR1-EC01", "action": "created", "preconfig_id": 501},
+         "tag": "SPR1-EC01", "action": "created", "preconfig_id": 501,
+         "apply": ("skipped — appliance not discovered yet; autoApply "
+                   "at discovery owns it (fresh-build path)")},
         {"appliance": "ec02", "name": "Spring-Taylor-EC02",
-         "tag": "SPR1-EC02", "action": "created", "preconfig_id": 502},
+         "tag": "SPR1-EC02", "action": "created", "preconfig_id": 502,
+         "apply": ("skipped — appliance not discovered yet; autoApply "
+                   "at discovery owns it (fresh-build path)")},
     ]
     assert result.summary == (
         "execute: 2 preconfig(s) staged by tag, 0 skipped (list-gate)"
@@ -433,12 +446,14 @@ def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
     assert detail["appliances"] == [
         {"appliance": "ec01", "name": "Spring-Taylor-EC01",
          "tag": "SPR1-EC01", "action": "skipped",
+         "preconfig_id": 71,
          "reason": "preconfig with the same name exists (list-gate; row "
-                    "carries no configData to diff)"},
+                   "carries no configData to diff)"},
         {"appliance": "ec02", "name": "Spring-Taylor-EC02",
          "tag": "SPR1-EC02", "action": "skipped",
+         "preconfig_id": 72,
          "reason": "preconfig with the same name exists (list-gate; row "
-                    "carries no configData to diff)"},
+                   "carries no configData to diff)"},
     ]
     assert result.summary == (
         "idempotent re-run: 2 preconfig(s) already staged (list-gate), 0 POSTs"
@@ -453,13 +468,14 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
         ok(PRECONFIG_ROWS[:1]),   # only ec01's preconfig exists
         ok({"err": None}),        # validate ec02
         ok({"id": 502}),          # create  ec02
+        ok([]),                   # approved read (apply-health gate)
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(make_ctx(), io)
 
     assert result.ok, result.summary
     assert [call["method"] for call in fake.seen] == [
-        "GET", "GET", "POST", "POST",
+        "GET", "GET", "POST", "POST", "GET",
     ]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
@@ -467,6 +483,8 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
     assert detail["appliances"][1] == {
         "appliance": "ec02", "name": "Spring-Taylor-EC02",
         "tag": "SPR1-EC02", "action": "created", "preconfig_id": 502,
+        "apply": ("skipped — appliance not discovered yet; autoApply "
+                  "at discovery owns it (fresh-build path)"),
     }
     assert result.summary == (
         "execute: 1 preconfig(s) staged by tag, 1 skipped (list-gate)"
@@ -507,7 +525,7 @@ def test_execute_derived_default_tags_when_manifest_omits_them(
     seen = fake.seen
     assert [call["url"] for call in seen] == [
         GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
-        VALIDATE_URL, CREATE_URL,
+        VALIDATE_URL, CREATE_URL, APPROVED_URL,
     ]
     for index, (appliance, tag) in enumerate(
             (("ec01", "SPR1-EC01"), ("ec02", "SPR1-EC02")), start=1):
@@ -653,7 +671,7 @@ def test_execute_happy_path_via_run_build(
 
     assert exit_code == 0 and report["ok"] is True
     assert report["dry_run"] is False
-    assert report["landed_calls"] == 6
+    assert report["landed_calls"] == 7   # +1 approved read (apply-health)
     assert report["failed_calls"] == 0
     assert all(call["ok"] for call in report["calls"])
     by_name = {stage["name"]: stage for stage in report["stages"]}
