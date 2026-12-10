@@ -509,41 +509,127 @@ def _discover_port(ctx: BuildContext) -> int:
     )
 
 
+#: [Live 2026-12-10, run 3f194d55 — the Sunnyvale recipe] the
+#: auto-image-upgrade squatter kills the vEX's mgmt path: the chassis
+#: statement keeps its own DHCP client on fxp0 holding a lease with NO
+#: default route, starving the interface-level client whose lease
+#: carries the route.  Deleting BOTH statements in the purge session
+#: (committed first) frees fxp0 — verified live: the Access-internal
+#: default route appeared within seconds of the commit.
+AUTOIMG_SILENCE_COMMANDS: list[str] = [
+    "delete chassis auto-image-upgrade",
+    "delete system autoinstallation",
+]
+
+
 def _drive_console(ctx: BuildContext, host: str, port: int,
                    blob_lines: list[str]) -> dict[str, Any]:
-    """Login -> configure -> purge -> fresh blob -> commit, on the console.
+    """The verified Spring/Sunnyvale recipe, session by session.
 
     Only the COLD path reaches here: an already-connected vEX is never
-    re-purged (rule 4).  Every captured string is redacted before it can
-    leave this function.
+    re-purged (rule 4).  Every captured string is redacted before it
+    can leave this function.
+
+    [Live 2026-12-10, run 3f194d55] the single-session paste is NOT
+    survivable on a blank vEX: the vJunos parser corrupts whatever
+    follows a long key line, the final commit is swallowed as
+    continuation garbage, and the telnet close abandons the edit
+    buffer uncommitted — the box looks driven while the committed
+    config has NO blob at all.  The runbook recipe is mandatory:
+
+    1. purge session: stale Mist stanza + the auto-image silence
+       deletes, COMMITTED immediately (the routing fix must land
+       before anything needs the network);
+    2. short blob lines in one fresh session + commit;
+    3. EACH long line in its OWN fresh session, staged LAST
+       (the parser rule), + commit;
+    every session exits the CLI cleanly so no edit buffer is left
+    dangling for the next telnet connection.
     """
-    session = None
+    sessions: list[dict[str, Any]] = []
+
+    def _commit_gated(session: Any) -> str:
+        _send(session, "commit check")
+        reply = _expect(session, host=host, port=port)
+        if _REJECT_RE.search(_gate_reply(reply)):
+            raise ValueError(
+                "commit check FAILED on the vEX console: "
+                f"{_redact(reply)[:300]}")
+        _send(session, "commit")
+        reply = _expect(session, host=host, port=port)
+        if _REJECT_RE.search(_gate_reply(reply)):
+            raise ValueError(
+                "commit FAILED on the vEX console: "
+                f"{_redact(reply)[:300]}")
+        return reply
+
+    def _open_session() -> Any:
+        sess = open_console(host, int(port))
+        _login(sess, host=host, port=port)
+        _send(sess, "configure")
+        _expect(sess, host=host, port=port)
+        return sess
+
+    def _close_session(sess: Any) -> None:
+        # exit configure (nothing uncommitted after a gated commit) and
+        # the CLI itself — never leave a dangling edit buffer.
+        for command in ("exit", "exit"):
+            try:
+                _send(sess, command)
+                _expect(sess, host=host, port=port)
+            except (TimeoutError, OSError):
+                break
+        try:
+            sess.close()
+        except Exception:  # pragma: no cover - best-effort
+            pass
+
+    applied = 0
+    secret_lines = 0
     try:
         try:
-            session = open_console(host, int(port))
-            _login(session, host=host, port=port)
-            _send(session, "configure")
-            _expect(session, host=host, port=port)
-            # ---- purge first: stale Mist stanza (tolerate rejections) --
-            for command in PURGE_COMMANDS:
+            # ---- session 1: purge + silence, COMMITTED first ---------
+            session = _open_session()
+            for command in PURGE_COMMANDS + AUTOIMG_SILENCE_COMMANDS:
                 _send(session, command)
                 _expect(session, host=host, port=port)
-            # [Live 2026-12-10, run 5ffaedd8] silence the auto-image-
-            # upgrade DHCP loop at its source: blank-box autoinstallation
-            # keeps fxp0 DHCPing forever (the lab DHCP answers with no
-            # file server).  Tolerated as a no-op delete; takes effect at
-            # the commit, which is why the blob gate also strips the
-            # noise (the loop only dies AFTER the commit lands).
-            _send(session, "delete system autoinstallation")
-            _expect(session, host=host, port=port)
-            # ---- apply the FRESH blob (secret lines: sent, never kept) -
-            applied = 0
-            secret_lines = 0
-            for line in blob_lines:
-                long_line = _is_long_line(line)
-                if _SECRET_LINE_RE.search(line):
-                    secret_lines += 1
-                _send(session, line, long_line=long_line)
+            _commit_gated(session)
+            _close_session(session)
+            sessions.append({
+                "session": "purge+silence",
+                "commands": len(PURGE_COMMANDS) + len(AUTOIMG_SILENCE_COMMANDS),
+                "committed": True,
+            })
+            # ---- session 2: the SHORT blob lines ---------------------
+            short_lines = [line for line in blob_lines
+                           if not (_is_long_line(line)
+                                   or _SECRET_LINE_RE.search(line))]
+            long_lines = [line for line in blob_lines
+                          if _is_long_line(line)
+                          or _SECRET_LINE_RE.search(line)]
+            if short_lines:
+                session = _open_session()
+                for line in short_lines:
+                    _send(session, line)
+                    reply = _expect(session, host=host, port=port)
+                    if _REJECT_RE.search(_gate_reply(reply)):
+                        raise ValueError(
+                            f"the vEX console rejected blob line "
+                            f"{applied + 1}/{len(blob_lines)} "
+                            f"({len(line)} chars, content redacted): "
+                            f"{_redact(reply)[:200]}"
+                        )
+                    applied += 1
+                _commit_gated(session)
+                _close_session(session)
+                sessions.append({"session": "blob-short",
+                                 "commands": len(short_lines),
+                                 "committed": True})
+            # ---- sessions 3..N: EACH long line alone, staged LAST -----
+            for line in long_lines:
+                secret_lines += 1 if _SECRET_LINE_RE.search(line) else 0
+                session = _open_session()
+                _send(session, line, long_line=True)
                 reply = _expect(session, host=host, port=port)
                 if _REJECT_RE.search(_gate_reply(reply)):
                     raise ValueError(
@@ -553,38 +639,27 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                         f"{_redact(reply)[:200]}"
                     )
                 applied += 1
-            # ---- commit in the same session after every set-line -------
-            _send(session, "commit check")
-            reply = _expect(session, host=host, port=port)
-            if _REJECT_RE.search(_gate_reply(reply)):
-                raise ValueError(
-                    "commit check FAILED on the vEX console: "
-                    f"{_redact(reply)[:300]}")
-            _send(session, "commit")
-            reply = _expect(session, host=host, port=port)
-            if _REJECT_RE.search(_gate_reply(reply)):
-                raise ValueError(
-                    "commit FAILED on the vEX console: "
-                    f"{_redact(reply)[:300]}")
+                _commit_gated(session)
+                _close_session(session)
+                sessions.append({"session": "blob-long",
+                                 "commands": 1, "committed": True})
             time.sleep(SETTLE_COMMIT_S)
             return {
                 "console": f"{host}:{port}",
-                "purged": len(PURGE_COMMANDS),
+                "purged": len(PURGE_COMMANDS) + len(AUTOIMG_SILENCE_COMMANDS),
                 "blob_lines": len(blob_lines),
                 "blob_lines_applied": applied,
                 "secret_lines": secret_lines,
                 "committed": True,
+                "sessions": sessions,
                 "note": ("blob line TEXTS never recorded — counts only "
-                         "(per-generation secret)"),
+                         "(per-generation secret); long lines ride their "
+                         "own fresh sessions (the vJunos parser rule)"),
             }
         except (TimeoutError, OSError) as exc:
             raise _console_failure(exc, host=host, port=port) from None
     finally:
-        if session is not None:
-            try:
-                session.close()
-            except Exception:  # pragma: no cover - best-effort
-                pass
+        pass
 
 
 # ------------------------------------------------------------- mutations

@@ -663,9 +663,24 @@ def test_autoimage_console_noise_does_not_fail_the_blob_paste(
     result = vex_console_apply.run(ctx, make_io(tmp_path, fake))
 
     assert result.ok, result.summary
-    # the silence delete rode the purge block
+    # the silence deletes rode the purge session
     assert "delete system autoinstallation" in console.sent
-    assert console.sent.count("commit") == 1
+    assert "delete chassis auto-image-upgrade" in console.sent
+    # [run 3f194d55] the recipe commits per SESSION: purge+silence,
+    # short blob, then EACH long line alone — never one big paste.
+    blob = [l for l in fake_blob_cmd().splitlines()
+            if l != "delete system phone-home"]
+    n_long = len([l for l in blob if vex_console_apply._is_long_line(l)
+                  or vex_console_apply._SECRET_LINE_RE.search(l)])
+    n_short = len(blob) - n_long
+    # every session (purge+silence, short, then EACH long alone) commits
+    expected_sessions = 1 + (1 if n_short else 0) + n_long
+    assert console.sent.count("commit") == expected_sessions
+    # the purge session carries BOTH silence deletes
+    assert "delete chassis auto-image-upgrade" in console.sent
+    assert "delete system autoinstallation" in console.sent
+    # no dangling edit session: every session exits the CLI cleanly
+    assert console.sent.count("exit") >= 2 * expected_sessions - 2
 
 
 def test_genuine_blob_reject_still_fails_through_the_noise(
