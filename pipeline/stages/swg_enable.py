@@ -78,6 +78,12 @@ CONNECTIVITY_PATH = "/thirdPartyServices/axis/connectivity"
 INTERFACES_PATH = "/thirdPartyServices/axis/interfaces"
 LOCATIONS_PATH = "/thirdPartyServices/axis/locations"
 
+#: [Live 2026-12-10, run 1e346a72] the SSE connectivity read OSCILLATES
+#: (the run saw 2 mid-lane; 1 minutes later) — the preflight settles
+#: within this budget instead of failing a green run on the race.
+SSE_CONNECTIVITY_BUDGET_S = 180.0
+SSE_CONNECTIVITY_INTERVAL_S = 15.0
+
 #: The SWG location prefix the orch derives from the site CODE
 #: (``ctx.code``) — ORO1's location is ``ORO1_gtwan``.
 GTWAN_SUFFIX = "_gtwan"
@@ -284,15 +290,32 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     ledger) or :class:`ValueError` (legible gate failure).
     """
     # ---- 1. connectivity preflight (subscription is baseline) ----------
+    # [Live 2026-12-10, run 1e346a72] the SSE link OSCILLATES: the run
+    # read {"connectivity": 2} mid-lane and failed while the same
+    # endpoint answered 1 minutes later — the not-connected state is
+    # transient churn (the SSE agent's reconnect cycle), the same
+    # settle-race class as the systemInfo/approve-relay reads.  A
+    # KNOWN not-connected VALUE settles within a budget; an unreadable
+    # payload (no int connectivity key) fails fast.
+    def _value(payload: Any) -> int | None:
+        if (isinstance(payload, dict)
+                and isinstance(payload.get("connectivity"), int)):
+            return payload["connectivity"]
+        return None
+
+    deadline = time.monotonic() + SSE_CONNECTIVITY_BUDGET_S
     connectivity = _call(io, "GET", CONNECTIVITY_PATH)
-    if not isinstance(connectivity, dict) or connectivity.get("connectivity") != 1:
-        raise ValueError(
-            f"GET {CONNECTIVITY_PATH} answered "
-            f"{connectivity!r} — the HPE SSE subscription/orchestrator is "
-            f"not connected (connectivity must be 1).  The subscription is "
-            f"an org-global human/baseline item — fix it there, then "
-            f"re-run (nothing was written)"
-        )
+    while _value(connectivity) != 1:
+        if _value(connectivity) is None or time.monotonic() >= deadline:
+            raise ValueError(
+                f"GET {CONNECTIVITY_PATH} answered "
+                f"{connectivity!r} — the HPE SSE subscription/orchestrator is "
+                f"not connected (connectivity must be 1).  The subscription is "
+                f"an org-global human/baseline item — fix it there, then "
+                f"re-run (nothing was written)"
+            )
+        time.sleep(SSE_CONNECTIVITY_INTERVAL_S)
+        connectivity = _call(io, "GET", CONNECTIVITY_PATH)
 
     # ---- 2. nePk reconciliation (before any association write) --------
     ne_pks, sources, aggregate, ne_pk_detail = _reconcile_ne_pks(io, ctx)

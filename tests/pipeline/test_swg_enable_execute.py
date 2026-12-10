@@ -208,7 +208,14 @@ def test_dry_run_writes_the_plan_only(tmp_path: Path) -> None:
 
 
 # ========================================================= the preflight
-def test_not_connected_refuses_before_any_write(tmp_path: Path) -> None:
+def test_not_connected_refuses_before_any_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, run 1e346a72] the not-connected state can be
+    TRANSIENT churn (the run read 2; the endpoint answered 1 minutes
+    later) — budget zeroed here so the settle expires on its FIRST
+    read instead of sleeping 180s."""
+    monkeypatch.setattr(swg_enable, "SSE_CONNECTIVITY_BUDGET_S", 0.0)
+    monkeypatch.setattr(swg_enable, "SSE_CONNECTIVITY_INTERVAL_S", 0.0)
     fake = FakeTransport().add(
         ok({"connectivity": 0}),                     # subscription down
     )
@@ -222,10 +229,38 @@ def test_not_connected_refuses_before_any_write(tmp_path: Path) -> None:
     assert fake.seen[0]["url"] == CONNECTIVITY_URL
 
 
+def test_connectivity_settle_poll_rides_the_transient_2(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, run 1e346a72] the run died on a TRANSIENT
+    connectivity 2; the preflight now settle-polls within its budget
+    (interval zeroed) and proceeds the moment the link reads 1."""
+    monkeypatch.setattr(swg_enable, "SSE_CONNECTIVITY_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        ok({"connectivity": 2}),                     # transient churn
+        connectivity_ok(),                           # poll 2: link up
+        ok(approved_rows(ctx)),                      # approved
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),   # tree join
+        association_rows(*OTHER_SITE_ROWS),          # current: 7 rows
+        ok({}),                                      # the POST ack
+        interfaces_configured(),
+        locations([]),                               # orch builds async
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    preflight_reads = [c for c in fake.seen if c["url"] == CONNECTIVITY_URL]
+    assert len(preflight_reads) == 2   # the transient read + the settled one
+
+
 def test_unreadable_connectivity_refuses(tmp_path: Path) -> None:
+    """An UNREADABLE shape never enters the settle loop — fast fail."""
     fake = FakeTransport().add(ok({"unexpected": "shape"}))
     result = swg_enable.run(make_ctx(), make_io(tmp_path, fake))
     assert result.ok is False and "not connected" in (result.summary or "")
+    assert [c["method"] for c in fake.seen] == ["GET"]
 
 
 # ====================================================== the reconciliation
