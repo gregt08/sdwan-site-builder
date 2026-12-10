@@ -80,6 +80,7 @@ block (``dry_run=False``), which additionally writes
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -321,6 +322,17 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
 #: license-change route (pyedgeconnect ``change_appliance_license``,
 #: orch >= 9.3 query-param spelling — the path-param form 404s).
 _LICENSE_STAGE_PATH = "/license/portal/ec"
+
+#: [ALP1 3b2065e5, 2026-12-10] the licenseRequest readback flips on the
+#: PORTAL's ~15-minute sync cycle (the stage's own live calibration),
+#: and a freshly-deployed box's request lands even later (activation).
+#: A one-shot verify refused BEFORE the async flip could ever happen —
+#: a guaranteed false-failure on every fresh site.  Bounded settle poll
+#: instead: first check BEFORE any sleep (an already-granted re-run is
+#: still a single GET), then one readback per interval until the
+#: budget, and only then refuse loudly.
+_LICENSE_SETTLE_ATTEMPTS = 16
+_LICENSE_SETTLE_INTERVAL_S = 60.0
 
 #: The four ids-state bucket arrays (PUT body / GET readback union).
 _IDS_BUCKETS: tuple[str, ...] = ("ids", "disabled", "ips_lookaside", "ips_inline")
@@ -820,19 +832,40 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             continue
         _call(io, source, "POST", _LICENSE_STAGE_PATH,
               params={"nePk": ne_pk}, json=delta, timeout=300.0)
-        verify = _license_rows(
-            _call(io, source, "GET", "/license/portal/appliance"))
-        if not _license_staged(_match_license_row(verify, ne_pk), request):
+        verified = False
+        verify_attempts = 0
+        for attempt in range(_LICENSE_SETTLE_ATTEMPTS):
+            if attempt:
+                # sleep BETWEEN attempts: an already-granted re-run is
+                # still a single GET with zero waits.
+                time.sleep(_LICENSE_SETTLE_INTERVAL_S)
+            verify_attempts += 1
+            try:
+                verify = _license_rows(
+                    _call(io, source, "GET", "/license/portal/appliance"))
+            except Exception:
+                # a freshly-deployed box's tunnel bounces mid-activation:
+                # keep polling within the budget, never fail on one bad
+                # readback.
+                verify = []
+            if _license_staged(_match_license_row(verify, ne_pk), request):
+                verified = True
+                break
+        if not verified:
             raise ValueError(
-                f"license grant for {appliance} ({ne_pk}) did not verify — "
+                f"license grant for {appliance} ({ne_pk}) did not verify "
+                f"after {_LICENSE_SETTLE_ATTEMPTS} readback(s) over "
+                f"~{int(_LICENSE_SETTLE_ATTEMPTS * _LICENSE_SETTLE_INTERVAL_S / 60)} min — "
                 f"GET /license/portal/appliance shows no "
                 f"licenseRequest.adv_sec_unlimited.reqValue == 1 for it "
-                f"(the licenseRequest readback is the gate — live-proven "
-                f"to flip via POST /license/portal/ec)"
+                f"(the licenseRequest readback is the gate — the portal "
+                f"grants on its ~15-minute sync cycle, live-proven to "
+                f"flip via POST /license/portal/ec)"
             )
         license_entries.append({
             "appliance": appliance, "nePk": ne_pk,
             "action": "granted", "verified": True,
+            "verify_attempts": verify_attempts,
             "nePk_source": source,
         })
     detail["license"] = {

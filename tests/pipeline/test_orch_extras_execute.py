@@ -418,9 +418,11 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert detail["license"]["appliances"] == [
         {"appliance": "ec01", "nePk": "19.NE",
          "action": "granted", "verified": True,
+         "verify_attempts": 1,
          "nePk_source": "allocated"},
         {"appliance": "ec02", "nePk": "20.NE",
          "action": "granted", "verified": True,
+         "verify_attempts": 1,
          "nePk_source": "allocated"},
     ]
     assert detail["template_groups"]["posted"] == \
@@ -719,15 +721,26 @@ def test_execute_failure_at_call_n_skips_later_artifacts(
     ]
 
 
-def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
-    """Grant landed but the verification GET still shows no
-    ``adv_sec_unlimited.reqValue == 1`` -> stage fails, ec02 license
-    never dispatched (portal licenses.fx is UI-only — recorded, but the
-    licenseRequest readback is the gate)."""
+def test_execute_license_verify_gate_fails_loudly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Grant landed but the verification readback STILL shows no
+    ``adv_sec_unlimited.reqValue == 1`` after the full settle budget
+    (the portal's ~15-min sync never flipped it) -> stage fails, ec02
+    license never dispatched (portal licenses.fx is UI-only —
+    recorded, but the licenseRequest readback is the gate).
+
+    [ALP1 3b2065e5] the verify is a BOUNDED SETTLE POLL, not one-shot:
+    the exhausted transport answers 200 {} (zero rows) for every poll
+    after the scripted one, and the sleeps are patched to zero so the
+    whole 16-attempt budget runs instantly."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        orch_extras.time, "sleep",
+        lambda s: sleeps.append(s))
     ctx = make_ctx()
     fake = FakeTransport().add(
         *happy_outcomes(ctx)[:12],   # approved .. license POST ec01
-        ok(LICENSE_CURRENT),         # verify: still not staged
+        ok(LICENSE_CURRENT),         # verify poll 1: still not staged
         ok([staged_row("20.NE", ctx, "ec02")]),  # ec02 — never reached
     )
     io = make_io(tmp_path, fake)
@@ -737,8 +750,10 @@ def test_execute_license_verify_gate_fails_loudly(tmp_path: Path) -> None:
     assert result.summary.startswith("ValueError:")
     assert "did not verify" in result.summary
     assert "19.NE" in result.summary
-    assert len(fake.seen) == 13   # approved .. verify ec01, nothing after
-    assert len(fake.outcomes) == 1
+    # every settle attempt was a readback, no real sleep in the test run
+    assert len(fake.seen) == 12 + orch_extras._LICENSE_SETTLE_ATTEMPTS
+    assert len(sleeps) == orch_extras._LICENSE_SETTLE_ATTEMPTS - 1
+    assert sleeps[0] == orch_extras._LICENSE_SETTLE_INTERVAL_S
     assert not (tmp_path / "out" / "orch-extras-execute.json").exists()
 
 
