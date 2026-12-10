@@ -631,14 +631,22 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                          "site_id": str(ready.get("site_id") or "")}
         return detail
 
-    foreign = [row for row in vex_rows if str(row.get("site_id") or "")]
-    if foreign:
-        owners = sorted({str(row.get("site_id")) for row in foreign})
+    # [Live 2026-12-10, run 9a98d59d] the refusal must catch the STEAL
+    # case only: a vJUNOS row NAMED FOR THIS SITE but assigned to
+    # another site — evidence this lab's own box was adopted elsewhere.
+    # Foreign rows named for OTHER sites are other labs' boxes: they
+    # must NOT block the cold-adopt of OUR EVE node (the original
+    # any-foreign refusal would have made every site after the first
+    # unbuildable).
+    stolen = [row for row in vex_rows
+              if str(row.get("site_id") or "") and _named_for(row, ctx)]
+    if stolen:
+        owners = sorted({str(row.get("site_id")) for row in stolen})
         raise ValueError(
-            f"the only {VEX_MODEL} inventory row(s) are assigned to "
-            f"other site(s) {owners} — this site has no vEX row and this "
-            "stage never steals one (unassign it first if it is really "
-            "this box)"
+            f"this site's {VEX_MODEL} inventory row(s) are named for "
+            f"{ctx.vex_hostname!r} but assigned to other site(s) {owners} — "
+            "the stage never steals a row that looks like this lab's own "
+            "box adopted elsewhere (unassign it first if it really is)"
         )
 
     claimable = [row for row in vex_rows
