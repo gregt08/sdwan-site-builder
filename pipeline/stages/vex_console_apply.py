@@ -97,7 +97,11 @@ LOGIN_PROMPT = "login:"
 PASSWORD_PROMPT = "Password:"
 PROMPT_SHELL = ">"
 PROMPT_CONF = "#"
-CONSOLE_READ_TIMEOUT_S = 20.0
+CONSOLE_READ_TIMEOUT_S = 90.0
+#: [Live 2026-12-10, runs 5f7bbcbe/558f420b] login-phase reads must ride
+#: the getty's own windows: a corpse tty can sit in "Login attempt timed
+#: out after 120 seconds" before it resets to a fresh prompt.
+LOGIN_READ_TIMEOUT_S = 180.0
 LOGIN_ATTEMPTS = 2
 
 #: Burst typing (live-calibrated): the encrypted-password / ssh-rsa /
@@ -270,7 +274,8 @@ def _redact(text: Any) -> str:
         return "<console output redacted>"
 
 
-def _console_failure(exc: BaseException, *, host: str, port: Any) -> ValueError:
+def _console_failure(exc: BaseException, *, host: str, port: Any,
+                     step: str = "") -> ValueError:
     """A console ``TimeoutError``/``OSError`` -> a redacted :class:`ValueError`.
 
     ``TelnetConsole.read_until``'s TimeoutError embeds the raw console tail;
@@ -278,11 +283,17 @@ def _console_failure(exc: BaseException, *, host: str, port: Any) -> ValueError:
     redacted HERE — before it can reach a summary, a ledger error field or
     ``report.json`` — and re-raised as the ValueError ``run()`` maps to a
     failed StageResult.
+
+    [Live 2026-12-10, runs 5f7bbcbe/558f420b] the ``step`` label is
+    mandatory at every read call site: a bare "TimeoutError" names
+    nothing, and three live failures could only be diagnosed by manual
+    console replay.  The step is metadata — no console content.
     """
     tail = _redact(exc) or f"{type(exc).__name__} (console output redacted)"
+    step_part = f" [step: {step}] " if step else " "
     return ValueError(
-        f"console interaction with the vEX at {host}:{port} failed: "
-        f"{tail} "
+        f"console interaction with the vEX at {host}:{port} failed:"
+        f"{step_part}{tail} "
         "— the console tail is redacted before it can reach any record"
     )
 
@@ -451,12 +462,17 @@ def _send(session: Any, line: str, *, long_line: bool = False) -> None:
     time.sleep(SETTLE_LONG_S if long_line else SETTLE_SHORT_S)
 
 
-def _expect(session: Any, *, host: str, port: Any) -> str:
-    """Read to the configure prompt; a timeout/OSError is redacted first."""
+def _expect(session: Any, *, host: str, port: Any, step: str) -> str:
+    """Read to the configure prompt; a timeout/OSError is redacted first.
+
+    ``step`` is required: the failure summary must name WHICH interaction
+    died (runs 5f7bbcbe/558f420b were undiagnosable without it).
+    """
     try:
         return session.read_until(PROMPT_CONF, CONSOLE_READ_TIMEOUT_S)
     except (TimeoutError, OSError) as exc:
-        raise _console_failure(exc, host=host, port=port) from None
+        raise _console_failure(exc, host=host, port=port,
+                               step=step) from None
 
 
 def _login(session: Any, *, host: str, port: Any) -> None:
@@ -486,22 +502,23 @@ def _login(session: Any, *, host: str, port: Any) -> None:
     try:
         span = session.read_until_any(
             [LOGIN_PROMPT, PROMPT_SHELL, PROMPT_CONF],
-            CONSOLE_READ_TIMEOUT_S)
+            LOGIN_READ_TIMEOUT_S)
     except (TimeoutError, OSError) as exc:
-        raise _console_failure(exc, host=host, port=port) from None
+        raise _console_failure(exc, host=host, port=port,
+                               step="login:nudge") from None
     if LOGIN_PROMPT not in span:
         return  # already authenticated (an earlier session's login persists)
     try:
         session.send_line(CONSOLE_USER)
         span = session.read_until_any(
             [PASSWORD_PROMPT, LOGIN_PROMPT, PROMPT_SHELL, PROMPT_CONF],
-            CONSOLE_READ_TIMEOUT_S)
+            LOGIN_READ_TIMEOUT_S)
         if PASSWORD_PROMPT in span:
-            for password in candidates:
+            for attempt, password in enumerate(candidates):
                 session.send_line(password)
                 reply = session.read_until_any(
                     [PROMPT_SHELL, PROMPT_CONF, LOGIN_PROMPT],
-                    CONSOLE_READ_TIMEOUT_S)
+                    LOGIN_READ_TIMEOUT_S)
                 if LOGIN_PROMPT not in reply:
                     return  # a prompt we can drive from
                 # rejected: the getty re-prompts for the USERNAME first
@@ -509,7 +526,7 @@ def _login(session: Any, *, host: str, port: Any) -> None:
                 span = session.read_until_any(
                     [PASSWORD_PROMPT, LOGIN_PROMPT, PROMPT_SHELL,
                      PROMPT_CONF],
-                    CONSOLE_READ_TIMEOUT_S)
+                    LOGIN_READ_TIMEOUT_S)
                 if PASSWORD_PROMPT not in span:
                     if LOGIN_PROMPT in span:
                         raise ValueError(
@@ -524,7 +541,8 @@ def _login(session: Any, *, host: str, port: Any) -> None:
                 "the box has a root password we do not hold"
             )
     except (TimeoutError, OSError) as exc:
-        raise _console_failure(exc, host=host, port=port) from None
+        raise _console_failure(exc, host=host, port=port,
+                               step="login:credential-ladder") from None
 
 
 def _discover_port(ctx: BuildContext) -> int:
@@ -618,13 +636,13 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
 
     def _commit_gated(session: Any) -> str:
         _send(session, "commit check")
-        reply = _expect(session, host=host, port=port)
+        reply = _expect(session, host=host, port=port, step="commit check")
         if _REJECT_RE.search(_gate_reply(reply)):
             raise ValueError(
                 "commit check FAILED on the vEX console: "
                 f"{_redact(reply)[:300]}")
         _send(session, "commit")
-        reply = _expect(session, host=host, port=port)
+        reply = _expect(session, host=host, port=port, step="commit")
         if _REJECT_RE.search(_gate_reply(reply)):
             raise ValueError(
                 "commit FAILED on the vEX console: "
@@ -635,7 +653,7 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
         sess = open_console(host, int(port))
         _login(sess, host=host, port=port)
         _send(sess, "configure")
-        _expect(sess, host=host, port=port)
+        _expect(sess, host=host, port=port, step="open:configure")
         return sess
 
     def _close_session(sess: Any) -> None:
@@ -644,7 +662,8 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
         for command in ("exit", "exit"):
             try:
                 _send(sess, command)
-                _expect(sess, host=host, port=port)
+                _expect(sess, host=host, port=port,
+                        step=f"close:{command}")
             except (TimeoutError, OSError):
                 break
         try:
@@ -663,14 +682,16 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             session = _open_session()
             for command in PURGE_COMMANDS + AUTOIMG_SILENCE_COMMANDS:
                 _send(session, command)
-                _expect(session, host=host, port=port)
+                _expect(session, host=host, port=port,
+                        step=f"purge:{command[:32]}")
             # the mandatory-statement fix (factory-settings marker drop):
             # one secret-shaped line, burst-sent, value never recorded.
             _send(session,
                   f'set system root-authentication encrypted-password '
                   f'"{root_hash}"',
                   long_line=True)
-            _expect(session, host=host, port=port)
+            _expect(session, host=host, port=port,
+                    step="purge:root-authentication (value redacted)")
             _commit_gated(session)
             _close_session(session)
             sessions.append({
@@ -689,7 +710,9 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                 session = _open_session()
                 for line in short_lines:
                     _send(session, line)
-                    reply = _expect(session, host=host, port=port)
+                    reply = _expect(session, host=host, port=port,
+                                    step=f"blob-short:line "
+                                         f"{applied + 1}/{len(blob_lines)}")
                     if _REJECT_RE.search(_gate_reply(reply)):
                         raise ValueError(
                             f"the vEX console rejected blob line "
@@ -708,7 +731,9 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                 secret_lines += 1 if _SECRET_LINE_RE.search(line) else 0
                 session = _open_session()
                 _send(session, line, long_line=True)
-                reply = _expect(session, host=host, port=port)
+                reply = _expect(session, host=host, port=port,
+                                step=f"blob-long:line "
+                                     f"{applied + 1}/{len(blob_lines)}")
                 if _REJECT_RE.search(_gate_reply(reply)):
                     raise ValueError(
                         f"the vEX console rejected blob line "
@@ -735,7 +760,8 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                          "own fresh sessions (the vJunos parser rule)"),
             }
         except (TimeoutError, OSError) as exc:
-            raise _console_failure(exc, host=host, port=port) from None
+            raise _console_failure(exc, host=host, port=port,
+                                   step="driver:unlabeled") from None
     finally:
         pass
 
