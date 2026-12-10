@@ -1028,7 +1028,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         response = io.call(
             STAGE, "orch", "POST",
             "/gms/appliance/preconfiguration/validate",
-            json=form, id_field="err",
+            json=form, id_field="err", timeout=300.0,
         )
         # [live 2026-12-08, run d6de4932] a 200 with an EMPTY body is
         # the orch's SUCCESS shape — the validator names errors only as
@@ -1053,7 +1053,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         # ---- create: stage the YAML against the tag ------------------
         response = io.call(
             STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
-            json=form,
+            json=form, timeout=300.0,
         )
         # a replaced row keeps its "replaced" action — the create is
         # the second half of the replace, not a fresh staging
@@ -1098,6 +1098,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 STAGE, "orch", "POST",
                 "/gms/appliance/preconfiguration/apply",
                 params={"preconfigId": preconfig_id, "nePk": ne_pk},
+                timeout=300.0,
             )
             healthy, note = _settle_apply(io, preconfig_id)
             entry["apply"] = note

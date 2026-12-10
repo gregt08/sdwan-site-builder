@@ -680,7 +680,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     else:
         body = [{"nePk": pk, "overlayId": oid}
                 for oid in OVERLAY_IDS for pk in site_pks]
-        _call(io, aggregate, "POST", "/gms/overlays/association", json=body)
+        _call(io, aggregate, "POST", "/gms/overlays/association",
+              json=body, timeout=300.0)
         detail["overlays"] = {
             "path": "/gms/overlays/association", "mode": "association",
             "rows_before": rows_before,
@@ -726,7 +727,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         # verified GET reads .enabled, the artifact body shape stands.
         body = {"applianceAssociation": list(enabled) + appended}
         _call(io, aggregate, "POST",
-              "/thirdPartyServices/axis/applianceAssociation", json=body)
+              "/thirdPartyServices/axis/applianceAssociation", json=body,
+              timeout=300.0)
         detail["hpe_sse"] = {
             "path": "/thirdPartyServices/axis/applianceAssociation",
             "mode": "merge", "rows_before": len(enabled),
@@ -763,7 +765,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     else:
         _call(io, aggregate, "POST",
               "/applicationDefinition/appExpressGroup/association",
-              json=desired)
+              json=desired, timeout=300.0)
         detail["appexpress"] = {
             "path": "/applicationDefinition/appExpressGroup/association",
             "mode": "full-replacement", "rows_before": len(rows),
@@ -817,7 +819,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             })
             continue
         _call(io, source, "POST", _LICENSE_STAGE_PATH,
-              params={"nePk": ne_pk}, json=delta)
+              params={"nePk": ne_pk}, json=delta, timeout=300.0)
         verify = _license_rows(
             _call(io, source, "GET", "/license/portal/appliance"))
         if not _license_staged(_match_license_row(verify, ne_pk), request):
@@ -867,7 +869,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         # only the MISSING names — a name that already exists must never
         # ride a POST again (duplicate error).
         _call(io, aggregate, "POST", "/template/templateGroups",
-              json={"templates": missing})
+              json={"templates": missing}, timeout=300.0)
         detail["template_groups"] = {
             "path": "/template/templateGroups", "mode": "gated-create",
             "rows_before": len(names),
