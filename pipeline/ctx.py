@@ -166,11 +166,27 @@ def _wan_links_from_interfaces(data: dict[str, Any]
     import ipaddress as _ipa
     links: list[WanLink] = []
     for row in rows:
-        net = _ipa.ip_network(str(row.get("cidr")), strict=False)
+        cidr = str(row.get("cidr") or "").strip()
+        if not cidr:
+            # [Live 2026-12-10, ALP1] a BLANK WAN cidr is legal and now
+            # the norm: WAN = DHCP on the shared bridge (the save gate
+            # accepts blank and rejects the canonical segment text as a
+            # live-UniFi overlap).  Fall back to the canonical segment
+            # for the row's label (or vlan) from DEFAULT_WAN_LINKS —
+            # the addresses are unused under DHCP but the shape must
+            # stay complete.
+            label = str(row.get("label") or "")
+            vlan = int(row.get("vlan") or 0)
+            fallback = next((link for link in DEFAULT_WAN_LINKS
+                             if link.name == label or link.vlan == vlan),
+                            None)
+            if fallback is not None:
+                cidr = fallback.subnet
+        net = _ipa.ip_network(cidr, strict=False)
         links.append(WanLink(
             name=str(row.get("label") or ""),
             vlan=int(row.get("vlan") or 0),
-            subnet=str(row.get("cidr")),
+            subnet=cidr,
             ec01_ip=str(row.get("ec01_ip") or (net.network_address + 30)),
             ec02_ip=str(row.get("ec02_ip") or (net.network_address + 31)),
             nexthop=str(row.get("nexthop") or (net.network_address + 1)),
