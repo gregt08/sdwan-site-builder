@@ -194,6 +194,18 @@ def inv_outcome(*rows: dict[str, Any]) -> tuple[str, int, bytes]:
     return ok(inventory(*rows))
 
 
+def device_url(mac: str = VEX_MAC) -> str:
+    return (f"{MIST_BASE}/sites/{SITE_ID}/devices/"
+            "00000000-0000-0000-1000-" + mac)
+
+
+def device_outcome(managed: bool = True,
+                   mac: str = VEX_MAC) -> tuple[str, int, bytes]:
+    """The _ensure_managed GET readback (and its PUT reply)."""
+    return ok({"id": "00000000-0000-0000-1000-" + mac, "mac": mac,
+               "managed": managed, "mist_configured": managed})
+
+
 # --------------------------------------------------------------- no-sleep
 @pytest.fixture(autouse=True)
 def fast_budgets(monkeypatch: pytest.MonkeyPatch):
@@ -278,7 +290,8 @@ def blob_outcome() -> tuple[str, int, bytes]:
 
 # ============================================================== fast path
 def test_fast_path_zero_writes(tmp_path: Path) -> None:
-    fake = FakeTransport().add(sites_outcome(), inv_outcome(vex_row()))
+    fake = FakeTransport().add(sites_outcome(), inv_outcome(vex_row()),
+                               device_outcome(managed=True))
     ctx = make_ctx()
     io = make_io(tmp_path, fake)
     result = vex_console_apply.run(ctx, io)
@@ -287,6 +300,7 @@ def test_fast_path_zero_writes(tmp_path: Path) -> None:
     assert result.summary is not None and "fast path" in result.summary
     assert [c["method"] + " " + c["url"] for c in fake.seen] == [
         "GET " + SITES_URL, "GET " + INVENTORY_URL,
+        "GET " + device_url(),
     ]
     execute = json.loads((tmp_path / "out" / "vex-adopt-execute.json")
                          .read_text())
@@ -326,6 +340,7 @@ def test_converge_renames_and_polls_ready(tmp_path: Path) -> None:
         inv_outcome(unready),
         ok({"name": "Orono-Taylor-vEX"}),      # rename PUT echo
         inv_outcome(ready),                    # poll #1: named+connected
+        device_outcome(managed=True),          # _ensure_managed readback
     )
     ctx = make_ctx()
     io = make_io(tmp_path, fake)
@@ -338,6 +353,7 @@ def test_converge_renames_and_polls_ready(tmp_path: Path) -> None:
         "GET " + INVENTORY_URL,
         "PUT " + DEVICE_URL,                    # TOP-LEVEL, never org-scoped
         "GET " + INVENTORY_URL,                 # the poll
+        "GET " + device_url(),                  # managed readback
     ]
     rename_body = json.loads(fake.seen[2]["body"] or b"{}")
     assert rename_body == {"name": "Orono-Taylor-vEX"}
@@ -374,6 +390,7 @@ def test_claim_assigns_renames_and_polls(tmp_path: Path) -> None:
             "reason": []}),
         ok({"name": "Orono-Taylor-vEX"}),
         inv_outcome(ready),
+        device_outcome(managed=True),          # _ensure_managed readback
     )
     ctx = make_ctx()
     io = make_io(tmp_path, fake)
@@ -386,6 +403,7 @@ def test_claim_assigns_renames_and_polls(tmp_path: Path) -> None:
         "PUT " + INVENTORY_URL,                # the assign
         "PUT " + DEVICE_URL,                   # the rename
         "GET " + INVENTORY_URL,                # the poll
+        "GET " + device_url(),                 # managed readback
     ]
     assign_body = json.loads(fake.seen[2]["body"] or b"{}")
     assert assign_body == {
@@ -419,6 +437,7 @@ def test_claim_never_takes_a_row_named_for_another_site(
             "reason": []}),
         ok({"name": "Orono-Taylor-vEX"}),
         inv_outcome(foreign_named, ready),
+        device_outcome(managed=True, mac="020004998877"),
     )
     result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
     assert result.ok is True, result.summary
@@ -473,6 +492,7 @@ def test_foreign_rows_named_for_other_sites_do_not_block_cold_adopt(
             "reason": []}),
         ok({"name": "Orono-Taylor-vEX"}),
         inv_outcome(*foreign, ready),    # named+connected
+        device_outcome(managed=True),    # _ensure_managed readback
     )
     ctx = make_ctx()
     result = vex_console_apply.run(ctx, make_io(tmp_path, fake))
@@ -525,6 +545,7 @@ def test_cold_adopt_full_console_flow_and_secret_never_recorded(
             "reason": []}),
         ok({"name": "Orono-Taylor-vEX"}),
         inv_outcome(ready),                     # named+connected
+        device_outcome(managed=True),           # _ensure_managed readback
     )
     ctx = make_ctx()
     io = make_io(tmp_path, fake)
@@ -539,6 +560,7 @@ def test_cold_adopt_full_console_flow_and_secret_never_recorded(
         "PUT " + INVENTORY_URL,                 # assign
         "PUT " + DEVICE_URL,                    # rename
         "GET " + INVENTORY_URL,                 # poll ready
+        "GET " + device_url(),                  # managed readback
     ]
     execute = json.loads((tmp_path / "out" / "vex-adopt-execute.json")
                          .read_text())
