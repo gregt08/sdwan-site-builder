@@ -73,6 +73,11 @@ def apply_url(ne_pk: str) -> str:
     return ORCH_BASE + f"/appliance/rest?nePk={ne_pk}&url=mist%2Fregistration"
 
 
+def status_url(ne_pk: str) -> str:
+    """[2026-12-10] the live deviceId reconciliation read per appliance."""
+    return ORCH_BASE + f"/appliance/rest?nePk={ne_pk}&url=mist%2Fstatus"
+
+
 #: Registration-code fixtures — JWT-SHAPED on purpose: the whole point
 #: of the secret-rule tests is that these literal strings never appear
 #: in any ledger record, artifact or report.
@@ -286,6 +291,19 @@ INVENTORY_ASSIGNED: list[dict[str, Any]] = [
 ]
 
 
+def mist_status(device_id: str) -> dict[str, Any]:
+    """[Live 2026-12-10] the orch-proxied GET ?url=mist/status — the
+    box's OWN Mist identity (registration.context.deviceId); the
+    deviceId reconciliation reads one per appliance after the applies."""
+    return {"isMistSupported": True, "stages": [
+        {"id": "wanAssuranceEnabled", "status": "success"},
+        {"id": "hostname", "status": "success", "context": {
+            "hostname": "ep-terminator-staging.mistsys.net"}},
+        {"id": "registration", "status": "success", "context": {
+            "deviceId": device_id, "orgId": "<MIST_ORG_ID>"}},
+    ]}
+
+
 def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     """Full first-run world: site absent, MACs unassigned -> create +
     readback + broadcastCli + fresh code/apply per appliance + assign."""
@@ -301,6 +319,8 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok(True),                          # 7 apply ec01
         ok({"registrationCode": JWT_EC02}),   # 8 code ec02
         ok(True),                          # 9 apply ec02
+        ok(mist_status(MAC01)),            # 9b live deviceId ec01 (new)
+        ok(mist_status(MAC02)),            # 9c live deviceId ec02 (new)
         ok(INVENTORY_CURRENT),             # 10 inventory gate GET
         ok(True),                          # 11 assign PUT
     )
@@ -315,6 +335,8 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok([YODER_ROW, site_row(ctx)]),    # 2 sites gate — found
         ok(True),                          # 3 broadcastCli ([U] re-dispatch)
         ok(INVENTORY_ASSIGNED),            # 4 adopted-gate: MACs present
+        ok(mist_status(MAC01)),            # 4b live deviceId ec01 (new)
+        ok(mist_status(MAC02)),            # 4c live deviceId ec02 (new)
         ok(INVENTORY_ASSIGNED),            # 5 inventory — all assigned
     )
 
@@ -389,6 +411,8 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     ctx = make_ctx()
     fake = FakeTransport().add(
         *happy_outcomes(ctx)[:11],     # approved .. apply ec02
+        ok(mist_status(MAC01)),         # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),         # live deviceId ec02 (new)
         ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
         ok(True),                      # the assign PUT — never reached
     )
@@ -399,7 +423,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "inventory" in result.summary
-    assert len(fake.seen) == 12        # nothing after the gate GET
+    assert len(fake.seen) == 14        # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -427,6 +451,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         ("POST", apply_url("19.NE")),
         ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("20.NE")),
+        ("GET", status_url("19.NE")),   # live deviceId ec01 (new)
+        ("GET", status_url("20.NE")),   # live deviceId ec02 (new)
         ("GET", INVENTORY_URL),
         ("PUT", INVENTORY_URL),
     ]
@@ -449,16 +475,16 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert json.loads(seen[8]["body"]) == {"code": JWT_EC01}
     assert json.loads(seen[10]["body"]) == {"code": JWT_EC02}
     # inventory assign: op/site_id/mac12s, only the unassigned pair
-    assert json.loads(seen[12]["body"]) == {
+    assert json.loads(seen[14]["body"]) == {
         "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
 
     # ---- ledger: contiguous seqs, all ok, selective nePk_source ------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 14))
+    assert [call["seq"] for call in calls] == list(range(1, 16))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]    # the reconciliation reads
     assert "nePk_source" not in calls[1]    # (approved list + tree join)
-    for index in (2, 3, 4, 6, 11, 12):     # mist-site/inventory calls
+    for index in (2, 3, 4, 6, 11, 12, 13, 14):  # mist-site calls
         assert "nePk_source" not in calls[index]
     assert calls[5]["nePk_source"] == "allocated"    # broadcastCli
     assert calls[8]["nePk_source"] == "allocated"   # apply ec01
@@ -492,6 +518,14 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
          "applied": True,
          "re_run": "the SAVED orch code is re-applied every run — a fresh one never mints",
          "nePk_source": "allocated"},
+    ]
+    assert detail["mist_device_ids"] == [
+        {"appliance": "ec01", "nePk": "19.NE", "manifest_mac": MAC01,
+         "live_device_id": MAC01,
+         "resolution": "live matches manifest"},
+        {"appliance": "ec02", "nePk": "20.NE", "manifest_mac": MAC02,
+         "live_device_id": MAC02,
+         "resolution": "live matches manifest"},
     ]
     assert detail["inventory"] == {
         "site_id": SITE_ID, "assigned": [], "unassigned": [MAC01, MAC02],
@@ -534,6 +568,8 @@ def test_registration_code_value_never_recorded(tmp_path: Path) -> None:
         ok(True),
         ok({"registrationCode": JWT_EC02}),
         ok(True),
+        ok(mist_status(MAC01)),         # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),         # live deviceId ec02 (new)
         ok(INVENTORY_CURRENT),
         ok(True),
     )
@@ -606,6 +642,8 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ("GET", SITES_URL),
         ("POST", BROADCAST_URL),
         ("GET", INVENTORY_URL),   # adopted-gate read (new)
+        ("GET", status_url("19.NE")),   # live deviceId ec01 (new)
+        ("GET", status_url("20.NE")),   # live deviceId ec02 (new)
         ("GET", INVENTORY_URL),   # assign gate read
     ]
     # the registration JWTs (run-1 AND the R2 pair) appear NOWHERE —
@@ -679,6 +717,8 @@ def test_execute_existing_site_drift_is_converged_by_put(
         ok(True),             # apply ec01
         ok({"registrationCode": JWT_EC02}),  # code ec02
         ok(True),             # apply ec02
+        ok(mist_status(MAC01)),  # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),  # live deviceId ec02 (new)
         ok(INVENTORY_ASSIGNED),  # inventory — all assigned
     )
     io = make_io(tmp_path, fake)
@@ -736,6 +776,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok(True),
         ok({"registrationCode": JWT_EC02}),
         ok(True),
+        ok(mist_status(MAC01)),  # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),  # live deviceId ec02 (new)
         ok(INVENTORY_CURRENT),
         ok(True),
     )
@@ -748,6 +790,9 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert "19.NE" not in all_text and "20.NE" not in all_text
     assert seen[8]["url"] == apply_url("31.NE")
     assert seen[10]["url"] == apply_url("32.NE")
+    # the live deviceId reads ride the RECONCILED nePks too (new)
+    assert seen[11]["url"] == status_url("31.NE")
+    assert seen[12]["url"] == status_url("32.NE")
     assert json.loads(seen[5]["body"])["nePks"] == ["31.NE", "32.NE"]
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled"
@@ -756,6 +801,93 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     assert detail["ne_pk"]["appliances"][0]["nePk_source"] == "reconciled"
     assert detail["registration"][1]["nePk"] == "32.NE"
     assert "nePk_source reconciled" in result.summary
+
+
+def test_execute_live_device_id_beats_drifted_manifest_mac(
+        tmp_path: Path) -> None:
+    """[Live 2026-12-10, run f9b6d5ca — the Orono failure] the
+    manifest-entered MAC drifted from BOTH boxes' real Mist deviceIds
+    (entered 020001d1d7bb vs the box's own 020001d828a1); the gate
+    would have waited forever on a MAC Mist never shows.  The box's OWN
+    report (mist/status -> registration.context.deviceId) is
+    authoritative; the PUT assigns the LIVE deviceId and the drift is
+    recorded in the detail."""
+    ctx = make_ctx()
+    WRONG01, WRONG02 = "5c5c45dd00aa", "5c5c45dd00bb"   # drifted entries
+    ctx.manifest["appliance_macs"] = {"ec01": WRONG01, "ec02": WRONG02}
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok(INVENTORY_PRE_REG),  # adopted-gate: neither MAC known yet
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok(mist_status(MAC01)),   # the boxes report their REAL identity
+        ok(mist_status(MAC02)),
+        ok(INVENTORY_CURRENT),    # inventory keyed by the LIVE deviceIds
+        ok(True),                 # the assign PUT
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    # the PUT carried the LIVE deviceIds — never the drifted entries
+    put = next(call for call in fake.seen if call["method"] == "PUT")
+    assert json.loads(put["body"]) == {
+        "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
+    detail = mist_detail(tmp_path)
+    assert detail["mist_device_ids"][0] == {
+        "appliance": "ec01", "nePk": "19.NE",
+        "manifest_mac": WRONG01, "live_device_id": MAC01,
+        "resolution": ("LIVE deviceId WINS — the manifest-entered MAC "
+                       "drifted from the box's real Mist identity"),
+    }
+    assert detail["inventory"]["assigned_macs"] == [MAC01, MAC02]
+
+
+def test_execute_phone_home_settle_poll_retries_until_present(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, run f9b6d5ca] the EC-V phones home to Mist
+    minutes AFTER the registration apply — the gate SETTLE-POLLS within
+    its budget instead of failing the run on the race.  First read:
+    nothing; second read (interval zeroed): both MACs landed."""
+    monkeypatch.setattr(mist_site, "MIST_PHONE_HOME_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),
+        ok(INVENTORY_PRE_REG),  # adopted-gate: MACs not phoned home yet
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),
+        ok(mist_status(MAC01)),
+        ok(mist_status(MAC02)),
+        ok(INVENTORY_PRE_REG),   # poll 1: phone-home still pending
+        ok(INVENTORY_CURRENT),   # poll 2: both MACs landed
+        ok(True),                # the assign PUT
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    # exactly TWO inventory reads at the gate (the poll retried once)
+    gate_reads = [call for call in fake.seen
+                  if call["method"] == "GET"
+                  and call["url"] == INVENTORY_URL]
+    assert len(gate_reads) == 3   # adopted-gate + poll 1 + poll 2
+    detail = mist_detail(tmp_path)
+    assert detail["inventory"]["assigned_macs"] == [MAC01, MAC02]
 
 
 def test_execute_missing_hostname_fails_before_any_write(
@@ -798,11 +930,14 @@ def test_execute_missing_manifest_macs_fails_before_any_call(
 
 
 def test_execute_redundant_apply_500_is_a_skip(
-        tmp_path: Path) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """[Live 2026-12-09, run 5d3f5bbc] the orch 500s 'already
     registered' on a redundant apply — that response proves the
     registration landed; the stage records the skip and lets the
-    inventory gate wait for the phone-home."""
+    inventory gate wait for the phone-home (budget zeroed here: the
+    settle-poll expires on its FIRST read instead of sleeping)."""
+    monkeypatch.setattr(mist_site, "MIST_PHONE_HOME_BUDGET_S", 0.0)
+    monkeypatch.setattr(mist_site, "MIST_PHONE_HOME_INTERVAL_S", 0.0)
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
@@ -818,13 +953,15 @@ def test_execute_redundant_apply_500_is_a_skip(
         ok({"registrationCode": JWT_EC02}),
         http_error(500, b"Device is already registered. Call DELETE "
                         b"/mist/release before re-registering."),
+        ok(mist_status(MAC01)),   # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),   # live deviceId ec02 (new)
         ok([]),               # inventory gate — MACs still pending
     )
     io = make_io(tmp_path, fake)
     result = mist_site.run(ctx, io)
 
     assert result.ok is False       # the inventory gate waits, honestly
-    assert "not in GET /orgs/{org}/inventory yet" in result.summary
+    assert "not in GET /orgs/{org}/inventory after" in result.summary
     detail_probe = (tmp_path / "out" / "mist-site-execute.json")
     assert not detail_probe.exists()   # failed before the detail write
     # both applies were consumed as SKIPS (no crash, no scrub needed)
@@ -834,9 +971,13 @@ def test_execute_redundant_apply_500_is_a_skip(
                for call in io.calls if call.get("error"))
 
 
-def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
-    """A MAC Mist does not know yet -> wait for the registration to land
-    (re-run later); never PUT a MAC that is not in inventory."""
+def test_execute_mac_not_in_inventory_fails_no_put(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A MAC Mist does not know yet -> the settle-poll expires (budget
+    zeroed) and the run fails legibly (re-run later); never PUT a MAC
+    that is not in inventory."""
+    monkeypatch.setattr(mist_site, "MIST_PHONE_HOME_BUDGET_S", 0.0)
+    monkeypatch.setattr(mist_site, "MIST_PHONE_HOME_INTERVAL_S", 0.0)
     ctx = make_ctx()
     fake = FakeTransport().add(
         ok(approved_rows()),
@@ -850,6 +991,8 @@ def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
         ok(True),
         ok({"registrationCode": JWT_EC02}),
         ok(True),
+        ok(mist_status(MAC01)),  # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),  # live deviceId ec02 (new)
         ok([{"mac": MAC01, "site_id": None, "model": "ECV"}]),  # no ec02
         ok(True),   # the PUT — never reached
     )
@@ -858,9 +1001,9 @@ def test_execute_mac_not_in_inventory_fails_no_put(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "not in GET /orgs/{org}/inventory yet" in result.summary
+    assert "not in GET /orgs/{org}/inventory after" in result.summary
     assert MAC02 in result.summary
-    assert len(fake.seen) == 12
+    assert len(fake.seen) == 14
     assert fake.outcomes == [ok(True)]
 
 
@@ -881,7 +1024,10 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
         ok(True),
         ok({"registrationCode": JWT_EC02}),
         ok(True),
-        ok([{"mac": MAC01, "site_id": "site-yoder", "model": "ECV"}]),
+        ok(mist_status(MAC01)),  # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),  # live deviceId ec02 (new)
+        ok([{"mac": MAC01, "site_id": "site-yoder", "model": "ECV"},
+            {"mac": MAC02, "site_id": None, "model": "ECV"}]),
         ok(True),   # the PUT — never reached
     )
     io = make_io(tmp_path, fake)
@@ -890,7 +1036,7 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     assert result.ok is False
     assert "refusing to steal" in result.summary
     assert "site-yoder" in result.summary
-    assert len(fake.seen) == 12
+    assert len(fake.seen) == 14
 
 
 # ------------------------------------------------- shape refusals (gates)
@@ -930,6 +1076,8 @@ def test_execute_unrecognized_inventory_shape_never_puts(
         ok(True),
         ok({"registrationCode": JWT_EC02}),
         ok(True),
+        ok(mist_status(MAC01)),  # live deviceId ec01 (new)
+        ok(mist_status(MAC02)),  # live deviceId ec02 (new)
         ok({"unexpected": "shape"}),   # inventory GET
         ok(True),                      # the PUT — never reached
     )
@@ -938,7 +1086,7 @@ def test_execute_unrecognized_inventory_shape_never_puts(
 
     assert result.ok is False
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 12
+    assert len(fake.seen) == 14
     assert fake.outcomes == [ok(True)]
 
 
@@ -1124,7 +1272,8 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
-    assert report["landed_calls"] == 71
+    # +2: mist_site live deviceId reads x2 (2026-12-10)
+    assert report["landed_calls"] == 73
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1137,7 +1286,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 71   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 73   # +1: verify orch-swg SSE read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
     out_files = list((tmp_path / "out").glob("*.json"))
