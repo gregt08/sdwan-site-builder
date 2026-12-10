@@ -254,6 +254,8 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok([YODER_ROW, site_row(ctx)]),           # 3 sites lookup GET
         ok(current_site_row(ctx)),                # 4 fresh site GET
         ok(True),                                 # 5 merged PUT
+        ok({"id": SITE_ID, "networktemplate_id": None}),   # 6 setting GET
+        ok({"id": SITE_ID, "networktemplate_id": "tpl-created"}),  # 7 PUT rb
     )
 
 
@@ -264,6 +266,7 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok([template_row()]),                    # 1 templates gate — hit
         ok([YODER_ROW, site_row(ctx)]),           # 2 sites lookup GET
         ok(current_site_row(ctx, site_vlan=str(ctx.lan_vlan))),  # 3 fresh
+        ok({"id": SITE_ID, "networktemplate_id": TEMPLATE_ID}),  # 4 bound
     )
 
 
@@ -331,7 +334,9 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         ("POST", TEMPLATES_URL),      # create
         ("GET", SITES_URL),           # site lookup BY NAME
         ("GET", site_detail_url()),   # fresh row (never PUT without it)
-        ("PUT", site_detail_url()),    # the one merged PUT
+        ("PUT", site_detail_url()),    # the one merged vars PUT
+        ("GET", SITE_URL.format(site_id=SITE_ID) + "/setting"),
+        ("PUT", SITE_URL.format(site_id=SITE_ID) + "/setting"),
     ]
     assert seen[0]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"
@@ -351,7 +356,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
 
     # ---- ledger -------------------------------------------------------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 6))
+    assert [call["seq"] for call in calls] == list(range(1, 8))
     assert all(call["ok"] for call in calls)
     assert all(call["stage"] == "mist_switch_template" for call in calls)
     assert calls[1]["response_id"] == TEMPLATE_ID    # id_field lift
@@ -402,6 +407,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ("GET", TEMPLATES_URL),
         ("GET", SITES_URL),
         ("GET", site_detail_url()),
+        ("GET", SITE_URL.format(site_id=SITE_ID) + "/setting"),
     ]
     assert all(call["method"] == "GET" for call in seen)
 
@@ -434,6 +440,8 @@ def test_execute_post_response_without_id_uses_readback(
         ok([YODER_ROW, site_row(ctx)]),
         ok(current_site_row(ctx)),
         ok(True),                      # merged PUT
+        ok({"id": SITE_ID, "networktemplate_id": None}),   # setting GET
+        ok(True),                      # the binding PUT
     )
     io = make_io(tmp_path, fake)
     result = mist_switch_template.run(ctx, io)
@@ -445,6 +453,8 @@ def test_execute_post_response_without_id_uses_readback(
         ("GET", TEMPLATES_URL),       # the readback
         ("GET", SITES_URL), ("GET", site_detail_url()),
         ("PUT", site_detail_url()),
+        ("GET", SITE_URL.format(site_id=SITE_ID) + "/setting"),
+        ("PUT", SITE_URL.format(site_id=SITE_ID) + "/setting"),
     ]
     detail = execute_detail(tmp_path)
     assert detail["template"] == {
@@ -733,7 +743,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     # 5 mist_switch_template calls + chunk-11's 11 read-only verify GETs
     # (the ecv check skips: the chunk-8 manifest carries no
     # appliance_macs — the vEX row check still runs)
-    assert report["landed_calls"] == 18
+    assert report["landed_calls"] == 20
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
@@ -746,7 +756,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.seen) == 18   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 20   # +1: verify orch-swg SSE read
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

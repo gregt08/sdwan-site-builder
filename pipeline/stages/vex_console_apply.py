@@ -793,6 +793,33 @@ def _rename(io: StageIO, ctx: BuildContext, site_id: str, mac: str) -> None:
             json={"name": ctx.vex_hostname})
 
 
+def _ensure_managed(io: StageIO, ctx: BuildContext, site_id: str,
+                    mac: str) -> bool:
+    """PUT ``managed=true`` when the device row is not yet managed.
+
+    [Live 2026-12-10] a vJUNOS switch stays UNMANAGED — adopted,
+    connected, but carrying NO Mist-pushed config — until the
+    per-device ``managed`` flag flips true.  The complete zero-touch
+    recipe, proven live on Orono: the SITE-level network-template
+    binding (``networktemplate_id`` — mist_switch_template owns that)
+    PLUS this flag; the box then takes ``by mist via netconf`` commits
+    within seconds.  GET first, PUT only on a miss (idempotent skip).
+    """
+    detail = io.call(STAGE, "mist", "GET",
+                     f"/sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac}")
+    if not isinstance(detail, dict):
+        raise ValueError(
+            f"GET /sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac} "
+            "returned a non-dict row — refusing to PUT managed blind"
+        )
+    if detail.get("managed") is True:
+        return False
+    io.call(STAGE, "mist", "PUT",
+            f"/sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac}",
+            json={"managed": True})
+    return True
+
+
 # -------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live converge (two GETs on the happy re-run path, writes only when
@@ -830,13 +857,23 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         row = next((r for r in assigned if _named_for(r, ctx)), assigned[0])
         mac = _require_mac(row)
         if _named_for(row, ctx) and _connected(row):
+            if _ensure_managed(io, ctx, site_id, mac):
+                return {
+                    **base, "mode": "fast-path", "mac": mac,
+                    "writes": ["managed"],
+                    "vex": {"name": _row_name(row), "connected": True,
+                            "site_id": str(row.get("site_id") or "")},
+                    "note": ("the row was named+connected but UNMANAGED "
+                             "— the managed flag flipped (config push "
+                             "begins)"),
+                }
             return {
                 **base, "mode": "fast-path", "mac": mac,
                 "vex": {"name": _row_name(row), "connected": True,
                         "site_id": str(row.get("site_id") or "")},
                 "skip_reason": (
-                    "vEX already assigned, named and connected — zero "
-                    "writes (the normal re-run)"),
+                    "vEX already assigned, named, connected AND managed "
+                    "— zero writes (the normal re-run)"),
             }
         # Converge: assign is already done for this row; rename and/or poll.
         detail = {**base, "mode": "converge", "mac": mac}
@@ -847,6 +884,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             io, ctx, site_id, mac,
             budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
         detail["poll_attempts"] = attempts
+        if _ensure_managed(io, ctx, site_id, mac):
+            detail["writes"].append("managed")
         detail["vex"] = {"name": _row_name(ready), "connected": True,
                          "site_id": str(ready.get("site_id") or "")}
         return detail
@@ -885,6 +924,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             io, ctx, site_id, mac,
             budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
         detail["poll_attempts"] = attempts
+        if _ensure_managed(io, ctx, site_id, mac):
+            detail["writes"].append("managed")
         detail["vex"] = {"name": _row_name(ready), "connected": True,
                          "site_id": str(ready.get("site_id") or "")}
         return detail
@@ -923,6 +964,8 @@ def _cold_adopt(ctx: BuildContext, io: StageIO, site_id: str,
         io, ctx, site_id, mac,
         budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
     detail["poll_attempts"] = ready_attempts
+    if _ensure_managed(io, ctx, site_id, mac):
+        detail["writes"].append("managed")
     detail["vex"] = {"name": _row_name(ready), "connected": True,
                      "site_id": str(ready.get("site_id") or "")}
     return detail
