@@ -341,6 +341,45 @@ def test_edge_ha_renders_ha_config() -> None:
             != docs["ec02"]["deploymentInfo"]["haConfig"]["haPeerHostname"])
 
 
+def test_edge_ha_same_order_labels_still_render_two_distinct() -> None:
+    """[Live 2026-12-10, ALP1 build 0a88d399] both appliances' label
+    lists saved in the SAME order must not degenerate haInterfaceOrder
+    to one label — the orch validator refuses a peer-less order
+    ("Interface Label of HA Peer must be specified").  The render picks
+    each side's first label NOT already taken, and the peer-info label
+    is that same pick."""
+    manifest = fixture_manifest()
+    manifest["wan_labels"]["ec02"] = ["LOCAL_INET", "LOCAL_INET2"]
+    ctx = make_ctx(**{})
+    for key, value in manifest.items():
+        ctx.manifest[key] = value
+    ctx.manifest["wan_labels"] = manifest["wan_labels"]
+    from pipeline.stages import preconfig_ztp as stage
+    ha = stage._ha_config(ctx, "ec01")
+    assert ha is not None
+    assert ha["ha_interface_order"] == "LOCAL_INET,LOCAL_INET2"
+    assert ha["ha_peer_interface_info"][0]["interface_label"] == \
+        "LOCAL_INET2"
+    # identical on both sides (NOTE-field contract)
+    ha2 = stage._ha_config(ctx, "ec02")
+    assert ha2["ha_interface_order"] == ha["ha_interface_order"]
+
+
+def test_edge_ha_single_shared_label_refuses_loudly() -> None:
+    """A pair with literally ONE shared label cannot form an HA order —
+    refuse locally with the fix in the message, never render-and-400."""
+    manifest = fixture_manifest()
+    manifest["wan_labels"]["ec01"] = ["LOCAL_INET"]
+    manifest["wan_labels"]["ec02"] = ["LOCAL_INET"]
+    ctx = make_ctx(**{})
+    for key, value in manifest.items():
+        ctx.manifest[key] = value
+    from pipeline.stages import preconfig_ztp as stage
+    with pytest.raises(ValueError) as excinfo:
+        stage._ha_config(ctx, "ec01")
+    assert "DISTINCT WAN labels" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("deployment_type", ["traditional_ha", "standalone"])
 def test_non_edge_ha_has_no_ha_config(deployment_type: str) -> None:
     """haConfig is the Edge HA section — traditional_ha and standalone

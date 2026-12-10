@@ -412,12 +412,33 @@ def _ha_config(ctx: BuildContext, appliance: Appliance
     # canonical order: ec01's primary first, ec02's primary second —
     # derived from the same ctx data on both sides, so the string (one
     # of the four must-match NOTE fields) is identical on both YAMLs.
+    # [Live 2026-12-10, ALP1 build 0a88d399] the pick must be the
+    # appliance's first label NOT already taken: ALP1 saved both
+    # appliances' labels in the SAME order (ec02 primary == ec01
+    # primary) and the naive first-label render degenerated the order
+    # to a single label — the orch validator refused with
+    # "haInterfaceOrder:LOCAL_INET is invalid, Interface Label of HA
+    # Peer must be specified".  Each HA end needs its OWN label; the
+    # peer-info label is the SAME pick, never the peer's raw first.
     order: list[str] = []
+    picks: dict[str, str] = {}
     for app in ("ec01", "ec02"):
         own = ctx.wan_labels(app)
-        if own and own[0] not in order:
-            order.append(own[0])
+        pick = next((label for label in own if label not in order), None)
+        if pick is not None:
+            order.append(pick)
+            picks[app] = pick
     peer_own = ctx.wan_labels(peer)
+    peer_label = picks.get(peer) or (peer_own[0] if peer_own else None)
+    if len(order) < 2 or peer_label is None:
+        # a degenerate order renders and the orch 400s opaquely; refuse
+        # LOCALLY with the fix in the message instead.
+        raise ValueError(
+            "edge_ha needs two DISTINCT WAN labels across the pair "
+            f"(ec01={ctx.wan_labels('ec01')!r}, "
+            f"ec02={ctx.wan_labels('ec02')!r}) — the orchestrator "
+            "refuses a haInterfaceOrder without the peer's own label"
+        )
     return {
         "ha_peer_hostname": ctx.hostnames[peer],
         "ha_ip_pool": str(pool),
@@ -427,12 +448,11 @@ def _ha_config(ctx: BuildContext, appliance: Appliance
         "ha_interface_order": ",".join(order),
         "ha_peer_interface_info": [
             {
-                "interface_label": label,
+                "interface_label": peer_label,
                 "outbound": WAN_MAX_BW["outbound"],
                 "inbound": WAN_MAX_BW["inbound"],
                 "segment": LAN_SEGMENT,
             }
-            for label in peer_own[:1]
         ],
     }
 
