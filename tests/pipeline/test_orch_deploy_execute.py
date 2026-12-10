@@ -284,6 +284,28 @@ def deploy_detail(tmp_path: Path) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------ happy path
+def test_wan_row_blank_cidr_renders_canonical_segment(tmp_path: Path) -> None:
+    """[ALP1 build b9889f94, 2026-12-10] a DHCP WAN row with a BLANK cidr
+    (the save gate's accepted shape — WAN = DHCP on the shared bridge)
+    must render the label's canonical segment, never crash
+    WanLink.network on ip_network('')."""
+    manifest = spring_manifest()
+    manifest["interfaces"] = [
+        {"name": "lan0", "role": "lan", "vlan": 248,
+         "cidr": "192.168.248.0/24", "dhcp": False,
+         "gateway": "192.168.248.1", "label": "", "vrrp": True,
+         "vip": "192.168.248.1"},
+        {"name": "wan0", "role": "wan", "vlan": 92, "cidr": "",
+         "dhcp": True, "gateway": None, "label": "LOCAL_INET",
+         "vrrp": False, "vip": ""},
+    ]
+    ctx = BuildContext.from_manifest(manifest)
+    for appliance in ("ec01", "ec02"):
+        payload = orch_deploy.build_deployment(ctx, appliance)
+        assert payload is not None
+        assert payload["sysConfig"]["mode"] == "router"
+
+
 def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     """AC1: exact call sequence, corrected paths/bodies, ids captured,
     every post-reconciliation record stamped nePk_source."""
