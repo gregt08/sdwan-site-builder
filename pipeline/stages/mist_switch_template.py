@@ -107,9 +107,13 @@ def build_switch_template(ctx: BuildContext) -> dict[str, Any]:
             "name": template_name(ctx),
             "networks": {
                 LAB_CORE: {"vlan_id": LAB_CORE_VLAN},
-                # Site VLAN filled from the site-scoped {{site_vlan}}
-                # variable (mist-site-vars.json), never a literal.
-                ctx.code: {"vlan_id": "{{site_vlan}}"},
+                # [Live 2026-12-10, Orono] the LITERAL vlan, never the
+                # {{site_vlan}} variable: a var in networks.<name>.vlan_id
+                # silently failed to render (the ORO1 network was dropped
+                # from the push; the literal landed within a minute).
+                # The template is per-site ({code}-vEX-Baseline) anyway,
+                # so a per-site literal is exact.
+                ctx.code: {"vlan_id": int(ctx.lan_vlan)},
             },
             "port_usages": {
                 "trunk": {"all_networks": True},
@@ -373,10 +377,21 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     foreign = sorted(key for key in current_vars if key not in wanted)
     merged = dict(current)
     merged["vars"] = merged_vars
+    # [Live 2026-12-10] the SITE-level network-template binding rides the
+    # SITE OBJECT (PUT /sites/{site_id}, the site schema's
+    # networktemplate_id) — NOT /sites/{id}/setting (that PUT was
+    # accepted but never rendered).  Without the site binding the switch
+    # takes Mist's management commits and NO template config.
+    bound_before = current.get("networktemplate_id") == template_id
+    merged["networktemplate_id"] = template_id
     site_detail: dict[str, Any] = {
         "name": ctx.name, "site_id": str(site_id),
         "merged_vars": sorted(merged_vars),
         "preserved_foreign_vars": foreign,
+        "networktemplate_binding": {
+            "template_id": template_id,
+            "bound_before": bool(bound_before),
+        },
     }
     if merged == current:
         site_detail["put"] = False
@@ -389,38 +404,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 json=merged)
         site_detail["put"] = True
 
-    # ---- SITE network-template binding (the managed-switch recipe) ---
-    # [Live 2026-12-10, Orono] a switch only receives Mist-pushed config
-    # when the SITE is bound to the org network template
-    # (``networktemplate_id`` in ``GET/PUT /sites/{id}/setting``) AND the
-    # DEVICE's ``managed`` flag is true (vex_console_apply owns the
-    # device flag).  Without this binding the vEX sat adopted+connected
-    # with NO config, "not managed by Mist" — the manual step the old
-    # assign-note prescribed is now automated.  Get-merge-put, never a
-    # blind setting overwrite.
-    setting = io.call(STAGE, "mist", "GET", f"/sites/{site_id}/setting")
-    if not isinstance(setting, dict):
-        raise ValueError(
-            f"GET /sites/{site_id}/setting returned a non-dict row — "
-            "refusing to PUT the networktemplate_id binding blind"
-        )
-    binding_detail: dict[str, Any] = {
-        "site_id": str(site_id), "template_id": template_id,
-    }
-    if setting.get("networktemplate_id") == template_id:
-        binding_detail["put"] = False
-        binding_detail["skip_reason"] = (
-            "site already bound to the template (no PUT)"
-        )
-    else:
-        merged_setting = dict(setting)
-        merged_setting["networktemplate_id"] = template_id
-        io.call(STAGE, "mist", "PUT", f"/sites/{site_id}/setting",
-                json=merged_setting)
-        binding_detail["put"] = True
-
-    return {"template": template_detail, "site_vars": site_detail,
-            "site_template_binding": binding_detail}
+    return {"template": template_detail, "site_vars": site_detail}
 
 
 def _execute_summary(detail: dict[str, Any]) -> str:
@@ -441,18 +425,15 @@ def _execute_summary(detail: dict[str, Any]) -> str:
         parts.append(
             f"site vars already merged in {site['name']!r} (no PUT)"
         )
-    binding = detail.get("site_template_binding")
-    if binding is not None:
-        if binding.get("put"):
-            parts.append(
-                f"site {site['name']!r} BOUND to the template "
-                "(networktemplate_id PUT — switches in the site now "
-                "receive Mist config)"
-            )
-        else:
-            parts.append(
-                "site already bound to the template (no PUT)"
-            )
+    binding = site.get("networktemplate_binding")
+    if binding is not None and not binding.get("bound_before"):
+        parts.append(
+            "site BOUND to the template (networktemplate_id rides the "
+            "site-object PUT — switches in the site now receive Mist "
+            "config)"
+        )
+    elif binding is not None:
+        parts.append("site already bound to the template")
     return "; ".join(parts)
 
 

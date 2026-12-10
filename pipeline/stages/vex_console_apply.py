@@ -795,7 +795,7 @@ def _rename(io: StageIO, ctx: BuildContext, site_id: str, mac: str) -> None:
 
 def _ensure_managed(io: StageIO, ctx: BuildContext, site_id: str,
                     mac: str) -> bool:
-    """PUT ``managed=true`` when the device row is not yet managed.
+    """PUT ``managed=true`` + the per-port usage bindings when needed.
 
     [Live 2026-12-10] a vJUNOS switch stays UNMANAGED — adopted,
     connected, but carrying NO Mist-pushed config — until the
@@ -803,8 +803,18 @@ def _ensure_managed(io: StageIO, ctx: BuildContext, site_id: str,
     recipe, proven live on Orono: the SITE-level network-template
     binding (``networktemplate_id`` — mist_switch_template owns that)
     PLUS this flag; the box then takes ``by mist via netconf`` commits
-    within seconds.  GET first, PUT only on a miss (idempotent skip).
+    within seconds.
+
+    [Live 2026-12-10, Greg's show-interfaces check] managed=true alone
+    still leaves ``show interfaces`` empty: Mist renders PER-PORT
+    config only from the device's ``port_config`` usage bindings
+    (``{port: {usage: <name>}}`` — the usages the org template
+    defines).  This stage ensures both: managed flag AND the
+    PORT_BINDINGS from mist_switch_template, merged onto (never
+    clobbering) any existing per-port rows.  GET first, PUT only on a
+    difference (idempotent skip).
     """
+    from .mist_switch_template import PORT_BINDINGS
     detail = io.call(STAGE, "mist", "GET",
                      f"/sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac}")
     if not isinstance(detail, dict):
@@ -812,11 +822,27 @@ def _ensure_managed(io: StageIO, ctx: BuildContext, site_id: str,
             f"GET /sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac} "
             "returned a non-dict row — refusing to PUT managed blind"
         )
-    if detail.get("managed") is True:
+    wanted_ports: dict[str, dict[str, Any]] = {}
+    for binding in PORT_BINDINGS:
+        usage = (binding["usage"] if binding["usage"] != "access"
+                else f"access-{ctx.code.lower()}")
+        for port in binding["ports"]:
+            wanted_ports[port] = {"usage": usage}
+    current_ports = detail.get("port_config")
+    current_ports = current_ports if isinstance(current_ports, dict) \
+        else {}
+    merged_ports = dict(current_ports)
+    merged_ports.update(wanted_ports)
+    body: dict[str, Any] = {}
+    if detail.get("managed") is not True:
+        body["managed"] = True
+    if merged_ports != current_ports:
+        body["port_config"] = merged_ports
+    if not body:
         return False
     io.call(STAGE, "mist", "PUT",
             f"/sites/{site_id}/devices/{DEVICE_ID_PREFIX}{mac}",
-            json={"managed": True})
+            json=body)
     return True
 
 
