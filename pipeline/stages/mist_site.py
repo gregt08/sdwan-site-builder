@@ -83,6 +83,7 @@ JSON steps.
 from __future__ import annotations
 
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 from ..ctx import BuildContext
@@ -250,10 +251,18 @@ def build_vex_device_rename(ctx: BuildContext) -> dict[str, Any]:
 
 # ------------------------------------------------------- execute helpers
 #: Manifest key for the execute-only, operator-supplied appliance MAC map
-#: (the inventory gate matches rows BY MAC and the builder never guesses
-#: one — same operator-supplied pattern as ``appliance_tags`` /
-#: ``appliance_mgmt_ips``).
+#: (the inventory gate matches rows BY MAC; the LIVE deviceId the box
+#: reports via ``mist/status`` is authoritative over it — see
+#: ``_mist_device_id``).
 _APPLIANCE_MACS_KEY = "appliance_macs"
+
+#: [Live 2026-12-10, run f9b6d5ca] the EC-V phones home to Mist minutes
+#: after the registration apply; the inventory gate SETTLE-POLLS within
+#: this budget instead of failing the run on a race (the boxes appeared
+#: ~3 minutes after apply on the Orono build).  Interval follows the
+#: ecv_register discovery-poll rhythm.
+MIST_PHONE_HOME_BUDGET_S = 300.0
+MIST_PHONE_HOME_INTERVAL_S = 15.0
 
 #: Requested site-create fields the readback gate compares one by one
 #: (the ``create_mist_site.py`` field-by-field rule; ``latlng`` nests).
@@ -290,6 +299,34 @@ def _mac12(value: Any) -> str | None:
     """Compact any MAC spelling to bare lowercase 12-hex (or None)."""
     compact = _MAC_STRIP_RE.sub("", str(value or ""))
     return compact.lower() if len(compact) == 12 else None
+
+
+def _mist_device_id(payload: Any) -> str | None:
+    """The Mist deviceId the APPLIANCE itself reports — the
+    ``registration`` stage's ``context.deviceId`` from the
+    orch-proxied ``GET /appliance/rest?nePk=…&url=mist/status``.
+
+    [Live 2026-12-10, run f9b6d5ca] the manifest-entered MAC drifted
+    from the box's real Mist identity (entered 02:00:01:d1:d7:bb vs
+    the box's 02:00:01:d8:28:a1 — both Orono boxes) and the inventory
+    gate waited on a MAC Mist would never show.  The box's OWN report
+    is ground truth; the manifest value stays the fallback when the
+    box has not registered yet.  Tolerates any unreadable shape with
+    a None (never raises — the caller falls back to the manifest).
+    """
+    if not isinstance(payload, dict):
+        return None
+    stages = payload.get("stages")
+    if not isinstance(stages, list):
+        return None
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        if str(stage.get("id") or "") == "registration":
+            context = stage.get("context")
+            if isinstance(context, dict):
+                return _mac12(context.get("deviceId"))
+    return None
 
 
 def _require_dict_rows(rows: list[Any], what: str) -> None:
@@ -738,9 +775,66 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "nePk_source": source,
         })
 
-    # ---- inventory assign gate ----------------------------------------
-    inv_rows = _inventory_rows(
-        io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+    # ---- live deviceId reconciliation (the box's OWN Mist identity) ---
+    # [Live 2026-12-10, run f9b6d5ca] the manifest-entered MACs drifted
+    # from the boxes' real Mist deviceIds on BOTH Orono appliances;
+    # the gate then waited forever on a MAC Mist never shows.  The box
+    # reports its deviceId itself (mist/status -> registration
+    # context) right after the apply — ground truth, no derivation.
+    mac_detail: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        entered = macs[appliance]
+        status_payload = io.call(
+            STAGE, "orch", "GET", "/appliance/rest",
+            params={"nePk": ne_pks[appliance],
+                    "url": "mist/status"})
+        device_id = _mist_device_id(status_payload)
+        if device_id and device_id != entered:
+            macs[appliance] = device_id
+            mac_detail.append({
+                "appliance": appliance, "nePk": ne_pks[appliance],
+                "manifest_mac": entered, "live_device_id": device_id,
+                "resolution": (
+                    "LIVE deviceId WINS — the manifest-entered MAC "
+                    "drifted from the box's real Mist identity"),
+            })
+        else:
+            mac_detail.append({
+                "appliance": appliance, "nePk": ne_pks[appliance],
+                "manifest_mac": entered,
+                "live_device_id": device_id or "unavailable",
+                "resolution": (
+                    "live matches manifest" if device_id else
+                    "box has not registered yet — manifest MAC stands"),
+            })
+
+    # ---- inventory assign gate (bounded phone-home settle-poll) -------
+    deadline = time.monotonic() + MIST_PHONE_HOME_BUDGET_S
+    inv_rows: list[dict[str, Any]] = []
+    missing: list[str] = [str(app) for app in ctx.appliances]
+    while True:
+        inv_rows = _inventory_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+        by_mac: dict[str, dict[str, Any]] = {}
+        for inv_row in inv_rows:
+            row_mac = _mac12(inv_row.get("mac"))
+            if row_mac:
+                by_mac[row_mac] = inv_row
+        missing = [app for app in ctx.appliances
+                   if macs[app] not in by_mac]
+        if not missing:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                "appliance(s) "
+                + ", ".join(f"{app} MAC {macs[app]}" for app in missing)
+                + " not in GET /orgs/{org}/inventory after "
+                + f"{int(MIST_PHONE_HOME_BUDGET_S)}s — the registration "
+                + "apply must land and the appliance phone home; re-run "
+                + "once it appears (refusing to PUT a MAC Mist does not "
+                + "know)"
+            )
+        time.sleep(MIST_PHONE_HOME_INTERVAL_S)
     by_mac: dict[str, dict[str, Any]] = {}
     for inv_row in inv_rows:
         row_mac = _mac12(inv_row.get("mac"))
@@ -789,6 +883,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "site": site_detail,
         "ecv_enable": ecv_detail,
         "registration": registration_detail,
+        "mist_device_ids": mac_detail,
         "inventory": inventory_detail,
         "vex": {
             "outbound_fetch": {
