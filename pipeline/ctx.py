@@ -256,8 +256,11 @@ class BuildContext:
         """
         from .manifest import LANES  # local: keep ctx import-light at load
 
-        lane = str(self.manifest.get("deployment_lane") or "wizard")
-        return lane if lane in LANES else "wizard"
+        # [Greg 2026-12-10] "All should use the same lane" — the
+        # zero-touch ZTP lane is THE lane; an explicit wizard value
+        # still honors a deliberate opt-in, but the default is ztp.
+        lane = str(self.manifest.get("deployment_lane") or "preconfig_ztp")
+        return lane if lane in LANES else "preconfig_ztp"
 
     @property
     def lan_mask(self) -> int:

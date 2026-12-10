@@ -51,11 +51,18 @@ EXECUTE_REPORT_KEYS = DRY_RUN_REPORT_KEYS | {
     "calls", "landed_calls", "failed_calls",
 }
 
-#: wizard lane default (the proven run order plus eve_start and the
-#: ecv_register console-registration stage).
+#: wizard lane (an explicit opt-in since 2026-12-10).
 WIZARD_STAGES = [
     "eve_lab", "eve_start", "ecv_register", "orch_group", "orch_deploy",
     "orch_extras", "mist_site", "console_plan", "verify",
+]
+
+#: [2026-12-10] "All should use the same lane" — the zero-touch ZTP
+#: lane is THE default everywhere.
+ZTP_STAGES = [
+    "preconfig_ztp", "eve_lab", "eve_start", "ecv_register", "orch_group",
+    "orch_deploy", "orch_extras", "swg_enable", "mist_site",
+    "mist_switch_template", "console_plan", "vex_console_apply", "verify",
 ]
 
 
@@ -245,7 +252,8 @@ def test_dry_run_stage_cannot_call(tmp_path: Path,
         write_manifest(tmp_path), tmp_path / "out",
         seed_path="none", echo=False)
     assert report["ok"] is False
-    stage = report["stages"][0]
+    by_name = {s["name"]: s for s in report["stages"]}
+    stage = by_name["eve_lab"]  # [2026-12-10] preconfig_ztp runs first now
     assert stage["ok"] is False
     assert "NetworkDisabled" in stage["summary"]
     # still no execute keys anywhere — the refusal left no record
@@ -397,7 +405,7 @@ def test_execute_failure_skips_later_stages(tmp_path: Path,
     assert by_name["orch_group"]["ok"] is False
     assert by_name["orch_group"]["summary"].startswith("ServerError:")
     assert "HTTP 500" in by_name["orch_group"]["summary"]
-    assert report["stages_skipped"] == WIZARD_STAGES[4:]
+    assert report["stages_skipped"] == ZTP_STAGES[5:]
 
     calls = report["calls"]
     assert len(calls) == 2
@@ -442,7 +450,8 @@ def test_report_json_is_incremental(tmp_path: Path,
     # stage 3 (orch_group's snooper) saw stages 1-2 fully persisted:
     # results AND stage 1's landed call (eve_start's default fake
     # dispatches nothing)
-    assert observed["stages_run"] == ["eve_lab", "eve_start", "ecv_register"]
+    assert observed["stages_run"] == ["preconfig_ztp", "eve_lab",
+                                      "eve_start", "ecv_register"]
     assert observed["calls"] == [1]
     assert observed["landed"] == 1
     # and the final report is complete on disk
@@ -509,7 +518,7 @@ def test_cli_execute_implies_stop_on_failure(
     assert exit_code == 1
     report = json.loads((tmp_path / "out" / "report.json")
                         .read_text(encoding="utf-8"))
-    assert report["stages_run"] == ["eve_lab", "eve_start", "ecv_register",
-                                    "orch_group"]
-    assert report["stages_skipped"] == WIZARD_STAGES[4:]
+    assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
+                                    "ecv_register", "orch_group"]
+    assert report["stages_skipped"] == ZTP_STAGES[5:]
     assert report["failed_calls"] == 1

@@ -572,8 +572,10 @@ def api_start_build(payload: BuildRequest) -> Any:
     if manifest is None:
         raise HTTPException(status_code=500, detail="stored manifest is unreadable")
     # lane: explicit request wins; otherwise the manifest's own value
-    # (absent -> wizard, exactly like pipeline.manifest.normalize).
-    lane = payload.lane or str(manifest.get("deployment_lane") or "wizard")
+    # (absent -> preconfig_ztp — [Greg 2026-12-10] "All should use the
+    # same lane": the zero-touch lane is the default everywhere; the
+    # ALP1 run silently built wizard-lane and staged no preconfig).
+    lane = payload.lane or str(manifest.get("deployment_lane") or "preconfig_ztp")
     # Execute pre-flight: AFTER the site resolves (a bad code is a 404
     # whatever the mode) and BEFORE a thread is spawned, so a missing
     # credential or a missing appliance tag never reaches run_build (env

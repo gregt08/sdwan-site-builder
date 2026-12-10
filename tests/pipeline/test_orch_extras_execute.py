@@ -120,6 +120,10 @@ def spring_manifest(*, with_tags: bool = True,
         "hpe_sse": True,
         "mist_onboarding": True,
     }
+    # [2026-12-10] pinned to the explicit wizard lane — the product
+    # default is now the ztp lane; these mechanics tests were written
+    # against the wizard world.
+    manifest["deployment_lane"] = "wizard"
     if with_tags:
         manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
                                        "ec02": "SPR1-EC02"}

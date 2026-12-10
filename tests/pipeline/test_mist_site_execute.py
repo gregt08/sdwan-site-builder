@@ -154,6 +154,10 @@ def spring_manifest(*, with_tags: bool = True,
     if with_mgmt:
         manifest["appliance_mgmt_ips"] = {"ec01": "192.168.254.11",
                                           "ec02": "192.168.254.12"}
+    # [2026-12-10] pinned to the explicit wizard lane — the product
+    # default is now the ztp lane; these mechanics tests were written
+    # against the wizard world.
+    manifest["deployment_lane"] = "wizard"
     if with_macs:
         manifest["appliance_macs"] = {"ec01": "5C:5C:45:DD:00:01",
                                        "ec02": "5C5C45DD0002"}

@@ -143,20 +143,23 @@ def test_stages_for_lane_contract() -> None:
     assert list(stages_for_lane("nonsense")) == WIZARD_STAGES
 
 
-def test_ctx_lane_defaults_to_wizard_and_lands_in_plan(tmp_path: Path) -> None:
+def test_ctx_lane_defaults_to_ztp_and_lands_in_plan(tmp_path: Path) -> None:
+    # [Greg 2026-12-10] "All should use the same lane" — the zero-touch
+    # ZTP lane is THE default everywhere (wizard stays an explicit
+    # opt-in only).
     default_ctx = BuildContext.from_manifest(fixture_manifest(),
                                              source_lab=FIXTURE_LAB)
-    assert default_ctx.lane == "wizard"
-    assert default_ctx.to_plan()["deployment_lane"] == "wizard"
+    assert default_ctx.lane == "preconfig_ztp"
+    assert default_ctx.to_plan()["deployment_lane"] == "preconfig_ztp"
 
-    ztp_ctx = make_ctx(deployment_lane="preconfig_ztp")
-    assert ztp_ctx.lane == "preconfig_ztp"
-    assert ztp_ctx.to_plan()["deployment_lane"] == "preconfig_ztp"
+    wizard_ctx = make_ctx(deployment_lane="wizard")
+    assert wizard_ctx.lane == "wizard"
+    assert wizard_ctx.to_plan()["deployment_lane"] == "wizard"
 
-    # an invalid value never reaches the stages: falls back to wizard
+    # an invalid value never reaches the stages: falls back to ztp
     odd = BuildContext.from_manifest(fixture_manifest(deployment_lane="hybrid"),
                                      source_lab=FIXTURE_LAB)
-    assert odd.lane == "wizard"
+    assert odd.lane == "preconfig_ztp"
     assert set(LANES) == {"wizard", "preconfig_ztp"}
 
 
@@ -446,10 +449,13 @@ def _run_cli(tmp_path: Path, manifest: dict[str, Any], *extra: str,
 
 
 def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
-    """The default wizard run must keep the exact wizard-lane stages +
+    """The EXPLICIT wizard run must keep the exact wizard-lane stages +
     artifacts (the 9-stage golden run: the pre-#19 stages plus
-    eve_start + ecv_register, which joined the lane with #33)."""
-    code, report, produced = _run_cli(tmp_path, fixture_manifest())
+    eve_start + ecv_register, which joined the lane with #33).
+    [2026-12-10] the wizard lane is no longer the default — this guard
+    pins its contract as an explicit opt-in."""
+    code, report, produced = _run_cli(tmp_path, fixture_manifest(),
+                                      "--lane", "wizard")
     assert code == 0, report
     assert report["ok"] is True
     assert report["deployment_lane"] == "wizard"
@@ -467,12 +473,14 @@ def test_default_wizard_run_stages_unchanged(tmp_path: Path) -> None:
 
 
 def test_wizard_run_console_runbook_matches_golden(tmp_path: Path) -> None:
-    """Review MINOR-3: byte-pin the default wizard lane's console runbook
+    """Review MINOR-3: byte-pin the EXPLICIT wizard lane's console runbook
     against a committed golden so lane-conditional annotations (issue #20
-    fallback label) can never silently leak into the proven output."""
+    fallback label) can never silently leak into the proven output.
+    [2026-12-10] pinned to the explicit wizard lane (the ztp lane is the
+    default now and its runbook carries the fallback annotation)."""
     import base64
 
-    _, _, produced = _run_cli(tmp_path, fixture_manifest())
+    _, _, produced = _run_cli(tmp_path, fixture_manifest(), "--lane", "wizard")
     assert "console-runbook.json" in produced
     golden = Path(__file__).parents[1] / "fixtures" / "spr1" / \
         "console-runbook-wizard.json"
@@ -575,9 +583,11 @@ def test_bad_lane_rejected(tmp_path: Path) -> None:
 def test_stages_filter_selects_declarative_stages_in_wizard_lane(
     tmp_path: Path,
 ) -> None:
-    """Ratified #19 design: --stages may pick the new stages in ANY lane."""
+    """Ratified #19 design: --stages may pick the new stages in ANY lane.
+    [2026-12-10] pinned to the explicit wizard lane (the default is ztp)."""
     code, report, produced = _run_cli(
         tmp_path, fixture_manifest(),
+        "--lane", "wizard",
         "--stages", "preconfig_ztp,mist_switch_template",
         out_name="filtered",
     )

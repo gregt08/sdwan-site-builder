@@ -137,6 +137,10 @@ def spring_manifest(**overrides: Any) -> dict[str, Any]:
         "appliance_macs": {"ec01": MAC01, "ec02": MAC02.upper()},
     }
     manifest.update(overrides)
+    # [2026-12-10] pinned to the explicit wizard lane — the product
+    # default is now the ztp lane; these mechanics tests were written
+    # against the wizard world.
+    manifest["deployment_lane"] = "wizard"
     return manifest
 
 

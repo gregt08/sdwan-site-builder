@@ -131,6 +131,10 @@ def spring_manifest(deployment_type: str = "edge_ha", **overrides: Any) -> dict[
         manifest["vrrp"] = None
         manifest["lan"]["ec02_ip"] = None
     manifest.update(overrides)
+    # [2026-12-10] pinned to the explicit wizard lane — the product
+    # default is now the ztp lane; these mechanics tests were written
+    # against the wizard world.
+    manifest["deployment_lane"] = "wizard"
     return manifest
 
 
