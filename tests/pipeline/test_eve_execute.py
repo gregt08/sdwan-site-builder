@@ -578,8 +578,8 @@ def test_execute_build_happy_path_report(
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                                # ids
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": {"fx": orch_extras.build_license_grant(
-                 ctx, app)["body"]["license"]["fx"]}}
+             "licenseRequest": orch_extras.build_license_desired_fx(
+                 ctx, app)}
             for app in ctx.appliances]),                       # license
         ok({"enabled": [                                   # hpe sse
             {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}

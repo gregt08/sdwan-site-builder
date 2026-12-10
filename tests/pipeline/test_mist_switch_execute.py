@@ -295,9 +295,9 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                             # ids state
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": {"fx": orch_extras.build_license_grant(
-                 ctx, app)["body"]["license"]["fx"]}}
-            for app in ctx.appliances]),                    # license
+             "licenseRequest": {"fx": orch_extras.build_license_desired_fx(
+                 ctx, app)["fx"]}}
+            for app in ctx.appliances]),                       # license
         ok({"enabled": [                                   # hpe sse
             {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}
             for pk in ctx.ne_pks]}),
