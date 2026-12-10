@@ -1023,3 +1023,55 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     # wizard envelopes were NEVER dispatched in this lane
     assert all("applianceWizard" not in call["path"] for call in calls)
     assert len(fake.seen) == 3
+
+
+def test_drifted_manifest_mac_rescues_via_live_device_id(
+        tmp_path: Path) -> None:
+    """[Live 2026-12-10, run 752c79dc] the PR #122 lesson in verify's own
+    gate: the manifest-entered MACs drifted from the boxes' REAL Mist
+    identities on both Orono appliances — a by-manifest miss must
+    re-resolve the box's deviceId (orch mist/status) and match on THAT,
+    not fail on a MAC Mist never shows."""
+    ctx = make_ctx()
+    # the inventory carries the LIVE deviceIds; the manifest keeps the
+    # drifted MACs (exactly the live Orono state)
+    live = {"ec01": "020001d828a1", "ec02": "020001c8f28a"}
+    rows = [
+        {"name": ctx.vex_hostname, "mac": "02:00:04:5c:5c:45:dd:aa",
+         "site_id": SITE_ID, "model": "vJUNOS"},
+    ]
+    for appliance in ctx.appliances:
+        rows.append({"mac": live[appliance], "site_id": SITE_ID,
+                     "model": "ECV"})
+
+    def mist_status(app: str) -> dict[str, Any]:
+        return {"nePk": ctx.ne_pk(app), "stages": [
+            {"id": "registration",
+             "context": {"deviceId": live[app]}}]}
+
+    outcomes = verify_outcomes(ctx)
+    # replace the inventory outcome with the drifted world...
+    for i, oc in enumerate(outcomes):
+        payload = json.loads(oc[2])
+        if isinstance(payload, list) and payload and \
+                any(str(r.get("mac", "")).replace(":", "").lower()
+                    == "5c5c45dd0099" for r in payload
+                    if isinstance(r, dict)):
+            outcomes[i] = ok(rows)
+    # ...and the two mist/status reads land right after inventory
+    outcomes.append(ok(mist_status("ec01")))
+    outcomes.append(ok(mist_status("ec02")))
+
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    detail = verify_detail(tmp_path)
+    ecv = next(c for c in detail["checks"]
+               if c["id"] == "mist-ecv-connected")
+    assert ecv["status"] == "pass", ecv
+    assert "live deviceId (manifest mac drifted)" \
+        in str(ecv["observed"]["ec01"])
+    assert "live deviceId (manifest mac drifted)" \
+        in str(ecv["observed"]["ec02"])
