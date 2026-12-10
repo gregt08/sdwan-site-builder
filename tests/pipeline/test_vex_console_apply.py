@@ -421,14 +421,56 @@ def test_claim_never_takes_a_row_named_for_another_site(
 
 # =============================================================== refusals
 def test_only_foreign_rows_refuse_loudly(tmp_path: Path) -> None:
-    foreign = vex_row(site_id="some-other-site", name="Spring-Taylor-vEX")
-    fake = FakeTransport().add(sites_outcome(), inv_outcome(foreign))
+    """The STEAL case: a vJUNOS row NAMED FOR THIS SITE but assigned to
+    another site — evidence this lab's own box was adopted elsewhere;
+    the stage refuses to unassign it blindly."""
+    stolen = vex_row(site_id="some-other-site", name="Orono-Taylor-vEX")
+    fake = FakeTransport().add(sites_outcome(), inv_outcome(stolen))
     result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
 
     assert result.ok is False
     assert result.summary is not None
     assert "never steals" in result.summary
     assert [c["method"] for c in fake.seen] == ["GET", "GET"]
+
+
+def test_foreign_rows_named_for_other_sites_do_not_block_cold_adopt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, run 9a98d59d — the Orono failure] four OTHER
+    sites' vEX rows already in the inventory must NOT block OUR cold
+    adopt: foreign rows named for other sites are other labs' boxes;
+    the stage drives its own EVE node's console and claims the NEW row
+    that phones home — the foreign rows are never touched."""
+    console = FakeConsole(login_prompt=True)
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    foreign = [
+        vex_row(site_id="4722ebb2-1f16-47ac-8b3d-07eb97cc3871",
+                name="Yoder-Taylor-vEX", mac="02:00:04:75:a0:01"),
+        vex_row(site_id="57c682cb-2bab-4910-8296-6927e3c889b8",
+                name="Sunset-Taylor-vEX", mac="02:00:04:75:a0:02"),
+    ]
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(),
+        inv_outcome(*foreign),          # only foreign rows — no ours
+        blob_outcome(),                 # the fresh blob
+        inv_outcome(*foreign, new_row),  # OUR box phones home
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(*foreign, ready),    # named+connected
+    )
+    ctx = make_ctx()
+    result = vex_console_apply.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    puts = [c for c in fake.seen if c["method"] == "PUT"]
+    assert len(puts) == 2                # assign + rename only
+    assign_body = json.loads(puts[0]["body"] or b"{}")
+    # the NEW row's mac — the foreign rows are untouched
+    assert assign_body["macs"] == [VEX_MAC]
 
 
 def test_missing_mist_site_refuses_before_any_write(
