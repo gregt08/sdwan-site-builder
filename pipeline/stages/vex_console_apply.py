@@ -652,6 +652,20 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
     def _open_session() -> Any:
         sess = open_console(host, int(port))
         _login(sess, host=host, port=port)
+        # [Live 2026-12-10, run 70d2a62e] a FRESH login lands at the csh
+        # SHELL ("root@:~ # "), not the Junos CLI — `configure` there is
+        # "Command not found" and the open:configure read starves.  `cli`
+        # bridges shell -> CLI; at an already-open CLI it is a harmless
+        # unknown command that re-prints the prompt.  The runbook's own
+        # sessions always crossed this bridge; the driver never did, and
+        # every prior "success" had adopted a tty already inside the CLI.
+        _send(sess, "cli")
+        try:
+            sess.read_until_any([PROMPT_SHELL, PROMPT_CONF],
+                                CONSOLE_READ_TIMEOUT_S)
+        except (TimeoutError, OSError) as exc:
+            raise _console_failure(exc, host=host, port=port,
+                                   step="open:cli") from None
         _send(sess, "configure")
         _expect(sess, host=host, port=port, step="open:configure")
         return sess
