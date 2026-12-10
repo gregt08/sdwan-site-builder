@@ -259,11 +259,28 @@ def _peer_label(ctx: BuildContext, appliance: Appliance, name: str) -> str:
     labels = ctx.manifest.get("wan_labels") or {}
     primary = [str(value) for value in (labels.get("ec01") or [])]
     mirror = [str(value) for value in (labels.get("ec02") or [])]
+    position: int | None = None
     try:
         position = primary.index(name)
     except ValueError:
-        return name
-    return mirror[position] if position < len(mirror) else name
+        pass
+    if (position is not None and position < len(mirror)
+            and mirror[position] != name):
+        return mirror[position]
+    # [ALP1 bc74c856, 2026-12-10] the mirror is missing, misaligned, or
+    # yields the SAME label: a duplicate wan label across the pair's
+    # deployments is a hard 400 at edge-ha group creation ("Duplicate
+    # wan label: 18 found in deployment" — live).  The documented
+    # default pair applies for numeric labels (ec01 18 -> ec02 19 on
+    # the same segment); a NAMED label that cannot be made distinct is
+    # refused loudly, never silently duplicated.
+    if str(name).isdigit():
+        return str(int(name) + 1)
+    raise ValueError(
+        f"wan label {name!r} would render IDENTICALLY on both "
+        "appliances (the manifest's wan_labels mirror is missing or "
+        "identical) and edge-ha rejects duplicate wan labels — give "
+        "the pair distinct labels or fix wan_labels")
 
 
 def _interface_wan_address(ctx: BuildContext, appliance: Appliance,
@@ -1470,8 +1487,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             vrrp_detail.append(
                 {"appliance": appliance, "skipped": "no vrrp instances"})
             continue
+        # [ALP1 d17cf0db, 2026-12-10] the vrrp read traverses the
+        # APPLIANCE's control tunnel, which is still settling minutes
+        # after approval (freshly-approved boxes transport-error here).
+        # Budget the read and retry transport failures — the same
+        # slow-call doctrine as the orch-write family (PR #143).
         readback = _call(io, source, "GET", "/appliance/rest",
-                         params={"nePk": ne_pk, "url": "vrrp"})
+                         params={"nePk": ne_pk, "url": "vrrp"},
+                         timeout=300.0, retries=2)
         identical = _vrrp_identical(vrrp_rows, _vrrp_readback_rows(readback))
         if identical:
             vrrp_detail.append({
