@@ -228,9 +228,13 @@ def test_status_shape_while_running(client: TestClient,
     def blocker(ctx: Any, io: Any) -> Any:
         from pipeline.stages import StageResult
         assert release.wait(timeout=10), "test never released the stage"
-        return StageResult("eve_lab", True, ["eve_lab.json"], "lab cloned")
+        return StageResult("preconfig_ztp", True,
+                           ["preconfig-ec01.yaml"], "preconfig_ztp done")
 
-    install_stages(monkeypatch, {"eve_lab": blocker})
+    # [2026-12-10 ztp-default] block the FIRST stage (preconfig_ztp) so
+    # the running-window the test polls is deterministic — blocking a
+    # later stage leaves stage 0 free to finish mid-poll (CI race).
+    install_stages(monkeypatch, {"preconfig_ztp": blocker})
     resp = client.post("/api/build", json={"code": "RVB1"})
     assert resp.status_code == 200, resp.text
     build_id = resp.json()["build_id"]
