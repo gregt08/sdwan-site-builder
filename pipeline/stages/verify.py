@@ -86,6 +86,7 @@ from .orch_extras import (
     _match_license_row,
     _overlay_map,
     _sse_enabled,
+    build_license_desired_fx,
     build_license_grant,
 )
 from .orch_group import GROUP_PARENT_ID, _find_group, _region_map
@@ -571,9 +572,11 @@ def _execute(ctx: BuildContext, io: StageIO,
     license_observed: dict[str, str] = {}
     license_ok = True
     for appliance in ctx.appliances:
-        # [Live calibration 2026-12-08] the license body's fx block IS
-        # the request shape (the gate compares tier + feature mirrors)
-        request = build_license_grant(ctx, appliance)["body"]["license"]
+        # [2026-12-10] the gate compares against the FULL desired
+        # request (manifest tier — landed by the preconfig's
+        # ecLicensing — + adv_sec); the WIRE body is the delta
+        # (build_license_grant), never the gate's model.
+        request = build_license_desired_fx(ctx, appliance)
         matched = _match_license_row(license_rows, ne_pks[appliance])
         staged = _license_staged(matched, request)
         license_observed[ne_pks[appliance]] = (

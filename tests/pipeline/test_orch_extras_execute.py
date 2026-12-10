@@ -254,10 +254,10 @@ GROUPS_CURRENT: list[dict[str, Any]] = [{"name": "Baseline Group"}]
 
 
 def license_request(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
-    """The desired ``license`` body fx (mirrors an already-licensed
-    appliance's tier shape; ``adv_sec_unlimited.reqValue == 1``)."""
-    return orch_extras.build_license_grant(ctx, appliance)["body"][
-        "license"]["fx"]
+    """The desired ``licenseRequest.fx`` the gate compares (manifest
+    tier + adv_sec); the WIRE body is the delta — see
+    build_license_desired_fx."""
+    return orch_extras.build_license_desired_fx(ctx, appliance)["fx"]
 
 
 def staged_row(ne_pk: str, ctx: BuildContext, appliance: Appliance
@@ -357,11 +357,14 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     # appexpress: the full-replacement body the artifact records
     appexpress_body = io.read_json("appexpress-association.json")["body"]
     assert json.loads(seen[9]["body"]) == appexpress_body
-    # license: ONE POST per appliance carrying the license body
-    assert json.loads(seen[11]["body"]) == {
-        "license": {"fx": license_request(ctx, "ec01")}}
-    assert json.loads(seen[14]["body"]) == {
-        "license": {"fx": license_request(ctx, "ec02")}}
+    # license: ONE POST per appliance carrying the DELTA body (tier {}
+    # — the preconfig's ecLicensing owns the tier; [live 2026-12-10] a
+    # full-tier body POSTs 200 but never flips the licenseRequest)
+    delta_ec01 = orch_extras.build_license_grant(ctx, "ec01")["body"]
+    assert json.loads(seen[11]["body"]) == delta_ec01
+    assert json.loads(seen[11]["body"])["license"]["fx"]["tier"] == {}
+    assert json.loads(seen[14]["body"]) == \
+        orch_extras.build_license_grant(ctx, "ec02")["body"]
     # template groups: the manifest's names, none existing
     assert json.loads(seen[17]["body"]) == {
         "templates": ["Default Template Group", "SEC", "PEER-PRIORITY"]}
@@ -1009,11 +1012,32 @@ def test_merge_ids_semantics() -> None:
     assert merged["disabled"] == ["3.NE", "21.NE"]
 
 
+def test_license_wire_body_is_the_delta_not_the_full_request() -> None:
+    """[Live calibration 2026-12-10, run 8c2ca5c7] the orch merges the
+    change body PER FIELD: a body carrying the full tier object POSTs
+    200 but never flips the licenseRequest (and once CLOBBERED a
+    preconfig-staged tier to base).  pyedgeconnect's own shape keeps
+    ``tier`` EMPTY when only the feature changes — and the tier is the
+    PRECONFIG's (ecLicensing, applied at discovery), never the REST
+    grant's to set."""
+    ctx = make_ctx()
+    body = orch_extras.build_license_grant(ctx, "ec01")["body"]
+    fx = body["license"]["fx"]
+    assert fx["tier"] == {}
+    assert fx["feature"]["adv_sec_unlimited"] == {
+        "reqValue": 1, "display": "EC-AS-UL"}
+    # the GATE model is separate and full: manifest tier + feature
+    desired = orch_extras.build_license_desired_fx(ctx, "ec01")["fx"]
+    tier = ctx.manifest.get("base_license_tier") or {}
+    assert desired["tier"]["bandwidth"] == int(tier["bandwidth"])
+    assert desired["feature"]["adv_sec_unlimited"]["reqValue"] == 1
+
+
 def test_license_staged_semantics() -> None:
     """The verification gate: adv_sec reqValue == 1 when desired, tier
     mirror always; anything else means 're-issue' is still allowed."""
     request = {"fx": {"tier": {"display": "Unlimited",
-                               "bandwidth": 1000000000},
+                                "bandwidth": 1000000000},
                       "feature": {"adv_sec_unlimited": {
                           "reqValue": 1, "display": "EC-AS-UL"}}}}
     assert orch_extras._license_staged(

@@ -992,8 +992,7 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
     groups_current = [{"name": "Baseline Group"}]
 
     def staged_row(ne_pk: str, appliance: Appliance) -> dict[str, Any]:
-        request = orch_extras.build_license_grant(ctx, appliance)["body"][
-            "license"]["fx"]
+        request = orch_extras.build_license_desired_fx(ctx, appliance)["fx"]
         return {"nePk": ne_pk,
                 "licenseRequest": {"fx": request}}
 
@@ -1078,8 +1077,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             "disabled": ["3.NE"], "ips_lookaside": list(ctx.ne_pks),
             "ips_inline": []}),                             # ids state
         ok([{"nePk": ctx.ne_pk(app),
-             "licenseRequest": {"fx": orch_extras.build_license_grant(
-                 ctx, app)["body"]["license"]["fx"]}}
+             "licenseRequest": {"fx": orch_extras.build_license_desired_fx(
+                 ctx, app)["fx"]}}
             for app in ctx.appliances]),                    # license
         ok({"enabled": [                                   # hpe sse
             {"nePk": pk, "priority": 1, "lastUpdateTime": 1700000000000}

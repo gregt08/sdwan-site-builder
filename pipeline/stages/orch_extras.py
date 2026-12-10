@@ -197,12 +197,21 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
     ``/license/portal/appliance/ec/account/license`` two-step is NOT the
     per-appliance license-change route on this orch — both its POSTs
     returned 200 while the license readback stayed untouched.  The
-    route that flips the license (live-proven to HTTP 200 with
-    ``licenseRequest.fx.feature.adv_sec_unlimited.reqValue`` flipping to
-    1) is the pyedgeconnect ``change_appliance_license`` shape:
-    ``POST /license/portal/ec?nePk=<nePk>`` with a ``license`` body.
+    route that flips the license is the pyedgeconnect
+    ``change_appliance_license`` shape: ``POST /license/portal/ec?nePk=``
+    with a ``license`` body.
+
+    [Live calibration 2026-12-10, run 8c2ca5c7 + probes] the body is a
+    DELTA, exactly as pyedgeconnect builds it: ``tier`` stays an EMPTY
+    object when the tier is not changing.  A body carrying the full
+    tier object alongside the feature POSTs 200 but the
+    licenseRequest never flips (and on one box the tier request was
+    CLOBBERED to base) — the orch merges per-field, and the tier is
+    OWNED by the preconfig's ``ecLicensing`` (staged at discovery,
+    applied by the orch).  The delta shape (tier {}) landed the
+    feature request instantly on both live boxes; the portal grants
+    it on its ~15-minute sync cycle.
     """
-    tier = ctx.manifest.get("base_license_tier") or {}
     feature: dict[str, Any] = {}
     if ctx.manifest.get("advanced_security_license"):
         # [Live calibration 2026-12-08, run 86d19d07] the orch WHITELISTS
@@ -216,10 +225,9 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
     license_fx = {
         "mini": {},
         "plus": {},
-        "tier": {
-            "bandwidth": int(tier.get("bandwidth") or 0),
-            "display": str(tier.get("display") or ""),
-        },
+        # DELTA body: the tier is deliberately EMPTY — the preconfig's
+        # ecLicensing owns it (Greg: "this needs to work via preconfig").
+        "tier": {},
         "boost": {"bandwidth": 0, "enable": False},
         "feature": feature,
     }
@@ -229,6 +237,36 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
         "query": {"nePk": ctx.ne_pk(appliance)},
         "body": {"license": {"fx": license_fx}},
     }
+
+
+def build_license_desired_fx(ctx: BuildContext,
+                            appliance: Appliance) -> dict[str, Any]:
+    """The FULL licenseRequest.fx the verification gate compares the
+    readback against: manifest tier (which the preconfig's ecLicensing
+    lands at discovery) + the adv_sec feature when the manifest asks.
+
+    Split from the POST body (2026-12-10): the WIRE body is the delta
+    (tier empty — never fight the preconfig's tier); the GATE needs the
+    full desired shape so a run re-issues the grant only when the live
+    request genuinely drifted.
+    """
+    tier = ctx.manifest.get("base_license_tier") or {}
+    feature: dict[str, Any] = {}
+    if ctx.manifest.get("advanced_security_license"):
+        feature["adv_sec_unlimited"] = {
+            "reqValue": 1,
+            "display": "EC-AS-UL",
+        }
+    return {"fx": {
+        "mini": {},
+        "plus": {},
+        "tier": {
+            "bandwidth": int(tier.get("bandwidth") or 0),
+            "display": str(tier.get("display") or ""),
+        },
+        "boost": {"bandwidth": 0, "enable": False},
+        "feature": feature,
+    }}
 
 
 def build_template_groups(ctx: BuildContext) -> dict[str, Any]:
@@ -738,9 +776,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
-        # the ``license`` body's fx block IS the request shape the
-        # verification gate compares (tier + feature mirrors)
-        request = build_license_grant(ctx, appliance)["body"]["license"]
+        # [2026-12-10] the WIRE body is the DELTA (tier {} — the
+        # preconfig's ecLicensing owns the tier); the GATE compares
+        # against the FULL desired request (manifest tier + feature).
+        request = build_license_desired_fx(ctx, appliance)
+        # the WIRE body keeps the {"license": {fx}} wrapper — delta fx
+        # inside (tier {} — the preconfig owns the tier)
+        delta = build_license_grant(ctx, appliance)["body"]
         raw = _call(io, source, "GET", "/license/portal/appliance")
         rows = _license_rows(raw)
         if not rows and raw not in ([], {}):
@@ -775,7 +817,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             })
             continue
         _call(io, source, "POST", _LICENSE_STAGE_PATH,
-              params={"nePk": ne_pk}, json={"license": request})
+              params={"nePk": ne_pk}, json=delta)
         verify = _license_rows(
             _call(io, source, "GET", "/license/portal/appliance"))
         if not _license_staged(_match_license_row(verify, ne_pk), request):
