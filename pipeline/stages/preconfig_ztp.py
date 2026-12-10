@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +142,11 @@ BOOST = 0
 #: readbacks: rows 9/10 taskstatus 0 / completionstatus False after a
 #: green approve) — false was the manual era, true is the design.
 AUTO_APPLY = True
+#: [Live 2026-12-10] the explicit apply-to-discovered-box settle rhythm
+#: (the ecv_register discovery-poll pattern): the orch's preconfig
+#: action lands its row result on a ~30-60s cadence.
+PRECONFIG_APPLY_BUDGET_S = 300.0
+PRECONFIG_APPLY_INTERVAL_S = 15.0
 #: Base interface the lab's Edge-HA cross-connects ride (the four-port
 #: inline-router layout's rtr3/rtr4 subinterfaces are ``wan1.<vlan>`` —
 #: ``orch_deploy._ha_rtrs``; the preconfig schema's haInterface enum
@@ -432,29 +438,23 @@ def _ha_config(ctx: BuildContext, appliance: Appliance
 
 
 def _local_route_entries(ctx: BuildContext) -> list[dict[str, Any]]:
-    """The site summary route for ``segmentLocalRoutes[].routes``.
+    """DEPRECATED -> always EMPTY: the segmentLocalRoutes section is no
+    longer rendered at all (2026-12-10).
 
-    [VSG "Route Settings" best practice] a summary route with
-    ``advertise: true`` shares the site's LAN block precisely, instead
-    of the blanket ``advertiseLocalLanSubnets`` auto-share — the
-    manifest's single lab /24 IS its own summary.  Emitted on the
-    segment form (NOT the top-level ``localRoutes`` section): [live
-    field reference, orch's own template] "if segmentLocalRoutes and
-    localRoutes are present in the same YAML file, then
-    segmentLocalRoutes takes precedence and the localRoutes module is
-    ignored" — so the render carries exactly one local-routes section.
+    [Live calibration 2026-12-10, ORO1 rows 11/12 + calibration rows
+    13-16] this orch's preconfig APPLY path cannot express a local
+    route for a DIRECTLY-CONNECTED subnet — every form fails the
+    routes section: ``interfaceName`` with an empty nextHop ->
+    "Next Hop cannot be empty when interface is specified"; the
+    interface dropped -> the orch re-attaches the connected interface
+    and rejects; ``nextHop: 0.0.0.0`` + interface -> the inverse
+    rejection; ``advertiseLocalLanSubnets: true`` -> the blanket
+    constructs the same broken entry.  Only REMOVING the section
+    applies green — and the working Spring reference site carries ZERO
+    configured local routes (GET ?url=subnets3/configured -> {}), so
+    the connected lab LAN needs no summary route.
     """
-    return [{
-        "route_ip_subnet": str(ctx.lan_net),
-        "interface_name": f"lan0.{ctx.lan_vlan}",
-        "metric": 50,
-        "advertise": True,
-        "advertise_to_bgp": False,
-        "advertise_to_ospf": False,
-        "tag": "ANY",
-        "zone": "",
-        "comment": "Site summary route",
-    }]
+    return []
 
 
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
@@ -528,9 +528,10 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "ip_sla_rules": _ip_sla_rules(ctx, appliance),
         # [Greg 2026-12-09 — "as much as possible needs to be added to
         # the preconfig"] the redundant-site sections the live orch
-        # accepts: Edge HA (edge_ha renders only) and the site summary
-        # route on the segment form (see _local_route_entries for why
-        # the top-level localRoutes section is deliberately NOT used).
+        # accepts: Edge HA (edge_ha renders only).  The summary route
+        # is GONE (see _local_route_entries — the section is not
+        # renderable on this orch; the key stays for template
+        # compatibility, always empty).
         # Render-only additions — no new execute HTTP calls, so the
         # replay order in the scripted suites stays byte-stable.
         "ha_config": _ha_config(ctx, appliance),
@@ -737,6 +738,86 @@ def _staged_yaml(row: Any) -> str | None:
         return None
 
 
+def _row_apply_unhealthy(row: Any) -> bool:
+    """[Live 2026-12-10, ORO1 rows 11/12] True when the row's recorded
+    APPLY failed: the orch marks a completed-but-failed apply with
+    ``completionstatus: False`` while ``taskstatus`` stays 2 — every
+    section dict in ``result`` carries its own ``completionStatus``.
+    A row with NO recorded result has never been applied (fresh
+    staging waiting for discovery) — healthy by definition.
+    """
+    if not isinstance(row, dict) or not row.get("result"):
+        return False
+    if row.get("completionstatus") is False:
+        return True
+    sections = row.get("result")
+    if isinstance(sections, list):
+        for section in sections:
+            if (isinstance(section, dict)
+                    and section.get("completionStatus") is False):
+                return True
+    return False
+
+
+def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
+    """Approved-row nePk lookup by lowercase hostname ([live proven
+    shape] GET /appliance/approved rows carry applianceInfo.hostname).
+    No match -> the appliance is not discovered yet."""
+    approved = io.call(STAGE, "orch", "GET", "/appliance/approved")
+    rows = approved if isinstance(approved, list) else []
+    by_host: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        info = row.get("applianceInfo")
+        hostname = (info or {}).get("hostname") if isinstance(
+            info, dict) else None
+        ne_pk = row.get("nePk")
+        if hostname and ne_pk:
+            by_host[str(hostname).lower()] = str(ne_pk)
+    return by_host
+
+
+def _settle_apply(io: StageIO, preconfig_id: Any
+                  ) -> tuple[bool, str]:
+    """Poll the preconfig row until its APPLY lands, then judge health.
+
+    [Live 2026-12-10] the apply dispatch returns an actionGroupId and
+    the row's result sections appear on the orch's action cadence
+    (~30-60s live); the row reads ``taskstatus 2`` with either a green
+    or a failed section set.  Bounded settle (the ecv_register
+    rhythm): poll until taskstatus 2, then require completionstatus
+    and every section completionStatus true.
+    """
+    deadline = time.monotonic() + PRECONFIG_APPLY_BUDGET_S
+    row: Any = None
+    while True:
+        rows = io.call(STAGE, "orch", "GET",
+                       "/gms/appliance/preconfiguration")
+        row_list = rows if isinstance(rows, list) else []
+        row = next((r for r in row_list
+                    if isinstance(r, dict) and r.get("id") == preconfig_id),
+                   None)
+        if row is not None and row.get("taskstatus") == 2:
+            break
+        if time.monotonic() >= deadline:
+            return False, (
+                f"row {preconfig_id} apply did not reach taskstatus 2 "
+                f"within {int(PRECONFIG_APPLY_BUDGET_S)}s — the action is "
+                f"still pending; re-run to re-check")
+        time.sleep(PRECONFIG_APPLY_INTERVAL_S)
+    failed = [
+        str(section.get("name")) + ": " + str(section.get("result") or "")
+        for section in (row.get("result") or [])
+        if isinstance(section, dict)
+        and section.get("completionStatus") is False
+    ]
+    if failed:
+        return False, "failed section(s) — " + "; ".join(
+            f[:120] for f in failed)
+    return True, "applied green: all sections completionStatus true"
+
+
 def _delete_preconfig(io: Any, row: Any) -> None:
     """DELETE one staged preconfig row (the replace half)."""
     _id = None
@@ -898,6 +979,14 @@ def _execute(ctx: BuildContext, io: StageIO,
             )
         elif stale is not None:
             entry["action"] = "skipped"
+            # the row's id rides the entry so the apply-health gate can
+            # read the row's recorded apply result ([live 2026-12-10]
+            # a skipped row can still carry a FAILED apply the
+            # list-gate never looked at)
+            for key in ("id", "preconfigId", "preconfig_id"):
+                if stale.get(key):
+                    entry["preconfig_id"] = stale[key]
+                    break
             entry["reason"] = (
                 "preconfig with the same name exists, content identical "
                 "(list-gate)" if _staged_yaml(stale) is not None else
@@ -953,6 +1042,59 @@ def _execute(ctx: BuildContext, io: StageIO,
         entry["preconfig_id"] = _preconfig_id(response)
         entries.append(entry)
 
+    # ---- apply + health gate (already-discovered boxes) --------------
+    # [Live 2026-12-10, ORO1 rows 11/12] the list-gate proves CONTENT
+    # only: rows sat "ok" through three green runs while their APPLY
+    # carried a permanently-failing section (the UI's preconfiguration
+    # error).  autoApply fires at DISCOVERY alone — an already-
+    # discovered box never re-applies a replaced row on its own, and a
+    # row whose recorded apply failed stays failed forever.  So: any
+    # row we (re)created, or any row whose recorded apply is UNHEALTHY
+    # (completionstatus False), is applied to its discovered box
+    # explicitly and the row result is VERIFIED — taskstatus 2 with
+    # every section completionStatus true.  Rows on undiscovered boxes
+    # wait for discovery's autoApply (the fresh-build path).
+    apply_detail: list[dict[str, Any]] = []
+    rows_by_id = {row.get("id"): row for row in row_list
+                  if isinstance(row, dict) and row.get("id") is not None}
+    needs_apply = [
+        entry for entry in entries
+        if (entry.get("action") in ("created", "replaced")
+            and entry.get("preconfig_id") is not None)
+        or _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id")))
+    ]
+    if needs_apply:
+        approved = _approved_ne_by_hostname(io)
+        for entry in needs_apply:
+            appliance = entry["appliance"]
+            preconfig_id = entry.get("preconfig_id")
+            ne_pk = approved.get(str(entry["name"]).lower())
+            if ne_pk is None:
+                entry["apply"] = (
+                    "skipped — appliance not discovered yet; autoApply "
+                    "at discovery owns it (fresh-build path)")
+                continue
+            io.call(
+                STAGE, "orch", "POST",
+                "/gms/appliance/preconfiguration/apply",
+                params={"preconfigId": preconfig_id, "nePk": ne_pk},
+            )
+            healthy, note = _settle_apply(io, preconfig_id)
+            entry["apply"] = note
+            apply_detail.append({
+                "appliance": appliance, "nePk": ne_pk,
+                "preconfig_id": preconfig_id, "healthy": healthy,
+                "note": note,
+            })
+            if not healthy:
+                raise ValueError(
+                    f"preconfig apply for {appliance} (row "
+                    f"{preconfig_id}, {ne_pk}) is UNHEALTHY — {note}.  "
+                    f"The staged YAML sections must apply clean before "
+                    f"the lane can proceed; the UI shows this as a "
+                    f"preconfiguration error on the row"
+                )
+
     return {
         "group": {
             "name": ctx.title,
@@ -967,6 +1109,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             "route": "/gms/appliance/preconfiguration",
         },
         "appliances": entries,
+        "applies": apply_detail,
     }
 
 

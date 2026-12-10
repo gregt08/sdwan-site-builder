@@ -132,33 +132,15 @@ deploymentInfo:
 {% endfor %}
 {% endif %}
 
-# Routes page for the lab LAN segment (upstream key: segmentLocalRoutes).
-# [VSG Route Settings best practice] the site's LAN block rides an
-# explicit summary route with advertise: true instead of the blanket
-# advertiseLocalLanSubnets auto-share.  The SEGMENT form is used
-# deliberately: the orch's own field reference says top-level
-# localRoutes is IGNORED when segmentLocalRoutes is present.
-segmentLocalRoutes:
-  - segment: {{ lan_segment | quote }}
-    useSharedSubnetInfo: true
-    advertiseLocalLanSubnets: false
-    advertiseLocalWanSubnets: false
-    localMetric: 50
-    localCommunities: ""
-    filterRoutesWithLocalASN: true
-    redistToSDwanFabricRouteMap: default_rtmap_to_subsh
-    routes:
-{% for route in local_route_entries %}
-      - routeIpSubnet: {{ route.route_ip_subnet | quote }}
-        interfaceName: {{ route.interface_name | quote }}
-        metric: {{ route.metric }}
-        advertise: {{ route.advertise | lower }}
-        advertiseToBgp: {{ route.advertise_to_bgp | lower }}
-        advertiseToOspf: {{ route.advertise_to_ospf | lower }}
-        tag: {{ route.tag | quote }}
-        zone: {{ route.zone | quote }}
-        comment: {{ route.comment | quote }}
-{% endfor %}
+# [Live 2026-12-10, ORO1 rows 11/12] NO segmentLocalRoutes section at
+# all: this orch's preconfig apply path cannot express a local route
+# for a directly-connected subnet (interface+empty nextHop rejected;
+# interface dropped -> the orch re-attaches the connected interface
+# and rejects; nextHop 0.0.0.0 + interface -> the inverse rejection;
+# the advertiseLocalLanSubnets blanket constructs the same broken
+# entry).  Only the ABSENT section applies green — and the working
+# Spring reference carries zero configured local routes, so the
+# connected lab LAN needs no summary route.
 
 # [Live 2026-12-08, run 3395986f] the VSG doc lists dhcpInfo (server
 # + dhcpHA), but this orch's preconfig validator REJECTS it verbatim:
