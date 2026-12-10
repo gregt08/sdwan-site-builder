@@ -130,6 +130,25 @@ _REJECT_RE = re.compile(
     r"syntax error|error:|\binvalid\b|unknown (?:command|statement)",
     re.IGNORECASE,
 )
+#: [Live 2026-12-10, run 5ffaedd8] a BLANK vEX runs Junos
+#: auto-image-upgrade: fxp0's DHCP client loop (the lab's shared-bridge
+#: DHCP answers with no file-server info) spams the console mid-paste
+#: with reject-LOOKING words ("Invalid config", "OFFER REJECTED") that
+#: are log noise, not console replies.  The spam dies at commit (the
+#: silence delete below), so the paste must survive it.
+_AUTOIMAGE_NOISE_RE = re.compile(
+    r"Auto Image Upgrade|autoinstallation|DHCP (?:OFFER|REQUEST|ACK|NAK"
+    r"|DISCOVER|SOLICIT)|OFFER REJECT|No File Server Information",
+    re.IGNORECASE,
+)
+
+
+def _gate_reply(reply: str) -> str:
+    """Strip auto-image-upgrade console noise before reject-gating."""
+    return "\n".join(
+        line for line in reply.splitlines()
+        if not _AUTOIMAGE_NOISE_RE.search(line)
+    )
 #: A line whose TEXT carries credential material — dropped from any
 #: captured console string before it can reach a record or a summary.
 _SECRET_LINE_RE = re.compile(
@@ -509,6 +528,14 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             for command in PURGE_COMMANDS:
                 _send(session, command)
                 _expect(session, host=host, port=port)
+            # [Live 2026-12-10, run 5ffaedd8] silence the auto-image-
+            # upgrade DHCP loop at its source: blank-box autoinstallation
+            # keeps fxp0 DHCPing forever (the lab DHCP answers with no
+            # file server).  Tolerated as a no-op delete; takes effect at
+            # the commit, which is why the blob gate also strips the
+            # noise (the loop only dies AFTER the commit lands).
+            _send(session, "delete system autoinstallation")
+            _expect(session, host=host, port=port)
             # ---- apply the FRESH blob (secret lines: sent, never kept) -
             applied = 0
             secret_lines = 0
@@ -518,7 +545,7 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                     secret_lines += 1
                 _send(session, line, long_line=long_line)
                 reply = _expect(session, host=host, port=port)
-                if _REJECT_RE.search(reply):
+                if _REJECT_RE.search(_gate_reply(reply)):
                     raise ValueError(
                         f"the vEX console rejected blob line "
                         f"{applied + 1}/{len(blob_lines)} "
@@ -529,13 +556,13 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             # ---- commit in the same session after every set-line -------
             _send(session, "commit check")
             reply = _expect(session, host=host, port=port)
-            if _REJECT_RE.search(reply):
+            if _REJECT_RE.search(_gate_reply(reply)):
                 raise ValueError(
                     "commit check FAILED on the vEX console: "
                     f"{_redact(reply)[:300]}")
             _send(session, "commit")
             reply = _expect(session, host=host, port=port)
-            if _REJECT_RE.search(reply):
+            if _REJECT_RE.search(_gate_reply(reply)):
                 raise ValueError(
                     "commit FAILED on the vEX console: "
                     f"{_redact(reply)[:300]}")
