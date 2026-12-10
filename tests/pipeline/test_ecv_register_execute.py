@@ -467,9 +467,10 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok(portal_config()),   # 1 GET /spPortal/config
         ok([]),               # 2 discovery pre-check
         ok([]),               # 3 approved pre-check (2026-12-08)
-        ok([]),               # 4 poll 1
-        ok([]),               # 5 poll 2
-        ok(DISCOVERED_ROWS),  # 6 poll 3 -> both tags
+        ok([]),               # 4 denied pre-check (2026-12-10, R9b)
+        ok([]),               # 5 poll 1
+        ok([]),               # 6 poll 2
+        ok(DISCOVERED_ROWS),  # 7 poll 3 -> both tags
     )
 
 
@@ -506,6 +507,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
         ("GET", ORCH_BASE + "/spPortal/config"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/approved"),   # 2026-12-08
+        ("GET", ORCH_BASE + "/appliance/denied"),     # 2026-12-10, R9b
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
@@ -545,7 +547,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # ---- ledger: shared record shape, every call ok -------------------
     calls = io.calls
     assert [call["method"] for call in calls] == [
-        "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
+        "GET", "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
         "GET", "GET", "GET",
     ]
     assert all(call["ok"] is True for call in calls)
@@ -553,12 +555,12 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # the R1 record carries the PATH only — the body never lands
     assert calls[0]["path"] == "/spPortal/config"
     # ssh/telnet records: local ledger (seq restarts), scrubbed host
-    assert calls[3]["status"] == "exit 0"
-    assert calls[4]["path"] == "<EVE_HOST>:51701"
-    assert calls[4]["status"] == "registered"
-    assert calls[5]["path"] == "<EVE_HOST>:51702"
-    # polls: the shared ExecuteHttp ledger continues 4,5,6
-    assert [call["seq"] for call in calls[6:]] == [4, 5, 6]
+    assert calls[4]["status"] == "exit 0"
+    assert calls[5]["path"] == "<EVE_HOST>:51701"
+    assert calls[5]["status"] == "registered"
+    assert calls[6]["path"] == "<EVE_HOST>:51702"
+    # polls: the shared ExecuteHttp ledger continues 5,6,7
+    assert [call["seq"] for call in calls[7:]] == [5, 6, 7]
 
     # ---- artifact booleans (R10) ---------------------------------------
     detail = execute_detail(tmp_path)
@@ -622,6 +624,7 @@ def test_console_already_authenticated_never_resends_credentials(
             show_block(tag, prompt=f"{node} # "),
         ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+                               ok([]),               # denied pre-check (R9b)
                                ok(DISCOVERED_ROWS))
     console = FakeConsole(scripts)
     install_seams(monkeypatch, console=console)
@@ -723,6 +726,7 @@ def test_idempotent_console_already_tagged_skips_registration_line(
         ok(portal_config()),
         ok([]),               # discovery pre-check: nothing yet
         ok([]),               # approved pre-check (2026-12-08)
+        ok([]),               # denied pre-check (R9b, 2026-12-10)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2 -> both tags
     )
@@ -757,6 +761,83 @@ def test_idempotent_console_already_tagged_skips_registration_line(
                         json.dumps(detail))
 
 
+# --------------------------------------------- denied-row unlock (R9b)
+def test_denied_rows_for_our_tags_are_unlocked_before_the_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[live 2026-12-10, runs 2dd9a7b2/76a3b4d8] deleting site appliances
+    in the orch UI moves still-phoning-home boxes to /appliance/denied,
+    and a denied serial NEVER re-enters discovery.  The stage unlocks OUR
+    rows (POST /appliance/rediscoverAppliance?id=<denied row id>, query
+    param — live-calibrated) before the poll; an unrelated denied row is
+    never touched."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    denied_rows = [
+        # unrelated deny (another operator's) — recorded, never unlocked
+        {"id": 8, "applianceInfo": {"site": "Unassigned",
+                                    "serial": "00-1B-BC-1F-46-D3",
+                                    "hostname": "ECV-USJJ2"}},
+        # ours: the ORO1-style post-deletion wall, Spring tags here
+        {"id": 41, "applianceInfo": {"site": "SPR1-EC01",
+                                     "serial": "001BBC463332",
+                                     "hostname": "silverpeak-866609"}},
+        {"id": 44, "applianceInfo": {"site": "SPR1-EC02",
+                                     "serial": "001BBC463334",
+                                     "hostname": "silverpeak-409a34"}},
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),               # discovery pre-check
+        ok([]),               # approved pre-check
+        ok(denied_rows),      # denied pre-check (R9b)
+        ok(None),             # POST rediscoverAppliance?id=41 (ec01)
+        ok(None),             # POST rediscoverAppliance?id=44 (ec02)
+        ok([]),               # poll 1
+        ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    rediscover = [c for c in fake.seen
+                  if c["method"] == "POST" and "rediscoverAppliance" in c["url"]]
+    assert sorted(c["url"].rsplit("id=", 1)[1] for c in rediscover) \
+        == ["41", "44"]  # OUR rows only — the unrelated id 8 is untouched
+    detail = execute_detail(tmp_path)
+    assert detail["denied_cleared"] == {"ec01": 41, "ec02": 44}
+    assert "cleared denied row(s) blocking rediscovery" in result.summary
+    assert "ec01 (row 41)" in result.summary and "ec02 (row 44)" \
+        in result.summary
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+def test_denied_row_without_id_refuses_loudly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A denied row carrying OUR tag but no id cannot be unlocked — the
+    stage refuses loudly instead of guessing an operand."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),
+        ok([]),
+        ok([{"applianceInfo": {"site": "SPR1-EC01",
+                               "serial": "001BBC463332",
+                               "hostname": "silverpeak-866609"}}]),
+    )
+    install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "carries no id" in result.summary
+    assert "rediscoverAppliance" not in json.dumps(io.calls)
+
+
 # --------------------------------------------- poll failure semantics
 def test_zero_serial_row_never_satisfies_the_poll(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -775,6 +856,7 @@ def test_zero_serial_row_never_satisfies_the_poll(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+        ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows)  # poll 1: tag present, serial zero -> not usable
     )
     console = FakeConsole(happy_console_scripts())
@@ -811,6 +893,7 @@ def test_calibration_stop_hostname_row_with_different_site(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+        ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(off_rows),
     )
     console = FakeConsole(happy_console_scripts())
@@ -1052,6 +1135,7 @@ def test_verify_show_settles_within_budget(
         show_block("SPR1-EC02", prompt=f"{node2} # "),  # already tagged
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+                               ok([]),               # denied pre-check (R9b)
                                ok(DISCOVERED_ROWS))
     console = FakeConsole({NODE_PORTS[node]: script,
                            NODE_PORTS[node2]: script2})
@@ -1449,6 +1533,7 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+        ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows)  # poll: zero-serial rows never satisfy
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
@@ -1474,8 +1559,9 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     # Landed calls: config + pre-check (orch ledger) + the ONE ps read
     # + both telnet sessions (the stage's own ledger) + the poll GET.
     no_secrets_anywhere(json.dumps(report))
-    # +1: the approved pre-check reconciliation GET (2026-12-08)
-    assert report["landed_calls"] == 7
+    # +1: the approved pre-check reconciliation GET (2026-12-08); +1 more:
+    # the denied pre-check GET (R9b, 2026-12-10)
+    assert report["landed_calls"] == 8
 
 
 def test_build_fast_path_runs_clean_and_stops_before_orch_group(

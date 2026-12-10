@@ -571,6 +571,36 @@ def _execute(ctx: BuildContext, io: StageIO,
             continue
         pending.append(appliance)
 
+    # ---- R9b: denied rows wall re-discovery — clear OURS, never others' --
+    # [live 2026-12-10, runs 2dd9a7b2/76a3b4d8] deleting site appliances in
+    # the orch UI moves still-phoning-home boxes to /appliance/denied, and
+    # a denied serial NEVER re-enters discovery — a warm poll, a fresh
+    # reboot, and even a console re-registration were all live-proven
+    # insufficient while the denied row existed.  The unlock is the orch's
+    # own route POST /appliance/rediscoverAppliance?id=<denied row id>
+    # (QUERY param, live-calibrated: JSON body forms and every other param
+    # name answer 400; the denied row's own id is the operand).  Only rows
+    # carrying OUR tags are unlocked — an unrelated denied row (another
+    # operator's deny, e.g. a different site) is recorded, never touched.
+    denied_cleared: dict[str, Any] = {}
+    if pending:
+        denied_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/denied"))
+        for appliance in list(pending):
+            row = match_discovered_row(denied_rows, tags[appliance])
+            if row is None:
+                continue
+            deny_id = row.get("id")
+            if deny_id is None:
+                raise ValueError(
+                    f"denied row for {appliance} (tag {tags[appliance]}) "
+                    f"carries no id — the rediscoverAppliance unlock needs "
+                    f"it; inspect the row in the UI and re-run"
+                )
+            io.call(STAGE, "orch", "POST", "/appliance/rediscoverAppliance",
+                    params={"id": deny_id})
+            denied_cleared[appliance] = deny_id
+
     # ---- R3: console ports, re-read from ps every run ----------------
     console_ports: dict[str, int] = {}
     if pending:
@@ -646,6 +676,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                        "values never recorded)"),
         },
         "appliances": [entries[appliance] for appliance in ctx.appliances],
+        "denied_cleared": denied_cleared,
         "discovery": {
             "precheck_rows": len(rows),
             "polls": attempts,
@@ -1064,6 +1095,11 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
                      "counted)")
     else:
         parts.append("every tag already in discovery (zero polls)")
+    cleared = detail.get("denied_cleared") or {}
+    if cleared:
+        parts.append("cleared denied row(s) blocking rediscovery: "
+                     + ", ".join(f"{app} (row {rid})"
+                                 for app, rid in sorted(cleared.items())))
     return "; ".join(parts)
 
 
