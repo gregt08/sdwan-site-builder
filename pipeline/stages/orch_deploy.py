@@ -278,7 +278,20 @@ def _interface_wan_address(ctx: BuildContext, appliance: Appliance,
     # wire provides the address.  The dhcpv4 shape below zeroes the
     # statics anyway, so only the link's fallback fields need a blank
     # shape (never a crashing ip_network('')).
+    # [ALP1 2026-12-10, build b9889f94] blank must fall back to the
+    # label's CANONICAL segment, not an empty subnet: WanLink.network
+    # (ctx.py) feeds subnet straight into ip_network and a blank
+    # crashed orch_deploy before the wizard ever fired.  Same fallback
+    # rule as ctx._wan_links_from_interfaces.
     cidr_text = str(row.get("cidr") or "").strip()
+    if not cidr_text:
+        label = str(row.get("label") or "")
+        vlan = _interface_vlan(row)
+        from ..ctx import DEFAULT_WAN_LINKS
+        fallback = next((link for link in DEFAULT_WAN_LINKS
+                         if link.name == label or link.vlan == vlan), None)
+        if fallback is not None:
+            cidr_text = fallback.subnet
     net = (ipaddress.ip_network(cidr_text, strict=False)
            if cidr_text else None)
     if net is not None:
