@@ -36,6 +36,10 @@ services:
       # hash). VALUE never recorded; the stage refuses a factory box
       # without it rather than driving a console blind.
       - VEX_ROOT_AUTH_HASH=${VEX_ROOT_AUTH_HASH:-}
+      # ...and its PLAINTEXT (optional): a box the bringup already
+      # committed answers the console login with this — tried before
+      # the legacy pair and the factory-empty password.
+      - VEX_ROOT_PASSWORD=${VEX_ROOT_PASSWORD:-}
     ports:
       # Full bind is required: traefik runs on a different LXC (CT 106) and
       # must reach this port. Lab-LAN exposure is accepted until authentik
