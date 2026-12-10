@@ -384,6 +384,27 @@ def already_tagged_script(appliance: str, tag: str) -> list[str]:
     ]
 
 
+def stale_tag_script(appliance: str, tag: str) -> list[str]:
+    """[ALP1 fc9e9697, 2026-12-10] The STALE-registration script: the
+    pre-check show carries the EXPECTED tag, but no Orchestrator row
+    holds it (the row was deleted underneath) — the clear path runs
+    (`no system registration`) and the same tag is re-set."""
+    node = f"Spring-Taylor-{appliance}"
+    return [
+        f"{node} login:",
+        "Password:",
+        f"{node} > ",
+        f"{node} # ",            # enable -> privileged
+        show_block(tag, prompt=f"{node} # "),   # stale: tag, no row
+        "(config)#",
+        "no system registration\n(config)#",
+        registration_echo(appliance, tag),
+        f"{node} # ",            # exit configure mode
+        "Configuration saved\n" + f"{node} # ",   # write memory
+        show_block(tag, prompt=f"{node} # "),
+    ]
+
+
 def wrong_tag_script(appliance: str, old_tag: str, tag: str) -> list[str]:
     """The clear-path console script: a DIFFERENT tag is set (with a
     live registration), so `no system registration` precedes the
@@ -618,9 +639,16 @@ def test_console_already_authenticated_never_resends_credentials(
                             ("ecv02", "SPR1-EC02")):
         node = f"Spring-Taylor-{appliance}"
         # nudge -> operator prompt -> pre-check show carries the tag
+        # (STALE: no orch row) -> clear -> re-register -> verify
         scripts[NODE_PORTS[node]] = [
             f"{node} > ",            # adopted at operator level
             f"{node} # ",            # enable -> privileged
+            show_block(tag, prompt=f"{node} # "),
+            "(config)#",
+            "no system registration\n(config)#",
+            registration_echo(appliance, tag),
+            f"{node} # ",            # exit configure mode
+            "Configuration saved\n" + f"{node} # ",
             show_block(tag, prompt=f"{node} # "),
         ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
@@ -634,12 +662,23 @@ def test_console_already_authenticated_never_resends_credentials(
     assert result.ok, result.summary
     detail = execute_detail(tmp_path)
     entry = detail["appliances"][0]
-    assert entry["already_registered"] is True
+    assert entry["already_registered"] is False
+    assert entry["stale_console_registration"] is True
     assert entry["registered"] is True
     # the adoption sent the nudge + the pre-check show ONLY — the
     # factory credential was never typed on an already-open session
-    for session in console.sessions:
-        assert session.sent == ["", "enable", "show system registration"]
+    for session, tag in zip(console.sessions, ("SPR1-EC01", "SPR1-EC02")):
+        assert session.sent == [
+            "", "enable",
+            "show system registration",
+            "configure terminal",
+            "no system registration",
+            f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+            f"{PORTAL_GROUP} {tag}",
+            "exit",
+            "write memory",
+            "show system registration",
+        ]
         assert "admin" not in session.sent
 
 
@@ -715,11 +754,15 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
                         json.dumps(detail))
 
 
-def test_idempotent_console_already_tagged_skips_registration_line(
+def test_stale_console_tag_no_orch_row_clears_and_reregisters(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC3 flavor 2: discovery shows nothing, but the console pre-check
-    already carries the expected tag -> the registration line is NEVER
-    sent (no writes at all), the poll still converges on poll 2."""
+    """[ALP1 fc9e9697, 2026-12-10] AC3 flavor 2 REVERSED: a console
+    carrying the expected tag while NO Orchestrator row does is a
+    STALE registration (the row was deleted underneath — live evidence:
+    35.NE/Alpharetta-Taylor-EC01, re-phones-home tagless).  The clear
+    path runs — `no system registration` + re-set — and the poll then
+    converges on poll 2.  Skipping (the old behavior) burns the whole
+    discovery budget waiting for a tag that can never appear."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     fake = FakeTransport().add(
@@ -732,9 +775,9 @@ def test_idempotent_console_already_tagged_skips_registration_line(
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
-            already_tagged_script("ecv01", "SPR1-EC01"),
+            stale_tag_script("ecv01", "SPR1-EC01"),
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            already_tagged_script("ecv02", "SPR1-EC02"),
+            stale_tag_script("ecv02", "SPR1-EC02"),
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
@@ -742,21 +785,31 @@ def test_idempotent_console_already_tagged_skips_registration_line(
 
     assert result.ok, result.summary
     assert fake.outcomes == []
-    for session in console.sessions:
-        # login + pre-check show ONLY — no registration, no write memory
-        assert session.sent == ["", "admin", "admin", "enable",
-                                "show system registration"]
+    ec01, ec02 = console.sessions
+    for session, tag in ((ec01, "SPR1-EC01"), (ec02, "SPR1-EC02")):
+        # login -> pre-check show -> STALE clear path -> re-register
+        assert session.sent == [
+            "", "admin", "admin", "enable",
+            "show system registration",
+            "configure terminal",
+            "no system registration",
+            f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+            f"{PORTAL_GROUP} {tag}",
+            "exit",
+            "write memory",
+            "show system registration",
+        ]
     detail = execute_detail(tmp_path)
     for entry in detail["appliances"]:
-        assert entry["already_registered"] is True
-        assert entry["skip_reason"] == \
-            "console already shows the expected tag"
+        assert entry["already_registered"] is False
+        assert entry["stale_console_registration"] is True
         assert entry["registered"] is True
         assert entry["tag_matches"] is True
+        assert entry["cleared_previous_tag"] == entry["tag"]
     assert detail["discovery"]["polls"] == 2
     telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
     assert [r["status"] for r in telnet_records] == \
-        ["already-registered", "already-registered"]
+        ["registered", "registered"]
     no_secrets_anywhere(result.summary, json.dumps(io.calls),
                         json.dumps(detail))
 
@@ -1132,7 +1185,13 @@ def test_verify_show_settles_within_budget(
     node2 = "Spring-Taylor-ecv02"
     script2 = [
         f"{node2} login:", "Password:", f"{node2} > ", f"{node2} # ",
-        show_block("SPR1-EC02", prompt=f"{node2} # "),  # already tagged
+        show_block("SPR1-EC02", prompt=f"{node2} # "),  # stale tag
+        "(config)#",
+        "no system registration\n(config)#",
+        registration_echo("ecv02", "SPR1-EC02"),
+        f"{node2} # ",
+        "Configuration saved\n" + f"{node2} # ",
+        show_block("SPR1-EC02", prompt=f"{node2} # "),
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
@@ -1404,7 +1463,9 @@ def test_registration_state_readings() -> None:
     tagged = show_block("SPR1-EC01")
     registered, matches, observed = \
         ecv_register._registration_state(tagged, "SPR1-EC01")
-    assert (registered, matches, observed) == (True, True, None)
+    # same-tag observed feeds the STALE clear path (fc9e9697): the
+    # console tag is re-registered, `no system registration` first
+    assert (registered, matches, observed) == (True, True, "SPR1-EC01")
     fresh = ("show system registration\nNo registration configured\n"
              "Spring-Taylor-ecv01#")
     registered, matches, observed = \

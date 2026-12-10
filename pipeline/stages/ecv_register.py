@@ -51,7 +51,11 @@ and any >=16-char alnum token is redacted outright.
 Idempotency (spec §4): a discovery row already carrying the tag means
 ZERO console writes (the console is never opened for that appliance);
 a console that already shows the expected tag skips the registration
-line (``already_registered: true``).  A console showing a DIFFERENT
+line (``already_registered: true``) ONLY when the Orchestrator also
+holds a row carrying the tag — a console tag with NO Orchestrator row
+is a STALE registration (the row was deleted underneath; the appliance
+re-phones-home tagless under a fresh nePk) and the stage takes the
+clear path instead of skipping.  A console showing a DIFFERENT
 tag takes the documented clear path — ``no system registration`` —
 then re-sets (empty-string args are rejected by ECOS, so the line
 builder omits trailing empty tokens and the stage refuses loudly
@@ -298,8 +302,11 @@ def _registration_state(show_text: str, tag: str) -> tuple[bool, bool, str | Non
     - ``registered`` — a registration exists at all: the show output
       echoes the account key, which survives only as the ``<REDACTED>``
       placeholder after redaction;
-    - ``observed_tag`` — a different non-empty site value, when the
-      output names one (the clear path: ``no system registration``).
+    - ``observed_tag`` — ANY non-empty site value the output names.
+      A different tag feeds the wrong-tag clear path; the SAME tag
+      feeds the STALE clear path ([ALP1 fc9e9697, 2026-12-10]: a
+      console tag with no Orchestrator row is re-registered —
+      ``no system registration`` before the re-set).
 
     Live shape (2026-12-08, EC-V 9.6.4.1): the show prints tab-separated
     fields — ``Appliance Site Name:\\t<site>`` — read at the privileged
@@ -313,7 +320,7 @@ def _registration_state(show_text: str, tag: str) -> tuple[bool, bool, str | Non
     match = re.search(r"site(?:\s+name)?\s*[:=][ \t]*(\S+)", lowered)
     if match:
         value = match.group(1)
-        if value and value.upper() != tag.strip().upper():
+        if value:
             observed = value.upper()
     return registered, tag_matches, observed
 
@@ -852,22 +859,29 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             "cleared_previous_tag": None,
         }
         if pre_matches:
-            # The console already carries the expected tag: skip the
-            # registration line entirely (zero writes, spec §4).
-            entry["already_registered"] = True
-            entry["skip_reason"] = "console already shows the expected tag"
-            entry["registered"] = True
-            entry["tag_matches"] = True
-            ledger.finish(seq, status="already-registered", ok=True)
-            return entry
+            # [ALP1 fc9e9697, 2026-12-10] STALE console registration: the
+            # console tag survives an Orchestrator-row deletion (the
+            # poisoned-row recovery is delete + re-register), while no
+            # discovered/approved row carries the tag — any live row
+            # would have been fast-pathed before the console opened.
+            # The appliance re-phones-home tagless (fresh nePk, empty
+            # tagsList — live evidence: 35.NE/Alpharetta-Taylor-EC01)
+            # and the discovery gate can never match, so the poll burns
+            # its whole budget.  Take the documented clear path instead
+            # of skipping: the pre_registered/pre_observed block below
+            # wipes the stale registration and re-registers WITH the
+            # tag (a fresh registration assigns a new nePk and
+            # re-attaches it).
+            entry["stale_console_registration"] = True
 
         # ---- registration write (R5-R7) --------------------------------
         _pace()
         _send("configure terminal")
         _read()
         if pre_registered and pre_observed:
-            # A DIFFERENT tag is set: the documented clear path first
-            # (spec §4) — `no system registration`, then re-set.
+            # A DIFFERENT tag — or the stale same-tag case above — the
+            # documented clear path first (spec §4): `no system
+            # registration`, then re-set.
             _pace()
             _send("no system registration")
             _read()
