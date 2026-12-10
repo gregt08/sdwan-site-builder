@@ -161,8 +161,11 @@ CLUSTER_SETTLE_INTERVAL_S = 15.0
 #: empty through a full 16-min settle poll while ORO's activated pair
 #: shows the grant).  The stage reboots pending boxes via the
 #: appliance's own passthrough POST and waits for the flag to clear.
-RB_SETTLE_BUDGET_S = 600.0
-RB_SETTLE_INTERVAL_S = 30.0
+RB_SETTLE_BUDGET_S = 1500.0
+RB_SETTLE_INTERVAL_S = 60.0
+#: [live ALP1 cb576cb5] a factory-reset box's cold boot + tunnel
+#: re-establish + activation cleared the flag at ~10-19 min — the
+#: first 600s budget refused while the restart was still landing.
 
 class SourcePayloadMissing(FileNotFoundError):
     """Raised when a proven reference payload is absent from scratch."""
