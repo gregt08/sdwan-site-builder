@@ -58,6 +58,7 @@ from .mist_site import (
     _find_site,
     _inventory_rows,
     _mac12,
+    _mist_device_id,
     _org_path,
     _site_readback_mismatches,
     _site_rows,
@@ -674,10 +675,43 @@ def _execute(ctx: BuildContext, io: StageIO,
                         (r for r in inv_rows
                          if _mac12(r.get("mac")) == macs[appliance]),
                         None)
+                    # [Live 2026-12-10, run 752c79dc] the PR #122 lesson
+                    # in verify's own gate: the manifest-entered MAC can
+                    # drift from the box's REAL Mist identity (both
+                    # Orono appliances), and a by-manifest miss would
+                    # fail on a MAC Mist never shows.  The box reports
+                    # its deviceId itself (orch-proxied mist/status) —
+                    # ground truth; the manifest MAC is the first
+                    # attempt only.  The extra GET happens ONLY on a
+                    # miss, so the healthy call sequence is unchanged.
+                    resolution = "manifest mac"
+                    if inv_row is None:
+                        try:
+                            status_payload = io.call(
+                                STAGE, "orch", "GET", "/appliance/rest",
+                                params={"nePk": ne_pks[appliance],
+                                        "url": "mist/status"})
+                        except Exception:
+                            status_payload = None
+                        device_id = _mac12(_mist_device_id(
+                            status_payload)) if status_payload else None
+                        if device_id and device_id != macs[appliance]:
+                            inv_row = next(
+                                (r for r in inv_rows
+                                 if _mac12(r.get("mac")) == device_id),
+                                None)
+                            resolution = (
+                                "live deviceId (manifest mac drifted)")
                     row_site = str((inv_row or {}).get("site_id") or "")
-                    ecv_observed[appliance] = (
-                        f"site_id {row_site}" if inv_row is not None
-                        else f"no inventory row for MAC {macs[appliance]}")
+                    if inv_row is not None:
+                        note = f"site_id {row_site}"
+                        if resolution != "manifest mac":
+                            note += f" [{resolution}]"
+                        ecv_observed[appliance] = note
+                    else:
+                        ecv_observed[appliance] = (
+                            f"no inventory row for MAC {macs[appliance]} "
+                            "(manifest) nor the box's live deviceId")
                     ecv_ok = ecv_ok and row_site == str(site_id)
                 record("mist-ecv-connected",
                        "pass" if ecv_ok else "fail", ecv_observed)
