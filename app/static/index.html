@@ -1168,9 +1168,15 @@ function applyResult(data, idx){
   sites.forEach((_s, i) => renderMsgs(i));
 }
 
-async function postJSON(url, body){
+async function postJSON(url, body, method){
+  // [2026-12-10] method is a parameter now: the EDIT path must PUT
+  // (issue #35's intent — "updates that site in place via PUT
+  // /api/sites/<code>") — a hardcoded POST meant every form edit hit
+  // 405 Method Not Allowed, which rendered as a bogus
+  // "validation errors" banner with nothing highlighted (live:
+  // Greg's ALP1 edit attempts, browser-captured request log).
   const res = await fetch(url, {
-    method: "POST",
+    method: method || "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body)
   });
@@ -1377,9 +1383,18 @@ async function doSave(){
     ? String(sites[0].editing) : null;
   const idx = editCode ? sites.map((_s, i) => i) : submittedCards();
   const skipped = editCode ? 0 : sites.length - idx.length;
-  const { ok, data } = await postJSON(
+  const { ok, data, status } = await postJSON(
     editCode ? "/api/sites/" + encodeURIComponent(editCode) : "/api/sites",
-    { sites: idx.map(i => payloadOf(sites[i])) });
+    { sites: idx.map(i => payloadOf(sites[i])) },
+    editCode ? "PUT" : "POST");
+  // a NON-validation failure (405/404/500/...) never renders as field
+  // errors: name the real reason instead of the misleading banner.
+  if (!ok && (data === null || typeof data !== "object" || data.valid === undefined)){
+    setGlobal("Save failed (HTTP " + status + "): "
+      + ((data && (data.detail || data.message)) || "unexpected server response"),
+      "bad");
+    return;
+  }
   applyResult(data, idx);
   sites.forEach(s => { s.status = ""; });
   if (ok && editCode){
