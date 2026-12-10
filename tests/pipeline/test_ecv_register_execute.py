@@ -250,6 +250,18 @@ class FakeTransport:
         if isinstance(outcome, Exception):
             raise outcome
         _tag, status, body = outcome
+        if status >= 400:
+            # Mirror the REAL urllib transport: a 4xx/5xx answer is
+            # DELIVERED as an HTTPError (urlopen raises it), never as a
+            # returned (status, body) tuple — handing a 500 back as a
+            # return value would read as success to ExecuteHttp.
+            # HTTPError's fp needs BYTES: a dict outcome body is
+            # encoded first (a raw dict would raise TypeError inside
+            # BytesIO and escape the mapped handler, leaving the ledger
+            # row 'in-flight').
+            if isinstance(body, dict):
+                body = json.dumps(body).encode("utf-8")
+            raise http_error(status, body)
         return status, body
 
 
@@ -723,25 +735,52 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
     reconciles via GET /appliance/approved: tags found there are
     satisfied with ZERO console writes and ZERO polls instead of
     burning the whole discovery budget waiting for a row that cannot
-    exist."""
+    exist.
+
+    [ALP1 41ef838b, 2026-12-10] the approved skip now ALSO carries the
+    liveness pre-flight: the real nePk joined from GET /appliance and a
+    200 control-tunnel probe — a LIVE box skips with
+    ``live_probe_ne_pk`` recorded, still ZERO console writes.
+    """
     set_eve_env(monkeypatch)
-    approved = [   # live shape: applianceInfo.site carries the tag
-        {"id": 32, "approved": True,
+    approved = [   # live shape: applianceInfo.site carries the tag,
+        {"id": 32, "approved": True,   # NO hostname on a discovery-era row
          "applianceInfo": {"site": "SPR1-EC01",
                            "serial": "1111222233334444"}},
         {"id": 33, "approved": True,
          "applianceInfo": {"site": "SPR1-EC02",
                            "serial": "5555666677778888"}},
     ]
-    fake = FakeTransport().add(ok(portal_config()), ok([]), ok(approved))
+    tree_rows = [   # GET /appliance: the nePk + hostName join source
+        {"nePk": "36.NE", "hostName": "Spring-Taylor-EC01"},
+        {"nePk": "37.NE", "hostName": "Spring-Taylor-EC02"},
+    ]
+    probe_body = {"nePk": "36.NE", "status": "ok"}  # 200 = tunnel live
+    fake = FakeTransport().add(
+        ok(portal_config()),  # 1 R1 portal config
+        ok([]),               # 2 discovery pre-check
+        ok(approved),         # 3 approved pre-check (2026-12-08)
+        ok(tree_rows),        # 4 GET /appliance tree (lazy, once)
+        ok(probe_body),       # 5 liveness probe ec01 -> live
+        ok(probe_body),       # 6 liveness probe ec02 -> live
+    )
     ssh, console = install_seams(monkeypatch)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert fake.outcomes == []
+    assert fake.outcomes == []  # every scripted call consumed, in order
     assert ssh.calls == [] and console.opens == []   # ZERO console work
-    assert len(io.calls) == 3     # config + discovered + approved
+    # config + discovered + approved + tree join + 2 probes
+    assert len(io.calls) == 6
+    assert [call["path"] for call in io.calls] == [
+        "/spPortal/config",
+        "/appliance/discovered",
+        "/appliance/approved",
+        "/appliance",
+        "/appliance/rest?nePk=36.NE&url=deployment",
+        "/appliance/rest?nePk=37.NE&url=deployment",
+    ]
     detail = execute_detail(tmp_path)
     assert detail["discovery"]["polls"] == 0
     for entry in detail["appliances"]:
@@ -750,6 +789,127 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
         assert entry["console_port"] is None
         assert entry["poll_attempts"] == 0
         assert "approved" in entry["skip_reason"]
+        # the skip names the REAL nePk the probe traversed
+        assert entry["live_probe_ne_pk"] in ("36.NE", "37.NE")
+        assert "ghost_row_replaced" not in entry
+    assert {entry["live_probe_ne_pk"] for entry in detail["appliances"]} \
+        == {"36.NE", "37.NE"}
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+def test_approved_ghost_row_falls_through_to_console_reregistration(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[ALP1 41ef838b, 2026-12-10] The liveness gate's OTHER arm: an
+    APPROVED row carrying the tag can be a GHOST (the box behind it was
+    wiped/re-imaged/deleted while the approval record survives).  The
+    proxied deployment probe answers HTTP 500 (live: PortalWebSocket-
+    Exception) instead of 200, so the approved fast-path MUST NOT skip —
+    the stage falls through to the console path, re-registers the real
+    box, and records ``ghost_row_replaced`` (approved id + tree nePk)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    approved = [
+        {"id": 32, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC01",
+                           "serial": "1111222233334444"}},
+        {"id": 33, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC02",
+                           "serial": "5555666677778888"}},
+    ]
+    tree_rows = [
+        {"nePk": "36.NE", "hostName": "Spring-Taylor-EC01"},
+        {"nePk": "37.NE", "hostName": "Spring-Taylor-EC02"},
+    ]
+    ghost_body = {"error": "PortalWebSocketException"}
+    fake = FakeTransport().add(
+        ok(portal_config()),          # 1 R1 portal config
+        ok([]),                       # 2 discovery pre-check
+        ok(approved),                 # 3 approved pre-check (tag matched)
+        ok(tree_rows),                # 4 GET /appliance tree (lazy, once)
+        ("return", 500, ghost_body),  # 5 probe ec01 -> GHOST
+        ("return", 500, ghost_body),  # 6 probe ec02 -> GHOST
+        ok([]),                       # 7 denied pre-check (R9b, both pending)
+        ok([]),                       # 8 poll 1 -> still pending
+        ok(DISCOVERED_ROWS),          # 9 poll 2 -> both tags discovered
+    )
+    console = FakeConsole({
+        NODE_PORTS["Spring-Taylor-ecv01"]:
+            fresh_console_script("ecv01", "SPR1-EC01"),
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    # ---- the probes ran (both named the real tree nePk) and FAILED --
+    assert [call["method"] for call in io.calls] == [
+        "GET", "GET", "GET", "GET", "GET", "GET", "GET",
+        "SSH-EXEC", "TELNET", "TELNET", "GET", "GET",
+    ]
+    assert [call["path"] for call in io.calls] == [
+        "/spPortal/config",
+        "/appliance/discovered",
+        "/appliance/approved",
+        "/appliance",
+        "/appliance/rest?nePk=36.NE&url=deployment",
+        "/appliance/rest?nePk=37.NE&url=deployment",
+        "/appliance/denied",
+        "ps -eo args | grep qemu_wrapper | grep -v grep",
+        "<EVE_HOST>:51701",
+        "<EVE_HOST>:51702",
+        "/appliance/discovered",
+        "/appliance/discovered",
+    ]
+    probe_records = [call for call in io.calls
+                     if "/appliance/rest" in call["path"]]
+    assert [call["status"] for call in probe_records] == ["500", "500"]
+    assert all(call["ok"] is False for call in probe_records)
+    # ---- console path taken: ONE ps read, one fresh registration each
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.opens == [("eve-host-fake-ecvreg", 51701),
+                             ("eve-host-fake-ecvreg", 51702)]
+    ec01, ec02 = console.sessions
+    for session, tag in ((ec01, "SPR1-EC01"), (ec02, "SPR1-EC02")):
+        # the fresh registration path exactly (no clear path: the box
+        # shows no registration at all)
+        assert session.sent == [
+            "",              # the connect nudge (idle getty reprints)
+            "admin", "admin",
+            "enable",
+            "show system registration",
+            "configure terminal",
+            f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
+            f"{PORTAL_GROUP} {tag}",
+            "exit",
+            "write memory",
+            "show system registration",
+        ]
+    assert all(session.closed for session in console.sessions)
+
+    detail = execute_detail(tmp_path)
+    assert detail["discovery"]["polls"] == 2
+    for entry, ne_pk, approved_id in zip(detail["appliances"],
+                                         ("36.NE", "37.NE"),
+                                         (32, 33)):
+        # a GHOST never reads as a skip
+        assert entry["already_registered"] is False
+        assert "skip_reason" not in entry
+        assert "live_probe_ne_pk" not in entry
+        # the ghost is recorded with the approved row id + real nePk
+        assert entry["ghost_row_replaced"] == {
+            "approved_id": approved_id, "tree_ne_pk": ne_pk}
+        assert entry["registered"] is True
+        assert entry["tag_matches"] is True
+        assert entry["console_port"] in (51701, 51702)
+        assert entry["poll_attempts"] == 2
+    assert "registered on console: ec01=SPR1-EC01, ec02=SPR1-EC02" \
+        in result.summary
+    # 6 paces per appliance + the single 15 s wait between the two polls
+    assert sleeps == [1.0] * 12 + [15.0]
     no_secrets_anywhere(result.summary, json.dumps(io.calls),
                         json.dumps(detail))
 

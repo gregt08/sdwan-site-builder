@@ -358,6 +358,56 @@ def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any]
     return None
 
 
+#: A real Orchestrator nePk: ``<n>.NE`` (probe log: GET /deployment?nePk=19.NE).
+_NE_PK_RE = re.compile(r"^\d+\.NE$")
+
+
+def _tree_ne_pk(tree_rows: list[dict[str, Any]],
+                discovery_row: dict[str, Any],
+                manifest_hostname: str) -> str | None:
+    """The appliance's REAL nePk: join the approved/discovery row to the
+    ``GET /appliance`` tree by HOSTNAME (factory first, manifest second
+    — mirrors orch_deploy's reconciliation calibration: tree rows carry
+    ``nePk`` + ``hostName``; discovery-era rows carry the tag but no
+    nePk)."""
+    candidates = [_row_hostname(discovery_row), manifest_hostname]
+    for name in candidates:
+        want = (name or "").strip().upper()
+        if not want:
+            continue
+        for row in tree_rows:
+            hn = str(row.get("hostName") or row.get("hostname")
+                     or "").strip()
+            if hn.upper() == want:
+                for key in ("nePk", "id"):
+                    value = row.get(key)
+                    if isinstance(value, str) and _NE_PK_RE.match(value):
+                        return value
+    return None
+
+
+def _appliance_live(io: "StageIO", ne_pk: str) -> bool:  # noqa: F821
+    """True ONLY when the proxied deployment read succeeds — the read
+    traverses the appliance's live control tunnel, so it is the one
+    liveness signal that cannot be stale row metadata.
+
+    [ALP1 41ef838b, 2026-12-10 — live calibration] an approved row
+    carrying the tag can be a GHOST: the box behind it was wiped,
+    re-imaged, or deleted (row '44'/site ALP1-EC01 vs a factory-fresh
+    EC-V; ``reachabilityStatus`` stays 1 on the dead row, ``comment``
+    marks healthy rows too).  The ghost answers this probe with
+    ``500 PortalWebSocketException`` (or a 4xx); a live box answers
+    ``200`` with its deployment scalars.
+    """
+    try:
+        io.call(STAGE, "orch", "GET",
+                f"/appliance/rest?nePk={ne_pk}&url=deployment",
+                timeout=60.0, retries=0)
+        return True
+    except Exception:
+        return False
+
+
 def _observed_fields(rows: list[dict[str, Any]], tags: list[str],
                      hostnames: list[str]) -> list[dict[str, Any]]:
     """Non-secret observed row fields for failure diagnostics (spec §3:
@@ -535,6 +585,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    tree_rows: list[dict[str, Any]] | None = None
+    ghost_rows: dict[str, dict[str, Any]] = {}
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     for appliance in ctx.appliances:
@@ -558,24 +610,43 @@ def _execute(ctx: BuildContext, io: StageIO,
             continue
         row = match_discovered_row(approved_rows, tag)
         if row is not None:
-            entries[appliance] = {
-                "appliance": appliance,
-                "hostname": ctx.hostnames[appliance],
-                "tag": tag,
-                "already_registered": True,
-                "skip_reason": "already approved on the Orchestrator "
-                               "(graduated past discovery — spec §4 "
-                               "reconciliation)",
-                "console_port": None,
-                "registered": True,
-                "tag_matches": True,
-                "cleared_previous_tag": None,
-                "discovery_id": None,
+            # [ALP1 41ef838b, 2026-12-10] LIVENESS pre-flight: an
+            # approved row carrying the tag can be a GHOST (the box
+            # behind it wiped/re-imaged/deleted) and every downstream
+            # stage would trust it straight into a deploy-500.  Join the
+            # real nePk from the appliance tree, then probe the control
+            # tunnel with the proxied deployment read: 200 = live and
+            # the skip stands; anything else = ghost -> console path,
+            # which re-registers the actual box and converges.
+            if tree_rows is None:
+                tree_rows = orch_group._discovered_rows(
+                    io.call(STAGE, "orch", "GET", "/appliance"))
+            ne_pk = _tree_ne_pk(tree_rows, row,
+                                ctx.hostnames[appliance])
+            if ne_pk is not None and _appliance_live(io, ne_pk):
+                entries[appliance] = {
+                    "appliance": appliance,
+                    "hostname": ctx.hostnames[appliance],
+                    "tag": tag,
+                    "already_registered": True,
+                    "skip_reason": "already approved on the Orchestrator "
+                                   "(graduated past discovery — spec §4 "
+                                   "reconciliation, live-probe ok)",
+                    "console_port": None,
+                    "registered": True,
+                    "tag_matches": True,
+                    "cleared_previous_tag": None,
+                    "discovery_id": None,
+                    "approved_id": row.get("id"),
+                    "serial": _row_serial(row) or None,
+                    "poll_attempts": 0,
+                    "live_probe_ne_pk": ne_pk,
+                }
+                continue
+            ghost_rows[appliance] = {
                 "approved_id": row.get("id"),
-                "serial": _row_serial(row) or None,
-                "poll_attempts": 0,
+                "tree_ne_pk": ne_pk,
             }
-            continue
         pending.append(appliance)
 
     # ---- R9b: denied rows wall re-discovery — clear OURS, never others' --
@@ -639,6 +710,12 @@ def _execute(ctx: BuildContext, io: StageIO,
         entries[appliance] = _register_on_console(
             ctx, io, ledger, _adopt, host, console_ports[appliance],
             appliance, tags[appliance], key, account, group)
+        if appliance in ghost_rows:
+            # the approved row was a GHOST — the live probe failed and
+            # the console path re-registered the actual box.  Recorded
+            # for the run report; the approval/discovery flow replaces
+            # the dead row as its normal idempotent convergence.
+            entries[appliance]["ghost_row_replaced"] = ghost_rows[appliance]
 
     # ---- R9: discovery poll until every pending tag appears ----------
     poll_started = time.monotonic()
