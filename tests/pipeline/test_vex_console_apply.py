@@ -199,11 +199,24 @@ def device_url(mac: str = VEX_MAC) -> str:
             "00000000-0000-0000-1000-" + mac)
 
 
+def bound_port_config() -> dict[str, dict[str, Any]]:
+    """The PORT_BINDINGS rendering for ORO1 — the no-op world."""
+    from pipeline.stages.mist_switch_template import PORT_BINDINGS
+    ports: dict[str, dict[str, Any]] = {}
+    for binding in PORT_BINDINGS:
+        usage = (binding["usage"] if binding["usage"] != "access"
+                 else "access-oro1")
+        for port in binding["ports"]:
+            ports[port] = {"usage": usage}
+    return ports
+
+
 def device_outcome(managed: bool = True,
                    mac: str = VEX_MAC) -> tuple[str, int, bytes]:
     """The _ensure_managed GET readback (and its PUT reply)."""
     return ok({"id": "00000000-0000-0000-1000-" + mac, "mac": mac,
-               "managed": managed, "mist_configured": managed})
+               "managed": managed, "mist_configured": managed,
+               "port_config": bound_port_config()})
 
 
 # --------------------------------------------------------------- no-sleep

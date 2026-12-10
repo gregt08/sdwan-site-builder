@@ -94,16 +94,15 @@ def test_networktemplates_payload_shape() -> None:
     template = payload["body"]
     assert template["name"] == "SPR1-vEX-Baseline"  # CODE-vEX-Baseline
 
-    # LAB-CORE is the literal shared uplink VLAN; the site network reads the
-    # {{site_vlan}} var reference written as a string with double braces.
+    # [Live 2026-12-10, Orono] BOTH vlan ids are literals: a
+    # "{{site_vlan}}" var in networks.<name>.vlan_id silently failed to
+    # render (the site network was dropped from the push); the literal
+    # landed within a minute.  The template is per-site anyway.
     networks = template["networks"]
     assert set(networks) == {"LAB-CORE", "SPR1"}
     assert networks["LAB-CORE"] == {"vlan_id": 254}
-    assert isinstance(networks["LAB-CORE"]["vlan_id"], int)
-    site_vlan = networks["SPR1"]["vlan_id"]
-    assert isinstance(site_vlan, str)
-    assert site_vlan == "{{site_vlan}}"
-    assert site_vlan != str(ctx.lan_vlan)  # never the literal
+    assert networks["SPR1"] == {"vlan_id": ctx.lan_vlan}
+    assert isinstance(networks["SPR1"]["vlan_id"], int)
 
     usages = template["port_usages"]
     assert set(usages) == {"trunk", "trunk-native-labcore", "access-spr1"}
@@ -114,8 +113,7 @@ def test_networktemplates_payload_shape() -> None:
 
     # survives the JSON round trip into an artifact byte-for-byte
     assert json.loads(json.dumps(payload))["body"][
-        "networks"]["SPR1"]["vlan_id"] == "{{site_vlan}}"
-    assert "{{site_vlan}}" in payload["note"]
+        "networks"]["SPR1"]["vlan_id"] == ctx.lan_vlan
 
 
 def test_site_vars_get_merge_put_artifact() -> None:
