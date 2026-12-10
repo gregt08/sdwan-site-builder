@@ -622,3 +622,80 @@ def test_wizard_lane_keeps_its_golden_run():
     from pipeline.stages import stages_for_lane
     assert "vex_console_apply" not in stages_for_lane(None)
     assert "vex_console_apply" not in stages_for_lane("wizard")
+
+
+# ================================ auto-image-upgrade console noise (2026-12-10)
+class AutoImageNoiseConsole(FakeConsole):
+    """[Live 2026-12-10, run 5ffaedd8] a blank vEX spams the console
+    with its auto-image-upgrade DHCP loop while the blob is pasted —
+    reject-LOOKING log noise that is NOT a console reply."""
+
+    NOISE = ("\r\nAuto Image Upgrade: DHCP OFFER Client fxp0.0: "
+             "Invalid config.\r\nNo File Server Information. "
+             "OFFER REJECTED\r\n")
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        reply = super().read_until(pattern, timeout)
+        return self.NOISE + reply
+
+
+def test_autoimage_console_noise_does_not_fail_the_blob_paste(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The DHCP-loop spam ('Invalid config', 'OFFER REJECTED') must be
+    stripped before reject-gating — and the paste silences the source
+    (delete system autoinstallation lands at the commit)."""
+    console = AutoImageNoiseConsole(login_prompt=True)
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(),
+        inv_outcome(),
+        blob_outcome(),
+        inv_outcome(new_row),
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(ready),
+    )
+    ctx = make_ctx()
+    result = vex_console_apply.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    # the silence delete rode the purge block
+    assert "delete system autoinstallation" in console.sent
+    assert console.sent.count("commit") == 1
+
+
+def test_genuine_blob_reject_still_fails_through_the_noise(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A REAL console rejection must still fail loudly — the noise
+    filter never masks a genuine 'syntax error'."""
+
+    class RejectingConsole(AutoImageNoiseConsole):
+        def __init__(self) -> None:
+            super().__init__(login_prompt=True)
+            self.set_lines = 0
+
+        def read_until(self, pattern: str, timeout: float) -> str:
+            reply = super().read_until(pattern, timeout)
+            if pattern == vex_console_apply.PROMPT_CONF:
+                if self.set_lines >= 2:
+                    # a GENUINE console reject under the noise
+                    return ("syntax error\r\n" + reply)
+            return reply
+
+        def send_line(self, text: str) -> None:
+            if text.startswith("set "):
+                self.set_lines += 1
+            super().send_line(text)
+
+    console = RejectingConsole()
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    fake = FakeTransport().add(sites_outcome(), inv_outcome(), blob_outcome())
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert "rejected blob line" in (result.summary or "")
