@@ -968,9 +968,12 @@ def _validate_deployment(io: StageIO, ne_pk_source: str, appliance: Appliance,
     from ..http import scrub  # lazy: dry-run never loads pipeline.http
 
     for attempt in range(1, _VALIDATE_ATTEMPTS + 1):
+        # [ALP1 261d5522, 2026-12-10] the validate POST on a FRESH
+        # appliance outlasts the 30s default read (same class as the
+        # apply POST, PR #136): budget it, keep the retry backstop.
         response = _call(io, ne_pk_source, "POST", "/deployment/validate",
                          params={"nePk": ne_pk}, json=payload, id_field="err",
-                         retries=2)
+                         timeout=300.0, retries=2)
         if not isinstance(response, dict):
             raise ValueError(
                 f"deployment validate for {appliance} ({ne_pk}) returned "
@@ -1201,7 +1204,7 @@ def _assign_interface_macs(io: StageIO, ne_pk_source: str,
         })
     _call(io, ne_pk_source, "POST", "/appliance/rest",
           params={"nePk": ne_pk, "url": "networkInterfaces"},
-          json={"ifInfo": entries, "respAfterSet": True})
+          json={"ifInfo": entries, "respAfterSet": True}, timeout=300.0)
     # [Live calibration 2026-12-08] the appliance applies the write
     # ASYNC — the immediate readback still shows Unassigned (the first
     # live attempt refused on a readback taken sub-second after the
@@ -1453,7 +1456,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             wizard = build_wizard(ctx, appliance, payload)
             response = _call(io, source, "POST", "/gms/applianceWizard/apply",
                              params={"nePk": ne_pk}, json=wizard["body"],
-                             id_field="actionGroupId", retries=2)
+                             id_field="actionGroupId", timeout=300.0,
+                             retries=2)
             action_group_id = None
             if isinstance(response, dict):
                 action_group_id = response.get("actionGroupId")
@@ -1476,7 +1480,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             })
         else:
             _call(io, source, "POST", "/appliance/rest",
-                  params={"nePk": ne_pk, "url": "vrrp"}, json=vrrp_rows)
+                  params={"nePk": ne_pk, "url": "vrrp"}, json=vrrp_rows,
+                  timeout=300.0)
             vrrp_detail.append({
                 "appliance": appliance, "readback_identical": False,
                 "posted": True,
@@ -1550,14 +1555,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             # NOTE: management IPs, NOT the dry-run artifact's nePk list —
             # a nePk body returns true but leaves the pair Stand-alone.
             _call(io, aggregate_source, "POST", "/cluster/initForEdgeHA",
-                  json=[mgmt_ips[app] for app in ctx.appliances])
+                  json=[mgmt_ips[app] for app in ctx.appliances],
+                  timeout=300.0)
             # [Live calibration 2026-12-08, runs 5f64b382/77f7ac20]
             # saveChanges is the PUSH that makes the appliances act on
             # the init (phase 9.5: "to push it") — formation STARTS only
             # after the push, so it fires BEFORE the members readback,
             # never gated on it.
             _call(io, aggregate_source, "POST", "/appliance/saveChanges",
-                  json={"nePks": [ne_pks[app] for app in ctx.appliances]})
+                  json={"nePks": [ne_pks[app] for app in ctx.appliances]},
+                  timeout=300.0)
             save_detail = {
                 "fired": True,
                 "reason": "cluster init pushed (formation starts on "
