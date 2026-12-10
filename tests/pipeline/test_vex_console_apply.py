@@ -890,3 +890,30 @@ def test_unknown_root_password_refuses_loudly(
 
     assert result.ok is False
     assert "rejected every root password candidate" in (result.summary or "")
+
+
+def test_fresh_login_bridges_the_shell_with_cli_before_configure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, run 70d2a62e] a FRESH ladder login lands at the
+    csh shell — `configure` is Command not found there.  The session
+    opener must cross the shell->CLI bridge (`cli`) BEFORE configure."""
+    monkeypatch.setenv(vex_console_apply.VEX_ROOT_PASSWORD_ENV,
+                       "fleet-plaintext-fake")
+    console = PasswordConsole(accepts="fleet-plaintext-fake")
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(), inv_outcome(), blob_outcome(),
+        inv_outcome(new_row),
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(ready),
+    )
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert "cli" in console.sent
+    assert console.sent.index("cli") < console.sent.index("configure")
