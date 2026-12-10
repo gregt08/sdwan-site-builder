@@ -53,6 +53,18 @@ ENV: dict[str, str] = {
     "MIST_ORG_ID": "org-uuid-vex",
 }
 
+#: [Live 2026-12-10] the fleet vEX root-auth hash rides the env — every
+#: console-driving test needs it (the stage refuses a factory-settings
+#: box without it).
+FAKE_ROOT_HASH = "$6$FAKEHASHFORTESTS0123456789abcdefghijklmnopqrstuv"
+
+
+@pytest.fixture(autouse=True)
+def _vex_root_hash_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(vex_console_apply.VEX_ROOT_AUTH_HASH_ENV,
+                       FAKE_ROOT_HASH)
+
+
 MIST_ORG = "org-uuid-vex"
 MIST_BASE = "https://api.mistsys.com/api/v1"
 SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
@@ -714,3 +726,59 @@ def test_genuine_blob_reject_still_fails_through_the_noise(
 
     assert result.ok is False
     assert "rejected blob line" in (result.summary or "")
+
+
+def test_missing_root_hash_env_refuses_before_any_console_touch(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-10, runs 98611c5b/3f194d55] a factory-settings vEX
+    can never commit without root-authentication — no env hash, no
+    console driving (the loud refusal names the var)."""
+    monkeypatch.delenv(vex_console_apply.VEX_ROOT_AUTH_HASH_ENV,
+                       raising=False)
+    fake = FakeTransport().add(sites_outcome(), inv_outcome(), blob_outcome())
+    console = FakeConsole(login_prompt=True)
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    result = vex_console_apply.run(make_ctx(), make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert "VEX_ROOT_AUTH_HASH" in (result.summary or "")
+    # the console was never touched
+    assert console.sent == [] and console.bursts == []
+
+
+def test_root_auth_line_rides_the_first_session_and_never_leaks(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mandatory-statement fix lands in the purge session (before
+    the FIRST commit), and the hash value never appears in any
+    artifact or summary."""
+    console = FakeConsole(login_prompt=True)
+    monkeypatch.setattr(vex_console_apply, "open_console",
+                        lambda host, port, connect_timeout=10.0: console)
+    new_row = vex_row(site_id=None, name="")
+    ready = vex_row()
+    fake = FakeTransport().add(
+        sites_outcome(),
+        inv_outcome(),
+        blob_outcome(),
+        inv_outcome(new_row),
+        ok({"op": "assign", "success": [VEX_MAC], "error": [],
+            "reason": []}),
+        ok({"name": "Orono-Taylor-vEX"}),
+        inv_outcome(ready),
+    )
+    ctx = make_ctx()
+    io = make_io(tmp_path, fake)
+    result = vex_console_apply.run(ctx, io)
+
+    assert result.ok, result.summary
+    # burst-sent (long line) in the FIRST session, before the first commit
+    burst_text = "".join(console.bursts)
+    assert "set system root-authentication encrypted-password" in burst_text
+    first_commit = console.sent.index("commit")
+    assert first_commit < console.sent.index("exit")
+    # the value never leaks into any artifact or the summary
+    for path in (tmp_path / "out").glob("*"):
+        blob = path.read_text()
+        assert FAKE_ROOT_HASH not in blob, path
+    assert FAKE_ROOT_HASH not in (result.summary or "")

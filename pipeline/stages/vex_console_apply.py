@@ -62,6 +62,7 @@ Dry run (zero calls, byte-identical across runs): writes
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import Any
@@ -522,6 +523,27 @@ AUTOIMG_SILENCE_COMMANDS: list[str] = [
 ]
 
 
+#: [Live 2026-12-10, runs 98611c5b/3f194d55 — the Sunnyvale recipe] a
+#: blank vJunos-switch runs under the ``system commit factory-settings``
+#: marker: the FIRST manual edit drops the marker, and every commit then
+#: demands the mandatory ``system root-authentication`` — the blob
+#: never carries it, so the paste's commits fail invisibly unless the
+#: bringup sets it.  The fleet root-auth hash (the Bitwarden vEX root
+#: credential) rides the CT ``.env``; value never recorded.
+VEX_ROOT_AUTH_HASH_ENV = "VEX_ROOT_AUTH_HASH"
+
+
+def _root_auth_hash(env: dict[str, str] | None = None) -> str:
+    """The fleet vEX root-authentication hash from env — execute only."""
+    from ..http import ConfigMissingError
+
+    source = os.environ if env is None else env
+    value = source.get(VEX_ROOT_AUTH_HASH_ENV, "").strip()
+    if not value:
+        raise ConfigMissingError("vex", [VEX_ROOT_AUTH_HASH_ENV])
+    return value
+
+
 def _drive_console(ctx: BuildContext, host: str, port: int,
                    blob_lines: list[str]) -> dict[str, Any]:
     """The verified Spring/Sunnyvale recipe, session by session.
@@ -586,13 +608,23 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
 
     applied = 0
     secret_lines = 0
+    # loud refusal BEFORE any console connection: a factory-settings box
+    # can never commit without root-authentication.
+    root_hash = _root_auth_hash()
     try:
         try:
-            # ---- session 1: purge + silence, COMMITTED first ---------
+            # ---- session 1: purge + silence + ROOT-AUTH, COMMITTED ----
             session = _open_session()
             for command in PURGE_COMMANDS + AUTOIMG_SILENCE_COMMANDS:
                 _send(session, command)
                 _expect(session, host=host, port=port)
+            # the mandatory-statement fix (factory-settings marker drop):
+            # one secret-shaped line, burst-sent, value never recorded.
+            _send(session,
+                  f'set system root-authentication encrypted-password '
+                  f'"{root_hash}"',
+                  long_line=True)
+            _expect(session, host=host, port=port)
             _commit_gated(session)
             _close_session(session)
             sessions.append({
