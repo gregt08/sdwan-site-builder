@@ -979,6 +979,131 @@ def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
             record["nePk_source"] = ne_pk_source
 
 
+#: ECOS MAC spelling — ``AA:BB:CC:DD:EE:FF``.
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+
+#: MAC application is async (live 2026-12-08: a networkInterfaces write
+#: shows Unassigned on the immediate readback and lands tens of seconds
+#: later) — the verify readback retries within this budget.
+MAC_SETTLE_BUDGET_S = 90.0
+MAC_SETTLE_INTERVAL_S = 10.0
+
+
+def _assign_interface_macs(io: StageIO, ne_pk_source: str,
+                           ctx: BuildContext, appliance: Appliance,
+                           ne_pk: str) -> dict[str, Any]:
+    """Phase 9 step 1 — assign the ECOS interface MACs (WIZARD lane).
+
+    [Live calibration 2026-12-08] hypervisor MACs alone leave ECOS
+    ``mac: "Unassigned"`` on every interface (21.NE live: all four
+    Unassigned with the pool ``availMACs`` untouched) and the HA/LAN
+    silent — a working site (13.NE) shows every ACTIVE interface
+    carrying an ECOS-assigned MAC and an empty pool.  The write
+    (skill appliance-lifecycle §Interface MAC assignment):
+    ``POST /appliance/rest?nePk=&url=networkInterfaces`` with
+    ``ifInfo`` entries carrying ONLY the intended fields plus
+    ``respAfterSet: true``.
+
+    Targets are ``mgmt0`` plus the deployment's own distinct ifNames
+    (ORO1: lan0, wan0, wan1); the pool is consumed in that order —
+    mgmt0=eth0, lan0=eth1, wan0=eth2, wan1=eth3 — the same positional
+    pattern the working source consumed its pool in.  Idempotent: all
+    targets already carrying MACs -> zero writes.
+
+    [2026-12-11] This beat LIVES here for the wizard lane.  The ZTP
+    lane's own ``mac_assign`` stage signs into the BARE appliance
+    console instead (Greg's live-calibrated recipe) and no longer
+    imports anything from this module — one implementation per lane,
+    each at its own transport.
+    """
+    targets = ["mgmt0"]
+    for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
+        name = str(mif.get("ifName") or "")
+        if name and name not in targets:
+            targets.append(name)
+
+    state = _call(io, ne_pk_source, "GET", "/interfaceState",
+                  params={"nePk": ne_pk, "cached": "false"})
+    if not isinstance(state, dict):
+        raise ValueError(
+            f"interfaceState readback for {appliance} ({ne_pk}) is not "
+            f"a dict — cannot verify ECOS interface MACs"
+        )
+    info = {
+        str(e.get("ifname")): e
+        for e in (state.get("ifInfo") or [])
+        if isinstance(e, dict)
+    }
+    missing = [t for t in targets
+               if not _MAC_RE.match(str(info.get(t, {}).get("mac") or ""))]
+    pool = [str(m) for m in (state.get("availMACs") or [])
+            if _MAC_RE.match(str(m))]
+    detail: dict[str, Any] = {
+        "appliance": appliance, "nePk": ne_pk,
+        "targets": targets, "assigned": not missing,
+    }
+    if not missing:
+        detail["macs"] = {
+            t: str(info.get(t, {}).get("mac")) for t in targets}
+        detail["skip_reason"] = "every active interface already " \
+                                "carries an ECOS MAC (zero writes)"
+        return detail
+    if len(pool) < len(missing):
+        raise ValueError(
+            f"cannot assign ECOS interface MACs for {appliance} "
+            f"({ne_pk}): {len(missing)} interface(s) Unassigned "
+            f"({', '.join(missing)}) but only {len(pool)} MAC(s) in "
+            "the availMACs pool — the stage never guesses a MAC"
+        )
+    entries = []
+    for i, name in enumerate(missing):
+        current = info.get(name, {})
+        entries.append({
+            "ifname": name,
+            "admin": bool(current.get("admin", True)),
+            "mtu": int(current.get("mtu") or 1500),
+            "mac": pool[i],
+            "comboPortConfig": current.get("comboPortConfig") or 0,
+        })
+    _call(io, ne_pk_source, "POST", "/appliance/rest",
+          params={"nePk": ne_pk, "url": "networkInterfaces"},
+          json={"ifInfo": entries, "respAfterSet": True}, timeout=300.0)
+    # [Live calibration 2026-12-08] the appliance applies the write
+    # ASYNC — the immediate readback still shows Unassigned (the first
+    # live attempt refused on a readback taken sub-second after the
+    # POST); a manual probe minutes later showed every interface
+    # assigned.  Retry the verify within the settle budget.
+    assigned = {e["ifname"]: e["mac"] for e in entries}
+    deadline = time.monotonic() + MAC_SETTLE_BUDGET_S
+    vinfo: dict[str, dict[str, Any]] = {}
+    while True:
+        verify = _call(io, ne_pk_source, "GET", "/interfaceState",
+                       params={"nePk": ne_pk, "cached": "false"})
+        vinfo = {
+            str(e.get("ifname")): e
+            for e in ((verify or {}).get("ifInfo") or [])
+            if isinstance(e, dict)
+        }
+        not_landed = [
+            f"{name}: expected {mac}, readback "
+            f"{vinfo.get(name, {}).get('mac') or 'Unassigned'}"
+            for name, mac in assigned.items()
+            if not _MAC_RE.match(str(vinfo.get(name, {}).get("mac") or ""))
+            or str(vinfo[name]["mac"]).upper() != mac.upper()
+        ]
+        if not not_landed:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"ECOS interface MAC assignment for {appliance} "
+                f"({ne_pk}) did not land within "
+                f"{MAC_SETTLE_BUDGET_S:.0f}s: " + "; ".join(not_landed)
+            )
+        time.sleep(MAC_SETTLE_INTERVAL_S)
+    detail.update({"assigned": True, "macs": assigned})
+    return detail
+
+
 def _validate_deployment(io: StageIO, ne_pk_source: str, appliance: Appliance,
                          ne_pk: str, payload: dict[str, Any]) -> int:
     """``POST /deployment/validate`` until ``err`` is null; returns the
@@ -1489,18 +1614,15 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # when the MACs are already assigned.
     mac_detail: list[dict[str, Any]] = []
     if ctx.is_edge_ha:
-        # [ZTP lane redesign 2026-12-11, Greg] the beat itself MOVED to
-        # the new ``mac_assign`` stage (the ZTP lane's own step); this
-        # stage imports the very same function back so the wizard lane's
-        # call order, bodies and ledger stage labels stay byte-identical
-        # (one implementation, two lanes).  Lazy import: mac_assign
-        # imports this module's reconcile helpers at import time.
-        from .mac_assign import _assign_interface_macs
-
+        # [ZTP lane redesign 2026-12-11, Greg] the ZTP lane's own beat
+        # now lives in the ``mac_assign`` stage as a CONSOLE flow on the
+        # bare appliance; the WIZARD lane keeps this orch-proxy write
+        # right here (one implementation per lane, each at its own
+        # transport) so this stage's call order, bodies and ledger stage
+        # labels stay byte-identical.
         for appliance in ctx.appliances:
             mac_detail.append(_assign_interface_macs(
-                io, sources[appliance], ctx, appliance,
-                ne_pks[appliance], stage=STAGE))
+                io, sources[appliance], ctx, appliance, ne_pks[appliance]))
 
     # ---- cluster init (edge_ha) + saveChanges --------------------------
     cluster_detail: dict[str, Any] | None = None

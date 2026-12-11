@@ -132,14 +132,20 @@ LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
                                          # covered by the preconfig YAML.
                                          "swg_enable",
                                          # mac_assign (2026-12-11) — the
-                                         # ECOS interface-MAC beat
-                                         # extracted from orch_deploy: the
+                                         # ECOS interface-MAC beat: the
                                          # preconfig YAML cannot carry MAC
                                          # assignments, so the ZTP lane
-                                         # gets it as its own stage while
-                                         # orch_deploy keeps running the
-                                         # very same function for the
-                                         # wizard lane.
+                                         # gets it as its own stage — and
+                                         # since 2026-12-11 (Greg's
+                                         # live-calibrated recipe) it runs
+                                         # as a CONSOLE flow on the bare
+                                         # appliance (login -> show
+                                         # interfaces -> per-target `mac
+                                         # address` -> write memory ->
+                                         # reboot -> verify), while
+                                         # orch_deploy keeps its own
+                                         # orch-proxy write of the same
+                                         # beat for the wizard lane.
                                          "mac_assign")
 
 #: Out-of-lane opt-in stages (ZTP lane redesign, 2026-12-09): loadable via
@@ -189,10 +195,12 @@ WIZARD_LANE_STAGES: tuple[str, ...] = (
 #: ``mac_assign`` runs IMMEDIATELY after ``eve_start`` and BEFORE
 #: ``ecv_register`` (Greg 2026-12-11: the MACs must be in place before
 #: the registration/gate phase — 2026-12-08 Unassigned MACs silently
-#: kill HA/LAN; the stage waits for approval first, see
-#: ``pipeline.stages.mac_assign``), ``orch_group`` still runs BEFORE
-#: ``ecv_register`` (group create only — the approval/site/region beats
-#: moved to autoApply + the convergence gate).
+#: kill HA/LAN; the stage signs into the BARE appliance's console with
+#: the factory credential, configures each interface MAC, saves,
+#: reboots and verifies the readback — no Orchestrator call, no approval
+#: wait, see ``pipeline.stages.mac_assign``), ``orch_group`` still runs
+#: BEFORE ``ecv_register`` (group create only — the approval/site/region
+#: beats moved to autoApply + the convergence gate).
 ZTP_LANE_STAGES: tuple[str, ...] = (
     "preconfig_ztp",
     "eve_lab",
