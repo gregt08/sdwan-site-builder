@@ -58,9 +58,11 @@ Decisions (issue #19 plan):
 - businessIntentOverlays come from the optional manifest key
   ``business_intent_overlays`` (the VSG's standard four are a manifest
   away); empty -> omitted, and ``orch_extras`` still reconciles
-  associations post-approval.  VRRP / ipSlaRule / region / location /
-  contact / softwareVersion render from manifest data (the 2026-12-08
-  "as much as possible" expansion); the LAN DHCP server + failover stay
+  associations post-approval.  region / location / contact /
+  softwareVersion render from manifest data (the 2026-12-08
+  "as much as possible" expansion); NO ``vrrp:`` / ``ipSlaRule:``
+  sections (Greg 2026-12-11: "the preconfig doesn't need a VRRP
+  ipsla"); the LAN DHCP server + failover stay
   in ``orch_deploy``'s proven deployment POST (dhcpInfo is
   live-REJECTED by the preconfig validator).
 
@@ -297,68 +299,6 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     return interfaces
 
 
-def _vrrp_entries(ctx: BuildContext, appliance: Appliance
-                  ) -> list[dict[str, Any]]:
-    """The VSG ``vrrp.vrrpEntries`` for the manifest's vrrp instances."""
-    vrrp = ctx.manifest.get("vrrp") or {}
-    priority = int(vrrp.get(f"{appliance}_priority") or 0)
-    if not priority:
-        return []
-    entries: list[dict[str, Any]] = []
-    for instance in vrrp.get("instances") or []:
-        side = str(instance.get("side") or "lan")
-        vlan = instance.get("vlan")
-        if vlan is None:
-            continue
-        if side == "lan":
-            name = "lan0"
-        else:
-            name = str(instance.get("name") or "wan0")
-        entries.append({
-            "group_id": int(instance.get("group") or vlan),
-            "interface_name": f"{name}.{vlan}",
-            "admin": "Up",
-            "virtual_ip_address": str(instance.get("vip") or ""),
-            "advertisement_timer": 1,
-            "priority": priority,
-            "version": 2,
-            "preemption": True,
-            "holddown_timer": 60,
-        })
-    return entries
-
-
-def _ip_sla_rules(ctx: BuildContext, appliance: Appliance
-                  ) -> list[dict[str, Any]]:
-    """The VSG ``ipSlaRule.ruleEntries`` VRRP monitor for each instance."""
-    vrrp = ctx.manifest.get("vrrp") or {}
-    if not int(vrrp.get(f"{appliance}_priority") or 0):
-        return []
-    rules: list[dict[str, Any]] = []
-    for instance in vrrp.get("instances") or []:
-        side = str(instance.get("side") or "lan")
-        vlan = instance.get("vlan")
-        if vlan is None:
-            continue
-        name = "lan0" if side == "lan" else str(
-            instance.get("name") or "wan0")
-        interface_name = f"{name}.{vlan}"
-        rules.append({
-            "enable": True,
-            "sampling_interval": 30,
-            "comment": "vrrp monitor",
-            "monitor_type": "vrrp",
-            "monitor_interface": interface_name,
-            "down_action_type": "decreaseVRRPPriority",
-            "down_interface": interface_name,
-            "down_priority": 100,
-            "up_action_type": "increaseVRRPPriority",
-            "up_interface": interface_name,
-            "up_priority": 100,
-        })
-    return rules
-
-
 def _ha_config(ctx: BuildContext, appliance: Appliance
               ) -> dict[str, Any] | None:
     """The VSG ``deploymentInfo.haConfig`` for Edge HA (edge_ha only).
@@ -537,15 +477,13 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             (ctx.manifest.get("business_intent_overlays") or [])
         ],
         "deployment_mode": DEPLOYMENT_MODE,
-        # [Aruba VSG doc, "dig deeper" 2026-12-08] the preconfig YAML
-        # carries the vrrpEntries (manifest vrrp instances +
-        # per-appliance priority) and the ipSlaRule VRRP monitor the
-        # doc pairs with them.  The doc's dhcpInfo stanza is
-        # LIVE-REJECTED by this orch's validator (400 "Unrecognized
-        # field: dhcpInfo", run 3395986f) — the LAN DHCP server +
-        # failover stay in the proven deployment POST.
-        "vrrp_entries": _vrrp_entries(ctx, appliance),
-        "ip_sla_rules": _ip_sla_rules(ctx, appliance),
+        # [Greg 2026-12-11 — "the preconfig doesn't need a VRRP
+        # ipsla"] NO vrrp: / ipSlaRule: sections in the YAML: the
+        # preconfig carries the cluster/HA shape (haConfig) and nothing
+        # else.  (The doc's dhcpInfo stanza was already LIVE-REJECTED
+        # by this orch's validator — 400 "Unrecognized field:
+        # dhcpInfo", run 3395986f — so the LAN DHCP server + failover
+        # stay in the proven deployment POST.)
         # [Greg 2026-12-09 — "as much as possible needs to be added to
         # the preconfig"] the redundant-site sections the live orch
         # accepts: Edge HA (edge_ha renders only).  The summary route

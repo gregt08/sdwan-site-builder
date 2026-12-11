@@ -468,12 +468,13 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
         assert (io.out_dir / name).is_file()
     text = (io.out_dir / "preconfig-ec01.yaml").read_text(encoding="utf-8")
     assert yaml.safe_load(text)["applianceInfo"]["hostname"] == "Spring-Taylor-EC01"
-    # [VSG doc + Greg 2026-12-08] the doc sections are IN the YAML now:
-    # dhcpInfo (+ the edge-HA dhcpHA pair), vrrp entries, ipSla monitor.
-    # dhcpInfo is LIVE-REJECTED by the orch validator (run 3395986f)
+    # dhcpInfo is LIVE-REJECTED by the orch validator (run 3395986f),
+    # and [Greg 2026-12-11 — "the preconfig doesn't need a VRRP ipsla"]
+    # the vrrp: / ipSlaRule: sections are OUT of the YAML entirely
+    # (checked on the PARSED doc: the comments explain the removal).
     assert "dhcpInfo:" not in text
-    assert "vrrp:" in text and "vrrpEntries:" in text
-    assert "ipSlaRule:" in text and "ruleEntries:" in text
+    doc = yaml.safe_load(text)
+    assert "vrrp" not in doc and "ipSlaRule" not in doc
 
 
 # ------------------------------------------------------------------ CLI lanes
