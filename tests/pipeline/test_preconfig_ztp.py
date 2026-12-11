@@ -251,10 +251,19 @@ def test_rendered_yaml_is_valid_and_shaped(
 
     # --------------------------------------------------- deploymentInfo
     deployment = doc["deploymentInfo"]
-    # [live 2026-12-08] the validator accepts only inline-router and
-    # rejects shapeInboundTraffic (not in the preconfig schema)
+    # [live 2026-12-08] the validator accepts only inline-router
+    # [live probe 2026-12-11, both ORO1 renders] and still REFUSES
+    # shapeInboundTraffic — HTTP 400 "YAML invalid, Unrecognized field:
+    # \"shapeInboundTraffic\"" — so the VSG's field stays deliberately
+    # unrendered on this orch (the same verdict as the 2026-12-08
+    # calibration).
     assert deployment["deploymentMode"] == "inline-router"
     assert "shapeInboundTraffic" not in deployment
+    # [VSG 085 + orch field reference] the IPsec UDP port must be UNIQUE
+    # per Edge HA peer — both ORO1 boxes defaulted to 12000 in the
+    # 2026-12-11 run and the UI showed duplicate ports (finding #2).
+    # [live probe 2026-12-11] the field validates 200 on this orch.
+    assert deployment["ipsecUdpPort"] == preconfig_ztp.IPSEC_UDP_PORTS[appliance]
     interfaces = deployment["deploymentInterfaces"]
     assert [i["interfaceName"] for i in interfaces] == EXPECTED_INTERFACES[
         (deployment_type, appliance)
@@ -270,7 +279,10 @@ def test_rendered_yaml_is_valid_and_shaped(
             assert "nextHop" not in intf
         else:
             assert intf["zone"] == "Untrusted"
-            assert intf["firewallMode"] == "all"
+            # [Greg finding #1, VSG 085] WAN firewallMode is
+            # statefulSNAT — never 'all' (the applied ORO1 result
+            # showed the wrong mode).
+            assert intf["firewallMode"] == "statefulSNAT"
     with_bw = [i for i in interfaces if "inboundMaxBandwidth" in i]
     assert all(i["inboundMaxBandwidth"] == 500000 for i in with_bw)
     assert all(i["outboundMaxBandwidth"] == 100000 for i in with_bw)
@@ -308,6 +320,44 @@ def test_rendered_yaml_is_valid_and_shaped(
 
 
 # ------------------------------------------- Edge HA haConfig (2026-12-09)
+def test_vsg_alignment_sections_render() -> None:
+    """[Greg 2026-12-11 live UI review + VSG 085 pre-configuration] the
+    render halves of his findings: a UNIQUE ``ipsecUdpPort`` per Edge HA
+    peer (12010/12020 — the VSG HA rule), ``idsIpsConfig`` carrying the
+    manifest's ``ids_mode`` in the orch's own enum, and
+    ``appExpressGroups`` carrying orch_extras' four groups.  The
+    proven omissions stay omitted: management IP is DHCP and the
+    loopback is auto-assigned (Greg's directives), so neither section
+    is ever rendered.  [live probe 2026-12-11] both ORO1 renders of this
+    exact content answered HTTP 200 on
+    ``POST /gms/appliance/preconfiguration/validate``."""
+    from pipeline.stages.orch_extras import APPEXPRESS_GROUPS
+
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    docs = {app: yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+            for app in ("ec01", "ec02")}
+    ports = {app: docs[app]["deploymentInfo"]["ipsecUdpPort"] for app in docs}
+    assert ports == {"ec01": 12010, "ec02": 12020}   # VSG Chicago ECE-1/2
+    assert len(set(ports.values())) == 2             # unique per peer
+    for doc in docs.values():
+        # the orch's own section shape (default template, live 2026-12-11)
+        assert doc["idsIpsConfig"] == {
+            "mode": "IPS-Performant", "profile": "Default",
+        }
+        assert doc["appExpressGroups"] == list(APPEXPRESS_GROUPS)
+        # Greg: management IP is DHCP (NEVER a static managementIp
+        # section) and the loopback is assigned automatically
+        assert "managementIp" not in doc
+        assert "loopbackInterface" not in doc
+    # the mode FOLLOWS the manifest bucket — every documented enum value
+    for bucket, label in preconfig_ztp.IDS_MODE_LABELS.items():
+        ctx_b = make_ctx("edge_ha", deployment_lane="preconfig_ztp",
+                         ids_mode=bucket)
+        ids = yaml.safe_load(
+            preconfig_ztp.render_preconfig(ctx_b, "ec01"))["idsIpsConfig"]
+        assert ids["mode"] == label and ids["profile"] == "Default"
+
+
 def test_edge_ha_renders_ha_config() -> None:
     """[Live-validated 2026-12-09, ship probe SHIP-ec01/ec02 -> 200]
     the edge_ha YAML nests deploymentInfo.haConfig: peered by

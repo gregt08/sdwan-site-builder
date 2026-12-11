@@ -76,6 +76,18 @@ deploymentInfo:
   deploymentMode: {{ deployment_mode | quote }}
   totalOutboundBandwidth: {{ total_outbound }}
   totalInboundBandwidth: {{ total_inbound }}
+# [VSG 085 + orch field reference, live 2026-12-11] the IPsec UDP port
+# MUST be unique per Edge HA peer ("The UDP Port must be unique for
+# each Edge HA Peer", Chicago ECE-1 12010 / ECE-2 12020; the orch's own
+# NOTE: default 12000 — both ORO1 boxes took the default, which the UI
+# showed as DUPLICATE IPsec UDP ports, Greg's finding #2).
+  ipsecUdpPort: {{ ipsec_udp_port }}
+# [VSG 085 WAN examples / pyedgeconnect example template] the doc's
+# deploymentInfo also carries ``shapeInboundTraffic: true`` — this
+# orch's preconfig validator REFUSES it: [live probe 2026-12-11, both
+# ORO1 renders] HTTP 400 ``YAML invalid, Unrecognized field:
+# "shapeInboundTraffic"``.  Deliberately NOT rendered (same finding as
+# the 2026-12-08 calibration).
   passThroughShapedTraffic:
     outboundMaxBandwidth: {{ total_outbound }}
   deploymentInterfaces:
@@ -157,3 +169,25 @@ ecLicensing:
   useDefaultAccount: {{ use_default_account | lower }}
   bandwidthLevel: {{ bandwidth_level }}
   boost: {{ boost }}
+
+# [GET /gms/appliance/preconfiguration/default, live 2026-12-11] the
+# orch's own IDS/IPS section: exactly ``mode`` + ``profile``, enum
+# ['Off', 'IDS Only', 'IPS-Performant', 'IPS-Inline'] (required
+# strings; defaults Off / Default).  The manifest's ids_mode carries
+# over — ORO1's 'ips_lookaside' is the performant look-aside path.
+# [Greg 2026-12-11, UI finding #3] IDS/IPS was NOT enabled on the
+# applied result because the render never sent this section.
+idsIpsConfig:
+  mode: {{ ids_ips_mode | quote }}
+  profile: {{ ids_ips_profile | quote }}
+
+# [GET /gms/appliance/preconfiguration/default, live 2026-12-11]
+# appExpressGroups — flat list of AppExpress group names, "must be
+# already defined in Orchestrator", post-approval behavior: merge.
+# [Greg 2026-12-11, UI finding #4] AppExpress was NOT enabled because
+# the render never sent these; the four names are orch_extras'
+# APPEXPRESS_GROUPS (single source).
+appExpressGroups:
+{% for group_name in appexpress_groups %}
+  - {{ group_name | quote }}
+{% endfor %}
