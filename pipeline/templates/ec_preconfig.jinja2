@@ -146,42 +146,13 @@ deploymentInfo:
 # + dhcpHA), but this orch's preconfig validator REJECTS it verbatim:
 # 400 "YAML invalid, Unrecognized field: dhcpInfo" — the LAN DHCP
 # server + failover ride the deployment POST (orch_deploy's proven
-# dhcpd-server shape) instead.  vrrp / ipSlaRule below DO validate.
-{% if vrrp_entries %}
-vrrp:
-  vrrpEntries:
-{% for entry in vrrp_entries %}
-    - groupId: {{ entry["group_id"] }}
-      interfaceName: {{ entry["interface_name"] | quote }}
-      admin: {{ entry["admin"] | quote }}
-      virtualIpAddress: {{ entry["virtual_ip_address"] | quote }}
-      advertisementTimer: {{ entry["advertisement_timer"] }}
-      priority: {{ entry["priority"] }}
-      version: {{ entry["version"] }}
-      preemption: {{ entry["preemption"] | lower }}
-      holddownTimer: {{ entry["holddown_timer"] }}
-{% endfor %}
-{% endif %}
-{% if ip_sla_rules %}
-ipSlaRule:
-  ruleEntries:
-{% for rule in ip_sla_rules %}
-    - enable: {{ rule["enable"] | lower }}
-      samplingInterval: {{ rule["sampling_interval"] }}
-      comment: {{ rule["comment"] | quote }}
-      ipslaMonitor:
-        monitorType: {{ rule["monitor_type"] | quote }}
-        interfaceName: {{ rule["monitor_interface"] | quote }}
-      downAction:
-        downActionType: {{ rule["down_action_type"] | quote }}
-        interfaceName: {{ rule["down_interface"] | quote }}
-        priority: {{ rule["down_priority"] }}
-      upAction:
-        upActionType: {{ rule["up_action_type"] | quote }}
-        interfaceName: {{ rule["up_interface"] | quote }}
-        priority: {{ rule["up_priority"] }}
-{% endfor %}
-{% endif %}
+# dhcpd-server shape) instead.
+#
+# [Greg 2026-12-11] NO vrrp: and NO ipSlaRule: sections either — "the
+# preconfig doesn't need a VRRP ipsla".  They validated fine, but the
+# preconfig carries the cluster/HA shape (deploymentInfo.haConfig) and
+# nothing else; VRRP + its ipsla monitor are gone from the lane
+# entirely (verify dropped its master/backup assertions with them).
 ecLicensing:
   useDefaultAccount: {{ use_default_account | lower }}
   bandwidthLevel: {{ bandwidth_level }}

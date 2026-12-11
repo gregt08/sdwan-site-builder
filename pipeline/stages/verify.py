@@ -1,7 +1,7 @@
 """Stage 7 — verification checklist (dry-run) + read-only GET execute.
 
 Dry run: emits the ordered post-build checks used by the proven gate —
-Orchestrator state, cluster, VRRP, regions, tunnels, licensing/IDS, lab
+Orchestrator state, cluster, regions, tunnels, licensing/IDS, lab
 identity, and Mist connectivity.  Each item names the endpoint or
 readback to query and the expected value.
 
@@ -65,7 +65,6 @@ from .mist_site import (
     build_site_create,
 )
 from .orch_deploy import (
-    SourcePayloadMissing,
     _approved_rows,
     _cluster_pair_in_list,
     _match_approved,
@@ -73,10 +72,6 @@ from .orch_deploy import (
     _row_hostname,
     _row_ne_pk,
     _tree_ne_pk,
-    _vrrp_identical,
-    _vrrp_readback_rows,
-    build_deployment,
-    build_vrrp,
 )
 from .orch_extras import (
     OVERLAY_IDS,
@@ -115,13 +110,6 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "how": "GET /group/new siblings + GET /regions/appliances",
             "expected": f"group '{ctx.title}' (parent 6), region "
                         f"{ctx.manifest.get('region')}",
-        },
-        {
-            "id": "orch-vrrp",
-            "area": "vrrp",
-            "check": "VRRP instances match the manifest",
-            "how": "GET /appliance/rest?nePk=<pk>&url=vrrp for each appliance",
-            "expected": _vrrp_expectation(ctx),
         },
         {
             "id": "orch-tunnels",
@@ -177,25 +165,6 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
     return checks
 
 
-def _vrrp_expectation(ctx: BuildContext) -> str:
-    vrrp = ctx.manifest.get("vrrp") or {}
-    instances = vrrp.get("instances") or []
-    if not instances:
-        return "no VRRP (standalone)"
-    parts = [
-        f"{inst.get('side')} {inst.get('interface', '')}"
-        if "interface" in inst
-        else f"{inst.get('side')} vlan {inst.get('vlan')} vip {inst.get('vip')} "
-             f"group {inst.get('group')}"
-        for inst in instances
-    ]
-    return (
-        "; ".join(parts)
-        + f"; priorities ec01={vrrp.get('ec01_priority', 200)} "
-          f"ec02={vrrp.get('ec02_priority', 128)} (standalone: none)"
-    )
-
-
 def _mist_checks(ctx: BuildContext) -> list[dict[str, Any]]:
     return [
         {
@@ -248,7 +217,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(
             STAGE, True, [artifact],
             f"{len(checklist['checks'])} verification item(s) across "
-            "orchestrator/cluster/vrrp/regions/tunnels/mist",
+            "orchestrator/cluster/regions/tunnels/mist",
         )
 
     # ---- execute (issue #33 chunk 11) ------------------------------------
@@ -279,8 +248,9 @@ def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
     ``nePk_source`` — success or typed error, the ledger is the evidence
     and the stamp rides it into ``report["calls"]`` (the chunk-4/6
     pattern: every post-reconciliation record carries the source —
-    aggregate for site-level checks, per-appliance for the VRRP reads;
-    only the reconciliation read itself stays unstamped)."""
+    aggregate for site-level checks, per-appliance where a read is
+    attributed to one box; only the reconciliation read itself stays
+    unstamped)."""
     before = len(io.calls)
     # Runtime read-only guard: this stage is GET-only by design (plan
     # Stage 9). The AST test additionally pins the SOURCE to "GET"
@@ -485,40 +455,11 @@ def _execute(ctx: BuildContext, io: StageIO,
                     if pair and isinstance(pair[1], dict) else None),
         )
 
-    # ---- 4. VRRP readback vs the manifest-derived desired rows ---------
-    has_vrrp = bool((ctx.manifest.get("vrrp") or {}).get("instances"))
-    if not has_vrrp:
-        record("orch-vrrp", "skipped", "no VRRP instances in the manifest",
-               reason="nothing to compare (standalone)")
-    else:
-        observed_vrrp: dict[str, Any] = {}
-        vrrp_ok = True
-        for appliance in ctx.appliances:
-            try:
-                payload = build_deployment(ctx, appliance)
-                if payload is None:  # pragma: no cover - guarded by appliances
-                    observed_vrrp[appliance] = "appliance not in this build"
-                    continue
-                desired = build_vrrp(ctx, appliance, payload)
-            except (ValueError, SourcePayloadMissing) as exc:
-                observed_vrrp[appliance] = f"cannot compute expected rows: {exc}"
-                vrrp_ok = False
-                continue
-            if not desired:
-                observed_vrrp[appliance] = "no instances for this appliance"
-                continue
-            readback = _vrrp_readback_rows(_call(
-                io, sources[appliance], "GET", "/appliance/rest",
-                params={"nePk": ne_pks[appliance], "url": "vrrp"}))
-            identical = _vrrp_identical(desired, readback)
-            observed_vrrp[appliance] = {
-                "nePk": ne_pks[appliance],
-                "desired_instances": len(desired),
-                "readback_instances": len(readback),
-                "config_identical": identical,
-            }
-            vrrp_ok = vrrp_ok and identical
-        record("orch-vrrp", "pass" if vrrp_ok else "fail", observed_vrrp)
+    # [Greg 2026-12-11] the VRRP readback section (was step 4) is GONE:
+    # nothing in the lane stages or asserts VRRP any more — the preconfig
+    # carries the cluster/HA shape only (haConfig), and verify keeps its
+    # cluster / interface / MAC / region / site checks.  The remaining
+    # section numbers are left as they were.
 
     # ---- 5. overlay association (tunnels gate) -------------------------
     overlay_raw = _readable(_call(io, aggregate, "GET",

@@ -53,9 +53,17 @@ STAGES_AFTER_ORCH_GROUP = [
 
 # ------------------------------------------------------------- fixtures
 def spring_manifest(*, with_tags: bool = True,
-                    with_coords: bool = True) -> dict[str, Any]:
+                    with_coords: bool = True,
+                    lane: str = "wizard") -> dict[str, Any]:
     """Spring-Taylor shaped manifest (same as the chunk-2 spec) plus the
-    execute-only ``appliance_tags`` mapping this stage consumes."""
+    execute-only ``appliance_tags`` mapping this stage consumes.
+
+    ``lane`` defaults to ``wizard`` HERE: this suite covers the approve /
+    site-code / region beats, which since the preconfig-only lane (Greg
+    2026-12-11) run ONLY in the wizard lane.  The group-create-only
+    behaviour of the default (preconfig_ztp) lane is covered by the
+    explicit ``lane="preconfig_ztp"`` tests at the bottom of this file.
+    """
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "generated_utc": "2026-12-05T20:00:00Z",
@@ -99,6 +107,7 @@ def spring_manifest(*, with_tags: bool = True,
         "ids_mode": "ips_lookaside",
         "hpe_sse": True,
         "mist_onboarding": True,
+        "deployment_lane": lane,
     }
     if with_tags:
         manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
@@ -663,3 +672,108 @@ def test_approve_non_relay_error_fails_at_once(
     assert result.ok is False
     assert sleeps == []                      # no settle retry at all
     assert len(fake.seen) == 4               # exactly one approve POST
+
+
+# ------------------------------------- preconfig-only lane: group create
+# [Greg 2026-12-11] the DEFAULT lane runs this stage as group create
+# only: approval rides the preconfig autoApply, site-code/region ride
+# the preconfig YAML + the ecv_register convergence gate.  These tests
+# pin that reduction AND the wizard lane's byte-identical behaviour
+# (covered by every test above).
+ZTP_GROUP_TREE: list[dict[str, Any]] = GROUP_TREE + [
+    {"id": "16.Network", "name": "Spring", "parentId": "6.Network"},
+]
+
+
+def test_ztp_lane_group_exists_fast_path_one_call(tmp_path: Path) -> None:
+    """Idempotent fast path: the group is already in the tree -> exactly
+    ONE ``GET /gms/group``, zero POSTs, no discovered/approve/region call
+    at all."""
+    fake = FakeTransport().add(ok(ZTP_GROUP_TREE))
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(lane="preconfig_ztp"), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert len(fake.seen) == 1
+    assert fake.seen[0]["method"] == "GET"
+    assert fake.seen[0]["url"] == ORCH_BASE + "/gms/group"
+    assert "group 'Spring' existing" in result.summary
+    assert "group create only (preconfig-only lane" in result.summary
+    # execute artifacts: group-create + group-execute, nothing else
+    assert result.artifacts == ["group-create.json", "group-execute.json"]
+    detail = json.loads((tmp_path / "out" / "group-execute.json")
+                        .read_text(encoding="utf-8"))
+    assert detail["lane"] == "preconfig_ztp"
+    assert detail["beats"] == ["group-create"]
+    assert detail["group"]["existing"] is True
+    assert detail["approvals"] == []
+    assert detail["region"]["skipped"] is True
+
+
+def test_ztp_lane_group_create_when_absent(tmp_path: Path) -> None:
+    """Group absent -> ``GET /gms/group`` -> ``POST /gms/group/new`` ->
+    tree readback for the id (3 calls), then STOP: the discovered read,
+    the approve POSTs and the region pair never dispatch."""
+    fake = FakeTransport().add(
+        ok(GROUP_TREE),                     # 1 GET /gms/group
+        ok({}),                             # 2 POST /gms/group/new (no id)
+        ok(ZTP_GROUP_TREE),                 # 3 GET /gms/group readback
+    )
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(make_ctx(lane="preconfig_ztp"), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [call["method"] for call in fake.seen] == ["GET", "POST", "GET"]
+    assert "group 'Spring' created" in result.summary
+    assert "group create only (preconfig-only lane" in result.summary
+    detail = json.loads((tmp_path / "out" / "group-execute.json")
+                        .read_text(encoding="utf-8"))
+    assert detail["group"] == {"name": "Spring", "parentId": "6.Network",
+                               "id": "16.Network", "existing": False}
+    assert detail["not_discovered"] == []
+
+
+def test_ztp_lane_dry_run_writes_group_create_only(tmp_path: Path) -> None:
+    """Dry-run in the default lane: ``group-create.json`` ALONE — the
+    approve / site-code / region-assign payloads are wizard-lane
+    artifacts and never appear, and the summary is lane-aware."""
+    io = StageIO(dry_run=True, out_dir=tmp_path / "out")
+    result = orch_group.run(make_ctx(lane="preconfig_ztp"), io)
+
+    assert result.ok, result.summary
+    assert result.artifacts == ["group-create.json"]
+    assert result.summary == "group 'Spring' (parent 6)"
+    assert io.calls == []
+    out = tmp_path / "out"
+    for gone in ("appliance-approve.json", "site-code.json",
+                 "region-assign.json", "group-execute.json"):
+        assert not (out / gone).exists()
+    create = json.loads((out / "group-create.json").read_text(encoding="utf-8"))
+    assert create["path"] == "/group/new"
+
+
+def test_ztp_lane_skips_tag_and_coord_gates(tmp_path: Path) -> None:
+    """No appliance_tags and no coordinates are FINE in the default lane
+    (nothing here approves), while the wizard lane still refuses before
+    any call — the two behaviours are lane-driven, not duplicated."""
+    fake = FakeTransport().add(ok(ZTP_GROUP_TREE))
+    io = make_io(tmp_path, fake)
+    result = orch_group.run(
+        make_ctx(with_tags=False, with_coords=False, lane="preconfig_ztp"),
+        io,
+    )
+    assert result.ok, result.summary
+    assert len(fake.seen) == 1
+
+    wizard_io = make_io(tmp_path, FakeTransport())
+    wizard = orch_group.run(
+        make_ctx(with_tags=False, with_coords=False, lane="wizard"),
+        wizard_io,
+    )
+    assert wizard.ok is False
+    # tags are DERIVED (<CODE>-EC0n) when the manifest omits them, so the
+    # wizard lane's first refusal here is the coordinates gate
+    assert "site.lat/site.lng" in wizard.summary
+    assert wizard_io.calls == []            # refused before any call

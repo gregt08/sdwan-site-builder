@@ -1,4 +1,16 @@
-"""Stage 2 — Orchestrator group / approval / site-code / region payloads.
+"""Stage 2 — Orchestrator group create (+ approval / site-code / region
+payloads in the WIZARD lane only).
+
+[ZTP preconfig-only lane, Greg 2026-12-11] the default lane runs this
+stage as GROUP CREATE ONLY: ``GET /gms/group`` -> create-if-absent ->
+tree readback, then it stops.  Approval rides the preconfig autoApply
+(``create_preconfig(autoapply)`` approves in one motion), site-code and
+region ride the preconfig YAML plus the ``ecv_register`` convergence
+gate's readbacks — so the approve / site-code / region beats and their
+``appliance-approve.json`` / ``site-code.json`` / ``region-assign.json``
+artifacts are written ONLY in the wizard lane (legacy opt-in, whose
+composition AND artifacts stay byte-identical).  The beats below are the
+wizard lane's, kept exactly as proven.
 
 Provenance:
 - Group create: ``spr1/plan.json::orchestrator_writes.group`` ("create spoke
@@ -37,10 +49,12 @@ ledger (``response_id``) and in ``group-execute.json``
 (``nePk_source: "approve-response"``); full reconciliation against
 ``GET /appliance/approved`` is chunk 4 (orch_deploy).
 
-Dry-run parity: the four artifacts below stay byte-identical to the
-pre-execute era — every live correction above lives ONLY in the execute
-block (``dry_run=False``), which additionally writes
-``group-execute.json`` (groupId, approvals, region readback).
+Dry-run parity: the wizard lane's four artifacts below stay
+byte-identical to the pre-execute era — every live correction above
+lives ONLY in the execute block (``dry_run=False``), which additionally
+writes ``group-execute.json`` (groupId, approvals, region readback).
+The preconfig-only lane writes ``group-create.json`` alone (dry-run) or
+``group-create.json`` + ``group-execute.json`` (execute).
 """
 from __future__ import annotations
 
@@ -337,37 +351,50 @@ def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
 
 
 def _execute(ctx: BuildContext, io: StageIO, region: str,
-             region_id: int) -> dict[str, Any]:
+             region_id: int | None) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 3); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
     constructs a URL itself.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
     in the ledger) or :class:`ValueError` (legible input/gate failure).
-    Call order: group-tree gate -> create (or skip) -> discovered read ->
-    approve per matched appliance -> discovered re-read gate -> region
-    array -> region readback.
-    """
-    site = ctx.manifest.get("site") or {}
-    latitude = site.get("lat")
-    longitude = site.get("lng")
 
-    # ---- pre-call validation: fail BEFORE any live write, never partial --
-    tags = _expected_tags(ctx)
-    missing = [app for app, tag in tags.items() if not tag]
-    if missing:
-        raise ValueError(
-            f"execute needs manifest 'appliance_tags' for "
-            f"{', '.join(missing)} — virtual EC-Vs are matched by TAG "
-            f"(serials are portal-assigned at registration and unknowable "
-            f"ahead of time), never by order (see docs/execute-plan.md "
-            f"stage 2)"
-        )
-    if latitude is None or longitude is None:
-        raise ValueError(
-            "execute needs site.lat/site.lng — resolve geocode_needed "
-            "before approval (the approve body carries coordinates)"
-        )
+    [ZTP preconfig-only lane, Greg 2026-12-11] in the ``preconfig_ztp``
+    lane this stage is GROUP CREATE ONLY: ``GET /gms/group`` ->
+    create-if-absent -> tree readback, then it stops.  Approval rides the
+    preconfig's autoApply (``create_preconfig(autoapply)`` approves in
+    one motion), site-code rides the preconfig YAML and region rides the
+    same YAML plus the ``ecv_register`` convergence gate — so the
+    approve / site-code / region beats and their artifacts never run
+    here.  The wizard lane (legacy opt-in, byte-identical golden run)
+    still performs all four beats.
+
+    Wizard call order: group-tree gate -> create (or skip) -> discovered
+    read -> approve per matched appliance -> discovered re-read gate ->
+    region array -> region readback.
+    """
+    # ---- pre-call validation (WIZARD lane only): fail BEFORE any live
+    # write, never partial.  The preconfig-only lane never approves here,
+    # so tags/coords are the preconfig's / ecv_register's business and
+    # this stage stays a pure group read+create.
+    tags: dict[str, str] = {}
+    if ctx.lane != "preconfig_ztp":
+        tags = _expected_tags(ctx)
+        missing = [app for app, tag in tags.items() if not tag]
+        if missing:
+            raise ValueError(
+                f"execute needs manifest 'appliance_tags' for "
+                f"{', '.join(missing)} — virtual EC-Vs are matched by TAG "
+                f"(serials are portal-assigned at registration and unknowable "
+                f"ahead of time), never by order (see docs/execute-plan.md "
+                f"stage 2)"
+            )
+        site = ctx.manifest.get("site") or {}
+        if site.get("lat") is None or site.get("lng") is None:
+            raise ValueError(
+                "execute needs site.lat/site.lng — resolve geocode_needed "
+                "before approval (the approve body carries coordinates)"
+            )
 
     # ---- group create, gated by the tree readback -----------------------
     tree = io.call(STAGE, "orch", "GET", "/gms/group")
@@ -398,7 +425,39 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
             group_id = str(node.get("id"))
         existing = False
 
+    group = {"name": ctx.title, "parentId": GROUP_PARENT_NE_PK,
+             "id": group_id, "existing": existing}
+    if ctx.lane == "preconfig_ztp":
+        # [Greg 2026-12-11] the preconfig-only lane stops right here —
+        # everything else is the preconfig YAML's job (autoApply
+        # approves, the YAML carries site-code/region) and the
+        # ecv_register convergence gate's readbacks.
+        return {
+            "lane": "preconfig_ztp",
+            "group": group,
+            "beats": ["group-create"],
+            "approvals": [],
+            "not_discovered": [],
+            "region": {
+                "name": region, "regionId": region_id, "readback": None,
+                "skipped": True,
+                "reason": "preconfig-only lane: approval + region are "
+                          "handled by the preconfig autoApply and the "
+                          "ecv_register convergence gate",
+            },
+        }
+
     # ---- appliance approval, matched by tag -------------------------------
+    if region_id is None:
+        # run() already refused an unknown region before execute in this
+        # lane; kept so the wizard branch below never carries None.
+        raise ValueError(
+            f"region {region!r} has no known regionId — resolve before write"
+        )
+    site = ctx.manifest.get("site") or {}
+    latitude = site.get("lat")
+    longitude = site.get("lng")
+
     rows = _discovered_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered"))
     approvals: list[dict[str, Any]] = []
     not_discovered: list[str] = []
@@ -485,6 +544,13 @@ def _execute_summary(detail: Mapping[str, Any]) -> str:
     group = detail["group"]
     status = "existing" if group["existing"] else "created"
     parts = [f"group '{group['name']}' {status} ({group['id']})"]
+    if detail.get("lane") == "preconfig_ztp":
+        # [Greg 2026-12-11] group create ONLY in the preconfig-only lane:
+        # approval rides the preconfig autoApply, region rides the YAML +
+        # the ecv_register convergence gate.
+        parts.append("group create only (preconfig-only lane: approval + "
+                     "region handled by autoApply / ecv_register gate)")
+        return "; ".join(parts)
     if detail["approvals"]:
         parts.append(f"approved {len(detail['approvals'])} appliance(s) "
                      f"-> region {detail['region']['name']} (readback "
@@ -500,9 +566,20 @@ def _execute_summary(detail: Mapping[str, Any]) -> str:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write group-create / appliance-approve / site-code / region-assign."""
+    """Write ``group-create.json`` (+ the wizard lane's
+    ``appliance-approve`` / ``site-code`` / ``region-assign`` payloads).
+
+    [Greg 2026-12-11, preconfig-only lane] the approve / site-code /
+    region-assign artifacts are WRITTEN ONLY in the wizard lane: the
+    default lane's approval, site-code and region all ride the preconfig
+    YAML and the ecv_register convergence gate, so the ZTP run carries
+    exactly ``group-create.json`` (plus ``group-execute.json`` on
+    execute) and nothing else.  The wizard lane's artifacts stay
+    byte-identical.
+    """
     region = str(ctx.manifest.get("region") or "NorthAmerica")
     region_id = REGION_IDS.get(region)
+    ztp_only = ctx.lane == "preconfig_ztp"
     artifacts: list[str] = [
         io.write_json("group-create.json", {
             "method": "POST",
@@ -511,41 +588,46 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
             "provenance": "spr1/plan.json orchestrator_writes.group; "
                           "endpoint sdk-BHGJJUkx.js createGroup",
         }),
-        io.write_json("appliance-approve.json", {
-            "method": "POST",
-            "path": "/discovered/approve",
-            "body": {"nePks": list(ctx.ne_pks)},
-            "provenance": "sdk-BHGJJUkx.js discovery(/discovered)+approve; "
-                          "body shape confirm at execution (no apply-file)",
-        }),
-        io.write_json("site-code.json", {
-            "appliances": [_site_code_entry(ctx, app) for app in ctx.appliances],
-        }),
-        io.write_json("region-assign.json", {
-            "method": "POST",
-            "path": "/regions/appliances",
-            "body": {
-                "regionId": region_id,
-                "regionName": region,
-                "nePks": list(ctx.ne_pks),
-            },
-            "provenance": "NorthAmerica=1 verified spr1/plan.json; other ids "
-                          "derived from app REGIONS order",
-        }),
     ]
-    if region_id is None:
+    if not ztp_only:
+        artifacts.extend([
+            io.write_json("appliance-approve.json", {
+                "method": "POST",
+                "path": "/discovered/approve",
+                "body": {"nePks": list(ctx.ne_pks)},
+                "provenance": "sdk-BHGJJUkx.js discovery(/discovered)+approve; "
+                              "body shape confirm at execution (no apply-file)",
+            }),
+            io.write_json("site-code.json", {
+                "appliances": [_site_code_entry(ctx, app)
+                               for app in ctx.appliances],
+            }),
+            io.write_json("region-assign.json", {
+                "method": "POST",
+                "path": "/regions/appliances",
+                "body": {
+                    "regionId": region_id,
+                    "regionName": region,
+                    "nePks": list(ctx.ne_pks),
+                },
+                "provenance": "NorthAmerica=1 verified spr1/plan.json; other "
+                              "ids derived from app REGIONS order",
+            }),
+        ])
+    if region_id is None and not ztp_only:
         return StageResult(
             STAGE, False, artifacts,
             f"region {region!r} has no known regionId — resolve before write",
         )
     if io.dry_run:
-        # Byte-identical dry-run output: the live corrections live only
-        # in the execute block below (issue #33 chunk 3, AC "dry-run
-        # parity").
+        # Byte-identical dry-run output (per lane): the live corrections
+        # live only in the execute block below (issue #33 chunk 3, AC
+        # "dry-run parity").
+        suffix = ("" if ztp_only
+                  else f" + {len(ctx.ne_pks)} appliance(s) -> region {region}")
         return StageResult(
             STAGE, True, artifacts,
-            f"group '{ctx.title}' (parent {GROUP_PARENT_ID}) + {len(ctx.ne_pks)} "
-            f"appliance(s) -> region {region}",
+            f"group '{ctx.title}' (parent {GROUP_PARENT_ID}){suffix}",
         )
 
     # ---- execute (issue #33 chunk 3) ------------------------------------
