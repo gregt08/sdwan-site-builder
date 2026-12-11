@@ -1,52 +1,67 @@
-"""Stage — ``mac_assign``: ECOS interface-MAC assignment (the ZTP lane beat).
+"""Stage — ``mac_assign``: ECOS interface-MAC assignment on the BARE
+appliance CONSOLE (Greg's live-calibrated recipe, 2026-12-11).
 
-Extracted VERBATIM from ``orch_deploy`` (ZTP lane redesign, Greg 2026-12-11
-— "preconfig does everything for the EC-Vs except MAC assignment, Mist and
-SSE"): the preconfig YAML CANNOT carry ECOS MAC assignments, so the ZTP lane
-needs this beat as its own stage.  ``orch_deploy`` imports the SAME function
-back (one implementation, two callers), so the wizard lane's behaviour and
-call order stay byte-identical.
-
-Why the beat exists (live calibration 2026-12-08): hypervisor MACs alone
-leave ECOS ``mac: "Unassigned"`` on every interface (21.NE live: all four
-Unassigned with the pool ``availMACs`` untouched) and the HA/LAN silent — a
+Why the beat exists (live calibration 2026-12-08): hypervisor MACs
+alone leave ECOS ``mac: "Unassigned"`` on every interface (21.NE live:
+all four Unassigned with the pool untouched) and the HA/LAN silent — a
 working site (13.NE) shows every ACTIVE interface carrying an
-ECOS-assigned MAC and an empty pool.  The write
-(skill appliance-lifecycle §Interface MAC assignment):
+ECOS-assigned MAC and an empty pool.  The preconfig YAML CANNOT carry
+ECOS MAC assignments (Greg 2026-12-11), so the ZTP lane needs this beat
+as its own stage.
 
-- ``GET /interfaceState?nePk=&cached=false`` — the read that names the
-  Unassigned targets and the ``availMACs`` pool;
-- ``POST /appliance/rest?nePk=&url=networkInterfaces`` with ``ifInfo``
-  entries carrying ONLY the intended fields plus ``respAfterSet: true``;
-- idempotent: every target already carrying an ECOS MAC -> ZERO writes;
-- readback assert within :data:`MAC_SETTLE_BUDGET_S` (the write lands
-  ASYNC — the immediate readback still shows Unassigned).
+Greg's directive (LIVE-PROVEN end to end on the ec01 console the same
+day — this is ground truth, not a derivation):
 
-Targets are ``mgmt0`` plus the deployment's own distinct ifNames (ORO1:
-lan0, wan0, wan1); the pool is consumed in that order — mgmt0=eth0,
-lan0=eth1, wan0=eth2, wan1=eth3 — the same positional pattern the working
-source consumed its pool in.  nePks are resolved by the SAME approved-rows
-reconcile ``orch_deploy`` uses (HOSTNAME then TAG, never order, never the
-build-time guess).
+- **Console login ladder** — ``login:`` -> ``admin`` -> ``Password:``
+  -> ``admin`` -> operator prompt ``hostname >`` -> ``enable`` (no
+  password) -> privileged ``hostname #`` -> ``configure terminal`` ->
+  ``(config)#``.  The ladder, the telnet session, the prompt landmarks
+  and the redaction path are ``ecv_register``'s — IMPORTED, never
+  copied (one login ladder in the repo, one ``TelnetConsole``).
+- **Ports** resolve exactly the way ``ecv_register`` resolves them:
+  ``ps -eo args | grep qemu_wrapper`` -> ``-t <node name> -C <port>``,
+  re-read every run, never cached (ports change every start).
+- **One read = pool + target state**: ``show interfaces``'s
+  ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
+  ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
+  target's current ``HW address:`` (``Unassigned`` or set).
+- **Targets** are ``mgmt0`` plus the deployment's own distinct ifNames
+  (ORO1: lan0, wan0, wan1), mapped POSITIONALLY onto the pool:
+  mgmt0=eth0, lan0=eth1, wan0=eth2, wan1=eth3.  A target that already
+  carries a valid MAC keeps its value and does NOT shift the others.
+- **Write** per missing target at ``(config)#``:
+  ``interface <ifname> mac address <pool-mac>`` — ECOS answers
+  ``** REBOOT required when interface MAC assignment changes. **`` /
+  ``** Please REBOOT appliance NOW. **``.
+- **Save** with ``write memory`` (silent success at ``(config)#``),
+  then **reboot** with ``reboot noconfirm``: the console shows
+  ``Rebooting - This may take some time...`` then ``System shutdown
+  initiated -- logging off.`` and the SAME port returns to ``login:``
+  in ~60-120 s (INTERNAL reboot — the qemu process persists, the port
+  never changes).
+- **Readback**: re-login -> ``enable`` -> ``show interfaces`` -> every
+  target block's ``HW address:`` must be a valid MAC (``_MAC_RE``),
+  never ``Unassigned``.
 
-Approval wait (Greg 2026-12-11 — the lane move): this stage now runs
-IMMEDIATELY after ``eve_start`` and BEFORE ``ecv_register``, so the
-approved rows may not exist yet when it starts (approval rides the
-orch's autoApply AT DISCOVERY — typically ~1-2 min after boot/phone-home
-— and is independent of ``ecv_register``).  The execute path therefore
-opens with a BOUNDED poll (:data:`APPROVAL_POLL_BUDGET_S` /
-:data:`APPROVAL_POLL_INTERVAL_S`) that waits only for nePk EXISTENCE:
-both appliances' tag-matched staged rows must carry a non-empty
-``nepk`` that already appears in ``GET /appliance/approved``.
-Row-content convergence (taskstatus / completionstatus / hostname /
-site / IP / pin readbacks) stays ``ecv_register``'s gate — this wait
-never duplicates it.  Reads only, so an already-approved re-run passes
-on the FIRST iteration with zero extra writes and zero sleeps (re-run
-doctrine), and the non-edge_ha skip still makes zero calls.
+**No Orchestrator at all.**  The approval wait shipped only in PR #156
+is gone together with the orch-proxy transport it guarded (``GET
+/interfaceState``, ``POST .../networkInterfaces``, the approved-rows
+nePk reconcile): the stage signs into the bare appliance with the
+factory credential and never needs nePk/approval/orch.  The wizard
+lane is untouched — ``orch_deploy`` keeps its own orch-proxy write of
+the very same beat (one implementation per lane, each at its own
+transport).
 
-The MAC-derivation logic above is byte-identical to the orch_deploy code it
-was extracted from; only the stage label on the ledger records differs
-(callers pass their own ``stage=``).
+Fast path (re-run doctrine): the first ``show interfaces`` shows EVERY
+target already carrying a valid MAC -> zero writes, no ``write
+memory``, no reboot, zero sleeps, and the summary says so.
+
+Lane position is unchanged: ``mac_assign`` still runs IMMEDIATELY
+after ``eve_start`` (Greg 2026-12-11, PR #156's position holds).
+
+Every failure raises :class:`ValueError` naming the box and the phase
+it died in — ``set`` / ``save`` / ``reboot`` / ``verify`` — prefixed
+``mac_assign <phase> phase failed for <appliance> (port N)``.
 """
 from __future__ import annotations
 
@@ -56,334 +71,499 @@ from typing import Any
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
-# The landed chunk-4 reconciliation pattern — helpers imported, never
-# copied (a missing row must refuse BEFORE any write: the build-time
-# 19/20.NE guesses are not this site's live nePks).  orch_deploy does NOT
-# import this module at import time (its call site imports lazily), so the
-# dependency stays one-directional.
-from .orch_deploy import (
-    _approved_rows,
-    _match_approved,
-    _match_approved_by_tag,
-    _row_hostname,
-    _row_ne_pk,
-    _tree_ne_pk,
-    build_deployment,
+from . import ecv_register
+# Console machinery imported from ecv_register — helpers, never copies:
+# the login ladder, the prompt landmarks, the read/pace budgets, the
+# ps-port regexes and the redaction path must stay single-sourced (the
+# seams tests patch are ecv_register's own: ``ssh_exec`` /
+# ``open_console``).
+from .ecv_register import (
+    CONSOLE_PACE_S,
+    CONSOLE_READ_TIMEOUT_S,
+    LOGIN_PROMPT,
+    READ_PROMPTS,
+    _PS_NAME_RE,
+    _PORT_RE,
+    _UNRECOGNIZED_RE,
+    _console_login,
+    _console_tail,
 )
+from .eve_start import _NAME_RE
+from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
 
-#: ECOS MAC spelling — ``AA:BB:CC:DD:EE:FF`` (moved with the beat).
-_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+#: The pool source: ``show interfaces``'s ``eth0..eth3`` blocks'
+#: ``HW address:`` lines, read IN ORDER (bare-box ec01 live:
+#: ``52:01:00:01:16:00..03`` = the availMACs pool).
+POOL_IFS: tuple[str, ...] = ("eth0", "eth1", "eth2", "eth3")
 
-#: MAC application is async (live 2026-12-08: a networkInterfaces write
-#: shows Unassigned on the immediate readback and lands tens of seconds
-#: later) — the verify readback retries within this budget.
-MAC_SETTLE_BUDGET_S = 90.0
-MAC_SETTLE_INTERVAL_S = 10.0
+#: [Live calibration 2026-12-11] ``reboot noconfirm`` is an INTERNAL
+#: reboot: the qemu process and therefore the console port stay up, and
+#: the box answers ``login:`` again in ~60-120 s.  Poll the SAME port
+#: within this budget; expiry fails LOUDLY naming the box and the phase.
+REBOOT_WAIT_BUDGET_S = 300.0
+REBOOT_WAIT_INTERVAL_S = 10.0
 
-#: Approval wait (Greg 2026-12-11 — mac_assign moved AHEAD of
-#: ecv_register, immediately after eve_start): approval rides the
-#: orch's autoApply at DISCOVERY (~1-2 min after boot/phone-home), so
-#: the stage opens with this bounded poll instead of assuming the
-#: approved rows already exist.  Cadence/budget follow the discovery
-#: poll rhythm (15 s) with a generous budget — two boxes can be
-#: auto-applied serially, and each ``GET /appliance/discovered`` nudge
-#: drains only ONE staged row from the autoApply queue.
-APPROVAL_POLL_INTERVAL_S = 15.0
-APPROVAL_POLL_BUDGET_S = 900.0
+#: The reboot banner ECOS prints when ``reboot noconfirm`` is accepted
+#: (live: ``Rebooting - This may take some time...`` then ``System
+#: shutdown initiated -- logging off.``) — read once, then the port is
+#: polled for ``login:``.
+REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
+
+#: One ``HW address:`` line (live shapes ``  HW address: 52:01:00:01:16:00``
+#: and ``  HW address: Unassigned``).
+_HW_ADDR_RE = re.compile(r"HW\s+address\s*:\s*(\S+)", re.IGNORECASE)
 
 
-def _call(io: StageIO, stage: str, ne_pk_source: str, method: str,
-          path: str, **kwargs: Any) -> Any:
-    """``io.call`` with every record the call creates stamped
-    ``nePk_source`` — success or typed error, the ledger is the evidence
-    and the stamp rides it into ``report["calls"]`` (chunk-4 pattern).
+# ------------------------------------------------------------- parsing
+def _block_name(line: str, names: tuple[str, ...]) -> str | None:
+    """The interface a ``show interfaces`` block-header line names.
 
-    ``stage`` is the CALLER's stage label: orch_deploy's records keep
-    saying ``orch_deploy`` (one beat, two lanes, no ledger drift).
+    Accepts the live header spellings — ``eth0``, ``Interface: eth0``,
+    ``eth0:`` — and falls back to a trailing name (``Interface Name:
+    eth0``).  A name must END its token (``eth0.100`` never names
+    ``eth0``), and a ``HW address:`` line never names anything (it is
+    the value line, not a header).
     """
-    before = len(io.calls)
-    try:
-        return io.call(stage, "orch", method, path, **kwargs)
-    finally:
-        for record in io.calls[before:]:
-            record["nePk_source"] = ne_pk_source
+    text = line.strip()
+    if not text or _HW_ADDR_RE.search(text):
+        return None
+    for name in names:
+        if re.match(rf"^(?:interface\s*:?\s*)?{re.escape(name)}(?:$|[\s:])",
+                    text, re.IGNORECASE):
+            return name
+    for name in names:
+        if re.search(rf"(?<![\w.]){re.escape(name)}\s*$", text,
+                     re.IGNORECASE):
+            return name
+    return None
 
 
-def _assign_interface_macs(io: StageIO, ne_pk_source: str,
-                           ctx: BuildContext, appliance: Appliance,
-                           ne_pk: str, *, stage: str = STAGE) -> dict[str, Any]:
-    """Phase 9 step 1 — assign the ECOS interface MACs.
+def _parse_show_interfaces(text: str, names: tuple[str, ...]
+                           ) -> dict[str, str]:
+    """``{interface: HW address}`` from one ``show interfaces`` dump.
 
-    [Live calibration 2026-12-08] hypervisor MACs alone leave ECOS
-    ``mac: "Unassigned"`` on every interface (21.NE live: all four
-    Unassigned with the pool ``availMACs`` untouched) and the HA/LAN
-    silent — a working site (13.NE) shows every ACTIVE interface
-    carrying an ECOS-assigned MAC and an empty pool.  The write
-    (skill appliance-lifecycle §Interface MAC assignment):
-    ``POST /appliance/rest?nePk=&url=networkInterfaces`` with
-    ``ifInfo`` entries carrying ONLY the intended fields plus
-    ``respAfterSet: true``.
-
-    Targets are ``mgmt0`` plus the deployment's own distinct ifNames
-    (ORO1: lan0, wan0, wan1); the pool is consumed in that order —
-    mgmt0=eth0, lan0=eth1, wan0=eth2, wan1=eth3 — the same positional
-    pattern the working source consumed its pool in.  Idempotent: all
-    targets already carrying MACs -> zero writes.
+    Each block names its interface on the line ABOVE its
+    ``HW address:`` line; the NEAREST preceding naming line wins and
+    the FIRST reading of a name is kept (a later summary line can never
+    overwrite a block).  A name the dump never mentions is simply
+    absent — the caller reads that as Unassigned.
     """
+    lines = text.splitlines()
+    found: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        match = _HW_ADDR_RE.search(line)
+        if not match:
+            continue
+        value = match.group(1)
+        for candidate in (line, *reversed(lines[:index])):
+            name = _block_name(candidate, names)
+            if name is not None:
+                found.setdefault(name, value)
+                break
+    return found
+
+
+def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    """``mgmt0`` plus the deployment's own distinct ifNames (ORO1:
+    lan0, wan0, wan1) — the SAME target set the orch-proxy beat used."""
     targets = ["mgmt0"]
     for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
         if name and name not in targets:
             targets.append(name)
-
-    state = _call(io, stage, ne_pk_source, "GET", "/interfaceState",
-                  params={"nePk": ne_pk, "cached": "false"})
-    if not isinstance(state, dict):
-        raise ValueError(
-            f"interfaceState readback for {appliance} ({ne_pk}) is not "
-            f"a dict — cannot verify ECOS interface MACs"
-        )
-    info = {
-        str(e.get("ifname")): e
-        for e in (state.get("ifInfo") or [])
-        if isinstance(e, dict)
-    }
-    missing = [t for t in targets
-               if not _MAC_RE.match(str(info.get(t, {}).get("mac") or ""))]
-    pool = [str(m) for m in (state.get("availMACs") or [])
-            if _MAC_RE.match(str(m))]
-    detail: dict[str, Any] = {
-        "appliance": appliance, "nePk": ne_pk,
-        "targets": targets, "assigned": not missing,
-    }
-    if not missing:
-        detail["macs"] = {
-            t: str(info.get(t, {}).get("mac")) for t in targets}
-        detail["skip_reason"] = "every active interface already " \
-                                "carries an ECOS MAC (zero writes)"
-        return detail
-    if len(pool) < len(missing):
-        raise ValueError(
-            f"cannot assign ECOS interface MACs for {appliance} "
-            f"({ne_pk}): {len(missing)} interface(s) Unassigned "
-            f"({', '.join(missing)}) but only {len(pool)} MAC(s) in "
-            "the availMACs pool — the stage never guesses a MAC"
-        )
-    entries = []
-    for i, name in enumerate(missing):
-        current = info.get(name, {})
-        entries.append({
-            "ifname": name,
-            "admin": bool(current.get("admin", True)),
-            "mtu": int(current.get("mtu") or 1500),
-            "mac": pool[i],
-            "comboPortConfig": current.get("comboPortConfig") or 0,
-        })
-    _call(io, stage, ne_pk_source, "POST", "/appliance/rest",
-          params={"nePk": ne_pk, "url": "networkInterfaces"},
-          json={"ifInfo": entries, "respAfterSet": True}, timeout=300.0)
-    # [Live calibration 2026-12-08] the appliance applies the write
-    # ASYNC — the immediate readback still shows Unassigned (the first
-    # live attempt refused on a readback taken sub-second after the
-    # POST); a manual probe minutes later showed every interface
-    # assigned.  Retry the verify within the settle budget.
-    assigned = {e["ifname"]: e["mac"] for e in entries}
-    deadline = time.monotonic() + MAC_SETTLE_BUDGET_S
-    vinfo: dict[str, dict[str, Any]] = {}
-    while True:
-        verify = _call(io, stage, ne_pk_source, "GET", "/interfaceState",
-                       params={"nePk": ne_pk, "cached": "false"})
-        vinfo = {
-            str(e.get("ifname")): e
-            for e in ((verify or {}).get("ifInfo") or [])
-            if isinstance(e, dict)
-        }
-        not_landed = [
-            f"{name}: expected {mac}, readback "
-            f"{vinfo.get(name, {}).get('mac') or 'Unassigned'}"
-            for name, mac in assigned.items()
-            if not _MAC_RE.match(str(vinfo.get(name, {}).get("mac") or ""))
-            or str(vinfo[name]["mac"]).upper() != mac.upper()
-        ]
-        if not not_landed:
-            break
-        if time.monotonic() >= deadline:
-            raise ValueError(
-                f"ECOS interface MAC assignment for {appliance} "
-                f"({ne_pk}) did not land within "
-                f"{MAC_SETTLE_BUDGET_S:.0f}s: " + "; ".join(not_landed)
-            )
-        time.sleep(MAC_SETTLE_INTERVAL_S)
-    detail.update({"assigned": True, "macs": assigned})
-    return detail
+    return targets
 
 
-# ------------------------------------------------------- execute helpers
-def _wait_for_approval(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
-    """Bounded approval wait — nePk EXISTENCE only (Greg 2026-12-11).
+# ------------------------------------------------------ console helpers
+def _pace() -> None:
+    """One paced write (spec R5: ``short, paced writes``)."""
+    time.sleep(CONSOLE_PACE_S)
 
-    Why it exists: mac_assign moved IMMEDIATELY after ``eve_start`` and
-    BEFORE ``ecv_register`` (the 2026-12-08 lesson: Unassigned MACs
-    silently kill HA/LAN, so the MACs must land before the
-    registration/gate phase).  Approval rides the orch's autoApply AT
-    DISCOVERY — ~1-2 min after boot/phone-home and INDEPENDENT of
-    ``ecv_register`` — so the approved rows may not exist yet when this
-    stage starts.
 
-    PASS per appliance: its tag/name-matched STAGED preconfig row carries
-    a non-empty ``nepk`` AND that nePk is present in
-    ``GET /appliance/approved``.  That is exactly the nePk existence the
-    reconcile below needs — row-content convergence (taskstatus /
-    completionstatus / hostname / site / IP / pin) stays
-    ``ecv_register``'s gate and is deliberately NOT duplicated here.
+def _close(session: Any) -> None:
+    """Best-effort console close — a teardown failure never masks the
+    real error."""
+    if session is None:
+        return
+    try:
+        session.close()
+    except Exception:  # pragma: no cover - best-effort
+        pass
 
-    Reads only, so the fast path (everything already approved on the
-    first iteration — every re-run) costs 2 reads, ZERO writes and ZERO
-    sleeps.  While lagging, each iteration re-GETs
-    ``/appliance/discovered`` — the documented nudge that drains ONE
-    staged row from the orch's autoApply queue per refresh (ORO1
-    2026-12-11 starvation evidence) — then sleeps
-    :data:`APPROVAL_POLL_INTERVAL_S`.  Budget expiry raises a
-    :class:`ValueError` NAMING the lagging box and its row.
+
+def _phase_failure(exc: BaseException, appliance: Appliance, port: int,
+                   phase: str) -> ValueError:
+    """A console-seam failure -> a REDACTED, phase-naming ValueError.
+
+    The raw ``TimeoutError`` tail carries console bytes; the shared
+    redaction path (:func:`ecv_register._console_tail`) blanks them
+    before the message can reach a record or the summary.
     """
-    from .ecv_register import (_match_staged_row, _staged_preconfig_rows,
-                               _staged_row_ne_pk)
+    tail = (_console_tail(exc)
+            or f"{type(exc).__name__} (console output redacted)")
+    return ValueError(
+        f"mac_assign {phase} phase failed for {appliance} (port {port}): "
+        f"{tail}"
+    )
 
-    deadline = time.monotonic() + APPROVAL_POLL_BUDGET_S
-    attempts = 0
-    detail: dict[str, Any] = {
-        "budget_s": APPROVAL_POLL_BUDGET_S,
-        "interval_s": APPROVAL_POLL_INTERVAL_S,
-        "condition": ("both appliances' tag/name-matched staged rows carry "
-                      "a non-empty nepk that appears in GET "
-                      "/appliance/approved (nePk existence only — "
-                      "row-content convergence stays ecv_register's gate)"),
-        "nudge": ("while lagging every iteration re-GETs "
-                  "/appliance/discovered — the read that drains the orch's "
-                  "autoApply queue (one staged row per refresh)"),
-        "appliances": [],
-        "fast_path": False,
-    }
+
+def _send(session: Any, line: str, appliance: Appliance, port: int,
+          phase: str) -> None:
+    """One console write; a transport failure is phase-named and
+    redacted, never propagated raw."""
+    try:
+        session.send_line(line)
+    except (TimeoutError, OSError) as exc:
+        raise _phase_failure(exc, appliance, port, phase) from exc
+
+
+def _read(session: Any, appliance: Appliance, port: int, phase: str,
+          prompts: Any = READ_PROMPTS) -> str:
+    """One prompt-bounded console read (operator / configure /
+    privileged, or an explicit landmark list such as the reboot banner)."""
+    try:
+        return session.read_until_any(list(prompts), CONSOLE_READ_TIMEOUT_S)
+    except (TimeoutError, OSError) as exc:
+        raise _phase_failure(exc, appliance, port, phase) from exc
+
+
+def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
+    """Poll the SAME console port for ``login:`` after ``reboot noconfirm``.
+
+    An EC reboot is internal (qemu and its console port persist), so
+    the port is re-opened every :data:`REBOOT_WAIT_INTERVAL_S` until the
+    box is back at ``login:`` — normally ~60-120 s.  Budget expiry
+    raises a ValueError NAMING the box and the ``reboot`` phase.
+    """
+    deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
+    last = "never connected"
     while True:
-        attempts += 1
-        approved_rows = _approved_rows(
-            io.call(STAGE, "orch", "GET", "/appliance/approved"))
-        approved_ne: set[str] = set()
-        for row in approved_rows:
-            ne_pk = _row_ne_pk(row)
-            if ne_pk:
-                approved_ne.add(ne_pk)
-        staged = _staged_preconfig_rows(
-            io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration"))
-        lagging: list[str] = []
-        converged: list[dict[str, Any]] = []
-        for appliance in ctx.appliances:
-            hostname = ctx.hostnames[appliance]
-            tag = ctx.expected_tags[appliance]
-            row = _match_staged_row(staged, hostname, tag, "")
-            if row is None:
-                lagging.append(
-                    f"{appliance} ({hostname}): no staged preconfig row "
-                    f"matched by name/tag (staged rows: {len(staged)})"
-                )
-                continue
-            row_ne = _staged_row_ne_pk(row)
-            if not row_ne:
-                lagging.append(
-                    f"{appliance} ({hostname}): staged row "
-                    f"{row.get('id')!r} nepk is still empty (autoApply has "
-                    "not landed the row yet)"
-                )
-                continue
-            if row_ne not in approved_ne:
-                lagging.append(
-                    f"{appliance} ({hostname}): staged row applied nePk "
-                    f"{row_ne} is not in GET /appliance/approved yet"
-                )
-                continue
-            converged.append({
-                "appliance": appliance,
-                "hostname": hostname,
-                "tag": tag,
-                "nePk": row_ne,
-                "staged_row_id": row.get("id"),
-            })
-        if not lagging:
-            break
+        session = None
+        found = False
+        try:
+            session = ecv_register.open_console(host, port)
+            # an idle getty prints its prompt ONCE — a bare newline
+            # reprints whatever the guest tty is at.
+            session.send_line("")
+            first = session.read_until_any([LOGIN_PROMPT],
+                                           CONSOLE_READ_TIMEOUT_S)
+            found = LOGIN_PROMPT in first
+        except Exception as exc:
+            # silence / refused / reset mid-shutdown: retry until the
+            # budget; the tail is redacted the same way login does.
+            last = (f"{type(exc).__name__}: "
+                    + (_console_tail(exc) or "console silent"))
+        finally:
+            _close(session)
+        if found:
+            return
         if time.monotonic() >= deadline:
             raise ValueError(
-                f"mac_assign approval wait expired after "
-                f"{APPROVAL_POLL_BUDGET_S:.0f}s ({attempts} iteration(s)) "
-                f"waiting for the autoApply/approval of: "
-                + "; ".join(lagging)
+                f"mac_assign reboot phase failed for {appliance} "
+                f"(port {port}): the console never came back to "
+                f"`{LOGIN_PROMPT}` within {REBOOT_WAIT_BUDGET_S:.0f}s of "
+                f"`reboot noconfirm` (last: {last}) — the reboot is "
+                "INTERNAL (the qemu process and the console port stay "
+                "up), so a box that never answers is stuck mid-shutdown: "
+                "check qemu on the EVE host"
             )
-        # nudge FIRST (documented side effect: drains autoApply), then
-        # sleep — the apply lands while this iteration waits.
-        io.call(STAGE, "orch", "GET", "/appliance/discovered")
-        time.sleep(APPROVAL_POLL_INTERVAL_S)
-    detail["iterations"] = attempts
-    detail["fast_path"] = attempts == 1
-    detail["appliances"] = converged
+        time.sleep(REBOOT_WAIT_INTERVAL_S)
+
+
+# ----------------------------------------------------- the console flow
+def _assign_on_console(ctx: BuildContext, appliance: Appliance,
+                       host: str, port: int, ledger: Any,
+                       _adopt: Any) -> dict[str, Any]:
+    """Ledger wrapper around :func:`_console_flow` for ONE appliance.
+
+    One telnet record per appliance (``path`` = host:port, scrubbed),
+    finished ``fast-path`` / ``macs-set`` on success and
+    ``console-failed`` with the REDACTED tail on any failure.
+    """
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
+    _adopt(before)
+    try:
+        detail = _console_flow(ctx, appliance, host, port)
+    except Exception as exc:
+        if ledger.records[seq - 1]["ok"] is None:
+            error = (_console_tail(exc)
+                     or f"{type(exc).__name__} (console output redacted)")
+            ledger.finish(seq, status="console-failed", ok=False, error=error)
+        raise
+    ledger.finish(seq,
+                  status="fast-path" if detail.get("skip_reason")
+                  else "macs-set",
+                  ok=True)
     return detail
 
 
-def _reconcile_ne_pks(io: StageIO, ctx: BuildContext
-                      ) -> tuple[dict[Appliance, str], dict[Appliance, str],
-                                 list[dict[str, Any]]]:
-    """nePk reconciliation from ``GET /appliance/approved`` — the SAME
-    approved-rows reconcile ``orch_deploy`` uses (chunk-4 pattern):
-    HOSTNAME first, TAG second, never order, never the build-time guess.
-    A missing row refuses BEFORE any write."""
-    rows = _approved_rows(io.call(STAGE, "orch", "GET", "/appliance/approved"))
-    appliance_rows = _approved_rows(
-        io.call(STAGE, "orch", "GET", "/appliance"))
-    ne_pks: dict[Appliance, str] = {}
-    sources: dict[Appliance, str] = {}
-    detail: list[dict[str, Any]] = []
-    for appliance in ctx.appliances:
-        hostname = ctx.hostnames[appliance]
-        row = _match_approved(rows, hostname)
-        match_source = "hostname"
-        if row is None:
-            tag = ctx.expected_tags[appliance]
-            row = _match_approved_by_tag(rows, tag)
-            match_source = "tag" if row is not None else "hostname"
-        if row is None:
-            seen = ", ".join(sorted(
-                {_row_hostname(other) or "<no hostname>" for other in rows}
-            )) or "<empty>"
-            raise ValueError(
-                f"appliance {appliance} (hostname {hostname!r}, tag "
-                f"{ctx.expected_tags[appliance]!r}) not found in GET "
-                f"/appliance/approved — matched by HOSTNAME then TAG, "
-                f"never by order; the interface-MAC write cannot land on "
-                f"a guessed nePk; approved rows show: {seen}"
-            )
-        ne_pk = _row_ne_pk(row)
-        if ne_pk is None:
-            ne_pk = _tree_ne_pk(appliance_rows, row, hostname)
-        if ne_pk is None:
-            raise ValueError(
-                f"approved row for {appliance} (hostname "
-                f"{_row_hostname(row)!r}) carries no nePk-looking id and "
-                f"no GET /appliance row joins on that hostname — refusing "
-                f"to assign MACs onto a guessed nePk"
-            )
-        build_time = ctx.ne_pk(appliance)
-        source = "allocated" if ne_pk == build_time else "reconciled"
-        ne_pks[appliance] = ne_pk
-        sources[appliance] = source
-        detail.append({
+def _console_flow(ctx: BuildContext, appliance: Appliance,
+                  host: str, port: int) -> dict[str, Any]:
+    """The per-appliance console sequence (see the module docstring).
+
+    Fast path: every target already carries a valid MAC -> ONE read,
+    ZERO writes, no save, no reboot, no sleeps.
+    """
+    targets = tuple(_targets(ctx, appliance))
+    phase = "set"
+    session = None
+    try:
+        session, _login_evidence, _prompt_evidence = _console_login(
+            host, port, appliance)
+
+        # ---- ONE read: the pool AND every target's current state ----
+        _send(session, "show interfaces", appliance, port, phase)
+        raw = _read(session, appliance, port, phase)
+        state = _parse_show_interfaces(raw, (*POOL_IFS, *targets))
+        pool = [str(state.get(eth) or "") for eth in POOL_IFS]
+        current = {t: str(state.get(t) or "") for t in targets}
+        missing = [t for t in targets if not _MAC_RE.match(current[t])]
+        detail: dict[str, Any] = {
             "appliance": appliance,
-            "hostname": hostname,
-            "matched_by": match_source,
-            "nePk": ne_pk,
-            "build_time_nePk": build_time,
-            "nePk_source": source,
+            "hostname": ctx.hostnames[appliance],
+            "console_port": port,
+            "targets": list(targets),
+            "pool": pool,
+            "current_macs": {t: current[t] or "Unassigned" for t in targets},
+            "assigned": not missing,
+            "writes": [],
+            "rebooted": False,
+            "verified": False,
+        }
+        if not missing:
+            # Fast path (re-run doctrine): zero writes, no save, no
+            # reboot, zero sleeps.
+            detail["macs"] = {t: current[t] for t in targets}
+            detail["skip_reason"] = (
+                "fast path: every target already carries a valid MAC "
+                "(zero writes, no write memory, no reboot, zero sleeps)")
+            return detail
+
+        # ---- the FIXED positional map: targets[i] -> pool[i] --------
+        # A target that already carries a valid MAC keeps its value and
+        # does NOT shift the others' positions (mgmt0=eth0, lan0=eth1,
+        # wan0=eth2, wan1=eth3).
+        padded = pool + [""] * max(0, len(targets) - len(pool))
+        plan = [(i, t) for i, t in enumerate(targets) if t in set(missing)]
+        unusable = [
+            f"{targets[i]}="
+            + (padded[i] or f"<no {POOL_IFS[i] if i < len(POOL_IFS) else 'eth'} HW address>")
+            for i, _ in plan if not _MAC_RE.match(padded[i])
+        ]
+        if unusable:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance} "
+                f"(port {port}): {len(missing)} target(s) Unassigned "
+                f"({', '.join(missing)}) but the {' '.join(POOL_IFS)} "
+                "HW-address pool is not positionally usable at "
+                + "; ".join(unusable)
+                + " — the stage never guesses a MAC"
+            )
+        detail["writes"] = [{"ifname": t, "mac": padded[i]}
+                            for i, t in plan]
+        written = {w["ifname"]: w["mac"] for w in detail["writes"]}
+
+        # ---- the writes at (config)# --------------------------------
+        _pace()
+        _send(session, "configure terminal", appliance, port, phase)
+        _read(session, appliance, port, phase)          # -> (config)#
+        for write in detail["writes"]:
+            _pace()
+            _send(session, f"interface {write['ifname']} mac address "
+                           f"{write['mac']}", appliance, port, phase)
+            reply = _read(session, appliance, port, phase)
+            if _UNRECOGNIZED_RE.search(reply):
+                raise ValueError(
+                    f"mac_assign set phase failed for {appliance} "
+                    f"(port {port}): the console rejected `interface "
+                    f"{write['ifname']} mac address <mac>` ('Unrecognized "
+                    "command' in the reply, redacted) — check the ECOS "
+                    "interface-MAC syntax against the live recipe"
+                )
+            if "REBOOT required" in reply:
+                # ECOS's own confirmation — recorded, never assumed.
+                detail["reboot_required"] = True
+
+        phase = "save"
+        _pace()
+        _send(session, "write memory", appliance, port, phase)
+        _read(session, appliance, port, phase)          # silent success
+
+        phase = "reboot"
+        _pace()
+        _send(session, "reboot noconfirm", appliance, port, phase)
+        _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
+        _close(session)
+        session = None
+        _wait_for_login(host, port, appliance)
+
+        # ---- readback: re-login -> show interfaces -> verify --------
+        session, _login_evidence, _prompt_evidence = _console_login(
+            host, port, appliance)
+        phase = "verify"
+        _send(session, "show interfaces", appliance, port, phase)
+        raw = _read(session, appliance, port, phase)
+        after = _parse_show_interfaces(raw, targets)
+        problems: list[str] = []
+        for target in targets:
+            value = str(after.get(target) or "")
+            if not _MAC_RE.match(value):
+                problems.append(f"{target}: {value or 'absent'}")
+            elif target in written and value.upper() != written[target].upper():
+                problems.append(
+                    f"{target}: expected {written[target]}, read back {value}")
+        if problems:
+            raise ValueError(
+                f"mac_assign verify phase failed for {appliance} "
+                f"(port {port}): after `reboot noconfirm` the "
+                "`show interfaces` readback still shows "
+                + "; ".join(problems)
+            )
+        detail.update({
+            "assigned": True,
+            "rebooted": True,
+            "verified": True,
+            "macs": {t: str(after.get(t) or "") for t in targets},
         })
-    return ne_pks, sources, detail
+        return detail
+    except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
+            raise   # already phase-named (our own refusal / the wait)
+        raise _phase_failure(exc, appliance, port, phase) from exc
+    finally:
+        _close(session)
+
+
+# ------------------------------------------------------- port discovery
+def _discover_ports(ctx: BuildContext, ledger: Any,
+                    _adopt: Any) -> dict[Appliance, int]:
+    """EVE console ports from ``ps`` — the SAME mapping ecv_register
+    uses (re-read every run, never cached: ports change every start)."""
+    from ..http import scrub
+
+    command = "ps -eo args | grep qemu_wrapper | grep -v grep"
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+    _adopt(before)
+    try:
+        status, out, err = ecv_register.ssh_exec(command)
+    except Exception as exc:
+        ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+        raise ValueError(
+            f"mac_assign set phase failed for "
+            f"{', '.join(ctx.appliances)}: ssh exec on the EVE host "
+            f"failed: {scrub(exc)}"
+        ) from exc
+    ok = status == 0
+    ledger.finish(seq, status=f"exit {status}", ok=ok,
+                  error=None if ok else scrub(err or out)[:300])
+    if not ok:
+        raise ValueError(
+            f"mac_assign set phase failed for "
+            f"{', '.join(ctx.appliances)}: ssh command failed "
+            f"(exit {status}) on the EVE host: {command} :: "
+            f"{scrub((err or out)[:300])}"
+        )
+    ports: dict[Appliance, int] = {}
+    for line in out.splitlines():
+        name_match = _PS_NAME_RE.search(line)
+        port_match = _PORT_RE.search(line)
+        if not name_match or not port_match:
+            continue
+        name = name_match.group(1)
+        for appliance in ctx.appliances:
+            pattern = _NAME_RE.get(appliance)
+            if (pattern is not None
+                    and ports.get(appliance) is None
+                    and pattern.search(name)
+                    and ctx.name.lower() in name.lower()):
+                ports[appliance] = int(port_match.group(1))
+    for appliance in ctx.appliances:
+        if ports.get(appliance) is None:
+            pattern = _NAME_RE.get(appliance)
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: no running "
+                f"qemu_wrapper console line matches it (site "
+                f"{ctx.name!r}, node name pattern "
+                f"{pattern.pattern if pattern else appliance!r}) in ps — "
+                "the node is not running: run eve_start first (console "
+                "ports are re-read from ps every run and never cached)"
+            )
+    return ports
+
+
+# ------------------------------------------------------------- execute
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Console MAC assignment for every appliance.
+
+    Call order: EVE ssh env gate (before ANY connection) -> ONE ps port
+    read -> per appliance: telnet login -> ``show interfaces`` -> [set /
+    save / reboot / verify] -> re-login -> ``show interfaces``.
+
+    Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
+    or :class:`ValueError` (legible, phase-named refusal).  Every
+    interaction is recorded through the ledger into ``io.calls`` — one
+    ssh-exec record plus one telnet record per appliance, and NOTHING
+    on the Orchestrator.
+    """
+    from ..http import CallLedger
+    from . import eve_lab
+
+    if not ctx.is_edge_ha:
+        return {
+            "stage": STAGE,
+            "skipped": "not edge_ha — orch_deploy's original gate; the "
+                       "MAC beat only ever ran for the HA pair (zero "
+                       "calls)",
+            "interface_macs": [],
+        }
+    # [E1 style] the EVE ssh transport env BEFORE any connection: the
+    # ps port discovery is an ssh exec, and a missing var must refuse
+    # loudly naming the vars, never attempt a connection.
+    host, _user, _key_path = eve_lab._ssh_env()
+
+    ledger = CallLedger()
+
+    def _adopt(before: int) -> None:
+        io.calls.extend(ledger.records[before:])
+
+    ports = _discover_ports(ctx, ledger, _adopt)
+    details = [
+        _assign_on_console(ctx, appliance, host, ports[appliance],
+                           ledger, _adopt)
+        for appliance in ctx.appliances
+    ]
+    return {
+        "stage": STAGE,
+        "site": ctx.code,
+        "console": {
+            "port_discovery": (
+                "ps -eo args | grep qemu_wrapper -> -t <node name> "
+                "-C <port> (re-read every run, never cached — ports "
+                "change every start)"),
+            "login": ("login: -> admin -> Password: -> admin -> operator "
+                      "prompt -> enable (no password) -> privileged -> "
+                      "configure terminal -> (config)# (factory "
+                      "admin/admin, ecv_register's own ladder)"),
+            "commands": ["show interfaces (pool + target state, one read)",
+                         "interface <ifname> mac address <pool-mac> "
+                         "(per missing target)",
+                         "write memory", "reboot noconfirm",
+                         "show interfaces (verify after re-login)"],
+            "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
+            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
+            "reboot_banner": list(REBOOT_BANNER),
+            "phases_named_on_failure": ["set", "save", "reboot", "verify"],
+            "orchestrator": ("never contacted — no approval wait, no nePk "
+                             "reconcile, no interfaceState read (PR #156's "
+                             "wait is obsolete: the stage signs into the "
+                             "bare appliance)"),
+        },
+        "interface_macs": details,
+    }
 
 
 def build_plan(ctx: BuildContext) -> dict[str, Any]:
@@ -393,85 +573,47 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         "site": ctx.code,
         "deployment_type": str(ctx.manifest.get("deployment_type") or ""),
         "edge_ha": bool(ctx.is_edge_ha),
-        "build_time_nePks": {app: ctx.ne_pk(app) for app in ctx.appliances},
         "mode": (
             "skip — not edge_ha (orch_deploy's original gate: the beat "
             "only ever ran for the HA pair; zero calls)"
             if not ctx.is_edge_ha else
-            "APPROVAL WAIT: GET /appliance/approved + GET "
-            "/gms/appliance/preconfiguration until BOTH staged rows carry "
-            "a nepk that appears in the approved list (nudge GET "
-            "/appliance/discovered only while lagging) -> "
-            "GET /appliance/approved + GET /appliance (nePk reconcile) -> "
-            "per appliance: GET /interfaceState (read) -> POST "
-            "/appliance/rest?nePk=&url=networkInterfaces when a target is "
-            "Unassigned -> GET /interfaceState (readback assert)"
+            "CONSOLE flow per appliance: EVE ps port discovery (re-read "
+            "every run) -> console login (admin/admin -> enable -> "
+            "privileged) -> `show interfaces` (ONE read: the eth0..eth3 "
+            "HW-address pool + every target's current HW address) -> "
+            "[only when a target is Unassigned] `configure terminal` -> "
+            "`interface <ifname> mac address <pool-mac>` per missing "
+            "target -> `write memory` -> `reboot noconfirm` -> poll the "
+            f"SAME console port for `login:` ({REBOOT_WAIT_BUDGET_S:.0f}s "
+            "budget) -> re-login -> `show interfaces` verify"
         ),
-        "approval_wait": (
-            {"budget_s": APPROVAL_POLL_BUDGET_S,
-             "interval_s": APPROVAL_POLL_INTERVAL_S,
-             "condition": ("both appliances' tag/name-matched staged rows "
-                           "carry a non-empty nepk that appears in GET "
-                           "/appliance/approved — nePk existence only; "
-                           "row-content convergence stays ecv_register's "
-                           "gate"),
-             "nudge": ("while lagging: GET /appliance/discovered (drains "
-                       "ONE staged row from the autoApply queue per "
-                       "refresh)"),
-             "fast_path": "first-iteration pass = 2 reads, 0 writes, "
-                          "0 sleeps (re-run doctrine)"}
-            if ctx.is_edge_ha else
-            "skip — not edge_ha (the approval wait only ever ran for the "
-            "HA pair; zero calls)"
+        "targets": (
+            "mgmt0 + the deployment's own distinct ifNames (ORO1: lan0, "
+            "wan0, wan1); FIXED positional map mgmt0=eth0, lan0=eth1, "
+            "wan0=eth2, wan1=eth3 — a target that already carries a "
+            "valid MAC keeps its value and never shifts the others"
         ),
+        "console": {
+            "port_discovery": (
+                "ps -eo args | grep qemu_wrapper -> -t <node name> "
+                "-C <port> (re-read every run, never cached)"),
+            "login": ("factory admin/admin -> operator prompt -> enable "
+                      "(no password) -> privileged -> configure "
+                      "terminal -> (config)# (ecv_register's ladder, "
+                      "imported — never duplicated)"),
+            "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
+            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
+            "phases_named_on_failure": ["set", "save", "reboot", "verify"],
+        },
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "
                 "2026-12-11); 2026-12-08 live evidence: Unassigned MACs "
-                "silence HA/LAN"),
-        "never": "never guesses a MAC — the availMACs pool must hold one "
-                 "MAC per Unassigned target",
-    }
-
-
-def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
-    """Live calls for this stage; every request goes through
-    :meth:`StageIO.call` — the stage never reads env and never constructs
-    a URL itself.
-
-    Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
-    in the ledger) or :class:`ValueError` (legible gate failure).
-    Call order: the approval wait (``GET /appliance/approved`` + ``GET
-    /gms/appliance/preconfiguration`` per iteration, ``GET
-    /appliance/discovered`` nudge only while lagging) -> ``GET
-    /appliance/approved`` -> ``GET /appliance`` -> per appliance: ``GET
-    /interfaceState`` [-> POST networkInterfaces -> ``GET
-    /interfaceState`` readback].
-    """
-    if not ctx.is_edge_ha:
-        return {
-            "stage": STAGE,
-            "skipped": "not edge_ha — orch_deploy's original gate; the "
-                       "MAC beat only ever ran for the HA pair (zero "
-                       "calls)",
-            "ne_pk": {"appliances": []},
-            "interface_macs": [],
-        }
-    # [Greg 2026-12-11] FIRST: the stage now runs before ecv_register,
-    # so approval may not have happened yet — wait for nePk existence
-    # (the only thing the reconcile below needs) before any read of the
-    # approved rows is trusted.  Reads only; already-approved re-runs
-    # pass here with zero writes and zero sleeps.
-    approval = _wait_for_approval(ctx, io)
-    ne_pks, sources, ne_pk_detail = _reconcile_ne_pks(io, ctx)
-    mac_detail: list[dict[str, Any]] = []
-    for appliance in ctx.appliances:
-        mac_detail.append(_assign_interface_macs(
-            io, sources[appliance], ctx, appliance, ne_pks[appliance]))
-    return {
-        "stage": STAGE,
-        "site": ctx.code,
-        "approval_wait": approval,
-        "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
-        "interface_macs": mac_detail,
+                "silence HA/LAN; Greg's console recipe live-proven on "
+                "ec01 the same day"),
+        "never": ("never guesses a MAC — every Unassigned target needs "
+                  "its own positionally-mapped eth HW address; never "
+                  "approves, never reads the Orchestrator: the stage "
+                  "signs into the bare appliance (PR #156's approval "
+                  "wait removed)"),
     }
 
 
@@ -479,40 +621,20 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     """Human-readable execute summary (report.json + CLI line)."""
     if detail.get("skipped"):
         return detail["skipped"]
-    entries = detail["ne_pk"]["appliances"]
-    pks = ", ".join(str(entry["nePk"]) for entry in entries)
-    sources = {str(entry["nePk_source"]) for entry in entries}
-    source_note = sources.pop() if len(sources) == 1 else "mixed"
-    parts = [f"interface MACs for {pks} (nePk_source {source_note})"]
-    wait = detail.get("approval_wait") or {}
-    if wait:
-        if wait.get("fast_path"):
-            parts.append("approval wait: both staged rows already carry a "
-                         "nepk in the approved list (first-iteration "
-                         "pass)")
+    parts = []
+    for entry in detail["interface_macs"]:
+        appliance = entry["appliance"]
+        if entry.get("skip_reason"):
+            parts.append(f"{appliance}: fast path — all targets assigned "
+                         "(zero writes)")
         else:
-            parts.append(
-                f"approval wait converged after {wait.get('iterations')} "
-                f"poll(s)"
-            )
-    assigned = [d for d in detail["interface_macs"] if d.get("assigned")]
-    written = [d for d in assigned if "skip_reason" not in d]
-    fast = [d for d in assigned if "skip_reason" in d]
-    if written:
-        parts.append(
-            f"assigned: {', '.join(d['appliance'] for d in written)} "
-            "(readback asserted)"
-        )
-    if fast:
-        parts.append(
-            f"already assigned (zero writes): "
-            f"{', '.join(d['appliance'] for d in fast)}"
-        )
-    return "; ".join(parts)
+            parts.append(f"{appliance}: {len(entry['writes'])} set + "
+                         "reboot + verified")
+    return "console mac_assign: " + "; ".join(parts)
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Write ``mac-assign.json`` (plan, then the live detail)."""
+    """Write ``mac-assign.json`` (plan, then the live console detail)."""
     plan_artifact = io.write_json("mac-assign.json", build_plan(ctx))
     if io.dry_run:
         return StageResult(
@@ -526,8 +648,8 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     try:
         detail = _execute(ctx, io)
     except (HttpCallError, ValueError) as exc:
-        # io.call already recorded the failed attempt in the ledger (or
-        # nothing dispatched at all — a pre-call gate); the error text
+        # The ledger already recorded the failed attempt (or nothing
+        # dispatched at all — a pre-connection gate); the error text
         # rides the summary, the plan artifact stays on disk.
         return StageResult(STAGE, False, [plan_artifact],
                            f"{type(exc).__name__}: {exc}")
