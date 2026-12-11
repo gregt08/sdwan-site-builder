@@ -1991,7 +1991,9 @@ def test_stage_order_position_both_lanes() -> None:
     start it, then apply preconfig upon discovery") — the staged rows
     exist before the lab boots, and with autoApply=true the orch applies
     them at the discovery this stage polls; [ZTP preconfig-only lane,
-    Greg 2026-12-11] orch_group (group create only) now sits directly
+    Greg 2026-12-11] mac_assign now sits IMMEDIATELY after eve_start and
+    BEFORE ecv_register (MACs in place before the registration/gate
+    phase) while orch_group (group create only) still sits directly
     BEFORE ecv_register in the default lane and directly AFTER it in the
     wizard lane — so both compositions are asserted as explicit tuples
     rather than one filtered STAGE_ORDER."""
@@ -1999,9 +2001,10 @@ def test_stage_order_position_both_lanes() -> None:
     wizard = stages_for_lane("wizard")
     assert ztp == tuple(ZTP_LANE_STAGES)
     assert wizard == tuple(WIZARD_LANE_STAGES)
-    # default lane: preconfig -> lab -> start -> group -> register
+    # default lane: preconfig -> lab -> start -> MAC assign -> group -> register
     assert ztp.index("preconfig_ztp") < ztp.index("eve_lab")
-    assert ztp.index("eve_start") + 1 == ztp.index("orch_group")
+    assert ztp.index("eve_start") + 1 == ztp.index("mac_assign")
+    assert ztp.index("mac_assign") < ztp.index("ecv_register")
     assert ztp.index("orch_group") + 1 == ztp.index("ecv_register")
     # wizard lane: lab -> start -> register -> group (byte-identical)
     assert wizard.index("eve_start") + 1 == wizard.index("ecv_register")
