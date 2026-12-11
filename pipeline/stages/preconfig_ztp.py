@@ -104,6 +104,10 @@ from .orch_group import (
     GROUP_PARENT_NE_PK,
     _find_group,
 )
+# The AppExpress group list lives in ONE place (orch_extras owns it —
+# its association POST uses the same four names); the preconfig render
+# stages them per VSG "Post-approval behavior: merge".
+from .orch_extras import APPEXPRESS_GROUPS
 
 STAGE = "preconfig_ztp"
 
@@ -114,6 +118,41 @@ TEMPLATE_NAME = "ec_preconfig.jinja2"
 #: WAN shaping copied from the proven payloads
 #: (``spr1/payload-ec0N.json::modeIfs[*].applianceIPs[*].maxBW``).
 WAN_MAX_BW: dict[str, int] = {"inbound": 500000, "outbound": 100000}
+
+#: [VSG 085 "Pre-configuration", HA rule] "The UDP Port must be unique
+#: for each Edge HA Peer" — the Chicago redundant-site example carries
+#: 12010 on ECE-1 and 12020 on ECE-2 (standalone Boise: 12000).  The
+#: orch's own field reference agrees (``deploymentInfo.ipsecUdpPort``
+#: default 12000, "NOTE: If configuring EdgeHA ensure that the IPsec UDP
+#: port is configured with a unique value per peer").  Both peers
+#: defaulted to 12000 in the 2026-12-11 ORO1 run, which the UI showed as
+#: DUPLICATE IPsec UDP ports — Greg's finding #2.
+IPSEC_UDP_PORTS: dict[Appliance, int] = {"ec01": 12010, "ec02": 12020}
+
+#: [VSG 085] the WAN examples carry ``shapeInboundTraffic: true`` (the
+#: pyedgeconnect example template renders it on every deploymentInfo)
+#: — but THIS orch's preconfig validator REFUSES it: [live probe
+#: 2026-12-11, both ORO1 renders] HTTP 400 ``YAML invalid, Unrecognized
+#: field: "shapeInboundTraffic"`` (same finding as the 2026-12-08
+#: calibration).  The field is therefore deliberately NOT rendered —
+#: Greg's review item resolves to "the schema does not carry it", not
+#: to a render omission.
+SHAPE_INBOUND_TRAFFIC_REJECTED = True
+
+#: [GET /gms/appliance/preconfiguration/default, live 2026-12-11] the
+#: ``idsIpsConfig`` section is exactly ``mode`` + ``profile`` with the
+#: orch's OWN enum — ``['Off', 'IDS Only', 'IPS-Performant',
+#: 'IPS-Inline']`` (required strings, defaults ``Off`` / ``Default``).
+#: The manifest's ``ids_mode`` buckets map onto that enum 1:1
+#: (``ips_lookaside`` = the performant/look-aside path, ``ips_inline`` =
+#: inline).
+IDS_MODE_LABELS: dict[str, str] = {
+    "off": "Off",
+    "ids": "IDS Only",
+    "ips_lookaside": "IPS-Performant",
+    "ips_inline": "IPS-Inline",
+}
+IDS_PROFILE = "Default"
 
 #: ``spr1/payload-ec0N.json::sysConfig.zones`` — id 1 Trusted, id 2 Untrusted.
 LAN_ZONE = "Trusted"
@@ -182,7 +221,8 @@ def _environment() -> Environment:
 
 def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
                    next_hop: str = "", zone: str = WAN_ZONE,
-                   firewall_mode: str = "all", behind_nat: str = "none",
+                   firewall_mode: str = "statefulSNAT",
+                   behind_nat: str = "none",
                    bandwidth: bool = True, in_totals: bool = True,
                    intf_mode: str = "",
                    comment: str = "") -> dict[str, Any]:
@@ -477,6 +517,27 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             (ctx.manifest.get("business_intent_overlays") or [])
         ],
         "deployment_mode": DEPLOYMENT_MODE,
+        # [VSG 085 pre-configuration + orch field reference, live
+        # 2026-12-11] the three sections Greg's UI review found missing:
+        #   ipsecUdpPort      — UNIQUE per Edge HA peer (VSG: "The UDP
+        #                       Port must be unique for each Edge HA
+        #                       Peer"; both ORO1 boxes defaulted to
+        #                       12000 -> the UI's duplicate-port row)
+        #   shapeInboundTraffic — VSG WAN examples carry it, but this
+        #                       orch's validator 400s "Unrecognized
+        #                       field" (live probe 2026-12-11) — NOT
+        #                       rendered, see SHAPE_INBOUND_TRAFFIC_REJECTED
+        #   idsIpsConfig      — the orch's own enum, carrying the
+        #                       manifest's ids_mode
+        "ipsec_udp_port": IPSEC_UDP_PORTS[appliance],
+        "ids_ips_mode": IDS_MODE_LABELS.get(
+            str(ctx.manifest.get("ids_mode") or "off").strip().lower(),
+            IDS_MODE_LABELS["off"],
+        ),
+        "ids_ips_profile": IDS_PROFILE,
+        # [Greg finding #4] AppExpress groups — the SAME four names
+        # orch_extras associates (single source: APPEXPRESS_GROUPS).
+        "appexpress_groups": [str(name) for name in APPEXPRESS_GROUPS],
         # [Greg 2026-12-11 — "the preconfig doesn't need a VRRP
         # ipsla"] NO vrrp: / ipSlaRule: sections in the YAML: the
         # preconfig carries the cluster/HA shape (haConfig) and nothing
