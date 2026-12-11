@@ -232,11 +232,20 @@ def build_license_grant(ctx: BuildContext, appliance: Appliance) -> dict[str, An
         "boost": {"bandwidth": 0, "enable": False},
         "feature": feature,
     }
+    # [Live calibration 2026-12-11, ALP1 probes 36.NE/34.NE] the body
+    # carries NO "fx" wrapper: pyedgeconnect change_appliance_license
+    # posts {"license": {mini/plus/tier/boost/feature}} directly, and
+    # the LIVE proof — the same POST with the fx wrapper was accepted
+    # (200) through two full runs while licenseRequest.fx.feature
+    # stayed empty; the unwrapped body flipped it INSTANTLY on both
+    # boxes (reqValue 1, display EC-AS-UL).  The read shape keeps its
+    # fx nesting (licenses.fx / licenseRequest.fx) — only the WRITE
+    # body is flat.
     return {
         "method": "POST",
         "path": "/license/portal/ec",
         "query": {"nePk": ctx.ne_pk(appliance)},
-        "body": {"license": {"fx": license_fx}},
+        "body": {"license": license_fx},
     }
 
 

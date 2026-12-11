@@ -366,7 +366,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     # full-tier body POSTs 200 but never flips the licenseRequest)
     delta_ec01 = orch_extras.build_license_grant(ctx, "ec01")["body"]
     assert json.loads(seen[11]["body"]) == delta_ec01
-    assert json.loads(seen[11]["body"])["license"]["fx"]["tier"] == {}
+    assert json.loads(seen[11]["body"])["license"]["tier"] == {}
     assert json.loads(seen[14]["body"]) == \
         orch_extras.build_license_grant(ctx, "ec02")["body"]
     # template groups: the manifest's names, none existing
@@ -1043,9 +1043,13 @@ def test_license_wire_body_is_the_delta_not_the_full_request() -> None:
     grant's to set."""
     ctx = make_ctx()
     body = orch_extras.build_license_grant(ctx, "ec01")["body"]
-    fx = body["license"]["fx"]
-    assert fx["tier"] == {}
-    assert fx["feature"]["adv_sec_unlimited"] == {
+    # [live ALP1 2026-12-11] the WRITE body carries NO fx wrapper —
+    # pyedgeconnect change_appliance_license shape; the fx-wrapped
+    # body POSTs 200 and is silently ignored by the orch.
+    assert "fx" not in body["license"]
+    lic = body["license"]
+    assert lic["tier"] == {}
+    assert lic["feature"]["adv_sec_unlimited"] == {
         "reqValue": 1, "display": "EC-AS-UL"}
     # the GATE model is separate and full: manifest tier + feature
     desired = orch_extras.build_license_desired_fx(ctx, "ec01")["fx"]
