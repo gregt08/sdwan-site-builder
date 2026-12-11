@@ -49,6 +49,11 @@ CONNECTIVITY_URL = ORCH_BASE + "/thirdPartyServices/axis/connectivity"
 ASSOCIATION_URL = ORCH_BASE + "/thirdPartyServices/axis/applianceAssociation"
 INTERFACES_URL = ORCH_BASE + "/thirdPartyServices/axis/interfaces"
 LOCATIONS_URL = ORCH_BASE + "/thirdPartyServices/axis/locations"
+#: [2026-12-11, license fold] the PROVEN per-appliance license-change
+#: route (orch_extras build_license_grant) — NOT the disproven
+#: account-level /license/portal/appliance/ec/account/license two-step.
+LICENSE_URL = ORCH_BASE + "/license/portal/ec"
+LICENSE_READ_URL = ORCH_BASE + "/license/portal/appliance"
 
 #: The seven org-wide rows already enabled for OTHER sites (Towson /
 #: Yoder / Sunnyvale / Spring) — verbatim from the live lab read.
@@ -175,6 +180,56 @@ def deterministic_now(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(time, "time", lambda: NEW_NOW_MS / 1000.0)
 
 
+@pytest.fixture(autouse=True)
+def license_settle_is_instant(monkeypatch: pytest.MonkeyPatch):
+    """[2026-12-11, license fold] the folded grant's verify poll sleeps
+    LICENSE_SETTLE_INTERVAL_S BETWEEN attempts — a scripted readback that
+    never stages would otherwise burn the real 16 x 60 s budget inside a
+    unit test.  Zeroed here FIRST (before any test body runs): a wrong
+    script still fails loudly, it just never hangs."""
+    monkeypatch.setattr(swg_enable, "LICENSE_SETTLE_INTERVAL_S", 0.0)
+
+
+# ---------------------------------------------------- the license beat
+def staged_license_rows(ctx: BuildContext) -> list[dict[str, Any]]:
+    """``GET /license/portal/appliance`` rows that PASS the gate: the
+    desired ``licenseRequest.fx`` (manifest tier + the adv_sec feature
+    when the manifest asks for it), keyed by applianceId — the live
+    spelling orch_extras calibrated (``id`` is a hex PORTAL id)."""
+    tier = ctx.manifest.get("base_license_tier") or {}
+    feature: dict[str, Any] = {}
+    if ctx.manifest.get("advanced_security_license"):
+        feature["adv_sec_unlimited"] = {"reqValue": 1, "display": "EC-AS-UL"}
+    return [
+        {"applianceId": pk,
+         "licenseRequest": {"fx": {
+             "tier": {"display": str(tier.get("display") or ""),
+                      "bandwidth": int(tier.get("bandwidth") or 0)},
+             "feature": feature,
+         }}}
+        for pk in (SITE_NEPKS[app] for app in ctx.appliances)
+    ]
+
+
+def license_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
+    """The beat's scripted traffic per appliance, in dispatch order:
+    gate GET (nothing staged) -> grant POST ack -> verify GET (staged)."""
+    staged = staged_license_rows(ctx)
+    out: list[Any] = []
+    for _app in ctx.appliances:
+        out.append(ok([]))        # gate GET: not staged -> grant
+        out.append(ok({}))        # the grant POST ack
+        out.append(ok(staged))    # verify GET: staged on attempt 1
+    return tuple(out)
+
+
+def license_already_granted_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
+    """The gate says staged for BOTH appliances -> zero POSTs, one GET
+    each (the idempotent re-run path)."""
+    staged = staged_license_rows(ctx)
+    return tuple(ok(staged) for _app in ctx.appliances)
+
+
 # ============================================================== the gate
 def test_flag_off_skips_with_zero_calls(tmp_path: Path) -> None:
     fake = FakeTransport()
@@ -247,6 +302,7 @@ def test_connectivity_settle_poll_rides_the_transient_2(
         ok({}),                                      # the POST ack
         interfaces_configured(),
         locations([]),                               # orch builds async
+        *license_outcomes(ctx),                      # the folded grant beat
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
 
@@ -300,6 +356,7 @@ def test_union_preserves_other_sites_verbatim(tmp_path: Path) -> None:
         ok({}),                                      # the POST ack
         interfaces_configured(),
         locations([]),                               # orch builds async
+        *license_outcomes(ctx),                      # the folded grant beat
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
     assert result.ok is True, result.summary
@@ -341,6 +398,7 @@ def test_already_associated_is_a_fast_path_no_write(tmp_path: Path) -> None:
         association_rows(*current),                   # both present already
         interfaces_configured(),
         locations([]),
+        *license_outcomes(ctx),                      # the folded grant beat
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
     assert result.ok is True
@@ -378,6 +436,7 @@ def test_deployed_locations_report_the_gtwan_rows(tmp_path: Path) -> None:
                            for pk in site_pks)),
         interfaces_configured(),
         locations(rows),                             # the orch caught up
+        *license_outcomes(ctx),                      # the folded grant beat
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
     assert result.ok is True
@@ -426,6 +485,7 @@ def test_empty_interfaces_read_is_flagged_not_written(
         ok({}),
         ok([]),                                      # interfaces empty
         locations([]),
+        *license_outcomes(ctx),                      # the folded grant beat
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
     assert result.ok is True
@@ -438,3 +498,126 @@ def test_empty_interfaces_read_is_flagged_not_written(
     # nothing but the (flagged) read ever touches the interfaces path
     ifc_calls = [c for c in fake.seen if c["url"] == INTERFACES_URL]
     assert [c["method"] for c in ifc_calls] == ["GET"]
+
+
+# ============================================ the folded license grant
+def test_license_grant_posts_the_proven_delta_body(tmp_path: Path) -> None:
+    """[2026-12-11, license fold] NOT staged -> exactly one POST per
+    appliance on orch_extras' live-proven route
+    ``POST /license/portal/ec?nePk=``, with the delta body VERBATIM:
+    ``tier: {}`` (the preconfig's ``ecLicensing`` owns the tier) and no
+    feature when the manifest does not ask for adv-sec — then ONE
+    verify readback per appliance (staged on the first attempt, so the
+    bounded settle never sleeps)."""
+    from pipeline.stages.orch_extras import build_license_grant
+
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS),
+        ok({}),
+        interfaces_configured(),
+        locations([]),
+        *license_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+
+    grants = [c for c in fake.seen if c["method"] == "POST"
+              and c["url"].startswith(LICENSE_URL)]
+    assert [c["url"] for c in grants] == [
+        f"{LICENSE_URL}?nePk={SITE_NEPKS['ec01']}",
+        f"{LICENSE_URL}?nePk={SITE_NEPKS['ec02']}",
+    ]
+    for call, appliance in zip(grants, ("ec01", "ec02")):
+        # the body is orch_extras' builder output, byte-for-byte
+        assert json.loads(call["body"]) == \
+            build_license_grant(ctx, appliance)["body"]
+    body = json.loads(grants[0]["body"])
+    assert body["license"]["tier"] == {}     # preconfig's ecLicensing owns it
+    assert body["license"]["feature"] == {}  # no adv-sec in this manifest
+
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["license"]["path"] == "/license/portal/ec"
+    assert [entry["action"] for entry in detail["license"]["appliances"]] \
+        == ["granted", "granted"]
+    assert all(entry["verified"] and entry["verify_attempts"] == 1
+               for entry in detail["license"]["appliances"])
+    assert "license: 2 granted (verified)" in (result.summary or "")
+
+
+def test_license_already_granted_is_never_reissued(tmp_path: Path) -> None:
+    """The GET-FIRST gate: a staged readback skips the grant entirely —
+    ONE read per appliance and ZERO POSTs (orch_extras' rule: the paid
+    grant is never re-issued once staged)."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS),
+        ok({}),                                      # the POST ack
+        interfaces_configured(),
+        locations([]),
+        *license_already_granted_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+
+    assert [c for c in fake.seen if c["method"] == "POST"
+            and c["url"].startswith(LICENSE_URL)] == []
+    reads = [c for c in fake.seen if c["url"] == LICENSE_READ_URL]
+    assert len(reads) == 2          # ONE gate GET per appliance, no writes
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert [entry["action"] for entry in detail["license"]["appliances"]] \
+        == ["skipped", "skipped"]
+    assert all("never re-issued" in entry["reason"]
+               for entry in detail["license"]["appliances"])
+    assert "license: 2 already staged (grant never re-issued)" \
+        in (result.summary or "")
+
+
+def test_advanced_security_license_rides_the_adv_sec_feature(
+        tmp_path: Path) -> None:
+    """[manifest advanced_security_license=true] the grant body carries
+    ``adv_sec_unlimited`` with the WHITELISTED display ``EC-AS-UL``
+    (orch_extras calibration: any other display 200s and silently does
+    nothing), and the staged readback the gate/verify accept carries the
+    same feature."""
+    from pipeline.stages.orch_extras import build_license_grant
+
+    ctx = make_ctx(advanced_security_license=True)
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        association_rows(*OTHER_SITE_ROWS),
+        ok({}),
+        interfaces_configured(),
+        locations([]),
+        *license_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+
+    grants = [c for c in fake.seen if c["method"] == "POST"
+              and c["url"].startswith(LICENSE_URL)]
+    assert len(grants) == 2
+    for call, appliance in zip(grants, ("ec01", "ec02")):
+        body = json.loads(call["body"])
+        assert body == build_license_grant(ctx, appliance)["body"]
+        assert body["license"]["feature"] == {
+            "adv_sec_unlimited": {"reqValue": 1, "display": "EC-AS-UL"},
+        }
+    staged = staged_license_rows(ctx)
+    assert staged[0]["licenseRequest"]["fx"]["feature"]["adv_sec_unlimited"] \
+        == {"reqValue": 1, "display": "EC-AS-UL"}
+    assert "license: 2 granted (verified)" in (result.summary or "")

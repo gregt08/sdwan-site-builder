@@ -52,7 +52,7 @@ makes no calls at all.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -70,6 +70,27 @@ from .orch_deploy import (
 # The verified ``.enabled`` envelope reader — a missing envelope is a
 # LOUD refusal, never a blind POST over rows the merge must preserve.
 from .orch_extras import _sse_enabled
+# [2026-12-11, "orch_extras left the lane"] the adv-sec license-grant
+# beat FOLDS INTO THIS STAGE — every operand is orch_extras' own, single
+# source: the proven per-appliance body + route builder, the
+# licenseRequest readback gate, and the portal's ~15-minute settle
+# rhythm.  [ROUTE NOTE] orch_extras' module docstring still names the
+# account-level ``POST /license/portal/appliance/ec/account/license?nePk=``
+# — that two-step was DISPROVEN live (2026-12-08, run 0a54e125: both
+# POSTs answered 200 while the license readback never moved).
+# ``build_license_grant``'s route — ``POST /license/portal/ec?nePk=``
+# (pyedgeconnect ``change_appliance_license``) — is the one live-proven
+# to flip it, so this stage reuses the builder VERBATIM.
+from .orch_extras import (
+    _LICENSE_SETTLE_ATTEMPTS as LICENSE_SETTLE_ATTEMPTS,
+    _LICENSE_SETTLE_INTERVAL_S as LICENSE_SETTLE_INTERVAL_S,
+    _LICENSE_STAGE_PATH as LICENSE_STAGE_PATH,
+    _license_rows,
+    _license_staged,
+    _match_license_row,
+    build_license_desired_fx,
+    build_license_grant,
+)
 
 STAGE = "swg_enable"
 
@@ -109,6 +130,16 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "write POST the UNION (site rows appended, every other site's "
             "rows preserved verbatim) -> GET " + INTERFACES_PATH +
             " (record only) -> POST " + LOCATIONS_PATH + " (bare nePk list)"
+            " -> per appliance: GET /license/portal/appliance (skip gate)"
+            " -> [not staged] POST " + LICENSE_STAGE_PATH + "?nePk= -> "
+            "settle-verify GET (the adv-sec grant folded in from "
+            "orch_extras 2026-12-11)"
+        ),
+        "license_grant": (
+            "GET-first: an appliance whose licenseRequest already mirrors "
+            "the desired request is skipped (never re-granted); the "
+            "adv_sec_unlimited feature rides the body when "
+            "manifest.advanced_security_license is true"
         ),
         "gtwan_location": f"{ctx.code}{GTWAN_SUFFIX}",
         "ordering": "after orch_extras (reconciled nePks + deployed WAN "
@@ -282,6 +313,109 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     return StageResult(STAGE, True, [artifact], _execute_summary(detail))
 
 
+def _license_grant(io: StageIO, ctx: BuildContext,
+                   ne_pks: Mapping[Appliance, str]) -> dict[str, Any]:
+    """The adv-sec license grant, folded in from ``orch_extras``.
+
+    [2026-12-11, Greg] orch_extras left the ``preconfig_ztp`` lane, so
+    its license beat had no home — the SSE/SWG stage inherits it.  Every
+    operand is orch_extras' own (imported above, single source):
+
+    - **body + route** — :func:`orch_extras.build_license_grant`, the
+      live-proven ``POST /license/portal/ec?nePk=`` delta body (tier
+      stays ``{}`` — the preconfig's ``ecLicensing`` owns the tier);
+      the ``adv_sec_unlimited`` feature (``EC-AS-UL``) rides it when
+      ``manifest.advanced_security_license`` is true.
+    - **GET-first gate** — ``GET /license/portal/appliance`` read BEFORE
+      any write: a row whose ``licenseRequest`` already mirrors the
+      desired request is ``skipped`` and the grant is NEVER re-issued
+      (orch_extras' verification/idempotency gate, verbatim).
+    - **settle verify** — the portal grants on its ~15-minute sync
+      cycle, so a one-shot verify is a guaranteed false-failure; the
+      bounded poll (orch_extras' own attempt/interval constants, first
+      check BEFORE any sleep) only refuses when the budget is spent.
+
+    Raises ``ValueError`` for an unreadable/unexpected readback rather
+    than POSTing the paid grant blind.
+    """
+    entries: list[dict[str, Any]] = []
+    for appliance in ctx.appliances:
+        ne_pk = ne_pks[appliance]
+        request = build_license_desired_fx(ctx, appliance)
+        delta = build_license_grant(ctx, appliance)["body"]
+        raw = _call(io, "GET", "/license/portal/appliance")
+        rows = _license_rows(raw)
+        if not rows and raw not in ([], {}):
+            # e.g. a 200 error envelope or an unknown wrapper: reading it
+            # as "nothing staged" would blindly re-issue the paid grant.
+            raise ValueError(
+                f"unrecognized GET /license/portal/appliance payload "
+                f"({type(raw).__name__}) normalized to zero rows — "
+                f"refusing to re-issue the grant blind; inspect the "
+                f"readback and re-run"
+            )
+        matched = _match_license_row(rows, ne_pk)
+        if matched is not None:
+            current = matched.get("licenseRequest")
+            if current is not None and not isinstance(current, dict):
+                raise ValueError(
+                    f"license row for {appliance} ({ne_pk}) carries an "
+                    f"unrecognized licenseRequest shape "
+                    f"({type(current).__name__}) — refusing to re-issue "
+                    f"the grant blind; inspect GET /license/portal/"
+                    f"appliance and re-run"
+                )
+        if _license_staged(matched, request):
+            entries.append({
+                "appliance": appliance, "nePk": ne_pk, "action": "skipped",
+                "reason": "licenseRequest already staged/granted "
+                          "(verification gate — grant never re-issued)",
+            })
+            continue
+        _call(io, "POST", LICENSE_STAGE_PATH, params={"nePk": ne_pk},
+              json=delta, timeout=300.0)
+        verified = False
+        verify_attempts = 0
+        for attempt in range(LICENSE_SETTLE_ATTEMPTS):
+            if attempt:
+                # sleep BETWEEN attempts: an already-granted re-run is
+                # still a single GET with zero waits.
+                time.sleep(LICENSE_SETTLE_INTERVAL_S)
+            verify_attempts += 1
+            try:
+                verify = _license_rows(
+                    _call(io, "GET", "/license/portal/appliance"))
+            except Exception:
+                # a freshly-deployed box's tunnel bounces mid-activation:
+                # keep polling within the budget, never fail one bad read.
+                verify = []
+            if _license_staged(_match_license_row(verify, ne_pk), request):
+                verified = True
+                break
+        if not verified:
+            raise ValueError(
+                f"license grant for {appliance} ({ne_pk}) did not verify "
+                f"after {LICENSE_SETTLE_ATTEMPTS} readback(s) over "
+                f"~{int(LICENSE_SETTLE_ATTEMPTS * LICENSE_SETTLE_INTERVAL_S / 60)} min — "
+                f"GET /license/portal/appliance shows no "
+                f"licenseRequest.adv_sec_unlimited.reqValue == 1 for it "
+                f"(the portal grants on its ~15-minute sync cycle)"
+            )
+        entries.append({
+            "appliance": appliance, "nePk": ne_pk, "action": "granted",
+            "verified": True, "verify_attempts": verify_attempts,
+        })
+    return {
+        "path": LICENSE_STAGE_PATH,
+        "mode": "gate-then-grant",
+        "route_note": ("live-proven per-appliance license-change route "
+                       "(POST /license/portal/ec?nePk=) — the account-level "
+                       "two-step accepted the body but never flipped the "
+                       "license (orch_extras calibration 2026-12-08)"),
+        "appliances": entries,
+    }
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """The live lane: preflight -> reconcile -> read-merge-write -> the
     locations readback.  Every request goes through :meth:`StageIO.call`.
@@ -375,6 +509,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "write is expected, never a failure",
         "rows": rows,
     }
+
+    # ---- 6. adv-sec license grant (folded in from orch_extras) --------
+    # [2026-12-11] orch_extras left the preconfig_ztp lane, so its
+    # license beat had no home — the SSE stage inherits it (it already
+    # owns the nePk reconciliation the gate needs).  GET-first skip
+    # gate, proven route + body, bounded portal-settle verify.
+    license_detail = _license_grant(io, ctx, ne_pks)
+
     return {
         "stage": STAGE,
         "hpe_sse": True,
@@ -385,6 +527,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "association": association,
         "interfaces": interfaces,
         "locations": locations,
+        "license": license_detail,
     }
 
 
@@ -415,4 +558,14 @@ def _execute_summary(detail: Any) -> str:
     flag = detail["interfaces"].get("flag")
     if flag:
         parts.append("interfaces read empty/unset (flagged, not written)")
+    license_entries = detail.get("license", {}).get("appliances", [])
+    granted = sum(1 for entry in license_entries
+                  if entry["action"] == "granted")
+    skipped = sum(1 for entry in license_entries
+                  if entry["action"] == "skipped")
+    if granted:
+        parts.append(f"license: {granted} granted (verified)")
+    if skipped:
+        parts.append(f"license: {skipped} already staged "
+                     f"(grant never re-issued)")
     return "; ".join(parts)
