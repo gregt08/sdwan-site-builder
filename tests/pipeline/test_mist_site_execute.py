@@ -916,21 +916,59 @@ def test_execute_missing_hostname_fails_before_any_write(
 
 
 # ----------------------------------------------------- MAC gate refusals
-def test_execute_missing_manifest_macs_fails_before_any_call(
+def test_execute_missing_manifest_macs_derives_from_live_device_id(
         tmp_path: Path) -> None:
-    """The inventory gate matches BY MAC — a manifest without
-    ``appliance_macs`` fails BEFORE any live call."""
-    fake = FakeTransport()
+    """[ALP1 1c37c29b, zero-touch doctrine rule 14] a manifest without
+    ``appliance_macs`` is a SPEC GAP, never a run-blocker: the stage
+    proceeds and DERIVES each box's MAC from its own mist/status
+    registration deviceId after the apply, then matches inventory rows
+    exactly as it would with manifest-entered MACs."""
+    ctx = make_ctx(with_macs=False)
+    fake = FakeTransport().add(*happy_outcomes(ctx))
     io = make_io(tmp_path, fake)
-    result = mist_site.run(make_ctx(with_macs=False), io)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []      # every scripted call consumed
+    detail = json.loads(
+        (tmp_path / "out" / "mist-site-execute.json").read_text())
+    mac_detail = detail["mist_device_ids"]
+    assert len(mac_detail) == 2
+    for entry in mac_detail:
+        assert entry["manifest_mac"] is None
+        assert entry["live_device_id"] in (MAC01, MAC02)
+        assert "zero-touch derivation" in entry["resolution"]
+
+
+def test_execute_missing_manifest_macs_refuses_without_device_id(
+        tmp_path: Path) -> None:
+    """Manifest-less AND the box reports no registration deviceId ->
+    loud refusal BEFORE the inventory poll — the builder never guesses
+    a MAC (skill rule 8); enabling Mist and re-running is the path."""
+    no_reg = {"isMistSupported": True, "stages": [
+        {"id": "wanAssuranceEnabled", "status": "success"}]}
+    ctx = make_ctx(with_macs=False)
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),          # GET /appliance tree join
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),                      # broadcastCli
+        ok(INVENTORY_PRE_REG),         # adopted-gate read
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),                      # apply ec01
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),                      # apply ec02
+        ok(no_reg), ok(no_reg),       # mist/status: no deviceId
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "appliance_macs" in result.summary
+    assert "no MAC" in result.summary
     assert "never guesses" in result.summary
-    assert fake.seen == []          # not even the approved read
-    assert io.calls == []
-    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
 
 def test_execute_redundant_apply_500_is_a_skip(
