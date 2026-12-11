@@ -215,6 +215,19 @@ class SiteInput(BaseModel):
     base_license_tier: str = "Unlimited"
     wan_labels: WanLabels = Field(default_factory=WanLabels)
 
+    #: ECOS version pin (ALP1 live 2026-12-11): optional full build string
+    #: exactly as ``GET /release`` -> ``vxoabuilds[].version`` spells it
+    #: (e.g. ``9.7.2.1_110353``).  Renders into the preconfig's
+    #: ``applianceInfo.softwareVersion`` so the Orchestrator upgrades
+    #: fresh appliances at FIRST approval, and gates mist_site's join
+    #: until the active build reaches it.  Optional -- an unset site
+    #: keeps rendering a byte-identical manifest (key emitted only when
+    #: set, never as a null -- same contract as ``appliance_tags``).
+    #: Before this field the app SILENTLY DROPPED a client-supplied
+    #: ``ecos_version`` on every save (no schema field), erasing a pin
+    #: patched into the stored manifest by hand.
+    ecos_version: str = ""
+
     #: Per-appliance Cloud Portal tags (issue #33 chunk-3 contract): the
     #: execute-only manifest key ``appliance_tags`` maps each appliance
     #: code to the tag staged on that EC-V in the Cloud Portal.  Optional
@@ -555,6 +568,11 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
         "template_groups": [
             g.strip() for g in site.template_groups if str(g).strip()
         ],
+        # ECOS pin (same emission rule as appliance_tags): key present
+        # ONLY when set -- an unset site renders the byte-identical
+        # manifest it always did.
+        **({"ecos_version": site.ecos_version.strip()}
+           if site.ecos_version.strip() else {}),
         "base_license_tier": {
             "display": site.base_license_tier,
             "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),
@@ -721,6 +739,10 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         "template_groups": [
             g.strip() for g in site.template_groups if str(g).strip()
         ],
+        # ECOS pin (same emission rule as the legacy builder): key
+        # present ONLY when set.
+        **({"ecos_version": site.ecos_version.strip()}
+           if site.ecos_version.strip() else {}),
         "base_license_tier": {
             "display": site.base_license_tier,
             "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),
