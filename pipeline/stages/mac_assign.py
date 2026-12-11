@@ -24,7 +24,11 @@ day — this is ground truth, not a derivation):
 - **One read = pool + target state**: ``show interfaces``'s
   ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
   ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
-  target's current ``HW address:`` (``Unassigned`` or set).
+  target's current ``HW address:`` (``Unassigned`` or set).  The LIVE
+  block format (fresh ec02 capture, ground truth) is a ``Interface
+  <name> state`` header at column zero with every field indented
+  (``   HW address:         52:01:00:02:16:00``) — the parser was
+  first calibrated against an IMAGINED header and parsed zero blocks.
 - **Targets** are ``mgmt0`` plus the deployment's own distinct ifNames
   (ORO1: lan0, wan0, wan1), mapped POSITIONALLY onto the pool:
   mgmt0=eth0, lan0=eth1, wan0=eth2, wan1=eth3.  A target that already
@@ -111,57 +115,46 @@ REBOOT_WAIT_INTERVAL_S = 10.0
 #: polled for ``login:``.
 REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
 
-#: One ``HW address:`` line (live shapes ``  HW address: 52:01:00:01:16:00``
-#: and ``  HW address: Unassigned``).
-_HW_ADDR_RE = re.compile(r"HW\s+address\s*:\s*(\S+)", re.IGNORECASE)
+#: [LIVE ground truth — fresh ec02 capture 2026-12-11] ``show
+#: interfaces`` names every block ``Interface <name> state`` — capital
+#: ``I`` at COLUMN ZERO, trailing `` state`` — with every field
+#: INDENTED under it, e.g. ``   HW address:         52:01:00:02:16:00``.
+#: The parser was originally calibrated against an IMAGINED header
+#: (``eth0`` / ``Interface: eth0`` at line start), which parsed ZERO
+#: blocks on the live box.
+_BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$")
+
+#: One indented ``HW address:`` field line inside a block — the value
+#: is the interface's current MAC (``52:01:00:02:16:00``) or the
+#: literal ``Unassigned`` (fresh-box targets) / ``N/A`` (loopback).
+_HW_ADDR_RE = re.compile(r"^\s*HW\s+address\s*:\s*(\S+)", re.IGNORECASE)
 
 
 # ------------------------------------------------------------- parsing
-def _block_name(line: str, names: tuple[str, ...]) -> str | None:
-    """The interface a ``show interfaces`` block-header line names.
-
-    Accepts the live header spellings — ``eth0``, ``Interface: eth0``,
-    ``eth0:`` — and falls back to a trailing name (``Interface Name:
-    eth0``).  A name must END its token (``eth0.100`` never names
-    ``eth0``), and a ``HW address:`` line never names anything (it is
-    the value line, not a header).
-    """
-    text = line.strip()
-    if not text or _HW_ADDR_RE.search(text):
-        return None
-    for name in names:
-        if re.match(rf"^(?:interface\s*:?\s*)?{re.escape(name)}(?:$|[\s:])",
-                    text, re.IGNORECASE):
-            return name
-    for name in names:
-        if re.search(rf"(?<![\w.]){re.escape(name)}\s*$", text,
-                     re.IGNORECASE):
-            return name
-    return None
-
-
 def _parse_show_interfaces(text: str, names: tuple[str, ...]
                            ) -> dict[str, str]:
-    """``{interface: HW address}`` from one ``show interfaces`` dump.
+    """``{interface: HW address}`` from one live ``show interfaces`` dump.
 
-    Each block names its interface on the line ABOVE its
-    ``HW address:`` line; the NEAREST preceding naming line wins and
-    the FIRST reading of a name is kept (a later summary line can never
-    overwrite a block).  A name the dump never mentions is simply
-    absent — the caller reads that as Unassigned.
+    Walks the dump linearly: a line matching the LIVE block header
+    (``Interface <name> state``) opens that block, and the block's
+    first indented ``HW address:`` line closes it with the value.  Only
+    ``names`` is recorded (the pool ``eth0..eth3`` plus the targets)
+    and only the FIRST reading of a name is kept; a name the dump never
+    mentions is simply absent — the caller reads that as Unassigned.
     """
     lines = text.splitlines()
     found: dict[str, str] = {}
-    for index, line in enumerate(lines):
-        match = _HW_ADDR_RE.search(line)
-        if not match:
+    current: str | None = None
+    for line in lines:
+        header = _BLOCK_RE.match(line)
+        if header:
+            current = header.group(1)
             continue
-        value = match.group(1)
-        for candidate in (line, *reversed(lines[:index])):
-            name = _block_name(candidate, names)
-            if name is not None:
-                found.setdefault(name, value)
-                break
+        if current is None or current in found or current not in names:
+            continue
+        value = _HW_ADDR_RE.match(line)
+        if value:
+            found[current] = value.group(1)
     return found
 
 
@@ -401,6 +394,12 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _wait_for_login(host, port, appliance)
 
         # ---- readback: re-login -> show interfaces -> verify --------
+        # [ec01 proof] the verify NEVER re-derives the pool: once a
+        # target absorbs an eth MAC its own block can carry it while the
+        # eth0 block is gone from the dump.  The comparison is against
+        # ``written`` — the SET phase's RECORDED map, carried across the
+        # reboot in this flow.  A pre-set target (never written) must
+        # still read a valid MAC, never ``Unassigned``.
         session, _login_evidence, _prompt_evidence = _console_login(
             host, port, appliance)
         phase = "verify"
