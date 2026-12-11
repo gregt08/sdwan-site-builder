@@ -818,10 +818,11 @@ PRECONFIG_STAGES = [name for name in STAGE_ORDER
 
 def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
     """Script the eve_start seams for a build-level execute test: the
-    lab is ALREADY UP (every node status 2 + the STEM alive in ps), so
-    the stage proves console readiness, makes ZERO start calls, and
-    adds exactly 10 ledger records (login, node map, STEM, 3 port
-    greps, 3 telnet probes, logout)."""
+    lab is ALREADY UP (every node status 2 AND its own line present in
+    the full-ps read), so the stage proves console readiness, makes
+    ZERO start calls and ZERO phantom stops, and adds exactly 10 ledger
+    records (login, node map, full-ps, 3 port greps, 3 telnet probes,
+    logout)."""
     from pipeline.stages import eve_start
 
     monkeypatch.setenv("EVE_API_USER", "fake-eve-api-user-chunk11")
@@ -851,12 +852,18 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def ssh_exec(command: str, *, timeout: float = 90.0
                  ) -> tuple[int, str, str]:
-        if command.startswith("ps -eo args | grep -iF -e"):
-            return 0, "3\n", ""
+        nodes = (("Spring-Taylor-ecv01", 51701),
+                 ("Spring-Taylor-ecv02", 51702),
+                 ("Spring-Taylor-vEX", 51703))
+        if command == ("ps -eo args | grep qemu_wrapper "
+                       "| grep -v grep || true"):
+            # the ONE tolerant full-ps read: the FULL multi-line ps text
+            # (never a wc count) — every node carries its own line, so
+            # the per-node liveness gate reads the lab as up
+            return 0, "".join(f"qemu_wrapper -t {name} -C {port}\n"
+                              for name, port in nodes), ""
         if "qemu_wrapper" in command:
-            for name, port in (("Spring-Taylor-ecv01", 51701),
-                               ("Spring-Taylor-ecv02", 51702),
-                               ("Spring-Taylor-vEX", 51703)):
+            for name, port in nodes:
                 if name in command:
                     return 0, f"qemu_wrapper -t {name} -C {port}\n", ""
         return 0, "", ""
