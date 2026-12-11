@@ -73,6 +73,11 @@ def apply_url(ne_pk: str) -> str:
     return ORCH_BASE + f"/appliance/rest?nePk={ne_pk}&url=mist%2Fregistration"
 
 
+def ecos_url(ne_pk: str) -> str:
+    """[2026-12-11] the ECOS gate read per appliance (softwareVersions)."""
+    return ORCH_BASE + f"/appliancesSoftwareVersions?nePk={ne_pk}&cached=false"
+
+
 def status_url(ne_pk: str) -> str:
     """[2026-12-10] the live deviceId reconciliation read per appliance."""
     return ORCH_BASE + f"/appliance/rest?nePk={ne_pk}&url=mist%2Fstatus"
@@ -275,6 +280,23 @@ YODER_ROW: dict[str, Any] = {
 
 SITES_CURRENT: list[dict[str, Any]] = [YODER_ROW]
 
+#: ECOS gate reply: the ACTIVE partition's build (Mist-capable 9.7.x
+#: — live shape from GET /appliancesSoftwareVersions?nePk=..&cached=false).
+SOFTWARE_VERSIONS: list[dict[str, Any]] = [
+    {"partition": 1, "build_version": "9.7.2.1_110353", "active": True,
+     "next_boot": True, "fallback_boot": False},
+    {"partition": 2, "build_version": "9.6.4.1_107377", "active": False,
+     "next_boot": False, "fallback_boot": True},
+]
+
+#: Same reply with the boxes still on the lab image (pre-upgrade state).
+SOFTWARE_VERSIONS_OLD: list[dict[str, Any]] = [
+    {"partition": 1, "build_version": "9.6.4.1_107377", "active": True,
+     "next_boot": False, "fallback_boot": False},
+    {"partition": 2, "build_version": "9.6.4.1_107377", "active": False,
+     "next_boot": True, "fallback_boot": True},
+]
+
 #: Live inventory: a foreign assigned ECV + both site MACs present but
 #: unassigned (one row with site_id null, one without the key at all).
 #: Inventory BEFORE the registration apply: no site MACs adopted yet.
@@ -314,6 +336,8 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     return (
         ok(approved_rows()),               # 1 GET /appliance/approved
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),             # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),             # ECOS gate ec02 (new)
         ok(SITES_CURRENT),                 # 2 sites gate GET
         ok({"id": SITE_ID, "name": ctx.name}),   # 3 create POST
         ok([YODER_ROW, site_row(ctx)]),    # 4 readback GET
@@ -336,6 +360,8 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     return (
         ok(approved_rows()),               # 1 GET /appliance/approved
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),             # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),             # ECOS gate ec02 (new)
         ok([YODER_ROW, site_row(ctx)]),    # 2 sites gate — found
         ok(True),                          # 3 broadcastCli ([U] re-dispatch)
         ok(INVENTORY_ASSIGNED),            # 4 adopted-gate: MACs present
@@ -368,7 +394,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     echo_body = json.dumps(
         {"error": "bad request", "code": JWT_EC01}).encode("utf-8")
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:8],       # approved .. code ec01
+        *happy_outcomes(ctx)[:10],      # approved .. code ec01
         http_error(400, echo_body),    # apply ec01 — echoes the code
     )
     io = make_io(tmp_path, fake)
@@ -382,7 +408,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     assert_no_jwt_leak(result.summary, json.dumps(io.calls))
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
     # ec02 was never dispatched (stop-on-failure)
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 11
     assert fake.outcomes == []
 
 
@@ -394,6 +420,8 @@ def test_execute_sites_mixed_rows_refuse_before_create(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok([YODER_ROW, "garbage"]),    # sites gate — unreadable row
         ok({"id": SITE_ID}),           # the create POST — never reached
     )
@@ -404,7 +432,7 @@ def test_execute_sites_mixed_rows_refuse_before_create(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "sites" in result.summary
-    assert len(fake.seen) == 3         # nothing after the gate GET
+    assert len(fake.seen) == 5         # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -414,7 +442,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     any PUT (silently dropping it could clobber assignment state)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:11],     # approved .. apply ec02
+        *happy_outcomes(ctx)[:13],     # approved .. apply ec02
         ok(mist_status(MAC01)),         # live deviceId ec01 (new)
         ok(mist_status(MAC02)),         # live deviceId ec02 (new)
         ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
@@ -427,7 +455,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "inventory" in result.summary
-    assert len(fake.seen) == 14        # nothing after the gate GET
+    assert len(fake.seen) == 16        # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -446,6 +474,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert [(call["method"], call["url"]) for call in seen] == [
         ("GET", APPROVED_URL),
         ("GET", ORCH_BASE + "/appliance"),   # tree nePk join (new)
+        ("GET", ecos_url("19.NE")),    # ECOS gate ec01 (new)
+        ("GET", ecos_url("20.NE")),    # ECOS gate ec02 (new)
         ("GET", SITES_URL),            # guarded-create gate
         ("POST", SITES_URL),           # create
         ("GET", SITES_URL),            # readback (proven Phase 5 recipe)
@@ -462,38 +492,38 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     ]
     # provider routing: mist calls carry the Mist token header, the
     # orch-routed onboarding calls the X-Auth-Token header
-    assert seen[2]["headers"]["authorization"] == \
+    assert seen[4]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"
-    assert seen[5]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
-    assert seen[6]["headers"]["authorization"] == \
+    assert seen[7]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
+    assert seen[8]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"   # adopted-gate read: mist-routed
 
     # ---- bodies: the site-create body is exactly the artifact's ------
-    assert json.loads(seen[3]["body"]) == \
+    assert json.loads(seen[5]["body"]) == \
         mist_site.build_site_create(ctx)["body"]
     # broadcastCli: reconciled nePks + the single managed-CLI command
-    assert json.loads(seen[5]["body"]) == {
+    assert json.loads(seen[7]["body"]) == {
         "nePks": ["19.NE", "20.NE"], "cmdList": ["hpe-integration mist enable"]}
     # registration apply: the FRESH JWT value (transits the transport
     # only — the ledger never records request bodies)
-    assert json.loads(seen[8]["body"]) == {"code": JWT_EC01}
-    assert json.loads(seen[10]["body"]) == {"code": JWT_EC02}
+    assert json.loads(seen[10]["body"]) == {"code": JWT_EC01}
+    assert json.loads(seen[12]["body"]) == {"code": JWT_EC02}
     # inventory assign: op/site_id/mac12s, only the unassigned pair
-    assert json.loads(seen[14]["body"]) == {
+    assert json.loads(seen[16]["body"]) == {
         "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
 
     # ---- ledger: contiguous seqs, all ok, selective nePk_source ------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 16))
+    assert [call["seq"] for call in calls] == list(range(1, 18))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]    # the reconciliation reads
     assert "nePk_source" not in calls[1]    # (approved list + tree join)
-    for index in (2, 3, 4, 6, 11, 12, 13, 14):  # mist-site calls
+    for index in (2, 3, 4, 5, 6, 8, 13, 14, 15, 16):  # mist-site calls
         assert "nePk_source" not in calls[index]
-    assert calls[5]["nePk_source"] == "allocated"    # broadcastCli
-    assert calls[8]["nePk_source"] == "allocated"   # apply ec01
-    assert calls[10]["nePk_source"] == "allocated"   # apply ec02
-    assert calls[3]["response_id"] == SITE_ID       # id_field lift
+    assert calls[7]["nePk_source"] == "allocated"    # broadcastCli
+    assert calls[10]["nePk_source"] == "allocated"   # apply ec01
+    assert calls[12]["nePk_source"] == "allocated"   # apply ec02
+    assert calls[5]["response_id"] == SITE_ID       # id_field lift
     # the ledger stores NO request bodies at all — the apply JWT never
     # had a place to leak into
     for call in calls:
@@ -561,6 +591,8 @@ def test_registration_code_value_never_recorded(tmp_path: Path) -> None:
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -603,6 +635,8 @@ def test_registration_code_missing_fails_without_echoing_payload(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -620,7 +654,7 @@ def test_registration_code_missing_fails_without_echoing_payload(
     assert "authBlob" in result.summary       # key NAME, never the value
     assert secret_shaped not in result.summary
     assert secret_shaped not in json.dumps(io.calls)
-    assert len(fake.seen) == 8
+    assert len(fake.seen) == 10
     assert fake.outcomes == [ok(True)]        # apply never consumed
 
 
@@ -643,6 +677,8 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert [(call["method"], call["url"]) for call in seen] == [
         ("GET", APPROVED_URL),
         ("GET", ORCH_BASE + "/appliance"),   # tree nePk join (new)
+        ("GET", ecos_url("19.NE")),    # ECOS gate ec01 (new)
+        ("GET", ecos_url("20.NE")),    # ECOS gate ec02 (new)
         ("GET", SITES_URL),
         ("POST", BROADCAST_URL),
         ("GET", INVENTORY_URL),   # adopted-gate read (new)
@@ -681,6 +717,8 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx, timezone="Europe/Paris",
@@ -696,7 +734,7 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert "timezone" in result.summary
     assert "latlng.lat" in result.summary
     assert "expected 'America/Chicago'" in result.summary
-    assert len(fake.seen) == 5
+    assert len(fake.seen) == 7
     assert fake.outcomes == [ok(True)]
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
@@ -712,6 +750,8 @@ def test_execute_existing_site_drift_is_converged_by_put(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok([YODER_ROW, stale]),
         ok(True),             # PUT /sites/{id} — the converge
         ok([YODER_ROW, fresh]),  # re-GET after the PUT
@@ -749,6 +789,8 @@ def test_execute_existing_site_mismatch_fails_naming_field(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok([YODER_ROW, stale]),
         ok(True),             # PUT /sites/{id} — the converge attempt
         ok([YODER_ROW, stale]),  # re-GET: the drift SURVIVED the PUT
@@ -759,8 +801,8 @@ def test_execute_existing_site_mismatch_fails_naming_field(
     assert result.ok is False
     assert "address" in result.summary
     assert "readback-compare FAILED" in result.summary
-    # three reads + one write: reconcile x2, sites GET, PUT, sites GET
-    assert len(fake.seen) == 5
+    # reconcile x2 + ECOS gate x2 + sites GET, PUT, sites GET
+    assert len(fake.seen) == 7
 
 
 # ------------------------------------------------------- reconciliation
@@ -771,6 +813,8 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     fake = FakeTransport().add(
         ok(approved_rows(ec01_pk="31.NE", ec02_pk="32.NE")),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -792,15 +836,15 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     seen = fake.seen
     all_text = json.dumps([call["url"] for call in seen])
     assert "19.NE" not in all_text and "20.NE" not in all_text
-    assert seen[8]["url"] == apply_url("31.NE")
-    assert seen[10]["url"] == apply_url("32.NE")
+    assert seen[10]["url"] == apply_url("31.NE")
+    assert seen[12]["url"] == apply_url("32.NE")
     # the live deviceId reads ride the RECONCILED nePks too (new)
-    assert seen[11]["url"] == status_url("31.NE")
-    assert seen[12]["url"] == status_url("32.NE")
-    assert json.loads(seen[5]["body"])["nePks"] == ["31.NE", "32.NE"]
+    assert seen[13]["url"] == status_url("31.NE")
+    assert seen[14]["url"] == status_url("32.NE")
+    assert json.loads(seen[7]["body"])["nePks"] == ["31.NE", "32.NE"]
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled"
-               for call in (calls[5], calls[8], calls[10]))
+               for call in (calls[7], calls[10], calls[12]))
     detail = mist_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0]["nePk_source"] == "reconciled"
     assert detail["registration"][1]["nePk"] == "32.NE"
@@ -822,6 +866,8 @@ def test_execute_live_device_id_beats_drifted_manifest_mac(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -865,6 +911,8 @@ def test_execute_phone_home_settle_poll_retries_until_present(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -984,6 +1032,8 @@ def test_execute_redundant_apply_500_is_a_skip(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1024,6 +1074,8 @@ def test_execute_mac_not_in_inventory_fails_no_put(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1045,7 +1097,7 @@ def test_execute_mac_not_in_inventory_fails_no_put(
     assert result.summary.startswith("ValueError:")
     assert "not in GET /orgs/{org}/inventory after" in result.summary
     assert MAC02 in result.summary
-    assert len(fake.seen) == 14
+    assert len(fake.seen) == 16
     assert fake.outcomes == [ok(True)]
 
 
@@ -1057,6 +1109,8 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1078,7 +1132,7 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     assert result.ok is False
     assert "refusing to steal" in result.summary
     assert "site-yoder" in result.summary
-    assert len(fake.seen) == 14
+    assert len(fake.seen) == 16
 
 
 # ------------------------------------------------- shape refusals (gates)
@@ -1089,6 +1143,8 @@ def test_execute_unrecognized_sites_shape_never_creates(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok({"weird": 1}),   # sites GET — unknown envelope
         ok(True),           # the POST — never reached
     )
@@ -1098,7 +1154,7 @@ def test_execute_unrecognized_sites_shape_never_creates(
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "refusing to create blind" in result.summary
-    assert len(fake.seen) == 3
+    assert len(fake.seen) == 5
     assert fake.outcomes == [ok(True)]
 
 
@@ -1109,6 +1165,8 @@ def test_execute_unrecognized_inventory_shape_never_puts(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1128,7 +1186,7 @@ def test_execute_unrecognized_inventory_shape_never_puts(
 
     assert result.ok is False
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 14
+    assert len(fake.seen) == 16
     assert fake.outcomes == [ok(True)]
 
 
@@ -1142,6 +1200,8 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1154,11 +1214,11 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
     assert result.summary.startswith("ServerError:")
     assert "HTTP 500" in result.summary
     assert "orch exploded" in result.summary
-    assert len(fake.seen) == 6
+    assert len(fake.seen) == 8
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, True, True, True, False]
-    assert calls[5]["stage"] == "mist_site"
-    assert calls[5]["nePk_source"] == "allocated"
+    assert [call["ok"] for call in calls] == [True, True, True, True, True, True, True, False]
+    assert calls[7]["stage"] == "mist_site"
+    assert calls[7]["nePk_source"] == "allocated"
     # dry-run-style artifacts stay on disk; the execute one does not
     assert (tmp_path / "out" / "mist-site-create.json").exists()
     assert (tmp_path / "out" / "ecv-mist-enable.json").exists()
@@ -1317,7 +1377,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +1: orch_extras GET /appliance tree join (2026-12-08)
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
     # +2: mist_site live deviceId reads x2 (2026-12-10)
-    assert report["landed_calls"] == 74
+    assert report["landed_calls"] == 76
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1330,7 +1390,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 74   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 76   # +1: verify orch-swg SSE read
                                    # +1: orch_deploy activation gate read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
@@ -1364,6 +1424,8 @@ def test_execute_failure_mid_run_via_run_build(
         # ---- mist_site: approved + sites gate + create + readback ----
         ok(approved_rows()),
         ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec01 (new)
+        ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1393,16 +1455,16 @@ def test_execute_failure_mid_run_via_run_build(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    assert report["landed_calls"] == 51
+    assert report["landed_calls"] == 53
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 53))
-    assert calls[51]["stage"] == "mist_site"
-    assert calls[51]["ok"] is False
-    assert calls[51]["nePk_source"] == "allocated"
+    assert [call["seq"] for call in calls] == list(range(1, 55))
+    assert calls[53]["stage"] == "mist_site"
+    assert calls[53]["ok"] is False
+    assert calls[53]["nePk_source"] == "allocated"
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
-    assert len(fake.seen) == 52
+    assert len(fake.seen) == 54
     # no secret VALUE ever reaches the report
     report_text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in report_text
@@ -1531,3 +1593,102 @@ def test_site_and_inventory_row_shapes() -> None:
         mist_site._inventory_rows({"unexpected": "shape"})
     with pytest.raises(ValueError, match="refusing to PUT blind"):
         mist_site._inventory_rows({})
+
+# ---------------------------------------------------------- ECOS gate
+def test_ecos_gate_unpinned_old_build_fails_fast_naming_action(
+        tmp_path: Path) -> None:
+    """No pin + a 9.6.x lab build -> the named operator action, never
+    the orch's raw 404 NotFound."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS_OLD),  # ECOS gate ec01 — still 9.6.4.1
+        ok(SOFTWARE_VERSIONS_OLD),  # ECOS gate ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "runs ECOS 9.6.4.1_107377 which has no Mist app" in result.summary
+    assert "pin ecos_version" in result.summary
+    assert "opt-in appliance_upgrade stage" in result.summary
+    # the refusal fires on ec01's read — ec02's scripted gate reply is
+    # left unconsumed
+    assert len(fake.seen) == 3
+    assert len(fake.outcomes) == 1
+
+
+def test_ecos_gate_pinned_below_pin_settle_expires_naming_recovery(
+        tmp_path: Path, monkeypatch) -> None:
+    """Pinned + still below the pin -> settle-polls the budget, then
+    names the opt-in recovery stage (never the raw 404)."""
+    monkeypatch.setattr(mist_site, "ECOS_SETTLE_BUDGET_S", 0.0)
+    monkeypatch.setattr(mist_site, "ECOS_SETTLE_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    ctx.manifest["ecos_version"] = "9.7.2.1_110353"
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS_OLD),  # ECOS gate ec01 — below pin
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "still runs ECOS 9.6.4.1_107377" in result.summary
+    assert ("the pinned upgrade (ecos_version 9.7.2.1_110353) "
+            "did not land") in result.summary
+    assert "opt-in appliance_upgrade stage" in result.summary
+    # a 0s budget expires after the FIRST below-pin read
+    assert len(fake.seen) == 3
+
+
+def test_ecos_gate_pinned_settles_through_upgrade_then_proceeds(
+        tmp_path: Path, monkeypatch) -> None:
+    """Pinned + below -> the upgrade lands mid-settle -> the stage
+    proceeds through the whole happy chain (the zero-touch run shape)."""
+    monkeypatch.setattr(mist_site, "ECOS_SETTLE_BUDGET_S", 60.0)
+    monkeypatch.setattr(mist_site, "ECOS_SETTLE_INTERVAL_S", 0.0)
+    ctx = make_ctx()
+    ctx.manifest["ecos_version"] = "9.7.2.1_110353"
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok(SOFTWARE_VERSIONS_OLD),  # gate ec01 poll 1 — upgrade in flight
+        ok(SOFTWARE_VERSIONS),      # gate ec01 poll 2 — landed
+        ok(SOFTWARE_VERSIONS),      # gate ec02 — already landed
+        *happy_outcomes(ctx)[4:],   # sites gate onward
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    detail = mist_detail(tmp_path)
+    assert detail["ecos_gate"]["pin"] == "9.7.2.1_110353"
+    checked = {(row["appliance"], row["active"])
+                for row in detail["ecos_gate"]["checked"]}
+    assert checked == {("ec01", "9.7.2.1_110353"),
+                       ("ec02", "9.7.2.1_110353")}
+
+
+def test_ecos_gate_unreadable_versions_falls_through(
+        tmp_path: Path) -> None:
+    """An unreadable softwareVersions reply never gates the stage —
+    the downstream mist calls surface their own errors."""
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),  # GET /appliance tree join (new)
+        ok({"unexpected": "shape"}),  # gate ec01 — unreadable
+        ok(None),                     # gate ec02 — unreadable
+        *happy_outcomes(ctx)[4:],     # sites gate onward
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []

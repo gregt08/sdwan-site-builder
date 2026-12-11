@@ -256,6 +256,27 @@ def build_vex_device_rename(ctx: BuildContext) -> dict[str, Any]:
 #: ``_mist_device_id``).
 _APPLIANCE_MACS_KEY = "appliance_macs"
 
+#: ECOS gate (ALP1 live 2026-12-11): an EC-V cannot join Mist until its
+#: ECOS upgrade has actually finished.  The preconfig-pinned upgrade
+#: (``applianceInfo.softwareVersion``, manifest ``ecos_version``) fires
+#: at FIRST approval and is ASYNC — image download + install + reboot
+#: took 15-25 min live — so a pinned-but-below build SETTLE-POLLS this
+#: budget before any mist REST call (same doctrine as orch_deploy's
+#: RB_SETTLE restart gate) instead of failing a run whose upgrade is
+#: still in flight.  Module-level so tests monkeypatch them to 0.
+ECOS_SETTLE_BUDGET_S = 1800.0
+ECOS_SETTLE_INTERVAL_S = 60.0
+
+#: The oldest ECOS train that carries the Mist app (live-proven:
+#: 9.6.4.1 answers ``Cannot GET/POST mist/status`` and rejects
+#: ``hpe-integration`` on the console; 9.7.x serves both).
+_MIST_CAPABLE_VERSION = (9, 7)
+
+#: Per-call read budget for ``appliancesSoftwareVersions`` — the
+#: slow-orch family doctrine (PR #143): read budget must exceed the
+#: server's processing, and the family is budgeted together.
+ECOS_READ_BUDGET_S = 300.0
+
 #: [Live 2026-12-10, run f9b6d5ca] the EC-V phones home to Mist minutes
 #: after the registration apply; the inventory gate SETTLE-POLLS within
 #: this budget instead of failing the run on a race (the boxes appeared
@@ -460,6 +481,115 @@ def _call(io: StageIO, ne_pk_source: str, provider: str, method: str,
             record["nePk_source"] = ne_pk_source
 
 
+def _version_tuple(build: Any) -> tuple[int, ...]:
+    """Numeric version tuple from a build string.
+
+    ``"9.7.2.1_110353"`` -> ``(9, 7, 2, 1)``; anything unparseable
+    returns ``()`` so comparisons never raise — an unreadable build is
+    the caller's fall-through case, never a crash.
+    """
+    head = str(build or "").split("_", 1)[0].strip()
+    parts: list[int] = []
+    for piece in head.split("."):
+        try:
+            parts.append(int(piece))
+        except ValueError:
+            break
+    return tuple(parts)
+
+
+def _active_build(payload: Any) -> str | None:
+    """The ACTIVE partition's ``build_version`` from an
+    ``appliancesSoftwareVersions`` reply (a bare list of partition
+    rows).  ``None`` on any unreadable shape — never raises."""
+    if not isinstance(payload, list):
+        return None
+    for row in payload:
+        if not isinstance(row, dict) or not row.get("active"):
+            continue
+        build = row.get("build_version")
+        return str(build) if build else None
+    return None
+
+
+def _ecos_gate(ctx: BuildContext, io: StageIO,
+               ne_pks: dict[str, str]) -> dict[str, Any]:
+    """Refuse to join Mist before the ECOS upgrade has finished.
+
+    [Live ALP1 2026-12-11] a 9.6.4.1 EC-V has NO Mist app — the console
+    rejects ``hpe-integration`` and the appliance REST answers ``Cannot
+    POST /rest/json/mist/registration`` — so a fresh site whose boxes
+    still run the lab image can never register.  The fix rides the
+    preconfig pin: when the manifest carries ``ecos_version`` the orch
+    upgrades each box at FIRST approval, async; this gate settle-polls
+    the ACTIVE build until it reaches the pin before the first mist
+    REST call, so the join happens once — inside the same run, no
+    human between runs.
+
+    No pin + below the Mist-capable train (9.7.x, live-proven) fails
+    FAST with the named operator action (pin it or run the opt-in
+    ``appliance_upgrade`` stage) instead of surfacing the orch's raw
+    404 NotFound.  An unreadable softwareVersions reply falls through
+    silently — the downstream mist call surfaces its own error.
+    """
+    pin = str(ctx.manifest.get("ecos_version") or "").strip()
+    detail: dict[str, Any] = {
+        "pin": pin or None,
+        "checked": [], "below_pin": [],
+    }
+    for appliance in ctx.appliances:
+        ne_pk = ne_pks.get(appliance)
+        if not ne_pk:
+            continue
+        path = "/appliancesSoftwareVersions"
+        deadline = time.monotonic() + ECOS_SETTLE_BUDGET_S
+        while True:
+            rows = io.call(STAGE, "orch", "GET", path,
+                           params={"nePk": ne_pk, "cached": "false"},
+                           timeout=ECOS_READ_BUDGET_S)
+            active = _active_build(rows)
+            if active is None:
+                # unreadable: fall through, never gate on it
+                break
+            active_t = _version_tuple(active)
+            if pin:
+                if active_t and active_t >= _version_tuple(pin):
+                    detail["checked"].append(
+                        {"appliance": appliance, "nePk": ne_pk,
+                         "active": active, "pin": pin,
+                         "waited_s": round(
+                             ECOS_SETTLE_BUDGET_S - (
+                                 deadline - time.monotonic()), 1)})
+                    break
+                detail["below_pin"].append(
+                    {"appliance": appliance, "nePk": ne_pk,
+                     "active": active, "pin": pin})
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        f"appliance {appliance} ({ne_pk}) still runs ECOS "
+                        f"{active} after the "
+                        f"{ECOS_SETTLE_BUDGET_S:.0f}s upgrade settle — "
+                        f"the pinned upgrade (ecos_version {pin}) did not "
+                        f"land; run the opt-in appliance_upgrade stage and "
+                        f"re-fire")
+                time.sleep(ECOS_SETTLE_INTERVAL_S)
+            else:
+                if active_t[:2] < _MIST_CAPABLE_VERSION:
+                    raise ValueError(
+                        f"appliance {appliance} ({ne_pk}) runs ECOS "
+                        f"{active} which has no Mist app (needs >= "
+                        f"{'.'.join(str(n) for n in _MIST_CAPABLE_VERSION)}.x"
+                        f") — pin ecos_version (full build string, e.g. "
+                        f"9.7.2.1_110353) in the site manifest so the "
+                        f"preconfig upgrade lands at approval, or run the "
+                        f"opt-in appliance_upgrade stage and re-fire")
+                detail["checked"].append(
+                    {"appliance": appliance, "nePk": ne_pk,
+                     "active": active, "pin": None})
+                break
+    return detail
+
+
 def _reconcile_ne_pks(ctx: BuildContext, io: StageIO
                      ) -> tuple[dict[str, str], dict[str, str], str,
                                 list[dict[str, Any]]]:
@@ -598,6 +728,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     # ---- nePk reconciliation (broadcastCli/registration targets) ------
     ne_pks, sources, aggregate, ne_pk_detail = _reconcile_ne_pks(ctx, io)
+
+    # ---- ECOS gate: no Mist join before the upgrade finishes ----------
+    # (settle-polls the pinned upgrade; fails fast with the named
+    # operator action when unpinned and below the Mist-capable train)
+    ecos_detail = _ecos_gate(ctx, io, ne_pks)
 
     # ---- guarded site create + field-by-field readback ----------------
     body = build_site_create(ctx)["body"]
@@ -903,6 +1038,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     return {
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
+        "ecos_gate": ecos_detail,
         "site": site_detail,
         "ecv_enable": ecv_detail,
         "registration": registration_detail,

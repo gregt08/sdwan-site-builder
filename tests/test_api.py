@@ -161,6 +161,37 @@ def test_blank_lat_lng_sets_geocode_needed(client: TestClient):
     assert m["site"]["geocode_needed"] is True
 
 
+# ------------------------------------------------------- ECOS version pin
+def test_ecos_version_pin_persists_through_save(client: TestClient):
+    """[ALP1 live 2026-12-11] the pin must survive the save path — before
+    the schema carried the field, PUT silently DROPPED it and only a
+    hand-edit of the stored manifest could set it."""
+    resp = save(client, site(ecos_version="9.7.2.1_110353"))
+    assert resp.status_code == 200, resp.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["ecos_version"] == "9.7.2.1_110353"
+
+
+def test_ecos_version_absent_keeps_manifest_shape(client: TestClient):
+    """Unset pin -> the key is ABSENT, never a null — an unpinned site
+    renders the byte-identical manifest it always did."""
+    resp = save(client, site())
+    assert resp.status_code == 200, resp.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert "ecos_version" not in m
+
+
+def test_ecos_version_survives_edit_resave(client: TestClient, tmp_path: Path):
+    """A re-save carrying the pin keeps it — the form now round-trips
+    the loaded value, so editing a site no longer erases the pin."""
+    assert save(client, site(ecos_version="9.7.2.1_110353")).status_code == 200
+    edit = client.put("/api/sites/RVB1",
+                      json={"sites": [site(ecos_version=" 9.7.2.1_110353 ")]})
+    assert edit.status_code == 200, edit.text
+    m = client.get("/api/sites/RVB1/manifest").json()
+    assert m["ecos_version"] == "9.7.2.1_110353"   # trimmed, not dropped
+
+
 # ----------------------------------------------------------- collision checks
 def test_lan_collision_with_seed(client: TestClient, tmp_path: Path):
     body = {"sites": [site(lan_cidr="192.168.248.0/24", vlan=248, code="COL1")]}
