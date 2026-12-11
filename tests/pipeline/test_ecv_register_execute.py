@@ -60,6 +60,8 @@ from pipeline.stages import (
     OPT_IN_STAGES,
     STAGE_ORDER,
     StageIO,
+    WIZARD_LANE_STAGES,
+    ZTP_LANE_STAGES,
     stages_for_lane,
 )
 from pipeline.stages import ecv_register, orch_group, preconfig_ztp
@@ -1705,28 +1707,33 @@ def test_orch_group_tag_of_reads_live_verified_site_carrier() -> None:
 
 def test_stage_order_position_both_lanes() -> None:
     """The stage sits after eve_start in BOTH lanes.  [ZTP lane redesign
-    v2, Greg 2026-12-09] preconfig_ztp moved to the FRONT of STAGE_ORDER
-    ("first build out the preconfig, then create the eve lab, then start
-    it, then apply preconfig upon discovery") — the staged rows exist
-    before the lab boots, and with autoApply=true the orch applies them
-    at the discovery this stage polls; in the wizard lane orch_group
-    directly follows (preconfig_ztp is lane-excluded there)."""
-    assert STAGE_ORDER.index("ecv_register") \
-        == STAGE_ORDER.index("eve_start") + 1
-    assert STAGE_ORDER.index("preconfig_ztp") \
-        < STAGE_ORDER.index("eve_lab")
-    assert STAGE_ORDER.index("orch_group") \
-        == STAGE_ORDER.index("ecv_register") + 1
+    v2, Greg 2026-12-09] preconfig_ztp moved to the FRONT of the default
+    lane ("first build out the preconfig, then create the eve lab, then
+    start it, then apply preconfig upon discovery") — the staged rows
+    exist before the lab boots, and with autoApply=true the orch applies
+    them at the discovery this stage polls; [ZTP preconfig-only lane,
+    Greg 2026-12-11] orch_group (group create only) now sits directly
+    BEFORE ecv_register in the default lane and directly AFTER it in the
+    wizard lane — so both compositions are asserted as explicit tuples
+    rather than one filtered STAGE_ORDER."""
+    ztp = stages_for_lane("preconfig_ztp")
     wizard = stages_for_lane("wizard")
-    assert "ecv_register" in wizard
-    assert "ecv_register" in stages_for_lane("preconfig_ztp")
+    assert ztp == tuple(ZTP_LANE_STAGES)
+    assert wizard == tuple(WIZARD_LANE_STAGES)
+    # default lane: preconfig -> lab -> start -> group -> register
+    assert ztp.index("preconfig_ztp") < ztp.index("eve_lab")
+    assert ztp.index("eve_start") + 1 == ztp.index("orch_group")
+    assert ztp.index("orch_group") + 1 == ztp.index("ecv_register")
+    # wizard lane: lab -> start -> register -> group (byte-identical)
+    assert wizard.index("eve_start") + 1 == wizard.index("ecv_register")
+    assert wizard.index("ecv_register") + 1 == wizard.index("orch_group")
     assert "ecv_register" not in DECLARATIVE_STAGES
-    # the wizard lane's golden composition is untouched: the redesign
-    # only reordered within the canonical vocabulary
-    assert list(wizard) == [name for name in STAGE_ORDER
-                            if name not in DECLARATIVE_STAGES
-                            and name not in LANE_ZTP_ONLY_STAGES
-                            and name not in OPT_IN_STAGES]
+    # the wizard lane's golden composition is untouched: 9 stages, no
+    # declarative / ZTP-only / opt-in stages
+    assert len(wizard) == 9
+    assert set(wizard).isdisjoint(DECLARATIVE_STAGES)
+    assert set(wizard).isdisjoint(LANE_ZTP_ONLY_STAGES)
+    assert set(wizard).isdisjoint(OPT_IN_STAGES)
 
 
 # --------------------------------------------------- build-level wiring

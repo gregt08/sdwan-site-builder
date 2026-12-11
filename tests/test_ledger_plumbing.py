@@ -59,10 +59,12 @@ WIZARD_STAGES = [
 
 #: [2026-12-10] "All should use the same lane" — the zero-touch ZTP
 #: lane is THE default everywhere.
+#: [2026-12-11, Greg] preconfig-only: orch_group ahead of ecv_register,
+#: mac_assign added, orch_deploy / orch_extras OUT.
 ZTP_STAGES = [
-    "preconfig_ztp", "eve_lab", "eve_start", "ecv_register", "orch_group",
-    "orch_deploy", "orch_extras", "swg_enable", "mist_site",
-    "mist_switch_template", "console_plan", "vex_console_apply", "verify",
+    "preconfig_ztp", "eve_lab", "eve_start", "orch_group", "ecv_register",
+    "mac_assign", "swg_enable", "mist_site", "mist_switch_template",
+    "console_plan", "vex_console_apply", "verify",
 ]
 
 
@@ -405,7 +407,9 @@ def test_execute_failure_skips_later_stages(tmp_path: Path,
     assert by_name["orch_group"]["ok"] is False
     assert by_name["orch_group"]["summary"].startswith("ServerError:")
     assert "HTTP 500" in by_name["orch_group"]["summary"]
-    assert report["stages_skipped"] == ZTP_STAGES[5:]
+    # orch_group is index 3 now (preconfig-only lane): everything from
+    # ecv_register on is skipped
+    assert report["stages_skipped"] == ZTP_STAGES[4:]
 
     calls = report["calls"]
     assert len(calls) == 2
@@ -451,7 +455,7 @@ def test_report_json_is_incremental(tmp_path: Path,
     # results AND stage 1's landed call (eve_start's default fake
     # dispatches nothing)
     assert observed["stages_run"] == ["preconfig_ztp", "eve_lab",
-                                      "eve_start", "ecv_register"]
+                                      "eve_start"]
     assert observed["calls"] == [1]
     assert observed["landed"] == 1
     # and the final report is complete on disk
@@ -519,6 +523,6 @@ def test_cli_execute_implies_stop_on_failure(
     report = json.loads((tmp_path / "out" / "report.json")
                         .read_text(encoding="utf-8"))
     assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
-                                    "ecv_register", "orch_group"]
-    assert report["stages_skipped"] == ZTP_STAGES[5:]
+                                    "orch_group"]
+    assert report["stages_skipped"] == ZTP_STAGES[4:]
     assert report["failed_calls"] == 1

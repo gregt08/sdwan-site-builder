@@ -27,6 +27,7 @@ from pipeline.stages import (  # noqa: E402
     OPT_IN_STAGES,
     STAGE_ORDER,
     StageIO,
+    ZTP_LANE_STAGES,
     preconfig_ztp,
     stages_for_lane,
 )
@@ -119,16 +120,20 @@ def write_manifest(tmp_path: Path, manifest: dict[str, Any],
 
 # ------------------------------------------------------------- lane contract
 def test_stages_for_lane_contract() -> None:
-    """Wizard keeps its 9 stages; preconfig_ztp adds the declarative two
-    (staged at discovery) and drops the out-of-lane upgrade opt-in."""
+    """Wizard keeps its 9 stages; preconfig_ztp is the EXPLICIT
+    preconfig-only tuple (orch_group ahead of ecv_register, mac_assign
+    added, orch_deploy / orch_extras out, upgrade opt-in out)."""
     assert list(stages_for_lane("wizard")) == WIZARD_STAGES
     assert set(stages_for_lane("wizard")).isdisjoint(DECLARATIVE_STAGES)
-    # [ZTP lane redesign 2026-12-09] the lane is STAGE_ORDER MINUS the
-    # out-of-lane opt-ins (appliance_upgrade): upgrade rides the
-    # preconfig's softwareVersion pin now.
+    # [ZTP preconfig-only lane, Greg 2026-12-11] the default lane is an
+    # explicit tuple: preconfig does everything except MAC assignment,
+    # Mist and SSE, so orch_deploy / orch_extras left it and mac_assign
+    # joined it.
     ztp = list(stages_for_lane("preconfig_ztp"))
-    assert ztp == [name for name in STAGE_ORDER
-                   if name not in OPT_IN_STAGES]
+    assert ztp == list(ZTP_LANE_STAGES)
+    assert ztp.index("orch_group") == ztp.index("ecv_register") - 1
+    assert ztp.index("mac_assign") == ztp.index("ecv_register") + 1
+    assert "orch_deploy" not in ztp and "orch_extras" not in ztp
     # [ZTP lane redesign v2, Greg 2026-12-09: "first build out the
     # preconfig, then create the eve lab, then start it, then apply
     # preconfig upon discovery"] the staged rows exist BEFORE the lab
@@ -561,9 +566,9 @@ def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:
     assert code == 0, report
     assert report["ok"] is True
     assert report["deployment_lane"] == "preconfig_ztp"
-    # the lane is every canonical stage EXCEPT the out-of-lane opt-ins
-    assert report["stages_run"] == [name for name in STAGE_ORDER
-                                    if name not in OPT_IN_STAGES]
+    # the lane is the EXPLICIT preconfig-only tuple (orch_deploy /
+    # orch_extras are out; mac_assign is in)
+    assert report["stages_run"] == list(ZTP_LANE_STAGES)
 
     # declarative artifacts present
     assert {"preconfig-ec01.yaml", "preconfig-ec02.yaml",
@@ -574,9 +579,14 @@ def test_preconfig_lane_run_artifacts(tmp_path: Path) -> None:
     # wizard envelopes omitted; everything else shared stays
     assert "wizard-ec01.json" not in produced
     assert "wizard-ec02.json" not in produced
-    assert {"deploy-ec01.json", "deploy-ec02.json", "vrrp-ec01.json",
-            "vrrp-ec02.json", "cluster-init.json",
-            "console-runbook.json"} <= produced
+    assert {"mac-assign.json", "console-runbook.json",
+            "mist-switch-template.json"} <= produced
+    # [ZTP preconfig-only lane] orch_deploy is OUT of the lane: no
+    # deployment / vrrp / cluster envelopes, and the wizard envelopes
+    # (also orch_deploy's) never appear either.
+    for gone in ("deploy-ec01.json", "deploy-ec02.json",
+                 "vrrp-ec01.json", "vrrp-ec02.json", "cluster-init.json"):
+        assert gone not in produced
 
 
 def test_lane_cli_override_wins_over_manifest(tmp_path: Path) -> None:
@@ -587,8 +597,7 @@ def test_lane_cli_override_wins_over_manifest(tmp_path: Path) -> None:
     )
     assert code == 0, report
     assert report["deployment_lane"] == "preconfig_ztp"
-    assert report["stages_run"] == [name for name in STAGE_ORDER
-                                    if name not in OPT_IN_STAGES]
+    assert report["stages_run"] == list(ZTP_LANE_STAGES)
     assert "preconfig-ec01.yaml" in produced and "wizard-ec01.json" not in produced
 
     code, report, produced = _run_cli(

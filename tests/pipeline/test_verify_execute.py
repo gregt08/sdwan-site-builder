@@ -47,7 +47,7 @@ from pipeline import http as http_module
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import (OPT_IN_STAGES, StageIO, stages_for_lane,
-                             STAGE_ORDER)
+                             STAGE_ORDER, ZTP_LANE_STAGES)
 from pipeline.stages import console_plan, eve_lab, orch_deploy, orch_extras
 from pipeline.stages import verify
 from test_eve_execute import FakeEve, set_eve_env  # the chunk-9 ssh seam
@@ -809,11 +809,12 @@ WIZARD_STAGES = [
     "eve_lab", "eve_start", "ecv_register", "orch_group", "orch_deploy",
     "orch_extras", "mist_site", "console_plan", "verify",
 ]
-# [ZTP lane redesign 2026-12-09] the preconfig lane = STAGE_ORDER minus
-# the out-of-lane opt-ins: preconfig_ztp moved to discovery (before
-# orch_group), appliance_upgrade left the default lanes entirely.
-PRECONFIG_STAGES = [name for name in STAGE_ORDER
-                    if name not in OPT_IN_STAGES]
+# [ZTP preconfig-only lane 2026-12-11] the default lane is an EXPLICIT
+# tuple now: orch_group moved ahead of ecv_register (group create only),
+# mac_assign joined between ecv_register and swg_enable, and orch_deploy /
+# orch_extras left the lane (their beats live in the preconfig YAML /
+# swg_enable / mac_assign).
+PRECONFIG_STAGES = list(ZTP_LANE_STAGES)
 
 
 def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -889,27 +890,34 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_lane_stage_sets() -> None:
-    """The lane definition: preconfig_ztp lane runs every canonical stage
-    EXCEPT the out-of-lane opt-ins (incl. mist_switch_template), with
-    preconfig staged at discovery; wizard lane excludes BOTH declarative
-    stages AND the upgrade opt-in."""
+    """The lane definition: the preconfig_ztp lane is the EXPLICIT
+    ZTP tuple (orch_group ahead of ecv_register, mac_assign between
+    ecv_register and swg_enable, no orch_deploy / orch_extras), with
+    preconfig staged at discovery; the wizard lane keeps its golden
+    9-stage run."""
     assert list(stages_for_lane("preconfig_ztp")) == PRECONFIG_STAGES
-    assert stages_for_lane("wizard") == tuple(
-        name for name in STAGE_ORDER
-        if name not in ("preconfig_ztp", "mist_switch_template",
-                        "appliance_upgrade", "vex_console_apply",
-                        "swg_enable"))
+    assert PRECONFIG_STAGES == list(ZTP_LANE_STAGES)
+    assert stages_for_lane("wizard") == tuple(WIZARD_STAGES)
     assert stages_for_lane(None) == stages_for_lane("wizard")
     # canonical order pins preconfig FIRST (2026-12-09 v2: "first build
     # out the preconfig, then create the eve lab, then start it, then
     # apply preconfig upon discovery") — the staged rows exist before
     # the lab boots and the orch applies them at discovery;
+    # orch_group (group create only) runs before ecv_register;
+    # mac_assign sits after ecv_register, before swg_enable;
     # mist_switch_template between mist_site and console_plan.
     assert PRECONFIG_STAGES.index("preconfig_ztp") == 0
     assert PRECONFIG_STAGES.index("orch_group") \
+        == PRECONFIG_STAGES.index("ecv_register") - 1
+    assert PRECONFIG_STAGES.index("mac_assign") \
         == PRECONFIG_STAGES.index("ecv_register") + 1
+    assert PRECONFIG_STAGES.index("swg_enable") \
+        == PRECONFIG_STAGES.index("mac_assign") + 1
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
+    # out-of-lane stages are unscheduled, never silently dropped
+    for name in ("orch_deploy", "orch_extras", "appliance_upgrade"):
+        assert name not in PRECONFIG_STAGES
 
 
 def test_dry_run_lane_selection_and_no_false_skips(
@@ -975,8 +983,8 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
     # stops right there, before the lab even builds.
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "eve_lab", "eve_start", "ecv_register", "orch_group",
-        "orch_deploy", "orch_extras", "swg_enable",
+        "eve_lab", "eve_start", "orch_group", "ecv_register",
+        "mac_assign", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
@@ -1015,8 +1023,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "eve_lab", "eve_start", "ecv_register", "orch_group",
-        "orch_deploy", "orch_extras", "swg_enable",
+        "eve_lab", "eve_start", "orch_group", "ecv_register",
+        "mac_assign", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]

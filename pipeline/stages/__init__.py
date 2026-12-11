@@ -59,11 +59,18 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: The wizard lane never runs preconfig_ztp, so its golden run is
 #: untouched: orch_group still creates the group there.
 STAGE_ORDER: tuple[str, ...] = (
+    # [ZTP preconfig-only lane, Greg 2026-12-11] the CANONICAL order IS
+    # the default (ZTP) lane's order now: preconfig -> lab -> start ->
+    # group -> register -> MAC assign -> SSE -> Mist -> console -> verify,
+    # with orch_group moved AHEAD of ecv_register (group create only) and
+    # the two out-of-lane stages (orch_deploy / orch_extras) plus the
+    # opt-in upgrade kept here for the ``--stages`` vocabulary only.
     "preconfig_ztp",
     "eve_lab",
     "eve_start",
-    "ecv_register",
     "orch_group",
+    "ecv_register",
+    "mac_assign",
     # appliance_upgrade (2026-12-08) was REMOVED from both default lanes
     # 2026-12-09: it duplicated what the early-staged preconfig already
     # does (the upgrade rides softwareVersion at approval).  It stays in
@@ -107,7 +114,17 @@ LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
                                          # after orch_extras, so the
                                          # wizard lane keeps its golden
                                          # 9-stage run untouched.
-                                         "swg_enable")
+                                         "swg_enable",
+                                         # mac_assign (2026-12-11) — the
+                                         # ECOS interface-MAC beat
+                                         # extracted from orch_deploy: the
+                                         # preconfig YAML cannot carry MAC
+                                         # assignments, so the ZTP lane
+                                         # gets it as its own stage while
+                                         # orch_deploy keeps running the
+                                         # very same function for the
+                                         # wizard lane.
+                                         "mac_assign")
 
 #: Out-of-lane opt-in stages (ZTP lane redesign, 2026-12-09): loadable via
 #: an explicit ``--stages`` list, absent from BOTH default lanes.
@@ -127,26 +144,60 @@ LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
 #: ``--stages appliance_upgrade`` does.
 OPT_IN_STAGES: tuple[str, ...] = ("appliance_upgrade",)
 
+#: The WIZARD lane's proven run order (golden rule: byte-identical —
+#: 9 stages, unchanged since eve_start + ecv_register joined it with the
+#: #33 scripted EC-V activation).  The wizard lane is a legacy opt-in;
+#: its composition is pinned as an explicit tuple because the default
+#: lane reorders orch_group AHEAD of ecv_register, so no single filtered
+#: STAGE_ORDER can express both orders.
+WIZARD_LANE_STAGES: tuple[str, ...] = (
+    "eve_lab",
+    "eve_start",
+    "ecv_register",
+    "orch_group",
+    "orch_deploy",
+    "orch_extras",
+    "mist_site",
+    "console_plan",
+    "verify",
+)
+
+#: The ZTP (``preconfig_ztp``) lane — THE default lane — in the
+#: preconfig-only order Greg directed 2026-12-11: preconfig does
+#: everything for the EC-Vs except MAC assignment, Mist and SSE, so
+#: ``orch_deploy`` and ``orch_extras`` are OUT of this lane (their
+#: remaining beats live in the preconfig YAML / swg_enable / mac_assign),
+#: ``mac_assign`` sits between ``ecv_register`` and ``swg_enable``, and
+#: ``orch_group`` runs BEFORE ``ecv_register`` (group create only — the
+#: approval/site/region beats moved to autoApply + the convergence gate).
+ZTP_LANE_STAGES: tuple[str, ...] = (
+    "preconfig_ztp",
+    "eve_lab",
+    "eve_start",
+    "orch_group",
+    "ecv_register",
+    "mac_assign",
+    "swg_enable",
+    "mist_site",
+    "mist_switch_template",
+    "console_plan",
+    "vex_console_apply",
+    "verify",
+)
+
 
 def stages_for_lane(lane: str | None) -> tuple[str, ...]:
     """Default stage set for a deployment lane.
 
-    ``wizard`` (default) = the proven run order plus ``eve_start`` (the
-    scripted lab boot) and ``ecv_register`` (console registration +
-    discovery poll); ``preconfig_ztp`` = every stage in ``STAGE_ORDER``
-    MINUS the out-of-lane opt-ins (adds the declarative EC preconfig —
-    staged at discovery, before approval — the Mist switch template and
-    the automated vEX Mist join).
+    ``preconfig_ztp`` (default) = :data:`ZTP_LANE_STAGES` — the
+    preconfig-only lane above.  ``wizard`` (legacy opt-in) =
+    :data:`WIZARD_LANE_STAGES`, byte-identical to its golden 9-stage run.
     An unknown/absent lane falls back to the wizard set, so historical
     manifests keep building exactly as before.
     """
     if lane == "preconfig_ztp":
-        return tuple(name for name in STAGE_ORDER
-                     if name not in OPT_IN_STAGES)
-    return tuple(name for name in STAGE_ORDER
-                 if name not in DECLARATIVE_STAGES
-                 and name not in LANE_ZTP_ONLY_STAGES
-                 and name not in OPT_IN_STAGES)
+        return ZTP_LANE_STAGES
+    return WIZARD_LANE_STAGES
 
 
 class NetworkDisabled(RuntimeError):
