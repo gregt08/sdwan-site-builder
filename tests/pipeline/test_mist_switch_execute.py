@@ -295,8 +295,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             for pk in ctx.ne_pks}),                         # regions
         ok({ctx.code: {"clusterName": ctx.code, "inSync": True,
                        "members": list(ctx.ne_pks)}}),      # cluster
-        *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
-          for app in ctx.appliances),                       # vrrp x2
+        # [Greg 2026-12-11] NO vrrp readback outcomes: verify dropped
+        # the VRRP check with the preconfig-only lane
         ok({oid: list(ctx.ne_pks)
             for oid in orch_extras.OVERLAY_IDS}),           # overlays
         ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
@@ -738,10 +738,11 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert report["stages_run"] == ["mist_switch_template", "console_plan",
                                     "verify"]
     assert report["stages_skipped"] == []
-    # 5 mist_switch_template calls + chunk-11's 11 read-only verify GETs
+    # 5 mist_switch_template calls + chunk-11's read-only verify GETs
     # (the ecv check skips: the chunk-8 manifest carries no
-    # appliance_macs — the vEX row check still runs)
-    assert report["landed_calls"] == 18
+    # appliance_macs — the vEX row check still runs; -2: verify no
+    # longer reads vrrp)
+    assert report["landed_calls"] == 16
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
@@ -750,11 +751,11 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert "site vars merged into 'Spring-Taylor'" in stage["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "12 check(s): 10 pass, 0 fail, 2 skipped" \
+    assert "11 check(s): 9 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.seen) == 18   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 16   # +1: verify orch-swg SSE read
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

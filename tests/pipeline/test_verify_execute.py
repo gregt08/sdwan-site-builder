@@ -68,7 +68,6 @@ APPROVED_URL = ORCH_BASE + "/appliance/approved"
 GROUP_TREE_URL = ORCH_BASE + "/gms/group"
 REGIONS_URL = ORCH_BASE + "/regions/appliances"
 CLUSTER_URL = ORCH_BASE + "/cluster?cached=false"
-VRRP_URL = ORCH_BASE + "/appliance/rest"
 OVERLAY_URL = ORCH_BASE + "/gms/overlays/association"
 IDS_URL = ORCH_BASE + "/ids/state"
 LICENSE_URL = ORCH_BASE + "/license/portal/appliance"
@@ -78,10 +77,6 @@ INVENTORY_URL = MIST_BASE + f"/orgs/{MIST_ORG}/inventory"
 
 SITE_ID = "f21a1c72-0000-4000-8000-00000000c701"
 MAC01, MAC02 = "5c5c45dd0001", "5c5c45dd0002"
-
-
-def vrrp_url(ne_pk: str) -> str:
-    return VRRP_URL + f"?nePk={ne_pk}&url=vrrp"
 
 
 # ------------------------------------------------------------- fixtures
@@ -304,10 +299,7 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
                                        "inSync": True,
                                        "members": list(ctx.ne_pks)}})
                           )  # 4 cluster
-    for appliance in ctx.appliances:
-        rows = orch_deploy.build_vrrp(ctx, appliance, payloads[appliance])
-        if rows:
-            outcomes.append(ok(rows))            # vrrp readback per appliance
+    # [Greg 2026-12-11] no VRRP readback outcomes: the check is gone
     outcomes.extend([
         ok({oid: list(ctx.ne_pks) + ["10.NE"]
             for oid in orch_extras.OVERLAY_IDS}),             # overlays
@@ -338,8 +330,6 @@ def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
         GROUP_TREE_URL,
         REGIONS_URL,
         CLUSTER_URL,
-        vrrp_url(ctx.ne_pk("ec01")),
-        vrrp_url(ctx.ne_pk("ec02")),
         OVERLAY_URL,
         IDS_URL,
         LICENSE_URL,
@@ -365,22 +355,18 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         ("GET", url) for url in edge_ha_dispatch(ctx)
     ]
 
-    # ---- ledger: 13 GETs, reconcile reads unstamped, rest stamped
+    # ---- ledger: 11 GETs, reconcile reads unstamped, rest stamped
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 14))
+    assert [call["seq"] for call in calls] == list(range(1, 12))
     assert all(call["ok"] for call in calls)
     assert all(call["method"] == "GET" for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation reads
     assert "nePk_source" not in calls[1]           # (approved list + tree)
-    # orch records carry the stamp: aggregate for site-level checks,
-    # per-appliance for the VRRP reads; the Mist calls carry no nePk.
-    assert all(call["nePk_source"] == "allocated" for call in calls[2:7])
-    assert calls[5]["nePk_source"] == "allocated"   # vrrp ec01
-    assert calls[6]["nePk_source"] == "allocated"   # vrrp ec02
-    assert all(call["nePk_source"] == "allocated"
-               for call in calls[7:11])             # site-level aggregate
-    assert "nePk_source" not in calls[11]           # mist sites
-    assert "nePk_source" not in calls[12]           # mist inventory
+    # orch records carry the stamp: aggregate for site-level checks;
+    # the Mist calls carry no nePk.
+    assert all(call["nePk_source"] == "allocated" for call in calls[2:9])
+    assert "nePk_source" not in calls[9]            # mist sites
+    assert "nePk_source" not in calls[10]           # mist inventory
 
     # ---- per-check detail --------------------------------------------
     detail = verify_detail(tmp_path)
@@ -392,7 +378,7 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
     checks = detail["checks"]
     assert [c["id"] for c in checks] == [
         "orch-appliance-state", "orch-group-region", "orch-cluster",
-        "orch-vrrp", "orch-tunnels", "orch-ids-state", "orch-license",
+        "orch-tunnels", "orch-ids-state", "orch-license",
         "orch-swg", "mist-site-readback", "mist-ecv-connected",
         "mist-vex-connected", "lab-identity",
     ]
@@ -409,31 +395,30 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
     assert checks[2]["observed"] == \
         "cluster 'SPR1' carries both pair nePks in GET /cluster?cached=false"
     assert checks[2]["inSync"] is True
-    assert checks[3]["observed"]["ec01"]["config_identical"] is True
-    assert checks[4]["observed"]["site_pks_associated_per_overlay"] == \
+    assert checks[3]["observed"]["site_pks_associated_per_overlay"] == \
         {oid: 2 for oid in ("1", "2", "3", "4", "5")}
-    assert checks[5]["observed"]["nePks_union_matches"] is True
-    assert checks[5]["observed"]["site_pks_buckets"] == \
+    assert checks[4]["observed"]["nePks_union_matches"] is True
+    assert checks[4]["observed"]["site_pks_buckets"] == \
         {"19.NE": "ips_lookaside", "20.NE": "ips_lookaside"}
-    assert checks[6]["observed"] == {
+    assert checks[5]["observed"] == {
         "19.NE": "staged (tier + adv_sec mirror the manifest)",
         "20.NE": "staged (tier + adv_sec mirror the manifest)",
     }
     # [Greg 2026-12-09] the HPE SSE association readback: both site nePks
     # in the org-wide 'enabled' list (swg_enable's write, verified)
-    assert checks[7]["observed"] == {
+    assert checks[6]["observed"] == {
         "site_pks_associated": {"19.NE": True, "20.NE": True},
         "enabled_rows": 2, "missing": [],
     }
-    assert f"site_id {SITE_ID}" in checks[8]["observed"]
-    assert checks[9]["observed"] == {
+    assert f"site_id {SITE_ID}" in checks[7]["observed"]
+    assert checks[8]["observed"] == {
         "ec01": f"site_id {SITE_ID}", "ec02": f"site_id {SITE_ID}"}
-    assert checks[10]["observed"] == \
+    assert checks[9]["observed"] == \
         f"row 'Spring-Taylor-vEX' found, site_id {SITE_ID}"
 
     assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
     assert result.summary == (
-        "12 check(s): 11 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
     # no secret VALUE anywhere in the artifacts
     for path in (tmp_path / "out").glob("*.json"):
         text = path.read_text(encoding="utf-8")
@@ -496,10 +481,10 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert fake.outcomes == []          # EVERY check still ran
-    assert len(fake.seen) == 13         # no early exit after the failure
+    assert len(fake.seen) == 11         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
-        "12 check(s): 10 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-group-region")
 
     detail = verify_detail(tmp_path)
@@ -542,8 +527,6 @@ def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
             for pk in ("19.NE", "20.NE")}),
         ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
                      "members": ["19.NE", "20.NE"]}}),
-        ok([]),   # vrrp ec01 readback
-        ok([]),   # vrrp ec02 readback
         ok({oid: ["19.NE", "20.NE"] for oid in ("1", "2", "3", "4", "5")}),
         ok({"unexpected": "shape"}),    # ids state — not the union shape
         ok(True),                       # never reached
@@ -554,7 +537,7 @@ def test_execute_unreadable_readback_refuses_loudly(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 7
     assert len(fake.outcomes) == 1     # the license read never consumed
     assert not (tmp_path / "out" / "verify-execute.json").exists()
 
@@ -648,19 +631,19 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert SITES_URL not in urls and INVENTORY_URL not in urls
-    assert len(fake.seen) == 11
+    assert len(fake.seen) == 9
     detail = verify_detail(tmp_path)
     ids = [c["id"] for c in detail["checks"]]
     assert "mist-site-readback" not in ids
     assert "mist-ecv-connected" not in ids
     assert "mist-vex-connected" not in ids
     assert result.summary == (
-        "9 check(s): 8 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "8 check(s): 7 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
-    """standalone: no cluster check (not in the checklist), no VRRP
-    instances (check skipped, no vrrp GET), one appliance only."""
+    """standalone: no cluster check (not in the checklist) and no VRRP
+    check at all (removed with the preconfig-only lane), one appliance."""
     ctx = make_ctx(edge_ha=False, deployment_type="standalone",
                    vrrp={"instances": [], "ec01_priority": 200})
     fake = FakeTransport().add(*verify_outcomes(ctx))
@@ -675,10 +658,10 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     detail = verify_detail(tmp_path)
     statuses = {c["id"]: c["status"] for c in detail["checks"]}
     assert "orch-cluster" not in statuses
-    assert statuses["orch-vrrp"] == "skipped"
+    assert "orch-vrrp" not in statuses
     assert statuses["mist-ecv-connected"] == "pass"
     assert result.summary == (
-        "11 check(s): 9 pass, 0 fail, 2 skipped (read-only GETs only)")
+        "10 check(s): 9 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
@@ -765,14 +748,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert result.artifacts == ["verify-checklist.json"]
     assert result.summary == (
-        "12 verification item(s) across "
-        "orchestrator/cluster/vrrp/regions/tunnels/mist")
+        "11 verification item(s) across "
+        "orchestrator/cluster/regions/tunnels/mist")
     assert io.calls == []
     assert not (tmp_path / "out" / "verify-execute.json").exists()
     checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
                            .read_text(encoding="utf-8"))
     assert checklist["live_probes"] == "out of scope — dry-run artifact only"
-    assert len(checklist["checks"]) == 12
+    assert len(checklist["checks"]) == 11
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:

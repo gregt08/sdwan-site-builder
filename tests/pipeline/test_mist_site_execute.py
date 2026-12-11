@@ -1321,8 +1321,8 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             for pk in ctx.ne_pks}),                         # regions
         ok({"SPR1": {"clusterName": "SPR1", "inSync": True,
                      "members": list(ctx.ne_pks)}}),        # cluster
-        *(ok(orch_deploy.build_vrrp(ctx, app, payloads[app]))
-          for app in ctx.appliances),                       # vrrp x2
+        # [Greg 2026-12-11] NO vrrp readback outcomes: verify dropped
+        # the VRRP check with the preconfig-only lane
         ok({oid: list(ctx.ne_pks) + ["10.NE"]
             for oid in orch_extras.OVERLAY_IDS}),           # overlays
         ok({"nePks": ["3.NE"] + ctx.ne_pks, "ids": [],
@@ -1377,7 +1377,8 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # +1: orch_extras GET /appliance tree join (2026-12-08)
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
     # +2: mist_site live deviceId reads x2 (2026-12-10)
-    assert report["landed_calls"] == 76
+    # -2: verify's VRRP reads (removed with the VRRP check)
+    assert report["landed_calls"] == 74
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1386,11 +1387,11 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "12 check(s): 11 pass, 0 fail, 1 skipped" \
+    assert "11 check(s): 10 pass, 0 fail, 1 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 76   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 74   # +1: verify orch-swg SSE read
                                    # +1: orch_deploy activation gate read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
