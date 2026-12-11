@@ -11,13 +11,13 @@ Covers the stage acceptance criteria:
 
 1. happy path — env gate -> login -> node map (ids resolved by
    template/name, NEVER hardcoded; ORO1 carries ecv01=1, ecv02=6) ->
-   STEM running evidence -> three staggered mutating start GETs in role
-   order -> per-node console-port discovery -> telnet console-ready
+   ONE tolerant full-ps read -> three staggered mutating start GETs in
+   role order -> per-node console-port discovery -> telnet console-ready
    probe -> logout; EXACT call sequence asserted, per-role stagger
    recorded, artifact fields verified;
-2. idempotency — nodes already up (API status 2 + STEM alive in ps) ->
-   ZERO start calls, zero stagger sleeps, console readiness still
-   verified, ``already_running`` reported per node;
+2. idempotency — every node carries its OWN qemu_wrapper line in the
+   full-ps read -> ZERO start calls, zero stagger sleeps, console
+   readiness still verified, ``already_running`` reported per node;
 3. dry-run parity — byte-identical plan artifacts across runs, zero
    calls, zero connection attempts (even with a live-looking seam
    installed and the env unset);
@@ -34,7 +34,13 @@ Covers the stage acceptance criteria:
    polled, not assumed: a first-empty ps answer and a refused telnet
    connect both retry within budget, and budget expiry fails LOUDLY
    (silence is never read as success or as "hung" without the qemu-CPU
-   caveat, pitfalls #25).
+   caveat, pitfalls #25);
+8. [2026-12-11 ORO1 incident, run ce0cfd999ebe] per-node phantom
+   recovery — api status 2 with no process line for THAT node (the
+   live EC-Vs must not mask a dead vEX) issues the host wrapper stop
+   (exact string asserted, ``-m`` mandatory) before the start GET, a
+   foreign bare ``vEX`` line never satisfies this site's vEX, and a
+   REAL ssh failure (exit 2, not grep's exit 1) still refuses loudly.
 """
 from __future__ import annotations
 
@@ -77,6 +83,32 @@ NODE_PORTS: dict[str, int] = {
     "Spring-Taylor-ecv02": 51702,
     "Spring-Taylor-vEX": 51703,
 }
+
+#: The ONE tolerant full-ps liveness read (2026-12-11 ORO1 fix): the
+#: ``|| true`` keeps grep's no-match at exit 0 so a live-but-quiet host
+#: is readable, while a real ssh failure still propagates nonzero.
+FULL_PS_COMMAND = "ps -eo args | grep qemu_wrapper | grep -v grep || true"
+
+#: The host-level phantom reset (live-proven ORO1 2026-12-11, run
+#: ce0cfd999ebe): ``-m`` is mandatory for stop, the lab path comes from
+#: eve_lab.LABS_DIR, the node id from the node map (id 5 = the vEX in
+#: the ORO1 roster; SPR1's map is asserted per-test, never hardcoded).
+def wrapper_stop(node_id: int | str) -> str:
+    return (f"unl_wrapper -a stop -T 2 "
+            f"-F /opt/unetlab/labs/Lab/SPR1.unl -D {node_id} -m 1")
+
+
+def ps_world(*names: str) -> str:
+    """A full qemu_wrapper ps answer — one line per LIVE node name."""
+    return "".join(
+        f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+        f"-F /opt/unetlab/qemu/{name}.xml -C {NODE_PORTS.get(name, 45800)}\n"
+        for name in names)
+
+
+#: The "every node is really running" world — one process line per node.
+ALL_LIVE_PS = ps_world(*NODE_PORTS)
+
 
 #: Execute-mode env for the HTTP providers (run_build builds the
 #: registry before any stage runs; no HTTP call is ever dispatched here).
@@ -235,18 +267,19 @@ class FakeApi:
 
 
 class FakeSsh:
-    """The ssh seam fake: STEM evidence + per-node qemu_wrapper ports."""
+    """The ssh seam fake: the full-ps liveness read, the phantom-node
+    wrapper stop, and the per-node console-port greps."""
 
-    def __init__(self, *, stem: str = "0",
+    def __init__(self, *, ps: str = "",
                  ports: dict[str, int] | None = None,
-                 port_first_empty: bool = False,
+                 port_empty_polls: int = 0,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
-        self.stem = stem
+        self.ps = ps
         self.ports = ports if ports is not None else dict(NODE_PORTS)
-        self.port_first_empty = port_first_empty
+        self.port_empty_polls = port_empty_polls
         self.fail = fail or {}
         self.calls: list[str] = []
-        self._empty_seen: set[str] = set()
+        self._empty_counts: dict[str, int] = {}
 
     def __call__(self, command: str, *, timeout: float = 90.0
                  ) -> tuple[int, str, str]:
@@ -254,14 +287,19 @@ class FakeSsh:
         for prefix, outcome in self.fail.items():
             if command.startswith(prefix):
                 return outcome
-        if command.startswith("ps -eo args | grep -iF -e SPR1"):
-            return 0, f"{self.stem}\n", ""
+        if command == FULL_PS_COMMAND:
+            # the FULL multi-line ps text (never a wc count): the stage
+            # derives both the site-wide summary and the per-node
+            # liveness verdict from this text client-side
+            return 0, self.ps, ""
+        if command.startswith("unl_wrapper -a stop "):
+            return 0, "stopping node (fake)\n", ""   # reset landed
         if "qemu_wrapper" in command:
             for name, port in self.ports.items():
                 if name in command:
-                    if (self.port_first_empty
-                            and name not in self._empty_seen):
-                        self._empty_seen.add(name)
+                    if self._empty_counts.get(name, 0) < self.port_empty_polls:
+                        self._empty_counts[name] = \
+                            self._empty_counts.get(name, 0) + 1
                         return 0, "", ""  # wrapper not up yet
                     return (0, f"/opt/unetlab/wrappers/qemu_wrapper "
                                f"-d -s 250 -t {name} -F ... -C {port}\n", "")
@@ -338,7 +376,7 @@ def no_secrets_anywhere(*texts: str) -> None:
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_exact_sequence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC1: login -> node map -> STEM evidence -> three staggered start
+    """AC1: login -> node map -> full-ps evidence -> three staggered start
     GETs in role order -> port discovery -> console probes -> logout;
     EXACT sequence, ids resolved from the node map (never hardcoded)."""
     set_eve_env(monkeypatch)
@@ -372,17 +410,16 @@ def test_execute_happy_path_exact_sequence(
     # ---- stagger: 15 s before ec02's start, 30 s before vEX's ---------
     assert sleeps == [15.0, 30.0]
 
-    # ---- ssh evidence: one STEM check, one port grep per node ----------
+    # ---- ssh evidence: one full-ps read, one port grep per node ---------
     # (shlex.quote leaves these names unquoted — no shell metacharacters)
     assert ssh.calls == [
-        "ps -eo args | grep -iF -e SPR1 -e Spring-Taylor "
-        "| grep -v grep | wc -l",
+        FULL_PS_COMMAND,
         "ps -eo args | grep qemu_wrapper | grep -F -- "
-        "Spring-Taylor-ecv01 | grep -v grep",
+        "Spring-Taylor-ecv01 | grep -v grep || true",
         "ps -eo args | grep qemu_wrapper | grep -F -- "
-        "Spring-Taylor-ecv02 | grep -v grep",
+        "Spring-Taylor-ecv02 | grep -v grep || true",
         "ps -eo args | grep qemu_wrapper | grep -F -- "
-        "Spring-Taylor-vEX | grep -v grep",
+        "Spring-Taylor-vEX | grep -v grep || true",
     ]
 
     # ---- console probes: one per node, in role order ------------------
@@ -454,13 +491,13 @@ def test_execute_happy_path_exact_sequence(
 # ------------------------------------------------- idempotent re-run
 def test_execute_nodes_already_up_zero_start_calls(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC2: every node status 2 + the STEM alive in ps -> ZERO start
-    calls and zero stagger sleeps — but console readiness is STILL
-    verified and reported ``already_running`` per node."""
+    """AC2: every node carries ITS OWN process line in the full-ps read
+    -> ZERO start calls and zero stagger sleeps — but console readiness
+    is STILL verified and reported ``already_running`` per node."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
     api = FakeApi(nodes=lab_nodes(status=2))
-    ssh = FakeSsh(stem="3")
+    ssh = FakeSsh(ps=ALL_LIVE_PS)
     api, ssh, console = install_seams(
         monkeypatch, api=api, ssh=ssh, console=FakeConsole())
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
@@ -477,8 +514,10 @@ def test_execute_nodes_already_up_zero_start_calls(
     assert sleeps == []          # no start -> no stagger
     # console readiness still verified for every node
     assert len(console.opens) == 3
-    assert ssh.calls[0].startswith("ps -eo args | grep -iF -e SPR1")
-    assert len(ssh.calls) == 4   # STEM + one port grep per node
+    assert ssh.calls[0] == FULL_PS_COMMAND
+    assert len(ssh.calls) == 4   # full-ps + one port grep per node
+    # no phantom reset was needed: every node really is running
+    assert not any(c.startswith("unl_wrapper") for c in ssh.calls)
     detail = execute_detail(tmp_path)
     assert detail["started"] == []
     assert detail["already_running"] == ["ec01", "ec02", "vex"]
@@ -490,22 +529,164 @@ def test_execute_nodes_already_up_zero_start_calls(
                         json.dumps(detail))
 
 
-def test_execute_status_two_without_stem_evidence_still_starts(
+def test_process_line_alone_decides_liveness(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """API status 2 alone is NOT authoritative (spec §4): with the STEM
-    absent from ps the start GET is still issued."""
+    """Process evidence is ground truth in BOTH directions: a node
+    whose OWN line is present is already_running even when the API
+    still reports status 0 (the API lags), so a live box is never
+    re-started — and the site-wide line count never decides alone."""
     set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    api = FakeApi(nodes=lab_nodes(status=0))   # API behind the host
+    api, ssh, _console = install_seams(
+        monkeypatch, api=api, ssh=FakeSsh(ps=ALL_LIVE_PS))
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert api.starts == []
+    assert not any(c.startswith("unl_wrapper") for c in ssh.calls)
+    assert sleeps == []
+    detail = execute_detail(tmp_path)
+    assert detail["started"] == []
+    assert detail["already_running"] == ["ec01", "ec02", "vex"]
+    assert detail["phantom_resets"] == []
+    assert all(node["api_status_before"] == 0 for node in detail["nodes"])
+    assert all(node["already_running"] is True for node in detail["nodes"])
+
+
+def test_execute_status_two_without_process_line_resets_then_starts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """API status 2 alone is NEVER authoritative: with no process line
+    for a node the start GET is still issued — after the ONE
+    deterministic phantom reset (host wrapper stop over ssh), because
+    the web start GET is a silent no-op on that state (live ORO1
+    2026-12-11: HTTP 200 "Node started (80049)", zero effect) and the
+    web stop GET answers 400/60027."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
     api = FakeApi(nodes=lab_nodes(status=2))
-    install_seams(monkeypatch, api=api, ssh=FakeSsh(stem="0"))
+    api, ssh, _console = install_seams(monkeypatch, api=api, ssh=FakeSsh())
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
 
     assert result.ok, result.summary
     assert len(api.starts) == 3
+    # exact ssh strings: the full-ps read, then one wrapper stop per
+    # phantom node (id from the node map), then one port grep per node
+    assert ssh.calls == [
+        FULL_PS_COMMAND,
+        wrapper_stop(1), wrapper_stop(6), wrapper_stop(5),
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-ecv01 | grep -v grep || true",
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-ecv02 | grep -v grep || true",
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-vEX | grep -v grep || true",
+    ]
+    # the stagger still spaces only the START calls
+    assert sleeps == [15.0, 30.0]
     detail = execute_detail(tmp_path)
     assert detail["started"] == ["ec01", "ec02", "vex"]
     assert detail["already_running"] == []
+    assert detail["phantom_resets"] == ["ec01", "ec02", "vex"]
+    assert all(node["phantom_reset"] is True for node in detail["nodes"])
+    assert all(node["api_status_before"] == 2 for node in detail["nodes"])
+    assert "phantom status 2 reset via wrapper stop before start" \
+        in result.summary
+
+
+# ------------------------------------------------ phantom-status recovery
+def test_vex_phantom_with_ecs_running_recovers_and_goes_green(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-11 ORO1 incident, run ce0cfd999ebe] REGRESSION: the vEX
+    reported api status 2 while carrying NO qemu process and the two
+    EC-Vs really were running.  The old site-wide stem count let the
+    live EC-Vs mask the dead vEX (classified already_running, no start
+    GET) and the run then died in port discovery on grep's exit 1.
+    Per-node liveness now sends the phantom through wrapper stop ->
+    start GET -> port poll -> console probe, and the build goes green."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    api = FakeApi(nodes=lab_nodes(status=2))
+    ssh = FakeSsh(ps=ps_world("Spring-Taylor-ecv01",
+                              "Spring-Taylor-ecv02"))   # no vEX line
+    api, ssh, console = install_seams(monkeypatch, api=api, ssh=ssh)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    # ONLY the phantom node was started — the live EC-Vs were skipped
+    assert api.starts == ["/api/labs/Lab/SPR1.unl/nodes/5/start"]
+    # exact ssh strings: full-ps, the wrapper stop for node 5 (id from
+    # the node map), then one port grep per node
+    assert ssh.calls == [
+        FULL_PS_COMMAND,
+        wrapper_stop(5),
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-ecv01 | grep -v grep || true",
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-ecv02 | grep -v grep || true",
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-vEX | grep -v grep || true",
+    ]
+    # the only stagger sleep is the vEX's 30 s — the EC-Vs never started
+    assert sleeps == [30.0]
+    # ledger order: login, map, ps, wrapper stop, start, ports/telnet,
+    # logout
+    assert [c["method"] for c in io.calls] == [
+        "POST", "GET", "SSH-EXEC", "SSH-EXEC", "GET",
+        "SSH-EXEC", "TELNET", "SSH-EXEC", "TELNET",
+        "SSH-EXEC", "TELNET", "GET",
+    ]
+    detail = execute_detail(tmp_path)
+    assert detail["started"] == ["vex"]
+    assert detail["already_running"] == ["ec01", "ec02"]
+    assert detail["phantom_resets"] == ["vex"]
+    assert detail["running_check"] == {"live_process_lines": 2}
+    ec01, ec02, vex = detail["nodes"]
+    assert ec01["already_running"] is True and "phantom_reset" not in ec01
+    assert ec02["already_running"] is True and "phantom_reset" not in ec02
+    assert vex["node_id"] == 5 and vex["api_status_before"] == 2
+    assert vex["phantom_reset"] is True and vex["already_running"] is False
+    assert vex["console_ready"] is True and vex["console_port"] == 51703
+    # the run really reached every console before declaring success
+    assert len(console.opens) == 3
+    assert "phantom status 2 reset via wrapper stop before start: vex" \
+        in result.summary
+    no_secrets_anywhere(json.dumps(io.calls), result.summary,
+                        json.dumps(detail))
+
+
+def test_foreign_bare_vex_line_does_not_satisfy_liveness(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Liveness is substring membership of the EXACT node name: a
+    foreign bare ``vEX`` process line (another lab's node) never
+    satisfies this site's ``Spring-Taylor-vEX``, so the phantom reset
+    still fires instead of reading the box as up."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    api = FakeApi(nodes=lab_nodes(status=2))
+    foreign = (ps_world("Spring-Taylor-ecv01", "Spring-Taylor-ecv02")
+               + "/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t vEX "
+                 "-F /opt/unetlab/qemu/vEX.xml -C 45800\n")
+    api, ssh, _console = install_seams(
+        monkeypatch, api=api, ssh=FakeSsh(ps=foreign))
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert api.starts == ["/api/labs/Lab/SPR1.unl/nodes/5/start"]
+    assert ssh.calls[0] == FULL_PS_COMMAND
+    assert ssh.calls[1] == wrapper_stop(5)
+    assert sleeps == [30.0]
+    detail = execute_detail(tmp_path)
+    assert detail["already_running"] == ["ec01", "ec02"]
+    assert detail["phantom_resets"] == ["vex"]
+    # the foreign line is not this site's evidence either
+    assert detail["running_check"] == {"live_process_lines": 2}
+    no_secrets_anywhere(json.dumps(io.calls), result.summary,
+                        json.dumps(detail))
 
 
 # -------------------------------------------------------- dry-run parity
@@ -610,12 +791,11 @@ def test_execute_start_504_maps_server_error_and_releases_session(
     assert result.ok is False
     assert result.summary.startswith("ServerError:")
     assert "HTTP 504" in result.summary
-    # calls: login, node map, STEM, failed start, logout
+    # calls: login, node map, full-ps evidence, failed start, logout
     assert [(c["method"], c["path"]) for c in io.calls] == [
         ("POST", "/api/auth/login"),
         ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
-        ("SSH-EXEC", "ps -eo args | grep -iF -e SPR1 -e Spring-Taylor "
-                     "| grep -v grep | wc -l"),
+        ("SSH-EXEC", FULL_PS_COMMAND),
         ("GET", "/api/labs/Lab/SPR1.unl/nodes/1/start"),
         ("GET", "/api/auth/logout"),
     ]
@@ -657,7 +837,7 @@ def test_execute_build_failure_skips_later_stages(
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["eve_start"]
     assert report["stages_skipped"] == ["console_plan"]
-    assert report["landed_calls"] == 4     # login, nodes, STEM, logout
+    assert report["landed_calls"] == 4     # login, nodes, full-ps, logout
     assert report["failed_calls"] == 1
     assert all(call["stage"] == "eve_start" for call in report["calls"])
     stage = report["stages"][0]
@@ -716,7 +896,7 @@ def test_console_port_polls_until_found(
     sleeps = patch_sleep(monkeypatch)
     api = FakeApi(nodes=lab_nodes(status=2))   # up: no stagger sleeps
     install_seams(monkeypatch, api=api,
-                  ssh=FakeSsh(stem="3", port_first_empty=True))
+                  ssh=FakeSsh(ps=ALL_LIVE_PS, port_empty_polls=1))
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
 
@@ -729,6 +909,35 @@ def test_console_port_polls_until_found(
         == [51701, 51702, 51703]
 
 
+def test_port_poll_retries_within_budget_until_line_appears(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """E6 regression (the ORIGINAL crash): the port grep's no-match
+    answer is exit 0 + empty (``|| true``) instead of grep's exit 1,
+    so the budget loop actually polls — two empty readings per node,
+    then the line appears, and the run stays green."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    api = FakeApi(nodes=lab_nodes(status=2))
+    api, ssh, _console = install_seams(
+        monkeypatch, api=api,
+        ssh=FakeSsh(ps=ALL_LIVE_PS, port_empty_polls=2))
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert sleeps == [10.0] * 6        # two port retries per node
+    detail = execute_detail(tmp_path)
+    assert [node["port_poll_attempts"] for node in detail["nodes"]] \
+        == [3, 3, 3]
+    assert [node["console_port"] for node in detail["nodes"]] \
+        == [51701, 51702, 51703]
+    # every port grep carries `|| true` — the empty reading is a poll,
+    # never an ssh refusal
+    port_calls = [c for c in ssh.calls if "grep -F --" in c]
+    assert len(port_calls) == 9   # three polls per node
+    assert all(c.endswith("| grep -v grep || true") for c in port_calls)
+
+
 def test_console_probe_retries_after_refused_connect(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """E7 polling: refused telnet connects (node still booting) retry
@@ -737,7 +946,7 @@ def test_console_probe_retries_after_refused_connect(
     sleeps = patch_sleep(monkeypatch)
     api = FakeApi(nodes=lab_nodes(status=2))
     console = FakeConsole(refuse_first=2)
-    install_seams(monkeypatch, api=api, ssh=FakeSsh(stem="3"),
+    install_seams(monkeypatch, api=api, ssh=FakeSsh(ps=ALL_LIVE_PS),
                   console=console)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
@@ -776,7 +985,7 @@ def test_console_probe_accepts_authenticated_prompt(
             self.opens.append((host, port))
             return _FakeSession("silverpeak-9dff98 # ")
     priv = _PrivConsole()
-    install_seams(monkeypatch, api=api, ssh=FakeSsh(stem="3"),
+    install_seams(monkeypatch, api=api, ssh=FakeSsh(ps=ALL_LIVE_PS),
                   console=priv)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
@@ -808,6 +1017,15 @@ def test_port_budget_expiry_fails_loudly(
     assert result.summary.startswith("ValueError:")
     assert "never appeared in qemu_wrapper ps" in result.summary
     assert "the start likely failed" in result.summary
+    assert "Spring-Taylor-ecv01" in result.summary   # names the node
+    # the poll loop really RAN on exit-0 empty readings (budget 0 -> one
+    # poll per node attempt) — an ssh refusal would read very differently
+    assert _ssh.calls == [
+        FULL_PS_COMMAND,
+        "ps -eo args | grep qemu_wrapper | grep -F -- "
+        "Spring-Taylor-ecv01 | grep -v grep || true",
+    ]
+    assert "ssh command failed" not in result.summary
     # the console probe never ran for the unresolved node
     assert console.opens == []
     assert not (tmp_path / "out" / "eve-start-execute.json").exists()
@@ -831,7 +1049,7 @@ def test_console_budget_expiry_names_the_cpu_check(
 
     console = _DeadConsole()
     install_seams(monkeypatch, api=FakeApi(nodes=lab_nodes(status=2)),
-                  ssh=FakeSsh(stem="3"), console=console)  # type: ignore[arg-type]
+                  ssh=FakeSsh(ps=ALL_LIVE_PS), console=console)  # type: ignore[arg-type]
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
 
@@ -910,21 +1128,32 @@ def test_resolve_targets_standalone_single_ec() -> None:
 
 
 # ------------------------------------------------------------- helpers
-def test_stem_evidence_unreadable_refuses(
+def test_ps_evidence_ssh_failure_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unreadable STEM check is NEVER read as 'lab down' — that would
-    re-issue start calls against a possibly-live lab (eve_lab rule)."""
+    """A REAL ssh failure on the full-ps read (exit 2 — a transport
+    error, not grep's exit 1 which ``|| true`` absorbs) refuses loudly:
+    _ssh keeps its nonzero-refusal semantics, nothing is classified
+    'down', and no start GET is issued against an unreadable host."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    install_seams(monkeypatch, ssh=FakeSsh(
-        fail={"ps -eo args | grep -iF -e SPR1": (0, "garbage\n", "")}))
+    api = FakeApi(nodes=lab_nodes(status=2))
+    api, ssh, _console = install_seams(monkeypatch, api=api, ssh=FakeSsh(
+        fail={FULL_PS_COMMAND: (2, "", "ps: connection reset by peer")}))
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_start.run(make_ctx(), io)
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "unrecognized running-check" in result.summary
+    assert "ssh command failed (exit 2)" in result.summary
+    assert FULL_PS_COMMAND in result.summary
+    assert "connection reset" in result.summary
+    # refused on the very first probe: no stop, no start, no ports
+    assert ssh.calls == [FULL_PS_COMMAND]
+    assert api.starts == []
+    assert io.calls[2]["method"] == "SSH-EXEC"
+    assert io.calls[2]["status"] == "exit 2" and io.calls[2]["ok"] is False
     assert not (tmp_path / "out" / "eve-start-execute.json").exists()
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
 
 
 def test_login_success_without_cookies_refuses(

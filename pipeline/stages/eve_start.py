@@ -49,7 +49,9 @@ no test ever opens a socket):
 - :func:`api_call` — the EVE web-API transport.  Login cookies ride an
   in-memory jar that NEVER reaches a ledger record, artifact, summary,
   or log line; the execute detail carries cookie NAMES only.
-- :func:`ssh_exec` — the read-only ``ps`` evidence commands.
+- :func:`ssh_exec` — the read-only ``ps`` evidence commands plus the
+  phantom-node ``unl_wrapper`` stop (see
+  :func:`wrapper_stop_command`).
 - :func:`open_console` — the telnet console probe.
 
 TLS: the EVE host presents a self-signed certificate — an explicit,
@@ -90,6 +92,17 @@ START_DELAY_S: dict[str, float] = {"ec02": 15.0, "vex": 30.0}
 PORT_POLL_INTERVAL_S = 10.0
 PORT_POLL_BUDGET_S = 180.0
 
+#: Host-level ``unl_wrapper`` stop facts (live-proven ORO1 2026-12-11,
+#: run ce0cfd999ebe): the WEB stop GET on a phantom node answers HTTP
+#: 400 "Request not valid" (60027), while the wrapper stop through the
+#: ssh seam resets api status 2->0 so the next start GET actually
+#: spawns qemu.  ``-m`` is MANDATORY for stop (without it the wrapper
+#: prints usage); ``-T`` names the EVE tenant that owns the lab on this
+#: host.  The node id is NEVER hardcoded: ``-D`` carries the id resolved
+#: from the node map.
+WRAPPER_STOP_TENANT = 2
+WRAPPER_STOP_MODE = 1
+
 #: boot -> console reaches a login prompt, per node (spec §3).  A
 #: silent console alone is never a "hung" verdict — the failure text
 #: names the qemu-CPU spin check instead (pitfalls #25).
@@ -119,6 +132,26 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
 
 #: ``-C <port>`` on the qemu_wrapper command line (probe 16).
 _PORT_RE = re.compile(r"-C\s+(\d+)")
+
+
+def wrapper_stop_command(lab_path: str, node_id: Any) -> str:
+    """The host-level ``unl_wrapper`` stop for a phantom node.
+
+    Live-proven recovery for the 2026-12-11 ORO1 incident (run
+    ce0cfd999ebe): a node whose api status reads 2 with no qemu process
+    cannot be fixed through the web API — the start GET answers 200
+    "Node started (80049)" with zero effect and the stop GET answers
+    400 "Request not valid" (60027).  This wrapper stop resets the api
+    status 2->0 so the normal start GET spawns qemu.
+
+    ``-m`` is mandatory for stop (without it the wrapper prints usage);
+    ``-T`` is the EVE tenant owning the lab on this host; the lab path
+    comes from :data:`eve_lab.LABS_DIR` and ``node_id`` from the node
+    map — node ids are NEVER hardcoded.
+    """
+    return (f"unl_wrapper -a stop -T {WRAPPER_STOP_TENANT} "
+            f"-F {shlex.quote(str(lab_path))} -D {node_id} "
+            f"-m {WRAPPER_STOP_MODE}")
 
 
 # ------------------------------------------------------------- plan (pure)
@@ -352,10 +385,13 @@ def _execute(ctx: BuildContext, io: StageIO,
 
     Call order: env gate (API + ssh vars, before any connection — a
     spent login would invalidate the interactive UI session, pitfalls
-    #9) -> login -> node map -> STEM running evidence -> staggered
-    start GETs (only for down nodes; a mutating GET is never retried)
-    -> per-node console-port discovery (re-read every run) -> telnet
-    console-ready probe -> logout in a ``finally``.
+    #9) -> login -> node map -> ONE tolerant full-ps read, then a
+    PER-NODE liveness verdict -> phantom reset (host wrapper stop) when
+    api status says 2 but the node carries no process line -> staggered
+    start GETs (only for nodes without their own process line; a
+    mutating GET is never retried) -> per-node console-port discovery
+    (re-read every run, grep no-match tolerated inside the budget) ->
+    telnet console-ready probe -> logout in a ``finally``.
 
     Raises :class:`~pipeline.http.ConfigMissingError` (missing env),
     the shared typed HTTP errors, or :class:`ValueError` (legible
@@ -424,9 +460,17 @@ def _execute(ctx: BuildContext, io: StageIO,
         return out
 
     def _discover_port(name: str) -> tuple[int, int]:
-        """E6 — the node's per-start console port, re-read from ps."""
+        """E6 — the node's per-start console port, re-read from ps.
+
+        ``|| true`` keeps a not-yet-appeared grep at exit 0 with empty
+        output so the BUDGET loop actually polls (2026-12-11 ORO1: the
+        bare grep's exit 1 reached _ssh, which refuses on any nonzero
+        exit, and killed the run on the first no-match reading — the
+        poll budget was unreachable dead code).
+        """
         command = (f"ps -eo args | grep qemu_wrapper "
-                   f"| grep -F -- {shlex.quote(str(name))} | grep -v grep")
+                   f"| grep -F -- {shlex.quote(str(name))} | grep -v grep "
+                   f"|| true")
         attempts = 0
         deadline = time.monotonic() + PORT_POLL_BUDGET_S
         while True:
@@ -562,20 +606,32 @@ def _execute(ctx: BuildContext, io: StageIO,
             )
         targets = _resolve_targets(node_map, roles)
 
-        # E5 — STEM running evidence (same evidence grep as eve_lab
-        # post-2026-12-08: BOTH the code and the lab-name stem,
-        # case-insensitive — live processes carry the NAME
-        # ("orono-taylor-ecv01"), not the code ("ORO1")).
-        out = _ssh(f"ps -eo args | grep -iF -e {shlex.quote(ctx.code)} "
-                   f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l")
-        stem_lines = eve_lab._running_count(out)
+        # E5 — per-node running evidence (2026-12-11 ORO1 incident, run
+        # ce0cfd999ebe): ONE tolerant full-ps read — ``|| true`` keeps a
+        # no-match at exit 0 (grep's exit 1 used to reach _ssh, which
+        # refuses on ANY nonzero exit, and killed the run) while a REAL
+        # ssh failure still propagates nonzero and _ssh still refuses
+        # loudly.  Liveness is then decided PER NODE from the node's own
+        # NAME in that text: the old site-wide stem count let two live
+        # EC-Vs mask a dead vEX whose api status read 2 (phantom).
+        # Process evidence is ground truth; api_status stays recorded
+        # evidence only (api_status_before).
+        ps_text = _ssh("ps -eo args | grep qemu_wrapper | grep -v grep || true")
+        ps_lower = ps_text.lower()
+        code_l, name_l = ctx.code.lower(), ctx.name.lower()
+        stem_lines = sum(
+            1 for line in ps_text.splitlines()
+            if (code_l and code_l in line.lower())
+            or (name_l and name_l in line.lower()))
 
         nodes: list[dict[str, Any]] = []
         started: list[str] = []
         already_running: list[str] = []
+        phantom_resets: list[str] = []
         for role in roles:
             node = targets[role]
             api_status = int(node.get("status") or 0)
+            node_name = str(node.get("name") or "")
             entry: dict[str, Any] = {
                 "role": role,
                 "node_id": node.get("id"),
@@ -583,14 +639,28 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "template": node.get("template"),
                 "api_status_before": api_status,
             }
-            # E4 — the mutating start GET, ONLY when the node is not
-            # already up (API status 2 AND the STEM alive in ps — status
-            # alone is not authoritative on Pro multiuser, spec §4).
-            # Never retried, never prefetched, staggered per role.
-            if api_status == 2 and stem_lines > 0:
+            # E4 — PER-NODE liveness (never a site-wide count): the
+            # mutating start GET is skipped ONLY when THIS node's own
+            # full name carries a qemu_wrapper line (case-insensitive
+            # substring membership — a foreign bare 'vEX' line never
+            # satisfies 'Orono-Taylor-vEX').  Never retried, never
+            # prefetched, staggered per role.
+            if node_name and node_name.lower() in ps_lower:
                 entry["already_running"] = True
                 already_running.append(role)
             else:
+                # Phantom recovery: api status 2 with no process line.
+                # The web start GET is a silent no-op there (live ORO1
+                # 2026-12-11: HTTP 200 "Node started (80049)" with zero
+                # effect) and the web stop GET answers 400/60027, so the
+                # ONE deterministic path is the host wrapper stop over
+                # ssh (-m mandatory), after which api status resets
+                # 2->0 and the start GET below actually spawns qemu.
+                if api_status == 2:
+                    _ssh(wrapper_stop_command(
+                        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node["id"]))
+                    entry["phantom_reset"] = True
+                    phantom_resets.append(role)
                 delay = START_DELAY_S.get(role, 0.0)
                 if delay:
                     time.sleep(delay)
@@ -623,6 +693,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             "nodes": nodes,
             "started": started,
             "already_running": already_running,
+            "phantom_resets": phantom_resets,
         }
     finally:
         # E8 — ALWAYS release the session (one session per user: an
@@ -647,6 +718,9 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
     if detail["already_running"]:
         parts.append(f"already running, start skipped: "
                      f"{', '.join(detail['already_running'])}")
+    if detail.get("phantom_resets"):
+        parts.append(f"phantom status 2 reset via wrapper stop before "
+                     f"start: {', '.join(detail['phantom_resets'])}")
     ports = ", ".join(
         f"{node['name']}:{node['console_port']}" for node in detail["nodes"])
     parts.append(f"every console ready at a login prompt [{ports}]")
