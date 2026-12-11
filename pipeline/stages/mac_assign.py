@@ -29,6 +29,21 @@ source consumed its pool in.  nePks are resolved by the SAME approved-rows
 reconcile ``orch_deploy`` uses (HOSTNAME then TAG, never order, never the
 build-time guess).
 
+Approval wait (Greg 2026-12-11 — the lane move): this stage now runs
+IMMEDIATELY after ``eve_start`` and BEFORE ``ecv_register``, so the
+approved rows may not exist yet when it starts (approval rides the
+orch's autoApply AT DISCOVERY — typically ~1-2 min after boot/phone-home
+— and is independent of ``ecv_register``).  The execute path therefore
+opens with a BOUNDED poll (:data:`APPROVAL_POLL_BUDGET_S` /
+:data:`APPROVAL_POLL_INTERVAL_S`) that waits only for nePk EXISTENCE:
+both appliances' tag-matched staged rows must carry a non-empty
+``nepk`` that already appears in ``GET /appliance/approved``.
+Row-content convergence (taskstatus / completionstatus / hostname /
+site / IP / pin readbacks) stays ``ecv_register``'s gate — this wait
+never duplicates it.  Reads only, so an already-approved re-run passes
+on the FIRST iteration with zero extra writes and zero sleeps (re-run
+doctrine), and the non-edge_ha skip still makes zero calls.
+
 The MAC-derivation logic above is byte-identical to the orch_deploy code it
 was extracted from; only the stage label on the ledger records differs
 (callers pass their own ``stage=``).
@@ -66,6 +81,17 @@ _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 #: later) — the verify readback retries within this budget.
 MAC_SETTLE_BUDGET_S = 90.0
 MAC_SETTLE_INTERVAL_S = 10.0
+
+#: Approval wait (Greg 2026-12-11 — mac_assign moved AHEAD of
+#: ecv_register, immediately after eve_start): approval rides the
+#: orch's autoApply at DISCOVERY (~1-2 min after boot/phone-home), so
+#: the stage opens with this bounded poll instead of assuming the
+#: approved rows already exist.  Cadence/budget follow the discovery
+#: poll rhythm (15 s) with a generous budget — two boxes can be
+#: auto-applied serially, and each ``GET /appliance/discovered`` nudge
+#: drains only ONE staged row from the autoApply queue.
+APPROVAL_POLL_INTERVAL_S = 15.0
+APPROVAL_POLL_BUDGET_S = 900.0
 
 
 def _call(io: StageIO, stage: str, ne_pk_source: str, method: str,
@@ -195,6 +221,114 @@ def _assign_interface_macs(io: StageIO, ne_pk_source: str,
 
 
 # ------------------------------------------------------- execute helpers
+def _wait_for_approval(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Bounded approval wait — nePk EXISTENCE only (Greg 2026-12-11).
+
+    Why it exists: mac_assign moved IMMEDIATELY after ``eve_start`` and
+    BEFORE ``ecv_register`` (the 2026-12-08 lesson: Unassigned MACs
+    silently kill HA/LAN, so the MACs must land before the
+    registration/gate phase).  Approval rides the orch's autoApply AT
+    DISCOVERY — ~1-2 min after boot/phone-home and INDEPENDENT of
+    ``ecv_register`` — so the approved rows may not exist yet when this
+    stage starts.
+
+    PASS per appliance: its tag/name-matched STAGED preconfig row carries
+    a non-empty ``nepk`` AND that nePk is present in
+    ``GET /appliance/approved``.  That is exactly the nePk existence the
+    reconcile below needs — row-content convergence (taskstatus /
+    completionstatus / hostname / site / IP / pin) stays
+    ``ecv_register``'s gate and is deliberately NOT duplicated here.
+
+    Reads only, so the fast path (everything already approved on the
+    first iteration — every re-run) costs 2 reads, ZERO writes and ZERO
+    sleeps.  While lagging, each iteration re-GETs
+    ``/appliance/discovered`` — the documented nudge that drains ONE
+    staged row from the orch's autoApply queue per refresh (ORO1
+    2026-12-11 starvation evidence) — then sleeps
+    :data:`APPROVAL_POLL_INTERVAL_S`.  Budget expiry raises a
+    :class:`ValueError` NAMING the lagging box and its row.
+    """
+    from .ecv_register import (_match_staged_row, _staged_preconfig_rows,
+                               _staged_row_ne_pk)
+
+    deadline = time.monotonic() + APPROVAL_POLL_BUDGET_S
+    attempts = 0
+    detail: dict[str, Any] = {
+        "budget_s": APPROVAL_POLL_BUDGET_S,
+        "interval_s": APPROVAL_POLL_INTERVAL_S,
+        "condition": ("both appliances' tag/name-matched staged rows carry "
+                      "a non-empty nepk that appears in GET "
+                      "/appliance/approved (nePk existence only — "
+                      "row-content convergence stays ecv_register's gate)"),
+        "nudge": ("while lagging every iteration re-GETs "
+                  "/appliance/discovered — the read that drains the orch's "
+                  "autoApply queue (one staged row per refresh)"),
+        "appliances": [],
+        "fast_path": False,
+    }
+    while True:
+        attempts += 1
+        approved_rows = _approved_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        approved_ne: set[str] = set()
+        for row in approved_rows:
+            ne_pk = _row_ne_pk(row)
+            if ne_pk:
+                approved_ne.add(ne_pk)
+        staged = _staged_preconfig_rows(
+            io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration"))
+        lagging: list[str] = []
+        converged: list[dict[str, Any]] = []
+        for appliance in ctx.appliances:
+            hostname = ctx.hostnames[appliance]
+            tag = ctx.expected_tags[appliance]
+            row = _match_staged_row(staged, hostname, tag, "")
+            if row is None:
+                lagging.append(
+                    f"{appliance} ({hostname}): no staged preconfig row "
+                    f"matched by name/tag (staged rows: {len(staged)})"
+                )
+                continue
+            row_ne = _staged_row_ne_pk(row)
+            if not row_ne:
+                lagging.append(
+                    f"{appliance} ({hostname}): staged row "
+                    f"{row.get('id')!r} nepk is still empty (autoApply has "
+                    "not landed the row yet)"
+                )
+                continue
+            if row_ne not in approved_ne:
+                lagging.append(
+                    f"{appliance} ({hostname}): staged row applied nePk "
+                    f"{row_ne} is not in GET /appliance/approved yet"
+                )
+                continue
+            converged.append({
+                "appliance": appliance,
+                "hostname": hostname,
+                "tag": tag,
+                "nePk": row_ne,
+                "staged_row_id": row.get("id"),
+            })
+        if not lagging:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"mac_assign approval wait expired after "
+                f"{APPROVAL_POLL_BUDGET_S:.0f}s ({attempts} iteration(s)) "
+                f"waiting for the autoApply/approval of: "
+                + "; ".join(lagging)
+            )
+        # nudge FIRST (documented side effect: drains autoApply), then
+        # sleep — the apply lands while this iteration waits.
+        io.call(STAGE, "orch", "GET", "/appliance/discovered")
+        time.sleep(APPROVAL_POLL_INTERVAL_S)
+    detail["iterations"] = attempts
+    detail["fast_path"] = attempts == 1
+    detail["appliances"] = converged
+    return detail
+
+
 def _reconcile_ne_pks(io: StageIO, ctx: BuildContext
                       ) -> tuple[dict[Appliance, str], dict[Appliance, str],
                                  list[dict[str, Any]]]:
@@ -264,10 +398,31 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "skip — not edge_ha (orch_deploy's original gate: the beat "
             "only ever ran for the HA pair; zero calls)"
             if not ctx.is_edge_ha else
+            "APPROVAL WAIT: GET /appliance/approved + GET "
+            "/gms/appliance/preconfiguration until BOTH staged rows carry "
+            "a nepk that appears in the approved list (nudge GET "
+            "/appliance/discovered only while lagging) -> "
             "GET /appliance/approved + GET /appliance (nePk reconcile) -> "
             "per appliance: GET /interfaceState (read) -> POST "
             "/appliance/rest?nePk=&url=networkInterfaces when a target is "
             "Unassigned -> GET /interfaceState (readback assert)"
+        ),
+        "approval_wait": (
+            {"budget_s": APPROVAL_POLL_BUDGET_S,
+             "interval_s": APPROVAL_POLL_INTERVAL_S,
+             "condition": ("both appliances' tag/name-matched staged rows "
+                           "carry a non-empty nepk that appears in GET "
+                           "/appliance/approved — nePk existence only; "
+                           "row-content convergence stays ecv_register's "
+                           "gate"),
+             "nudge": ("while lagging: GET /appliance/discovered (drains "
+                       "ONE staged row from the autoApply queue per "
+                       "refresh)"),
+             "fast_path": "first-iteration pass = 2 reads, 0 writes, "
+                          "0 sleeps (re-run doctrine)"}
+            if ctx.is_edge_ha else
+            "skip — not edge_ha (the approval wait only ever ran for the "
+            "HA pair; zero calls)"
         ),
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "
                 "2026-12-11); 2026-12-08 live evidence: Unassigned MACs "
@@ -284,9 +439,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
     Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
     in the ledger) or :class:`ValueError` (legible gate failure).
-    Call order: ``GET /appliance/approved`` -> ``GET /appliance`` ->
-    per appliance: ``GET /interfaceState`` [-> POST networkInterfaces ->
-    ``GET /interfaceState`` readback].
+    Call order: the approval wait (``GET /appliance/approved`` + ``GET
+    /gms/appliance/preconfiguration`` per iteration, ``GET
+    /appliance/discovered`` nudge only while lagging) -> ``GET
+    /appliance/approved`` -> ``GET /appliance`` -> per appliance: ``GET
+    /interfaceState`` [-> POST networkInterfaces -> ``GET
+    /interfaceState`` readback].
     """
     if not ctx.is_edge_ha:
         return {
@@ -297,6 +455,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "ne_pk": {"appliances": []},
             "interface_macs": [],
         }
+    # [Greg 2026-12-11] FIRST: the stage now runs before ecv_register,
+    # so approval may not have happened yet — wait for nePk existence
+    # (the only thing the reconcile below needs) before any read of the
+    # approved rows is trusted.  Reads only; already-approved re-runs
+    # pass here with zero writes and zero sleeps.
+    approval = _wait_for_approval(ctx, io)
     ne_pks, sources, ne_pk_detail = _reconcile_ne_pks(io, ctx)
     mac_detail: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
@@ -305,6 +469,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     return {
         "stage": STAGE,
         "site": ctx.code,
+        "approval_wait": approval,
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
         "interface_macs": mac_detail,
     }
@@ -319,6 +484,17 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     sources = {str(entry["nePk_source"]) for entry in entries}
     source_note = sources.pop() if len(sources) == 1 else "mixed"
     parts = [f"interface MACs for {pks} (nePk_source {source_note})"]
+    wait = detail.get("approval_wait") or {}
+    if wait:
+        if wait.get("fast_path"):
+            parts.append("approval wait: both staged rows already carry a "
+                         "nepk in the approved list (first-iteration "
+                         "pass)")
+        else:
+            parts.append(
+                f"approval wait converged after {wait.get('iterations')} "
+                f"poll(s)"
+            )
     assigned = [d for d in detail["interface_macs"] if d.get("assigned")]
     written = [d for d in assigned if "skip_reason" not in d]
     fast = [d for d in assigned if "skip_reason" in d]

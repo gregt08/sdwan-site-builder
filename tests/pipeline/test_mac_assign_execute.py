@@ -38,6 +38,18 @@ ORCH_BASE = "https://orch.example/gms/rest"
 #: Obviously-fake credentials — never real values, never printed.
 FAKE_KEY = "fake-orch-key-macassign"
 
+#: The approval wait consults a REAL 15 s poll interval — captured at
+#: import so a test can still assert the production value below.
+PRODUCTION_APPROVAL_INTERVAL_S = mac_assign.APPROVAL_POLL_INTERVAL_S
+
+
+@pytest.fixture(autouse=True)
+def _zero_approval_poll_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sleep-safety: pin the approval-wait poll interval to 0 in EVERY
+    test of this file, so a scripted world that never converges fails on
+    the budget instead of hanging the suite."""
+    monkeypatch.setattr(mac_assign, "APPROVAL_POLL_INTERVAL_S", 0.0)
+
 
 # ------------------------------------------------------------- fixtures
 def spring_manifest(*, with_tags: bool = True) -> dict[str, Any]:
@@ -171,6 +183,19 @@ def approved_rows(ec01_pk: str = "19.NE",
     ]
 
 
+def staged_rows(ec01_nepk: str = "19.NE",
+                ec02_nepk: str = "20.NE") -> list[dict[str, Any]]:
+    """The staged preconfig rows for BOTH appliances — the shape
+    ``GET /gms/appliance/preconfiguration`` answers (name/tag keyed, the
+    ``nepk`` filled only once autoApply lands the row)."""
+    return [
+        {"id": 30, "name": "Spring-Taylor-EC01", "tag": "SPR1-EC01",
+         "taskstatus": 2, "completionstatus": True, "nepk": ec01_nepk},
+        {"id": 31, "name": "Spring-Taylor-EC02", "tag": "SPR1-EC02",
+         "taskstatus": 2, "completionstatus": True, "nepk": ec02_nepk},
+    ]
+
+
 #: Phase-9.1 fast path: every active interface already carries an ECOS
 #: MAC and the pool is empty -> zero writes (the working-site shape).
 ASSIGNED_IFSTATE: dict[str, Any] = {
@@ -241,10 +266,12 @@ def test_execute_all_assigned_is_zero_writes(tmp_path: Path) -> None:
     """Reconcile (2 reads) + one interfaceState read per appliance; every
     target already carries a MAC -> NO networkInterfaces POST."""
     fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 GET /appliance/approved
-        ok([]),                         # 2 GET /appliance (join list)
-        ok(ASSIGNED_IFSTATE),           # 3 interfaceState ec01
-        ok(ASSIGNED_IFSTATE),           # 4 interfaceState ec02
+        ok(approved_rows()),            # 1 approval wait: approved list
+        ok(staged_rows()),              # 2 approval wait: staged rows
+        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
+        ok([]),                         # 4 reconcile: GET /appliance
+        ok(ASSIGNED_IFSTATE),           # 5 interfaceState ec01
+        ok(ASSIGNED_IFSTATE),           # 6 interfaceState ec02
     )
     io = make_io(tmp_path, fake)
     result = mac_assign.run(make_ctx(), io)
@@ -252,15 +279,19 @@ def test_execute_all_assigned_is_zero_writes(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert fake.outcomes == []  # every scripted call consumed, in order
     assert [call["method"] for call in fake.seen] == [
-        "GET", "GET", "GET", "GET",
+        "GET", "GET", "GET", "GET", "GET", "GET",
     ]
-    assert fake.seen[2]["url"] == \
+    assert fake.seen[4]["url"] == \
         ORCH_BASE + "/interfaceState?nePk=19.NE&cached=false"
-    assert fake.seen[3]["url"] == \
+    assert fake.seen[5]["url"] == \
         ORCH_BASE + "/interfaceState?nePk=20.NE&cached=false"
     assert "already assigned (zero writes)" in result.summary
+    # the approval wait passed on its FIRST iteration (re-run doctrine)
+    assert "first-iteration pass" in result.summary
 
     detail = mac_detail(tmp_path)
+    assert detail["approval_wait"]["fast_path"] is True
+    assert detail["approval_wait"]["iterations"] == 1
     assert [entry["nePk"] for entry in detail["ne_pk"]["appliances"]] == \
         ["19.NE", "20.NE"]
     for entry in detail["interface_macs"]:
@@ -284,14 +315,16 @@ def test_execute_unassigned_targets_post_then_readback(
     monkeypatch.setattr(mac_assign.time, "sleep",
                         lambda s: sleeps.append(s))
     fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 GET /appliance/approved
-        ok([]),                         # 2 GET /appliance
-        ok(UNASSIGNED_IFSTATE),         # 3 read ec01 -> Unassigned
-        ok({"result": True}),           # 4 POST networkInterfaces ec01
-        ok(POOL_ASSIGNED_IFSTATE),      # 5 readback ec01 (landed)
-        ok(UNASSIGNED_IFSTATE),         # 6 read ec02 -> Unassigned
-        ok({"result": True}),           # 7 POST networkInterfaces ec02
-        ok(POOL_ASSIGNED_IFSTATE),      # 8 readback ec02 (landed)
+        ok(approved_rows()),            # 1 approval wait: approved list
+        ok(staged_rows()),              # 2 approval wait: staged rows
+        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
+        ok([]),                         # 4 reconcile: GET /appliance
+        ok(UNASSIGNED_IFSTATE),         # 5 read ec01 -> Unassigned
+        ok({"result": True}),           # 6 POST networkInterfaces ec01
+        ok(POOL_ASSIGNED_IFSTATE),      # 7 readback ec01 (landed)
+        ok(UNASSIGNED_IFSTATE),         # 8 read ec02 -> Unassigned
+        ok({"result": True}),           # 9 POST networkInterfaces ec02
+        ok(POOL_ASSIGNED_IFSTATE),      # 10 readback ec02 (landed)
     )
     io = make_io(tmp_path, fake)
     result = mac_assign.run(make_ctx(), io)
@@ -299,11 +332,11 @@ def test_execute_unassigned_targets_post_then_readback(
     assert result.ok, result.summary
     assert fake.outcomes == []
     assert [call["method"] for call in fake.seen] == [
-        "GET", "GET",
+        "GET", "GET", "GET", "GET",
         "GET", "POST", "GET",
         "GET", "POST", "GET",
     ]
-    post = fake.seen[3]
+    post = fake.seen[5]
     assert post["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=networkInterfaces"
     body = json.loads(post["body"])
     assert body["respAfterSet"] is True
@@ -327,10 +360,12 @@ def test_empty_pool_refuses_before_the_write(tmp_path: Path) -> None:
     """Unassigned targets but an empty pool -> loud refusal naming the
     box, the missing targets and the pool size; NO POST dispatched."""
     fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 GET /appliance/approved
-        ok([]),                         # 2 GET /appliance
+        ok(approved_rows()),            # 1 approval wait: approved list
+        ok(staged_rows()),              # 2 approval wait: staged rows
+        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
+        ok([]),                         # 4 reconcile: GET /appliance
         ok({"ifInfo": UNASSIGNED_IFSTATE["ifInfo"],
-            "availMACs": []}),          # 3 read ec01 -> Unassigned, no pool
+            "availMACs": []}),          # 5 read ec01 -> Unassigned, no pool
     )
     io = make_io(tmp_path, fake)
     result = mac_assign.run(make_ctx(), io)
@@ -338,13 +373,20 @@ def test_empty_pool_refuses_before_the_write(tmp_path: Path) -> None:
     assert result.ok is False
     assert "cannot assign ECOS interface MACs for ec01" in result.summary
     assert "availMACs pool" in result.summary
-    assert len(fake.seen) == 3  # never reached the POST
+    assert len(fake.seen) == 5  # never reached the POST
 
 
 def test_reconcile_miss_refuses_before_any_write(tmp_path: Path) -> None:
     """A hostname/tag miss in GET /appliance/approved refuses BEFORE the
-    interfaceState read — the beat never writes onto a guessed nePk."""
+    interfaceState read — the beat never writes onto a guessed nePk.
+
+    The approval wait passes first (the staged row's nePk IS in the
+    approved list) — it only ever gates on nePk EXISTENCE, so the
+    identity miss below still reaches the reconcile's own refusal."""
     fake = FakeTransport().add(
+        ok([{"nePk": "7.NE",
+             "applianceInfo": {"hostname": "Someone-Else-EC01"}}]),
+        ok(staged_rows("7.NE", "7.NE")),  # approval wait: staged rows
         ok([{"nePk": "7.NE",
              "applianceInfo": {"hostname": "Someone-Else-EC01"}}]),
         ok([]),                         # GET /appliance join list
@@ -354,7 +396,7 @@ def test_reconcile_miss_refuses_before_any_write(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "not found in GET /appliance/approved" in result.summary
-    assert len(fake.seen) == 2  # no interfaceState, no POST
+    assert len(fake.seen) == 4  # no interfaceState, no POST
 
 
 def test_not_edge_ha_skips_with_zero_calls(tmp_path: Path) -> None:
@@ -371,3 +413,103 @@ def test_not_edge_ha_skips_with_zero_calls(tmp_path: Path) -> None:
     detail = mac_detail(tmp_path)
     assert detail["interface_macs"] == []
     assert "skipped" in detail
+
+
+# ------------------------------------------------------- approval wait
+def test_approval_wait_converges_after_n_polls(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lane moved mac_assign BEFORE ecv_register, so the staged rows
+    may not be auto-applied yet: the stage polls until BOTH tag-matched
+    rows carry a nePk that appears in the approved list, nudging
+    ``/appliance/discovered`` once per waiting iteration and recording
+    the one sleep it took."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(mac_assign.time, "sleep",
+                        lambda s: sleeps.append(s))
+    fake = FakeTransport().add(
+        ok(approved_rows()),            # 1 wait iter1: approved list
+        ok(staged_rows("", "")),        # 2 wait iter1: nepk still empty
+        ok({}),                         # 3 nudge GET /appliance/discovered
+        ok(approved_rows()),            # 4 wait iter2: approved list
+        ok(staged_rows()),              # 5 wait iter2: both converged
+        ok(approved_rows()),            # 6 reconcile: GET /appliance/approved
+        ok([]),                         # 7 reconcile: GET /appliance
+        ok(ASSIGNED_IFSTATE),           # 8 interfaceState ec01
+        ok(ASSIGNED_IFSTATE),           # 9 interfaceState ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    urls = [call["url"] for call in fake.seen]
+    # the nudge fires ONLY while lagging — exactly once, before the sleep
+    assert urls[2] == ORCH_BASE + "/appliance/discovered"
+    assert urls.count(ORCH_BASE + "/appliance/discovered") == 1
+    assert len(sleeps) == 1
+    assert PRODUCTION_APPROVAL_INTERVAL_S == 15.0  # production cadence
+    assert "approval wait converged after 2 poll(s)" in result.summary
+    detail = mac_detail(tmp_path)
+    wait = detail["approval_wait"]
+    assert wait["iterations"] == 2
+    assert wait["fast_path"] is False
+    assert wait["interval_s"] == 0.0  # autouse fixture neutralized it
+    assert [entry["nePk"] for entry in wait["appliances"]] == \
+        ["19.NE", "20.NE"]
+
+
+def test_approval_wait_expiry_names_the_box(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget expiry fails LOUDLY with the lagging box, its staged row
+    and the missing field named — and stops before any reconcile read or
+    write."""
+    monkeypatch.setattr(mac_assign, "APPROVAL_POLL_BUDGET_S", 0.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(mac_assign.time, "sleep",
+                        lambda s: sleeps.append(s))
+    fake = FakeTransport().add(
+        ok(approved_rows()),               # approved list
+        ok(staged_rows("19.NE", "")),      # ec02's row never applied
+    )
+    io = make_io(tmp_path, fake)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "mac_assign approval wait expired" in result.summary
+    assert "ec02" in result.summary
+    assert "Spring-Taylor-EC02" in result.summary
+    assert "nepk is still empty" in result.summary
+    assert len(fake.seen) == 2  # no nudge, no reconcile, no write
+    assert sleeps == []
+
+
+def test_approval_wait_already_approved_is_zero_sleep(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-run doctrine: both rows already approved -> first-iteration
+    pass = ZERO sleeps, ZERO writes, and no discovered-nudge read."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(mac_assign.time, "sleep",
+                        lambda s: sleeps.append(s))
+    fake = FakeTransport().add(
+        ok(approved_rows()),            # 1 wait: approved list
+        ok(staged_rows()),              # 2 wait: staged rows
+        ok(approved_rows()),            # 3 reconcile: approved
+        ok([]),                         # 4 reconcile: tree
+        ok(ASSIGNED_IFSTATE),           # 5 interfaceState ec01
+        ok(ASSIGNED_IFSTATE),           # 6 interfaceState ec02
+    )
+    io = make_io(tmp_path, fake)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert sleeps == []
+    assert len(fake.seen) == 6
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not any(call["url"].endswith("/appliance/discovered")
+                   for call in fake.seen)
+    assert "first-iteration pass" in result.summary
+    detail = mac_detail(tmp_path)
+    assert detail["approval_wait"]["fast_path"] is True
+    assert detail["approval_wait"]["iterations"] == 1
+    assert detail["approval_wait"]["appliances"]

@@ -874,10 +874,10 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_lane_stage_sets() -> None:
     """The lane definition: the preconfig_ztp lane is the EXPLICIT
-    ZTP tuple (orch_group ahead of ecv_register, mac_assign between
-    ecv_register and swg_enable, no orch_deploy / orch_extras), with
-    preconfig staged at discovery; the wizard lane keeps its golden
-    9-stage run."""
+    ZTP tuple (mac_assign IMMEDIATELY after eve_start and before
+    ecv_register, orch_group ahead of ecv_register, no orch_deploy /
+    orch_extras), with preconfig staged at discovery; the wizard lane
+    keeps its golden 9-stage run."""
     assert list(stages_for_lane("preconfig_ztp")) == PRECONFIG_STAGES
     assert PRECONFIG_STAGES == list(ZTP_LANE_STAGES)
     assert stages_for_lane("wizard") == tuple(WIZARD_STAGES)
@@ -886,16 +886,19 @@ def test_lane_stage_sets() -> None:
     # out the preconfig, then create the eve lab, then start it, then
     # apply preconfig upon discovery") — the staged rows exist before
     # the lab boots and the orch applies them at discovery;
-    # orch_group (group create only) runs before ecv_register;
-    # mac_assign sits after ecv_register, before swg_enable;
+    # mac_assign runs IMMEDIATELY after eve_start and before
+    # ecv_register (Greg 2026-12-11); orch_group (group create only)
+    # still runs before ecv_register, swg_enable after it;
     # mist_switch_template between mist_site and console_plan.
     assert PRECONFIG_STAGES.index("preconfig_ztp") == 0
+    assert PRECONFIG_STAGES.index("mac_assign") \
+        == PRECONFIG_STAGES.index("eve_start") + 1
+    assert PRECONFIG_STAGES.index("mac_assign") \
+        < PRECONFIG_STAGES.index("ecv_register")
     assert PRECONFIG_STAGES.index("orch_group") \
         == PRECONFIG_STAGES.index("ecv_register") - 1
-    assert PRECONFIG_STAGES.index("mac_assign") \
-        == PRECONFIG_STAGES.index("ecv_register") + 1
     assert PRECONFIG_STAGES.index("swg_enable") \
-        == PRECONFIG_STAGES.index("mac_assign") + 1
+        == PRECONFIG_STAGES.index("ecv_register") + 1
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
     # out-of-lane stages are unscheduled, never silently dropped
@@ -966,8 +969,8 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
     # stops right there, before the lab even builds.
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "eve_lab", "eve_start", "orch_group", "ecv_register",
-        "mac_assign", "swg_enable",
+        "eve_lab", "eve_start", "mac_assign", "orch_group",
+        "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
@@ -1006,8 +1009,8 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert exit_code == 1 and report["ok"] is False
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
-        "eve_lab", "eve_start", "orch_group", "ecv_register",
-        "mac_assign", "swg_enable",
+        "eve_lab", "eve_start", "mac_assign", "orch_group",
+        "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]

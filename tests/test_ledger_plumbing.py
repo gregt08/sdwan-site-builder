@@ -59,11 +59,12 @@ WIZARD_STAGES = [
 
 #: [2026-12-10] "All should use the same lane" — the zero-touch ZTP
 #: lane is THE default everywhere.
-#: [2026-12-11, Greg] preconfig-only: orch_group ahead of ecv_register,
-#: mac_assign added, orch_deploy / orch_extras OUT.
+#: [2026-12-11, Greg] preconfig-only: mac_assign IMMEDIATELY after
+#: eve_start and BEFORE ecv_register, orch_group still ahead of
+#: ecv_register, orch_deploy / orch_extras OUT.
 ZTP_STAGES = [
-    "preconfig_ztp", "eve_lab", "eve_start", "orch_group", "ecv_register",
-    "mac_assign", "swg_enable", "mist_site", "mist_switch_template",
+    "preconfig_ztp", "eve_lab", "eve_start", "mac_assign", "orch_group",
+    "ecv_register", "swg_enable", "mist_site", "mist_switch_template",
     "console_plan", "vex_console_apply", "verify",
 ]
 
@@ -407,9 +408,9 @@ def test_execute_failure_skips_later_stages(tmp_path: Path,
     assert by_name["orch_group"]["ok"] is False
     assert by_name["orch_group"]["summary"].startswith("ServerError:")
     assert "HTTP 500" in by_name["orch_group"]["summary"]
-    # orch_group is index 3 now (preconfig-only lane): everything from
-    # ecv_register on is skipped
-    assert report["stages_skipped"] == ZTP_STAGES[4:]
+    # orch_group is index 4 now (mac_assign moved to index 3, Greg
+    # 2026-12-11): everything from ecv_register on is skipped
+    assert report["stages_skipped"] == ZTP_STAGES[5:]
 
     calls = report["calls"]
     assert len(calls) == 2
@@ -451,11 +452,11 @@ def test_report_json_is_incremental(tmp_path: Path,
         write_manifest(tmp_path), tmp_path / "out",
         dry_run=False, seed_path="none", echo=False)
     assert exit_code == 0
-    # stage 3 (orch_group's snooper) saw stages 1-2 fully persisted:
+    # stage 5 (orch_group's snooper) saw stages 1-4 fully persisted:
     # results AND stage 1's landed call (eve_start's default fake
-    # dispatches nothing)
+    # dispatches nothing; mac_assign's default fake too)
     assert observed["stages_run"] == ["preconfig_ztp", "eve_lab",
-                                      "eve_start"]
+                                      "eve_start", "mac_assign"]
     assert observed["calls"] == [1]
     assert observed["landed"] == 1
     # and the final report is complete on disk
@@ -523,6 +524,6 @@ def test_cli_execute_implies_stop_on_failure(
     report = json.loads((tmp_path / "out" / "report.json")
                         .read_text(encoding="utf-8"))
     assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
-                                    "orch_group"]
-    assert report["stages_skipped"] == ZTP_STAGES[4:]
+                                    "mac_assign", "orch_group"]
+    assert report["stages_skipped"] == ZTP_STAGES[5:]
     assert report["failed_calls"] == 1

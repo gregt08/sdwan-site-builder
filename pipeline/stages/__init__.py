@@ -31,11 +31,15 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 #: in the order here but are NOT part of the proven ``wizard`` default run —
 #: see :func:`stages_for_lane`.  ``eve_start`` (#33 real-world follow-up,
 #: spec ``ecv-activation-spec.md`` §1) boots the uploaded lab via the EVE
-#: web API right after ``eve_lab`` in BOTH lanes, and ``ecv_register``
-#: follows it: each EC-V is registered on its console with the Cloud
-#: Portal account key/name plus the derived ``CODE-EC0n`` site TAG, then
-#: discovery is polled until rows carrying the tags appear — appliance
-#: approval needs those tags, so both lanes run it.
+#: web API right after ``eve_lab`` in BOTH lanes; the default lane then
+#: runs ``mac_assign`` IMMEDIATELY after that boot and BEFORE
+#: ``ecv_register`` (Greg 2026-12-11: MACs in place before the
+#: registration/gate phase — the 2026-12-08 Unassigned-MAC evidence
+#: silenced HA/LAN), then ``ecv_register`` registers each EC-V on its
+#: console with the Cloud Portal account key/name plus the derived
+#: ``CODE-EC0n`` site TAG and polls discovery until rows carrying the
+#: tags appear — appliance approval needs those tags, so both lanes run
+#: it.
 #:
 #: [ZTP lane redesign v2, Greg 2026-12-09 — "first build out the
 #: preconfig, then create the eve lab, then start it, then apply
@@ -61,16 +65,20 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run import-fr
 STAGE_ORDER: tuple[str, ...] = (
     # [ZTP preconfig-only lane, Greg 2026-12-11] the CANONICAL order IS
     # the default (ZTP) lane's order now: preconfig -> lab -> start ->
-    # group -> register -> MAC assign -> SSE -> Mist -> console -> verify,
-    # with orch_group moved AHEAD of ecv_register (group create only) and
-    # the two out-of-lane stages (orch_deploy / orch_extras) plus the
-    # opt-in upgrade kept here for the ``--stages`` vocabulary only.
+    # MAC assign -> group -> register -> SSE -> Mist -> console -> verify,
+    # with mac_assign moved IMMEDIATELY after eve_start and BEFORE
+    # ecv_register (Greg 2026-12-11: the MACs must be in place before the
+    # registration/gate phase — 2026-12-08 Unassigned MACs silently kill
+    # HA/LAN), orch_group still ahead of ecv_register (group create
+    # only), and the two out-of-lane stages (orch_deploy / orch_extras)
+    # plus the opt-in upgrade kept here for the ``--stages`` vocabulary
+    # only.
     "preconfig_ztp",
     "eve_lab",
     "eve_start",
+    "mac_assign",
     "orch_group",
     "ecv_register",
-    "mac_assign",
     # appliance_upgrade (2026-12-08) was REMOVED from both default lanes
     # 2026-12-09: it duplicated what the early-staged preconfig already
     # does (the upgrade rides softwareVersion at approval).  It stays in
@@ -178,16 +186,20 @@ WIZARD_LANE_STAGES: tuple[str, ...] = (
 #: reconciliation: nothing folded into swg_enable, its SSE/axis beat is
 #: the one orch_extras carried, and swg_enable's read-merge-write body is
 #: the stricter of the two),
-#: ``mac_assign`` sits between ``ecv_register`` and ``swg_enable``, and
-#: ``orch_group`` runs BEFORE ``ecv_register`` (group create only — the
-#: approval/site/region beats moved to autoApply + the convergence gate).
+#: ``mac_assign`` runs IMMEDIATELY after ``eve_start`` and BEFORE
+#: ``ecv_register`` (Greg 2026-12-11: the MACs must be in place before
+#: the registration/gate phase — 2026-12-08 Unassigned MACs silently
+#: kill HA/LAN; the stage waits for approval first, see
+#: ``pipeline.stages.mac_assign``), ``orch_group`` still runs BEFORE
+#: ``ecv_register`` (group create only — the approval/site/region beats
+#: moved to autoApply + the convergence gate).
 ZTP_LANE_STAGES: tuple[str, ...] = (
     "preconfig_ztp",
     "eve_lab",
     "eve_start",
+    "mac_assign",
     "orch_group",
     "ecv_register",
-    "mac_assign",
     "swg_enable",
     "mist_site",
     "mist_switch_template",

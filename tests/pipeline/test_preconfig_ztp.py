@@ -128,11 +128,12 @@ def test_stages_for_lane_contract() -> None:
     # [ZTP preconfig-only lane, Greg 2026-12-11] the default lane is an
     # explicit tuple: preconfig does everything except MAC assignment,
     # Mist and SSE, so orch_deploy / orch_extras left it and mac_assign
-    # joined it.
+    # joined it — IMMEDIATELY after eve_start, before ecv_register.
     ztp = list(stages_for_lane("preconfig_ztp"))
     assert ztp == list(ZTP_LANE_STAGES)
     assert ztp.index("orch_group") == ztp.index("ecv_register") - 1
-    assert ztp.index("mac_assign") == ztp.index("ecv_register") + 1
+    assert ztp.index("mac_assign") == ztp.index("eve_start") + 1
+    assert ztp.index("mac_assign") < ztp.index("ecv_register")
     assert "orch_deploy" not in ztp and "orch_extras" not in ztp
     # [ZTP lane redesign v2, Greg 2026-12-09: "first build out the
     # preconfig, then create the eve lab, then start it, then apply

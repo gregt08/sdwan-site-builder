@@ -45,11 +45,13 @@ WIZARD_STAGES = [
 
 #: [2026-12-10] "All should use the same lane" — the zero-touch ZTP lane
 #: is THE default everywhere (wizard stays an explicit opt-in).
-#: [2026-12-11, Greg] preconfig-only lane: orch_group ahead of ecv_register
-#: (group create only), mac_assign added, orch_deploy / orch_extras OUT.
+#: [2026-12-11, Greg] preconfig-only lane: mac_assign IMMEDIATELY after
+#: eve_start and BEFORE ecv_register (MACs in place before the
+#: registration/gate phase), orch_group still ahead of ecv_register
+#: (group create only), orch_deploy / orch_extras OUT.
 ZTP_STAGES = [
-    "preconfig_ztp", "eve_lab", "eve_start", "orch_group", "ecv_register",
-    "mac_assign", "swg_enable", "mist_site", "mist_switch_template",
+    "preconfig_ztp", "eve_lab", "eve_start", "mac_assign", "orch_group",
+    "ecv_register", "swg_enable", "mist_site", "mist_switch_template",
     "console_plan", "vex_console_apply", "verify",
 ]
 
@@ -289,12 +291,13 @@ def test_failed_stage_stops_run(client: TestClient,
     assert by_name["orch_group"]["summary"].startswith("RuntimeError:")
     # the failure stops the run: later stages reported, never executed
     # (ztp default lane: preconfig_ztp -> eve_lab -> eve_start ->
-    # orch_group; orch_deploy / orch_extras are OUT of the lane now)
+    # mac_assign -> orch_group; orch_deploy / orch_extras are OUT of the
+    # lane now)
     assert "orch_deploy" not in by_name
     assert "orch_extras" not in by_name
     assert by_name["verify"]["status"] == "skipped"
     assert loaded == ["preconfig_ztp", "eve_lab", "eve_start",
-                      "orch_group"]
+                      "mac_assign", "orch_group"]
     # top-level scrubbed error names the failed stage's text
     assert final["error"] and "kaput in orch_group" in final["error"]
     # artifacts: plan + the stages that succeeded only
@@ -309,9 +312,9 @@ def test_failed_stage_stops_run(client: TestClient,
     assert report["ok"] is False
     assert report["dry_run"] is True
     assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
-                                    "orch_group"]
+                                    "mac_assign", "orch_group"]
     assert report["stages_skipped"] == [
-        "ecv_register", "mac_assign", "swg_enable", "mist_site",
+        "ecv_register", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
         "verify"]
 
@@ -710,14 +713,14 @@ def test_execute_stop_on_failure_skips_later_stages(
     assert "orch_extras" not in by_name
     assert by_name["verify"]["status"] == "skipped"
     assert loaded == ["preconfig_ztp", "eve_lab", "eve_start",
-                      "orch_group"]
+                      "mac_assign", "orch_group"]
 
     out_dirs = [p for p in builds.builds_dir().iterdir() if p.is_dir()]
     report = json.loads((out_dirs[0] / "report.json").read_text(encoding="utf-8"))
     assert report["dry_run"] is False
     assert report["ok"] is False
     assert report["stages_skipped"] == [
-        "ecv_register", "mac_assign", "swg_enable", "mist_site",
+        "ecv_register", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
         "verify"]
     assert report["failed_calls"] == 0
