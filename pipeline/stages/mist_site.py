@@ -575,20 +575,26 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     missing).  The vEX adoption items stay runbook (per-generation
     secret / console-only) and are recorded ``runbook_only``.
     """
-    # ---- pre-call validation: MACs must exist BEFORE any live write
+    # ---- pre-call: manifest MACs when present; else the LIVE deviceId
+    # [ALP1 1c37c29b, 2026-12-11 — zero-touch doctrine] a missing
+    # manifest mapping is a SPEC GAP, never a run-blocker: the box
+    # reports its own Mist identity (mist/status -> registration
+    # context deviceId) right after the registration apply, so a
+    # manifest-less site DERIVES its MACs from that live report
+    # (PR #133's live-deviceId rescue, promoted to the primary path
+    # when the manifest carries nothing).  A manifest entry still
+    # wins the pre-call view; the post-apply report reconciles both.
     raw_macs = ctx.manifest.get(_APPLIANCE_MACS_KEY) or {}
-    macs: dict[str, str] = {}
+    macs: dict[str, str | None] = {}
+    mac_sources: dict[str, str] = {}
     for appliance in ctx.appliances:
         mac12 = _mac12(raw_macs.get(appliance))
-        if not mac12:
-            raise ValueError(
-                f"execute needs manifest {_APPLIANCE_MACS_KEY!r} for "
-                f"{appliance} — the inventory assign gate matches rows BY "
-                f"MAC and the builder never guesses one (operator-supplied "
-                f"like appliance_tags/appliance_mgmt_ips; see "
-                f"docs/execute-plan.md stage 6)"
-            )
-        macs[appliance] = mac12
+        if mac12:
+            macs[appliance] = mac12
+            mac_sources[appliance] = "manifest"
+        else:
+            macs[appliance] = None
+            mac_sources[appliance] = "derived"
 
     # ---- nePk reconciliation (broadcastCli/registration targets) ------
     ne_pks, sources, aggregate, ne_pk_detail = _reconcile_ne_pks(ctx, io)
@@ -713,7 +719,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
-        if macs[appliance] in adopted:
+        if macs[appliance] is not None and macs[appliance] in adopted:
             registration_detail.append({
                 "appliance": appliance, "nePk": ne_pk,
                 "code_received": False, "applied": False,
@@ -796,7 +802,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "manifest_mac": entered, "live_device_id": device_id,
                 "resolution": (
                     "LIVE deviceId WINS — the manifest-entered MAC "
-                    "drifted from the box's real Mist identity"),
+                    "drifted from the box's real Mist identity"
+                    if entered else
+                    "LIVE deviceId — the manifest carried no MAC "
+                    "(zero-touch derivation; see skill rule 14)"),
             })
         else:
             mac_detail.append({
@@ -807,6 +816,20 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "live matches manifest" if device_id else
                     "box has not registered yet — manifest MAC stands"),
             })
+
+    # a manifest-less site whose boxes have not reported a deviceId
+    # cannot match inventory rows — refuse BEFORE the poll, naming the
+    # derivation, never a guessed MAC.
+    unresolved = [app for app in ctx.appliances if not macs[app]]
+    if unresolved:
+        raise ValueError(
+            "appliance(s) " + ", ".join(unresolved)
+            + " have no MAC: the manifest carries no "
+            + f"{_APPLIANCE_MACS_KEY!r} entry and their mist/status "
+            "report returned no registration deviceId — enable Mist "
+            "(the registration apply) and re-run; the builder never "
+            "guesses a MAC (skill rule 8)"
+        )
 
     # ---- inventory assign gate (bounded phone-home settle-poll) -------
     deadline = time.monotonic() + MIST_PHONE_HOME_BUDGET_S
