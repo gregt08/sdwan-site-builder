@@ -1,60 +1,80 @@
-"""mac_assign execute — the ECOS interface-MAC beat extracted from
-orch_deploy (ZTP lane redesign, Greg 2026-12-11).
+"""mac_assign execute — ECOS interface-MAC assignment as a CONSOLE flow
+on the BARE appliance (Greg's live-calibrated recipe, 2026-12-11).
 
-Mocked transport only: the autouse socket fence stays untouched — every
-HTTP attempt is faked at the ``pipeline.http`` transport seam.
+Mocked seams ONLY: the console machinery is ecv_register's own (the
+stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
+regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
+so the seams are patched ONCE on ``ecv_register`` — one login ladder,
+one set of fakes, no duplicated ladder.  No HTTP transport is injected
+at all: the stage never contacts the Orchestrator, and any ``io.call``
+would raise loudly.
 
 Covered here:
 
 1. dry-run parity — ``mac-assign.json`` plan, ZERO calls;
-2. idempotent fast path — every target already carries an ECOS MAC ->
-   zero writes (the 2026-12-08 live shape: assigned interfaces, empty pool);
-3. the write path — Unassigned targets + a pool -> ONE
-   ``POST /appliance/rest?url=networkInterfaces`` then the readback assert;
-4. loud refusals — an empty pool never guesses a MAC; a reconcile miss
-   refuses BEFORE any write;
-5. non-edge_ha — orch_deploy's original gate: zero calls, recorded skip.
-
-The MAC-derivation logic itself is byte-identical to orch_deploy's (it IS
-orch_deploy's — one implementation, two callers).
+2. the full flow — every target Unassigned -> login -> ONE
+   ``show interfaces`` -> configure -> one ``interface <if> mac address
+   <pool-mac>`` write per target -> ``write memory`` -> ``reboot
+   noconfirm`` -> the reboot banner -> the SAME port back at ``login:``
+   -> re-login -> ``show interfaces`` verify (EXACT line sequence +
+   ledger);
+3. partial state — mgmt0 already set (live ec01 shape) -> only the
+   missing three are written and the FIXED positional map does NOT
+   shift (lan0=eth1, wan0=eth2, wan1=eth3);
+4. fast path — every target already carries a valid MAC -> zero writes,
+   no save, no reboot, zero sleeps;
+5. loud failures naming the box AND the phase — a pool that cannot
+   positionally cover the missing targets refuses BEFORE configure; a
+   console that never returns to ``login:`` fails in the ``reboot``
+   phase; a readback that still shows ``Unassigned`` fails in the
+   ``verify`` phase;
+6. non-edge_ha — orch_deploy's original gate: zero calls, zero
+   connections, recorded skip.
 """
 from __future__ import annotations
 
-import email.message
-import io as _io
 import json
-import urllib.error
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from pipeline.ctx import BuildContext
-from pipeline.http import CallLedger, ExecuteHttp, Provider
-from pipeline.stages import StageIO, mac_assign
+from pipeline.stages import StageIO, ecv_register, mac_assign
 
-ORCH_BASE = "https://orch.example/gms/rest"
+#: Obviously-fake EVE ssh transport env — a PATH, never a value; the
+#: ledger record scrubs the host into ``<EVE_HOST>``.
+EVE_ENV: dict[str, str] = {
+    "EVE_HOST": "eve-host-fake-macassign",
+    "EVE_SSH_USER": "root",
+    "EVE_SSH_KEY": "/keys/fake-ed25519-macassign",
+}
 
-#: Obviously-fake credentials — never real values, never printed.
-FAKE_KEY = "fake-orch-key-macassign"
+NODE_PORTS: dict[str, int] = {
+    "Spring-Taylor-ec01": 51701,
+    "Spring-Taylor-ec02": 51702,
+}
 
-#: The approval wait consults a REAL 15 s poll interval — captured at
-#: import so a test can still assert the production value below.
-PRODUCTION_APPROVAL_INTERVAL_S = mac_assign.APPROVAL_POLL_INTERVAL_S
+#: The bare-box pool read off eth0..eth3 (live ec01 shape).
+POOL: list[str] = [
+    "52:01:00:01:16:00",
+    "52:01:00:01:16:01",
+    "52:01:00:01:16:02",
+    "52:01:00:01:16:03",
+]
 
+#: The deployment's distinct ifNames, in the FIXED positional order.
+TARGETS: list[str] = ["mgmt0", "lan0", "wan0", "wan1"]
 
-@pytest.fixture(autouse=True)
-def _zero_approval_poll_interval(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sleep-safety: pin the approval-wait poll interval to 0 in EVERY
-    test of this file, so a scripted world that never converges fails on
-    the budget instead of hanging the suite."""
-    monkeypatch.setattr(mac_assign, "APPROVAL_POLL_INTERVAL_S", 0.0)
+#: Production budgets captured at import (a test still pins them after
+#: the timeout test monkeypatches the module value).
+PRODUCTION_REBOOT_BUDGET_S = mac_assign.REBOOT_WAIT_BUDGET_S
 
 
 # ------------------------------------------------------------- fixtures
-def spring_manifest(*, with_tags: bool = True) -> dict[str, Any]:
+def spring_manifest() -> dict[str, Any]:
     """Spring-Taylor shaped edge_ha manifest (the proven SPR1 spec)."""
-    manifest: dict[str, Any] = {
+    return {
         "schema_version": 2,
         "generated_utc": "2026-12-05T20:00:00Z",
         "site": {
@@ -98,16 +118,13 @@ def spring_manifest(*, with_tags: bool = True) -> dict[str, Any]:
         "hpe_sse": True,
         "mist_onboarding": True,
         "deployment_lane": "preconfig_ztp",
+        "appliance_tags": {"ec01": "SPR1-EC01", "ec02": "SPR1-EC02"},
     }
-    if with_tags:
-        manifest["appliance_tags"] = {"ec01": "SPR1-EC01",
-                                      "ec02": "SPR1-EC02"}
-    return manifest
 
 
 def standalone_manifest() -> dict[str, Any]:
     """Standalone shape: ec01 only, NOT edge_ha (the beat's original gate)."""
-    manifest = spring_manifest(with_tags=False)
+    manifest = spring_manifest()
     manifest["deployment_type"] = "standalone"
     manifest["edge_ha"] = False
     manifest.pop("vrrp")
@@ -115,127 +132,222 @@ def standalone_manifest() -> dict[str, Any]:
     return manifest
 
 
-def make_ctx(**kwargs: Any) -> BuildContext:
-    return BuildContext.from_manifest(spring_manifest(**kwargs))
+def make_ctx() -> BuildContext:
+    return BuildContext.from_manifest(spring_manifest())
 
 
-class FakeTransport:
-    """Records (method, url, headers, body, timeout); replays scripted
-    outcomes — the same seam every execute suite fakes."""
-
-    def __init__(self) -> None:
-        self.seen: list[dict[str, Any]] = []
-        self.outcomes: list[Any] = []
-
-    def add(self, *outcomes: Any) -> "FakeTransport":
-        self.outcomes.extend(outcomes)
-        return self
-
-    def __call__(self, request: Any, timeout: float) -> Any:
-        headers = {key.lower(): value for key, value in request.header_items()}
-        self.seen.append({
-            "method": request.get_method(),
-            "url": request.full_url,
-            "headers": headers,
-            "body": request.data,
-            "timeout": timeout,
-        })
-        if not self.outcomes:
-            return 200, b"{}"
-        outcome = self.outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        _tag, status, body = outcome
-        return status, body
+def set_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The E1-style env gate needs these BEFORE any connection."""
+    for name, value in EVE_ENV.items():
+        monkeypatch.setenv(name, value)
 
 
-def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
-    """A REAL HTTPError (fp-backed) — the type ExecuteHttp must map."""
-    return urllib.error.HTTPError(
-        "https://orch.example/gms/rest/x", code, f"HTTP {code}",
-        email.message.Message(), _io.BytesIO(body),
-    )
+def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Neutralize every pace/poll sleep and record its duration."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(mac_assign.time, "sleep",
+                        lambda seconds: sleeps.append(seconds))
+    return sleeps
 
 
-def ok(payload: Any) -> tuple[str, int, bytes]:
-    return ("return", 200, json.dumps(payload).encode("utf-8"))
+def make_io(tmp_path: Path) -> StageIO:
+    """Execute-mode StageIO with NO transport injected.
+
+    The stage never calls the Orchestrator — an accidental ``io.call``
+    would raise ``execute transport not injected`` instead of silently
+    reaching a fake.
+    """
+    return StageIO(dry_run=False, out_dir=tmp_path / "out")
 
 
-def make_io(tmp_path: Path, fake: FakeTransport) -> StageIO:
-    """Direct StageIO seam: injected ExecuteHttp + fake transport."""
-    ledger = CallLedger()
-    provider = Provider(name="orch", base=ORCH_BASE,
-                        headers={"X-Auth-Token": FAKE_KEY})
-    return StageIO(dry_run=False, out_dir=tmp_path / "out",
-                   http=ExecuteHttp({"orch": provider}, ledger,
-                                    transport=fake))
+# ---------------------------------------------------------------- fakes
+class FakeSsh:
+    """The ssh seam fake: one full qemu_wrapper ps answer."""
+
+    def __init__(self, *, ports: dict[str, int] | None = None,
+                 empty: bool = False) -> None:
+        self.ports = dict(ports) if ports is not None else dict(NODE_PORTS)
+        self.empty = empty
+        self.calls: list[str] = []
+
+    def __call__(self, command: str, *,
+                 timeout: float = 90.0) -> tuple[int, str, str]:
+        self.calls.append(command)
+        if self.empty:
+            return 0, "", ""
+        lines = "".join(
+            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
+            for name, port in self.ports.items())
+        return 0, lines, ""
 
 
-def approved_rows(ec01_pk: str = "19.NE",
-                  ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
-    """Verified shape: rows nest applianceInfo with the hostname, plus
-    the row nePk."""
+class FakeSession:
+    """One scripted console session: reads pop a fixed script, sends are
+    recorded.  Reads assert the landmark so a wrong sequence fails
+    loudly."""
+
+    def __init__(self, script: list[str]) -> None:
+        self.script = list(script)
+        self.sent: list[str] = []
+        self.closed = False
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        return self._pop([pattern])
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        return self._pop(patterns)
+
+    def _pop(self, patterns: list[str]) -> str:
+        assert self.script, "unexpected extra console read"
+        text = self.script.pop(0)
+        assert any(p in text for p in patterns), \
+            f"no console landmark {patterns!r} scripted in {text!r}"
+        return text
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeConsole:
+    """The open_console seam fake: scripted SESSIONS per port.
+
+    mac_assign opens a port up to THREE times per appliance (login, the
+    post-reboot ``login:`` probe, the re-login), so each open pops the
+    NEXT session script instead of replaying one.
+    """
+
+    def __init__(self, scripts: dict[int, list[list[str]]] | None = None
+                 ) -> None:
+        self.scripts: dict[int, list[list[str]]] = {
+            port: [list(s) for s in sessions]
+            for port, sessions in (scripts or {}).items()
+        }
+        self.opens: list[tuple[str, int]] = []
+        self.sessions: list[FakeSession] = []
+
+    def __call__(self, host: str, port: int, *,
+                 connect_timeout: float = 10.0) -> FakeSession:
+        self.opens.append((host, int(port)))
+        queue = self.scripts.get(int(port), [])
+        assert queue, f"unexpected extra console open for port {port}"
+        session = FakeSession(queue.pop(0))
+        self.sessions.append(session)
+        return session
+
+    def consumed(self) -> bool:
+        return not any(self.scripts.values())
+
+
+def install_seams(monkeypatch: pytest.MonkeyPatch, *,
+                  ssh: FakeSsh | None = None,
+                  console: FakeConsole | None = None
+                  ) -> tuple[FakeSsh, FakeConsole]:
+    """Patch the ONE seam pair the console machinery resolves: both
+    ``_console_login`` (inside ecv_register) and the stage's own port
+    discovery / reboot poll read these module attributes."""
+    ssh = ssh or FakeSsh()
+    console = console or FakeConsole()
+    monkeypatch.setattr(ecv_register, "ssh_exec", ssh)
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    return ssh, console
+
+
+# ---------------------------------------------------------- console text
+def login_script(node: str) -> list[str]:
+    """The live login ladder: ``login:`` -> admin -> ``Password:`` ->
+    admin -> operator ``>`` -> enable -> privileged ``#``."""
+    return [f"{node} login:", "Password:", f"{node} > ", f"{node} # "]
+
+
+def show_interfaces(node: str, macs: dict[str, str]) -> str:
+    """A ``show interfaces`` dump: eth0..eth3 (THE POOL) plus every
+    target block, each carrying its ``HW address:`` line."""
+    lines = ["show interfaces"]
+    for name in ("eth0", "eth1", "eth2", "eth3", *TARGETS):
+        lines.append(f"Interface: {name}")
+        lines.append("  Status: up")
+        lines.append(f"  HW address: {macs[name]}")
+    lines.append(f"{node} # ")
+    return "\n".join(lines) + "\n"
+
+
+def macs_for(*, targets: str) -> dict[str, str]:
+    """The eth pool + the four targets' current HW addresses.
+
+    ``targets``: ``"unassigned"`` (bare box), ``"partial"`` (mgmt0 set —
+    the live ec01 shape) or ``"assigned"`` (fast path / post-reboot).
+    """
+    macs = {eth: POOL[i] for i, eth in enumerate(("eth0", "eth1",
+                                                  "eth2", "eth3"))}
+    if targets == "unassigned":
+        current = ["Unassigned"] * 4
+    elif targets == "partial":
+        current = [POOL[0], "Unassigned", "Unassigned", "Unassigned"]
+    elif targets == "assigned":
+        current = list(POOL)
+    else:  # pragma: no cover - fixture misuse
+        raise AssertionError(f"unknown target state {targets!r}")
+    macs.update({name: value for name, value in zip(TARGETS, current)})
+    return macs
+
+
+def reboot_banner(node: str) -> str:
+    """ECOS's own reply to ``reboot noconfirm`` (live wording)."""
+    return ("Rebooting - This may take some time...\n"
+            "System shutdown initiated -- logging off.")
+
+
+def mac_write_reply(node: str) -> str:
+    """ECOS's own confirmation that a MAC write landed."""
+    return ("** REBOOT required when interface MAC assignment changes. **\n"
+            "** Please REBOOT appliance NOW. **\n"
+            f"{node}(config)#")
+
+
+def set_sessions(node: str, *, before: str,
+                 after: str) -> list[list[str]]:
+    """Three sessions for one appliance that needs MAC writes: the
+    login+set flow, the post-reboot ``login:`` probe, the re-login +
+    verify read.
+
+    The scripted writes mirror the TARGETS that are Unassigned in the
+    ``before`` state — a pre-set target (mgmt0 on the live box) never
+    gets a write line, so the script and the flow read-for-read."""
+    current = macs_for(targets=before)
+    writes = [
+        f"interface {name} mac address {POOL[i]}"
+        for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
+    ]
     return [
-        {"nePk": ec01_pk, "uuid": "uuid-ec01", "publicIp": "203.0.113.10",
-         "applianceInfo": {"hostname": "Spring-Taylor-EC01"}},
-        {"nePk": ec02_pk, "uuid": "uuid-ec02", "publicIp": "203.0.113.11",
-         "applianceInfo": {"hostname": "Spring-Taylor-EC02"}},
+        login_script(node) + [
+            show_interfaces(node, macs_for(targets=before)),  # one read
+            f"{node}(config)#",                               # configure
+            *[mac_write_reply(node) for _ in writes],         # the writes
+            f"{node}(config)#",                               # write memory
+            reboot_banner(node),                              # reboot
+        ],
+        [f"{node} login:"],                                  # the probe
+        login_script(node) + [
+            show_interfaces(node, macs_for(targets=after)),   # verify
+        ],
     ]
 
 
-def staged_rows(ec01_nepk: str = "19.NE",
-                ec02_nepk: str = "20.NE") -> list[dict[str, Any]]:
-    """The staged preconfig rows for BOTH appliances — the shape
-    ``GET /gms/appliance/preconfiguration`` answers (name/tag keyed, the
-    ``nepk`` filled only once autoApply lands the row)."""
-    return [
-        {"id": 30, "name": "Spring-Taylor-EC01", "tag": "SPR1-EC01",
-         "taskstatus": 2, "completionstatus": True, "nepk": ec01_nepk},
-        {"id": 31, "name": "Spring-Taylor-EC02", "tag": "SPR1-EC02",
-         "taskstatus": 2, "completionstatus": True, "nepk": ec02_nepk},
-    ]
+def fast_sessions(node: str) -> list[list[str]]:
+    """One session: login + the single read that proves the fast path."""
+    return [login_script(node) + [
+        show_interfaces(node, macs_for(targets="assigned")),
+    ]]
 
 
-#: Phase-9.1 fast path: every active interface already carries an ECOS
-#: MAC and the pool is empty -> zero writes (the working-site shape).
-ASSIGNED_IFSTATE: dict[str, Any] = {
-    "ifInfo": [
-        {"ifname": "mgmt0", "mac": "02:00:00:00:00:01", "admin": True,
-         "mtu": 1500, "comboPortConfig": 0},
-        {"ifname": "lan0", "mac": "02:00:00:00:00:02", "admin": True,
-         "mtu": 1500, "comboPortConfig": 0},
-        {"ifname": "wan0", "mac": "02:00:00:00:00:03", "admin": True,
-         "mtu": 1500, "comboPortConfig": 0},
-        {"ifname": "wan1", "mac": "02:00:00:00:00:04", "admin": True,
-         "mtu": 1500, "comboPortConfig": 0},
-    ],
-    "availMACs": [],
-}
-
-#: The 2026-12-08 live shape: every target Unassigned, pool untouched.
-UNASSIGNED_IFSTATE: dict[str, Any] = {
-    "ifInfo": [
-        {"ifname": name, "mac": "Unassigned", "admin": True,
-         "mtu": 1500, "comboPortConfig": 0}
-        for name in ("mgmt0", "lan0", "wan0", "wan1")
-    ],
-    "availMACs": ["02:00:00:00:01:01", "02:00:00:00:01:02",
-                  "02:00:00:00:01:03", "02:00:00:00:01:04"],
-}
-
-#: The settle readback AFTER the write: the pool MACs now sit on the
-#: targets (positional order mgmt0/lan0/wan0/wan1).
-POOL_ASSIGNED_IFSTATE: dict[str, Any] = {
-    "ifInfo": [
-        {"ifname": name, "mac": mac, "admin": True,
-         "mtu": 1500, "comboPortConfig": 0}
-        for name, mac in zip(
-            ("mgmt0", "lan0", "wan0", "wan1"),
-            ("02:00:00:00:01:01", "02:00:00:00:01:02",
-             "02:00:00:00:01:03", "02:00:00:00:01:04"))
-    ],
-    "availMACs": [],
-}
+def make_console(scripts: dict[str, list[list[str]]]) -> FakeConsole:
+    """Node-name keyed session scripts -> the port-keyed fake."""
+    return FakeConsole({NODE_PORTS[node]: sessions
+                        for node, sessions in scripts.items()})
 
 
 def mac_detail(tmp_path: Path) -> dict[str, Any]:
@@ -245,8 +357,8 @@ def mac_detail(tmp_path: Path) -> dict[str, Any]:
 
 # ------------------------------------------------------------- dry-run
 def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
-    """Dry-run: the plan artifact, ZERO HTTP calls (StageIO's dry-run
-    shim would raise if anything tried)."""
+    """Dry-run: the plan artifact, ZERO calls (no transport, no console,
+    no ssh — StageIO's dry-run shim would raise first)."""
     io = StageIO(dry_run=True, out_dir=tmp_path / "out")
     result = mac_assign.run(make_ctx(), io)
 
@@ -256,260 +368,312 @@ def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
     plan = io.read_json("mac-assign.json")
     assert plan["stage"] == "mac_assign"
     assert plan["edge_ha"] is True
-    assert plan["build_time_nePks"] == {"ec01": "19.NE", "ec02": "20.NE"}
-    assert "GET /interfaceState" in plan["mode"]
+    assert "show interfaces" in plan["mode"]
+    assert "reboot noconfirm" in plan["mode"]
+    assert "write memory" in plan["mode"]
+    assert "mgmt0=eth0" in plan["targets"]
     assert "never guesses a MAC" in plan["never"]
+    assert "approval" in plan["never"]      # PR #156's wait is gone
+    assert "approval_wait" not in plan
+    assert "build_time_nePks" not in plan
+    # production budgets are pinned even after the timeout test patches them
+    assert PRODUCTION_REBOOT_BUDGET_S == 300.0
+    assert mac_assign.REBOOT_WAIT_INTERVAL_S == 10.0
 
 
-# ------------------------------------------------------- idempotent path
-def test_execute_all_assigned_is_zero_writes(tmp_path: Path) -> None:
-    """Reconcile (2 reads) + one interfaceState read per appliance; every
-    target already carries a MAC -> NO networkInterfaces POST."""
-    fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 approval wait: approved list
-        ok(staged_rows()),              # 2 approval wait: staged rows
-        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
-        ok([]),                         # 4 reconcile: GET /appliance
-        ok(ASSIGNED_IFSTATE),           # 5 interfaceState ec01
-        ok(ASSIGNED_IFSTATE),           # 6 interfaceState ec02
-    )
-    io = make_io(tmp_path, fake)
+# ------------------------------------------------------- the full flow
+def test_execute_full_set_save_reboot_verify(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every target Unassigned -> ONE read, four positional writes,
+    save, reboot, the SAME port back at ``login:``, re-login, verify.
+    EXACT console line sequence, ledger and artifact asserted."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions("Spring-Taylor-ec01",
+                                           before="unassigned",
+                                           after="assigned"),
+        "Spring-Taylor-ec02": set_sessions("Spring-Taylor-ec02",
+                                           before="unassigned",
+                                           after="assigned"),
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert fake.outcomes == []  # every scripted call consumed, in order
-    assert [call["method"] for call in fake.seen] == [
-        "GET", "GET", "GET", "GET", "GET", "GET",
-    ]
-    assert fake.seen[4]["url"] == \
-        ORCH_BASE + "/interfaceState?nePk=19.NE&cached=false"
-    assert fake.seen[5]["url"] == \
-        ORCH_BASE + "/interfaceState?nePk=20.NE&cached=false"
-    assert "already assigned (zero writes)" in result.summary
-    # the approval wait passed on its FIRST iteration (re-run doctrine)
-    assert "first-iteration pass" in result.summary
+    assert console.consumed()
+
+    # ---- ONE ps read, both appliances, ports re-read every run ------
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+
+    # ---- EXACT console line sequence per appliance ------------------
+    for session in console.sessions[::3]:
+        assert session.sent == [
+            "",                                # the connect nudge
+            "admin", "admin",                  # factory login
+            "enable",                          # -> privileged
+            "show interfaces",                 # the ONE pool+state read
+            "configure terminal",              # -> (config)#
+            *[f"interface {name} mac address {POOL[i]}"
+              for i, name in enumerate(TARGETS)],
+            "write memory",                    # save (silent at config)
+            "reboot noconfirm",                # internal reboot
+        ]
+    for session in console.sessions[1::3]:
+        assert session.sent == [""]            # the login: probe
+    for session in console.sessions[2::3]:
+        assert session.sent == [
+            "", "admin", "admin", "enable",    # re-login ladder
+            "show interfaces",                 # the verify read
+        ]
+    assert all(session.closed for session in console.sessions)
+    # three opens per appliance: login, the login: probe, the re-login
+    assert [port for _host, port in console.opens] == \
+        [51701] * 3 + [51702] * 3
+
+    # ---- ledger: one ssh-exec + one telnet per appliance, no orch ----
+    calls = io.calls
+    assert [call["method"] for call in calls] == \
+        ["SSH-EXEC", "TELNET", "TELNET"]
+    assert all(call["ok"] is True for call in calls)
+    assert all(call["stage"] == "mac_assign" for call in calls)
+    assert all(call["provider"] == "eve" for call in calls)
+    assert calls[0]["status"] == "exit 0"
+    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[1]["status"] == "macs-set"
+    assert calls[2]["path"] == "<EVE_HOST>:51702"
+
+    # ---- artifact ---------------------------------------------------
+    detail = mac_detail(tmp_path)
+    assert detail["console"]["orchestrator"].startswith("never contacted")
+    entry = detail["interface_macs"][0]
+    assert entry["appliance"] == "ec01"
+    assert entry["console_port"] == 51701
+    assert entry["targets"] == TARGETS
+    assert entry["pool"] == POOL
+    assert [w["ifname"] for w in entry["writes"]] == TARGETS
+    assert [w["mac"] for w in entry["writes"]] == POOL
+    assert entry["reboot_required"] is True      # ECOS's own confirmation
+    assert entry["rebooted"] is True and entry["verified"] is True
+    assert entry["macs"] == {name: POOL[i]
+                             for i, name in enumerate(TARGETS)}
+
+    # ---- pacing: configure + 4 writes + save + reboot = 7 per box ---
+    assert sleeps == [1.0] * 14
+
+    # ---- summary ----------------------------------------------------
+    assert result.summary == (
+        "console mac_assign: ec01: 4 set + reboot + verified; "
+        "ec02: 4 set + reboot + verified"
+    )
+
+
+# ------------------------------------------------------- partial state
+def test_execute_partial_state_writes_only_the_missing_three(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live ec01 shape: mgmt0 already carries a MAC, lan0/wan0/wan1 are
+    Unassigned.  Only the missing three are written, and the FIXED
+    positional map does NOT shift — lan0 still gets eth1, wan0 eth2,
+    wan1 eth3 (mgmt0's set value keeps pool[0] out of their hands)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions("Spring-Taylor-ec01",
+                                           before="partial",
+                                           after="assigned"),
+        "Spring-Taylor-ec02": set_sessions("Spring-Taylor-ec02",
+                                           before="partial",
+                                           after="assigned"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    for session in console.sessions[::3]:
+        assert session.sent == [
+            "", "admin", "admin", "enable",
+            "show interfaces",
+            "configure terminal",
+            "interface lan0 mac address 52:01:00:01:16:01",
+            "interface wan0 mac address 52:01:00:01:16:02",
+            "interface wan1 mac address 52:01:00:01:16:03",
+            "write memory",
+            "reboot noconfirm",
+        ]
+    # configure + 3 writes + save + reboot = 6 per box
+    assert sleeps == [1.0] * 12
 
     detail = mac_detail(tmp_path)
-    assert detail["approval_wait"]["fast_path"] is True
-    assert detail["approval_wait"]["iterations"] == 1
-    assert [entry["nePk"] for entry in detail["ne_pk"]["appliances"]] == \
-        ["19.NE", "20.NE"]
+    for entry in detail["interface_macs"]:
+        assert entry["current_macs"]["mgmt0"] == POOL[0]
+        assert entry["current_macs"]["lan0"] == "Unassigned"
+        assert [w["ifname"] for w in entry["writes"]] == \
+            ["lan0", "wan0", "wan1"]
+        assert [w["mac"] for w in entry["writes"]] == POOL[1:]
+        # the pre-set target keeps its value and is verified too
+        assert entry["macs"]["mgmt0"] == POOL[0]
+    assert result.summary == (
+        "console mac_assign: ec01: 3 set + reboot + verified; "
+        "ec02: 3 set + reboot + verified"
+    )
+
+
+# ----------------------------------------------------------- fast path
+def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-run doctrine: every target already carries a valid MAC ->
+    ONE read per box, ZERO writes, no ``write memory``, no reboot, ZERO
+    sleeps, and the summary says so."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert sleeps == []
+    # one open per appliance — no probe, no re-login
+    assert [port for _host, port in console.opens] == [51701, 51702]
+    for session in console.sessions:
+        assert session.sent == ["", "admin", "admin", "enable",
+                                "show interfaces"]
+        assert session.closed
+    # the ledger still proves the work: ssh + one telnet per box
+    assert [call["method"] for call in io.calls] == \
+        ["SSH-EXEC", "TELNET", "TELNET"]
+    assert [call["status"] for call in io.calls] == \
+        ["exit 0", "fast-path", "fast-path"]
+
+    detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
         assert entry["assigned"] is True
+        assert entry["writes"] == []
+        assert entry["rebooted"] is False and entry["verified"] is False
         assert "skip_reason" in entry
-    # the two reconcile reads carry no source stamp (orch_deploy's
-    # chunk-4 pattern); every per-appliance record does
-    stamped = [call for call in io.calls
-               if call.get("nePk_source") is not None]
-    assert [call["method"] for call in stamped] == ["GET", "GET"]
-    assert all(call["stage"] == "mac_assign" for call in stamped)
-    assert all(call["nePk_source"] == "allocated" for call in stamped)
-
-
-# ----------------------------------------------------------- write path
-def test_execute_unassigned_targets_post_then_readback(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unassigned targets + a pool -> ONE networkInterfaces POST per
-    appliance, then the settle readback assert."""
-    sleeps: list[float] = []
-    monkeypatch.setattr(mac_assign.time, "sleep",
-                        lambda s: sleeps.append(s))
-    fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 approval wait: approved list
-        ok(staged_rows()),              # 2 approval wait: staged rows
-        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
-        ok([]),                         # 4 reconcile: GET /appliance
-        ok(UNASSIGNED_IFSTATE),         # 5 read ec01 -> Unassigned
-        ok({"result": True}),           # 6 POST networkInterfaces ec01
-        ok(POOL_ASSIGNED_IFSTATE),      # 7 readback ec01 (landed)
-        ok(UNASSIGNED_IFSTATE),         # 8 read ec02 -> Unassigned
-        ok({"result": True}),           # 9 POST networkInterfaces ec02
-        ok(POOL_ASSIGNED_IFSTATE),      # 10 readback ec02 (landed)
+    assert result.summary == (
+        "console mac_assign: ec01: fast path — all targets assigned "
+        "(zero writes); ec02: fast path — all targets assigned "
+        "(zero writes)"
     )
-    io = make_io(tmp_path, fake)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert result.ok, result.summary
-    assert fake.outcomes == []
-    assert [call["method"] for call in fake.seen] == [
-        "GET", "GET", "GET", "GET",
-        "GET", "POST", "GET",
-        "GET", "POST", "GET",
-    ]
-    post = fake.seen[5]
-    assert post["url"] == ORCH_BASE + "/appliance/rest?nePk=19.NE&url=networkInterfaces"
-    body = json.loads(post["body"])
-    assert body["respAfterSet"] is True
-    # pool consumed positionally: mgmt0, lan0, wan0, wan1
-    assert [entry["ifname"] for entry in body["ifInfo"]] == \
-        ["mgmt0", "lan0", "wan0", "wan1"]
-    assert [entry["mac"] for entry in body["ifInfo"]] == [
-        "02:00:00:00:01:01", "02:00:00:00:01:02",
-        "02:00:00:00:01:03", "02:00:00:00:01:04",
-    ]
-    assert sleeps == []  # the readback landed on the first try
-    assert "assigned:" in result.summary
-    detail = mac_detail(tmp_path)
-    assert all(entry["assigned"] for entry in detail["interface_macs"])
-    assert detail["interface_macs"][0]["macs"]["mgmt0"] == \
-        "02:00:00:00:01:01"
 
 
 # ----------------------------------------------------------- refusals
-def test_empty_pool_refuses_before_the_write(tmp_path: Path) -> None:
-    """Unassigned targets but an empty pool -> loud refusal naming the
-    box, the missing targets and the pool size; NO POST dispatched."""
-    fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 approval wait: approved list
-        ok(staged_rows()),              # 2 approval wait: staged rows
-        ok(approved_rows()),            # 3 reconcile: GET /appliance/approved
-        ok([]),                         # 4 reconcile: GET /appliance
-        ok({"ifInfo": UNASSIGNED_IFSTATE["ifInfo"],
-            "availMACs": []}),          # 5 read ec01 -> Unassigned, no pool
-    )
-    io = make_io(tmp_path, fake)
+def test_pool_short_refuses_before_configure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """eth1..eth3 carry no usable HW address while three targets are
+    Unassigned -> loud refusal NAMING the box and the phase, and the
+    console never reaches ``configure terminal`` (the stage never
+    guesses a MAC)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    broken = macs_for(targets="unassigned")
+    broken.update({"eth1": "Unassigned", "eth2": "Unassigned",
+                   "eth3": "Unassigned"})
+    script = [
+        login_script("Spring-Taylor-ec01")
+        + [show_interfaces("Spring-Taylor-ec01", broken)],
+    ]
+    console = FakeConsole({51701: script})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok is False
-    assert "cannot assign ECOS interface MACs for ec01" in result.summary
-    assert "availMACs pool" in result.summary
-    assert len(fake.seen) == 5  # never reached the POST
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "never guesses a MAC" in result.summary
+    # one session, stopped at the read — no configure, no writes
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].sent == ["", "admin", "admin", "enable",
+                                        "show interfaces"]
+    assert sleeps == []
+    # the failed telnet is recorded, redacted, alongside the ssh read
+    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
+    assert "set phase" in (io.calls[1]["error"] or "")
 
 
-def test_reconcile_miss_refuses_before_any_write(tmp_path: Path) -> None:
-    """A hostname/tag miss in GET /appliance/approved refuses BEFORE the
-    interfaceState read — the beat never writes onto a guessed nePk.
-
-    The approval wait passes first (the staged row's nePk IS in the
-    approved list) — it only ever gates on nePk EXISTENCE, so the
-    identity miss below still reaches the reconcile's own refusal."""
-    fake = FakeTransport().add(
-        ok([{"nePk": "7.NE",
-             "applianceInfo": {"hostname": "Someone-Else-EC01"}}]),
-        ok(staged_rows("7.NE", "7.NE")),  # approval wait: staged rows
-        ok([{"nePk": "7.NE",
-             "applianceInfo": {"hostname": "Someone-Else-EC01"}}]),
-        ok([]),                         # GET /appliance join list
-    )
-    io = make_io(tmp_path, fake)
+def test_reboot_timeout_names_the_box_and_phase(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A console that never returns to ``login:`` after
+    ``reboot noconfirm`` fails LOUDLY in the ``reboot`` phase, naming
+    the box and the port (budget 0 -> iteration 1, no spinning)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.0)
+    console = FakeConsole({
+        51701: [
+            set_sessions("Spring-Taylor-ec01", before="unassigned",
+                         after="assigned")[0],   # login + set + reboot
+            [],                                  # the probe: dead silent
+        ],
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok is False
-    assert "not found in GET /appliance/approved" in result.summary
-    assert len(fake.seen) == 4  # no interfaceState, no POST
+    assert "mac_assign reboot phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "reboot noconfirm" in result.summary
+    assert "INTERNAL" in result.summary
+    # the set/save/reboot console writes all landed before the wait
+    assert console.sessions[0].sent[-1] == "reboot noconfirm"
+    assert sleeps == [1.0] * 7     # configure + 4 writes + save + reboot
+    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
+
+
+def test_verify_failure_names_the_box_and_phase(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The readback after the reboot still shows an Unassigned target ->
+    refusal in the ``verify`` phase, naming the box, the port and the
+    offending interface."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    broken_after = macs_for(targets="assigned")
+    broken_after["lan0"] = "Unassigned"
+    sessions = set_sessions("Spring-Taylor-ec01", before="unassigned",
+                            after="assigned")
+    sessions[2] = login_script("Spring-Taylor-ec01") + [
+        show_interfaces("Spring-Taylor-ec01", broken_after),
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "lan0: Unassigned" in result.summary
+    assert sleeps == [1.0] * 7
+    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
+    assert io.calls[1]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[1]["error"] or "")
 
 
 def test_not_edge_ha_skips_with_zero_calls(tmp_path: Path) -> None:
     """orch_deploy's original gate preserved: the beat only ever ran for
-    the HA pair — a standalone manifest records the skip, zero calls."""
-    fake = FakeTransport()
-    io = make_io(tmp_path, fake)
+    the HA pair — a standalone manifest records the skip with ZERO
+    connections (no env needed, no ps read, no console)."""
+    io = make_io(tmp_path)
     ctx = BuildContext.from_manifest(standalone_manifest())
     result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
-    assert fake.seen == []
+    assert io.calls == []
     assert "not edge_ha" in result.summary
     detail = mac_detail(tmp_path)
     assert detail["interface_macs"] == []
     assert "skipped" in detail
-
-
-# ------------------------------------------------------- approval wait
-def test_approval_wait_converges_after_n_polls(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The lane moved mac_assign BEFORE ecv_register, so the staged rows
-    may not be auto-applied yet: the stage polls until BOTH tag-matched
-    rows carry a nePk that appears in the approved list, nudging
-    ``/appliance/discovered`` once per waiting iteration and recording
-    the one sleep it took."""
-    sleeps: list[float] = []
-    monkeypatch.setattr(mac_assign.time, "sleep",
-                        lambda s: sleeps.append(s))
-    fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 wait iter1: approved list
-        ok(staged_rows("", "")),        # 2 wait iter1: nepk still empty
-        ok({}),                         # 3 nudge GET /appliance/discovered
-        ok(approved_rows()),            # 4 wait iter2: approved list
-        ok(staged_rows()),              # 5 wait iter2: both converged
-        ok(approved_rows()),            # 6 reconcile: GET /appliance/approved
-        ok([]),                         # 7 reconcile: GET /appliance
-        ok(ASSIGNED_IFSTATE),           # 8 interfaceState ec01
-        ok(ASSIGNED_IFSTATE),           # 9 interfaceState ec02
-    )
-    io = make_io(tmp_path, fake)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert result.ok, result.summary
-    assert fake.outcomes == []
-    urls = [call["url"] for call in fake.seen]
-    # the nudge fires ONLY while lagging — exactly once, before the sleep
-    assert urls[2] == ORCH_BASE + "/appliance/discovered"
-    assert urls.count(ORCH_BASE + "/appliance/discovered") == 1
-    assert len(sleeps) == 1
-    assert PRODUCTION_APPROVAL_INTERVAL_S == 15.0  # production cadence
-    assert "approval wait converged after 2 poll(s)" in result.summary
-    detail = mac_detail(tmp_path)
-    wait = detail["approval_wait"]
-    assert wait["iterations"] == 2
-    assert wait["fast_path"] is False
-    assert wait["interval_s"] == 0.0  # autouse fixture neutralized it
-    assert [entry["nePk"] for entry in wait["appliances"]] == \
-        ["19.NE", "20.NE"]
-
-
-def test_approval_wait_expiry_names_the_box(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Budget expiry fails LOUDLY with the lagging box, its staged row
-    and the missing field named — and stops before any reconcile read or
-    write."""
-    monkeypatch.setattr(mac_assign, "APPROVAL_POLL_BUDGET_S", 0.0)
-    sleeps: list[float] = []
-    monkeypatch.setattr(mac_assign.time, "sleep",
-                        lambda s: sleeps.append(s))
-    fake = FakeTransport().add(
-        ok(approved_rows()),               # approved list
-        ok(staged_rows("19.NE", "")),      # ec02's row never applied
-    )
-    io = make_io(tmp_path, fake)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert result.ok is False
-    assert "mac_assign approval wait expired" in result.summary
-    assert "ec02" in result.summary
-    assert "Spring-Taylor-EC02" in result.summary
-    assert "nepk is still empty" in result.summary
-    assert len(fake.seen) == 2  # no nudge, no reconcile, no write
-    assert sleeps == []
-
-
-def test_approval_wait_already_approved_is_zero_sleep(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Re-run doctrine: both rows already approved -> first-iteration
-    pass = ZERO sleeps, ZERO writes, and no discovered-nudge read."""
-    sleeps: list[float] = []
-    monkeypatch.setattr(mac_assign.time, "sleep",
-                        lambda s: sleeps.append(s))
-    fake = FakeTransport().add(
-        ok(approved_rows()),            # 1 wait: approved list
-        ok(staged_rows()),              # 2 wait: staged rows
-        ok(approved_rows()),            # 3 reconcile: approved
-        ok([]),                         # 4 reconcile: tree
-        ok(ASSIGNED_IFSTATE),           # 5 interfaceState ec01
-        ok(ASSIGNED_IFSTATE),           # 6 interfaceState ec02
-    )
-    io = make_io(tmp_path, fake)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert result.ok, result.summary
-    assert fake.outcomes == []
-    assert sleeps == []
-    assert len(fake.seen) == 6
-    assert all(call["method"] == "GET" for call in fake.seen)
-    assert not any(call["url"].endswith("/appliance/discovered")
-                   for call in fake.seen)
-    assert "first-iteration pass" in result.summary
-    detail = mac_detail(tmp_path)
-    assert detail["approval_wait"]["fast_path"] is True
-    assert detail["approval_wait"]["iterations"] == 1
-    assert detail["approval_wait"]["appliances"]
