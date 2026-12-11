@@ -511,16 +511,24 @@ def no_secrets_anywhere(*texts: str) -> None:
 
 def happy_outcomes() -> tuple[Any, ...]:
     """Portal config + empty pre-check + polls 1-2 empty + poll 3 rows,
-    then the preconfig convergence gate's first-iteration fast path."""
+    then the preconfig convergence gate's first-iteration fast path.
+
+    [2026-12-11, both-lists poll] EVERY poll iteration reads
+    ``/appliance/discovered`` AND ``/appliance/approved`` (2 reads per
+    iteration), so each scripted poll outcome is followed by its
+    approved-list outcome."""
     return (
         ok(portal_config()),   # 1 GET /spPortal/config
         ok([]),               # 2 discovery pre-check
         ok([]),               # 3 approved pre-check (2026-12-08)
         ok([]),               # 4 denied pre-check (2026-12-10, R9b)
-        ok([]),               # 5 poll 1
-        ok([]),               # 6 poll 2
-        ok(DISCOVERED_ROWS),  # 7 poll 3 -> both tags
-        *gate_outcomes(),     # 8-12 convergence gate (fast path)
+        ok([]),               # 5 poll 1 — discovered
+        ok([]),               # 5 poll 1 — approved (both-lists poll)
+        ok([]),               # 6 poll 2 — discovered
+        ok([]),               # 6 poll 2 — approved
+        ok(DISCOVERED_ROWS),  # 7 poll 3 — discovered -> both tags
+        ok([]),               # 7 poll 3 — approved
+        *gate_outcomes(),     # convergence gate (fast path)
     )
 
 
@@ -623,9 +631,13 @@ def test_execute_happy_path_console_sequence_and_poll3(
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/approved"),   # 2026-12-08
         ("GET", ORCH_BASE + "/appliance/denied"),     # 2026-12-10, R9b
+        # [2026-12-11 both-lists poll] every iteration reads BOTH lists
         ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/approved"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/approved"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
+        ("GET", ORCH_BASE + "/appliance/approved"),
         # ---- preconfig convergence gate (first-iteration fast path)
         ("GET", ORCH_BASE + "/appliance/discovered"),        # the nudge
         ("GET", ORCH_BASE + "/gms/appliance/preconfiguration"),
@@ -669,7 +681,8 @@ def test_execute_happy_path_console_sequence_and_poll3(
     calls = io.calls
     assert [call["method"] for call in calls] == [
         "GET", "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
-        "GET", "GET", "GET",
+        # the both-lists poll: discovered + approved per iteration x3
+        "GET", "GET", "GET", "GET", "GET", "GET",
         # the convergence gate's five reads (no writes, no sleeps)
         "GET", "GET", "GET", "GET", "GET",
     ]
@@ -682,10 +695,10 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert calls[5]["path"] == "<EVE_HOST>:51701"
     assert calls[5]["status"] == "registered"
     assert calls[6]["path"] == "<EVE_HOST>:51702"
-    # polls: the shared ExecuteHttp ledger continues 5,6,7 — the five
-    # gate reads follow (12..16) with NO further sleep
-    assert [call["seq"] for call in calls[7:10]] == [5, 6, 7]
-    assert [call["seq"] for call in calls[10:]] == [8, 9, 10, 11, 12]
+    # polls: the shared ExecuteHttp ledger continues 5..10 — the five
+    # gate reads follow (11..15) with NO further sleep
+    assert [call["seq"] for call in calls[7:13]] == [5, 6, 7, 8, 9, 10]
+    assert [call["seq"] for call in calls[13:]] == [11, 12, 13, 14, 15]
 
     # ---- artifact booleans (R10) ---------------------------------------
     detail = execute_detail(tmp_path)
@@ -757,7 +770,8 @@ def test_console_already_authenticated_never_resends_credentials(
         ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
-                               ok(DISCOVERED_ROWS),
+                               ok(DISCOVERED_ROWS),  # poll — discovered
+                               ok([]),               # poll — approved
                                *gate_outcomes())     # convergence gate
     console = FakeConsole(scripts)
     install_seams(monkeypatch, console=console)
@@ -911,6 +925,131 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
                         json.dumps(detail))
 
 
+def test_poll_matches_box_approved_before_the_poll_started(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-11, ORO1 build 66cfa922 — the FALSE NEGATIVE this
+    fix exists for] ec01 was registered, auto-applied and APPROVED out
+    of ``/appliance/discovered`` BEFORE the poll began (its preconfig
+    apply started 19:16:26; the poll ran 19:18:28-19:28:28 and never
+    saw the tag again), so a discovery-only poll reported "never
+    discovered" for a box that was already approved.
+
+    Here the pre-check sees BOTH lists empty (the boxes still need the
+    console registration), and the FIRST poll iteration finds the tags
+    ONLY in the approved list — the discovered read is scripted empty,
+    so nothing there can ever match.  The poll passes on iteration 1
+    and the box goes straight to the preconfig convergence gate."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    world = gate_world()
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),                      # discovery pre-check — empty
+        ok([]),                      # approved pre-check — empty
+        ok([]),                      # denied pre-check (R9b)
+        ok([]),                      # poll 1 — discovered: EMPTY
+        ok(world["approved"]),       # poll 1 — approved: both tags
+        *gate_outcomes(),            # convergence gate (fast path)
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []  # every scripted call consumed, in order
+    # the poll read BOTH lists, in order, on its one iteration
+    paths = [call["url"][len(ORCH_BASE):] for call in fake.seen]
+    assert paths == [
+        "/spPortal/config",
+        "/appliance/discovered", "/appliance/approved",   # pre-check
+        "/appliance/denied",                              # R9b
+        "/appliance/discovered", "/appliance/approved",   # poll 1
+        # the convergence gate (first-iteration fast path)
+        "/appliance/discovered",
+        "/gms/appliance/preconfiguration",
+        "/appliance/approved",
+        "/appliance",
+        "/regions/appliances",
+    ]
+    detail = execute_detail(tmp_path)
+    assert detail["discovery"]["polls"] == 1
+    # both matches came from the APPROVED list — zero discovered matches
+    assert detail["discovery"]["matched_list"] == {
+        "ec01": "approved", "ec02": "approved",
+    }
+    for entry, approved_id in zip(detail["appliances"], (71, 72)):
+        assert entry["matched_list"] == "approved"
+        assert entry["poll_attempts"] == 1
+        assert "discovery_id" not in entry      # never seen in discovered
+        assert entry["approved_id"] == approved_id
+    # matched on iteration 1: no poll wait at all
+    assert 15.0 not in sleeps
+    gate = detail["preconfig_convergence"]
+    assert gate["fast_path"] is True
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
+def test_poll_iteration_reads_both_lists_and_can_match_either(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-11, both-lists poll] EVERY iteration reads
+    ``/appliance/discovered`` AND ``/appliance/approved``: iteration 1
+    sees neither tag (one paced 15 s wait), iteration 2 finds ec01 in
+    DISCOVERED and ec02 in APPROVED — one iteration, two lists, both
+    resolved (the half-and-half case the old discovery-only poll could
+    never close)."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    world = gate_world()
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]), ok([]), ok([]),              # pre-checks: both pending
+        ok([]), ok([]),                      # poll 1: neither list
+        ok([DISCOVERED_ROWS[0]]),            # poll 2 — discovered: ec01
+        ok([world["approved"][1]]),          # poll 2 — approved: ec02
+        *gate_outcomes(),                    # convergence gate
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    paths = [call["url"][len(ORCH_BASE):] for call in fake.seen]
+    # two poll iterations, each reading BOTH lists
+    assert paths == [
+        "/spPortal/config",
+        "/appliance/discovered", "/appliance/approved",
+        "/appliance/denied",
+        "/appliance/discovered", "/appliance/approved",   # poll 1
+        "/appliance/discovered", "/appliance/approved",   # poll 2
+        "/appliance/discovered",
+        "/gms/appliance/preconfiguration",
+        "/appliance/approved",
+        "/appliance",
+        "/regions/appliances",
+    ]
+    detail = execute_detail(tmp_path)
+    assert detail["discovery"]["polls"] == 2
+    assert detail["discovery"]["matched_list"] == {
+        "ec01": "discovered", "ec02": "approved",
+    }
+    entry01, entry02 = detail["appliances"]
+    assert entry01["discovery_id"] == 91 and entry01["matched_list"] \
+        == "discovered"
+    assert "discovery_id" not in entry02
+    assert entry02["approved_id"] == 72 and entry02["matched_list"] \
+        == "approved"
+    assert [entry["poll_attempts"] for entry in detail["appliances"]] \
+        == [2, 2]
+    # ONE 15 s wait between the two iterations (nothing else sleeps it)
+    assert sleeps.count(15.0) == 1
+    no_secrets_anywhere(result.summary, json.dumps(io.calls),
+                        json.dumps(detail))
+
+
 def test_approved_ghost_row_falls_through_to_console_reregistration(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """[ALP1 41ef838b, 2026-12-10] The liveness gate's OTHER arm: an
@@ -943,8 +1082,10 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
         ("return", 500, ghost_body),  # 5 probe ec01 -> GHOST
         ("return", 500, ghost_body),  # 6 probe ec02 -> GHOST
         ok([]),                       # 7 denied pre-check (R9b, both pending)
-        ok([]),                       # 8 poll 1 -> still pending
-        ok(DISCOVERED_ROWS),          # 9 poll 2 -> both tags discovered
+        ok([]),                       # 8 poll 1 — discovered: still pending
+        ok([]),                       # 8 poll 1 — approved (both-lists)
+        ok(DISCOVERED_ROWS),          # 9 poll 2 — discovered -> both tags
+        ok([]),                       # 9 poll 2 — approved
         *gate_outcomes(),              # convergence gate
     )
     console = FakeConsole({
@@ -962,7 +1103,9 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
     # ---- the probes ran (both named the real tree nePk) and FAILED --
     assert [call["method"] for call in io.calls] == [
         "GET", "GET", "GET", "GET", "GET", "GET", "GET",
-        "SSH-EXEC", "TELNET", "TELNET", "GET", "GET",
+        "SSH-EXEC", "TELNET", "TELNET",
+        # the both-lists poll: discovered + approved per iteration x2
+        "GET", "GET", "GET", "GET",
         # the convergence gate's five reads (no writes, no sleeps)
         "GET", "GET", "GET", "GET", "GET",
     ]
@@ -978,7 +1121,9 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
         "<EVE_HOST>:51701",
         "<EVE_HOST>:51702",
         "/appliance/discovered",
+        "/appliance/approved",      # both-lists poll
         "/appliance/discovered",
+        "/appliance/approved",
         # the convergence gate (first-iteration fast path)
         "/appliance/discovered",
         "/gms/appliance/preconfiguration",
@@ -1052,8 +1197,10 @@ def test_stale_console_tag_no_orch_row_clears_and_reregisters(
         ok([]),               # discovery pre-check: nothing yet
         ok([]),               # approved pre-check (2026-12-08)
         ok([]),               # denied pre-check (R9b, 2026-12-10)
-        ok([]),               # poll 1
-        ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+        ok([]),               # poll 1 — discovered
+        ok([]),               # poll 1 — approved (both-lists)
+        ok(DISCOVERED_ROWS),  # poll 2 — discovered -> both tags
+        ok([]),               # poll 2 — approved
         *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole({
@@ -1128,8 +1275,10 @@ def test_denied_rows_for_our_tags_are_unlocked_before_the_poll(
         ok(denied_rows),      # denied pre-check (R9b)
         ok(None),             # POST rediscoverAppliance?id=41 (ec01)
         ok(None),             # POST rediscoverAppliance?id=44 (ec02)
-        ok([]),               # poll 1
-        ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+        ok([]),               # poll 1 — discovered
+        ok([]),               # poll 1 — approved (both-lists)
+        ok(DISCOVERED_ROWS),  # poll 2 — discovered -> both tags
+        ok([]),               # poll 2 — approved
         *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole(happy_console_scripts())
@@ -1194,7 +1343,8 @@ def test_zero_serial_row_never_satisfies_the_poll(
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
         ok([]),        # denied pre-check (R9b, 2026-12-10)
-        ok(zero_rows)  # poll 1: tag present, serial zero -> not usable
+        ok(zero_rows), # poll 1 — discovered: zero-serial rows never satisfy
+        ok([]),        # poll 1 — approved (both-lists)
     )
     console = FakeConsole(happy_console_scripts())
     install_seams(monkeypatch, console=console)
@@ -1231,7 +1381,8 @@ def test_calibration_stop_hostname_row_with_different_site(
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
         ok([]),        # denied pre-check (R9b, 2026-12-10)
-        ok(off_rows),
+        ok(off_rows),  # poll 1 — discovered: hostname/site mismatch
+        ok([]),        # poll 1 — approved (both-lists)
     )
     console = FakeConsole(happy_console_scripts())
     install_seams(monkeypatch, console=console)
@@ -1258,8 +1409,11 @@ def test_wrong_console_tag_clears_then_resets(
         ok(portal_config()),
         ok([]),               # discovery pre-check
         ok([]),               # approved pre-check (2026-12-08)
-        ok([]),               # poll 1
-        ok(DISCOVERED_ROWS),  # poll 2
+        ok([]),               # denied pre-check (R9b, 2026-12-10)
+        ok([]),               # poll 1 — discovered
+        ok([]),               # poll 1 — approved (both-lists)
+        ok(DISCOVERED_ROWS),  # poll 2 — discovered
+        ok([]),               # poll 2 — approved
         *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole({
@@ -1480,7 +1634,8 @@ def test_verify_show_settles_within_budget(
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
-                               ok(DISCOVERED_ROWS),
+                               ok(DISCOVERED_ROWS),  # poll — discovered
+                               ok([]),               # poll — approved
                                *gate_outcomes())     # convergence gate
     console = FakeConsole({NODE_PORTS[node]: script,
                            NODE_PORTS[node2]: script2})
@@ -1886,7 +2041,8 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
         ok([]),        # denied pre-check (R9b, 2026-12-10)
-        ok(zero_rows)  # poll: zero-serial rows never satisfy
+        ok(zero_rows), # poll — discovered: zero-serial rows never satisfy
+        ok([]),        # poll — approved (both-lists)
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
@@ -1912,8 +2068,9 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     # + both telnet sessions (the stage's own ledger) + the poll GET.
     no_secrets_anywhere(json.dumps(report))
     # +1: the approved pre-check reconciliation GET (2026-12-08); +1 more:
-    # the denied pre-check GET (R9b, 2026-12-10)
-    assert report["landed_calls"] == 8
+    # the denied pre-check GET (R9b, 2026-12-10); +1 more: the both-lists
+    # poll's approved read (2026-12-11)
+    assert report["landed_calls"] == 9
 
 
 def test_build_fast_path_runs_clean_and_stops_before_orch_group(

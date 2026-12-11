@@ -5,8 +5,12 @@ spec ``ecv-activation-spec.md`` §1.2, calls R1-R10).
 The stage that turns a booted-but-anonymous EC-V into a discovered
 Orchestrator row: it registers each appliance on its console with the
 Cloud Portal account key/name plus the derived ``CODE-EC0n`` site TAG,
-then polls ``GET /appliance/discovered`` until a row carrying that tag
-appears.  ``orch_group`` approves BY TAG — this stage is what puts the
+then polls ``GET /appliance/discovered`` **and**
+``GET /appliance/approved`` every iteration until a row carrying that
+tag appears in EITHER list (a box auto-applied and approved between
+registration and the poll leaves discovered entirely — ORO1
+2026-12-11, see the false-negative note below).  ``orch_group``
+approves BY TAG — this stage is what puts the
 tag in front of it.
 
 Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
@@ -38,6 +42,13 @@ Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
 - ``GET /appliance/discovered`` both reads AND triggers a server-side
   discovery refresh before returning (probe 1) — a read with a
   documented side effect, acceptable at the 15 s poll cadence.
+- [Live 2026-12-11, ORO1 build 66cfa922 — FALSE NEGATIVE] the poll
+  must check the APPROVED list too: ec01 was registered, auto-applied
+  and APPROVED out of ``/appliance/discovered`` BEFORE the poll began
+  (apply 19:16:26, poll 19:18:28-19:28:28) and a discovery-only poll
+  burned its whole budget reporting "never discovered" for a box that
+  was already approved; ec02, still in discovered, matched fine.  A tag
+  found in EITHER list counts.
 - ``show system registration`` ECHOES the account key (pitfalls #21):
   its output is redacted before anything is recorded, and only
   booleans are ever written (spec R8).
@@ -1004,23 +1015,50 @@ def _execute(ctx: BuildContext, io: StageIO,
             entries[appliance]["ghost_row_replaced"] = ghost_rows[appliance]
 
     # ---- R9: discovery poll until every pending tag appears ----------
+    # [Live 2026-12-11, ORO1 build 66cfa922 — FALSE NEGATIVE] ec01 was
+    # registered, auto-applied and APPROVED out of /appliance/discovered
+    # BEFORE this poll started (its preconfig apply began 19:16:26; the
+    # poll ran 19:18:28-19:28:28 and never saw its tag again), while
+    # ec02 — still sitting in discovered — matched fine and the run died
+    # on a box that was already approved.  A box approved WITH OUR TAG
+    # is discovered: every iteration reads BOTH lists and a tag found in
+    # EITHER counts as found (an approved match goes straight to the
+    # preconfig convergence gate).
     poll_started = time.monotonic()
     attempts = 0
     still_pending = list(pending)
     matched_on: dict[str, int] = {}
+    matched_list: dict[str, str] = {}
     last_rows: list[dict[str, Any]] = rows
+    last_approved: list[dict[str, Any]] = approved_rows
     while still_pending:
         attempts += 1
         last_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        last_approved = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/approved"))
         for appliance in list(still_pending):
-            row = match_discovered_row(last_rows, tags[appliance])
-            if row is not None:
-                matched_on[appliance] = attempts
-                still_pending.remove(appliance)
-                entry = entries[appliance]
+            tag = tags[appliance]
+            row = match_discovered_row(last_rows, tag)
+            source = "discovered"
+            if row is None:
+                row = match_discovered_row(last_approved, tag)
+                source = "approved"
+            if row is None:
+                continue
+            matched_on[appliance] = attempts
+            matched_list[appliance] = source
+            still_pending.remove(appliance)
+            entry = entries[appliance]
+            entry["matched_list"] = source
+            if source == "discovered":
                 entry["discovery_id"] = row.get("id")
-                entry["serial"] = _row_serial(row) or None
+            else:
+                # approved before/during the poll — the row id is the
+                # APPROVED id (the pre-check's approved branch spells it
+                # that way); there is no discovery row left to record.
+                entry["approved_id"] = row.get("id")
+            entry["serial"] = _row_serial(row) or None
         if not still_pending:
             break
         if time.monotonic() - poll_started >= DISCOVERY_POLL_BUDGET_S:
@@ -1030,7 +1068,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     if still_pending:
         pending_tags = [tags[app] for app in still_pending]
         raise ValueError(_poll_failure_text(
-            ctx, still_pending, pending_tags, attempts, last_rows))
+            ctx, still_pending, pending_tags, attempts,
+            last_rows + last_approved))
 
     for appliance in pending:
         entry = entries[appliance]
@@ -1059,6 +1098,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         "discovery": {
             "precheck_rows": len(rows),
             "polls": attempts,
+            "matched_list": matched_list,
             "interval_s": DISCOVERY_POLL_INTERVAL_S,
             "budget_s": DISCOVERY_POLL_BUDGET_S,
             "side_effect": ("every GET triggers a server-side discovery "
