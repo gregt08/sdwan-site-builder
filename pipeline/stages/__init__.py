@@ -101,8 +101,9 @@ DECLARATIVE_STAGES: tuple[str, ...] = ("preconfig_ztp", "mist_switch_template")
 #: ``console_plan`` and ``verify`` and the wizard lane keeps its golden
 #: 9-stage run untouched.  ``swg_enable`` (2026-12-09) — the automated
 #: HPE SSE association (Greg: "should automatically build those SWG
-#: tunnels"): gated on ``hpe_sse`` and positioned after orch_extras, so
-#: the wizard lane keeps its golden 9-stage run untouched.
+#: tunnels"): gated on ``hpe_sse``; it sits after ``mac_assign`` in the
+#: ZTP lane and is a ZTP-only stage, so the wizard lane keeps its golden
+#: 9-stage run untouched.
 #: ``appliance_upgrade`` LEFT this tuple 2026-12-09 (ZTP lane redesign)
 #: and became an out-of-lane opt-in — see OPT_IN_STAGES.
 LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
@@ -110,10 +111,17 @@ LANE_ZTP_ONLY_STAGES: tuple[str, ...] = ("vex_console_apply",
                                          # automated HPE SSE association
                                          # (Greg: "should automatically
                                          # build those SWG tunnels"): gated
-                                         # on ``hpe_sse`` and positioned
-                                         # after orch_extras, so the
-                                         # wizard lane keeps its golden
-                                         # 9-stage run untouched.
+                                         # on ``hpe_sse``.  [Reconciliation
+                                         # 2026-12-11] NOTHING folded in
+                                         # from orch_extras: its axis beat
+                                         # is the same endpoint this stage
+                                         # already performs (GET+POST
+                                         # /thirdPartyServices/axis/
+                                         # applianceAssociation,
+                                         # read-merge-write) and its other
+                                         # beats (templateGroups, license
+                                         # tier/boost, overlays) are
+                                         # covered by the preconfig YAML.
                                          "swg_enable",
                                          # mac_assign (2026-12-11) — the
                                          # ECOS interface-MAC beat
@@ -166,7 +174,10 @@ WIZARD_LANE_STAGES: tuple[str, ...] = (
 #: preconfig-only order Greg directed 2026-12-11: preconfig does
 #: everything for the EC-Vs except MAC assignment, Mist and SSE, so
 #: ``orch_deploy`` and ``orch_extras`` are OUT of this lane (their
-#: remaining beats live in the preconfig YAML / swg_enable / mac_assign),
+#: remaining beats live in the preconfig YAML / swg_enable / mac_assign —
+#: reconciliation: nothing folded into swg_enable, its SSE/axis beat is
+#: the one orch_extras carried, and swg_enable's read-merge-write body is
+#: the stricter of the two),
 #: ``mac_assign`` sits between ``ecv_register`` and ``swg_enable``, and
 #: ``orch_group`` runs BEFORE ``ecv_register`` (group create only — the
 #: approval/site/region beats moved to autoApply + the convergence gate).
