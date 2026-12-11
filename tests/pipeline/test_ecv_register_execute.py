@@ -123,6 +123,19 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
+def _gate_budget_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The convergence gate must never SPIN a fake world.
+
+    Budget 0 means an unconverged world fails on iteration 1 in
+    milliseconds with a legible "still lagging: ..." message instead of
+    polling for the real 1800 s; the happy paths script converged reads
+    (``gate_outcomes()``) so they pass on the first iteration, and the
+    starvation / expiry tests re-patch the budget explicitly.
+    """
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _restore_portal_key_env():
     """The stage sets os.environ['CLOUD_PORTAL_ACCOUNT_KEY'] in-process
     (spec R1); restore the variable so no test leaks it to its peers."""
@@ -497,7 +510,8 @@ def no_secrets_anywhere(*texts: str) -> None:
 
 
 def happy_outcomes() -> tuple[Any, ...]:
-    """Portal config + empty pre-check + polls 1-2 empty + poll 3 rows."""
+    """Portal config + empty pre-check + polls 1-2 empty + poll 3 rows,
+    then the preconfig convergence gate's first-iteration fast path."""
     return (
         ok(portal_config()),   # 1 GET /spPortal/config
         ok([]),               # 2 discovery pre-check
@@ -506,6 +520,72 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok([]),               # 5 poll 1
         ok([]),               # 6 poll 2
         ok(DISCOVERED_ROWS),  # 7 poll 3 -> both tags
+        *gate_outcomes(),     # 8-12 convergence gate (fast path)
+    )
+
+
+# ------------------------------------------- preconfig convergence gate
+# [Greg 2026-12-11] the default lane's last EC-V responsibility: wait for
+# autoApply to land the staged row, then prove hostname / site / IP /
+# region.  These fixtures build the CONVERGED world the happy paths
+# script so the gate passes on iteration 1 (zero sleeps, zero writes).
+HOSTNAMES: tuple[str, ...] = ("Spring-Taylor-EC01", "Spring-Taylor-EC02")
+TAGS: tuple[str, ...] = ("SPR1-EC01", "SPR1-EC02")
+
+
+def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
+               site: str = "SPR1",
+               ip_prefix: str = "10.10.10",
+               region: str = "NorthAmerica") -> dict[str, Any]:
+    """A converged world keyed by the given nePks (some tests reconcile
+    different nePks than the build-time guesses)."""
+    staged = [
+        {"id": 30 + i, "name": hostname, "tag": tag, "taskstatus": 2,
+         "completionstatus": True, "nepk": ne_pk}
+        for i, (hostname, tag, ne_pk) in enumerate(
+            zip(HOSTNAMES, TAGS, ne_pks))
+    ]
+    approved = [
+        {"id": 71 + i, "nePk": ne_pk,
+         "applianceInfo": {"site": tag, "hostname": hostname}}
+        for i, (hostname, tag, ne_pk) in enumerate(
+            zip(HOSTNAMES, TAGS, ne_pks))
+    ]
+    tree = [
+        {"nePk": ne_pk, "hostName": hostname,
+         "ip": f"{ip_prefix}.{11 + i}",
+         "applianceInfo": {"site": site}}
+        for i, (hostname, ne_pk) in enumerate(zip(HOSTNAMES, ne_pks))
+    ]
+    regions = {ne_pk: {"regionId": 1, "regionName": region}
+               for ne_pk in ne_pks}
+    return {"staged": staged, "approved": approved, "tree": tree,
+            "regions": regions}
+
+
+def gate_outcomes(*, staged: Any = None, tree: Any = None,
+                  regions: Any = None,
+                  **world_overrides: Any) -> tuple[Any, ...]:
+    """The gate's five reads for ONE iteration, in dispatch order.
+
+    ``staged`` / ``tree`` / ``regions`` replace the payload outright (a
+    starving row, a bad readback value); the remaining kwargs are
+    :func:`gate_world` options (``ne_pks``, ``site``, ``ip_prefix``,
+    ``region``).
+    """
+    world = gate_world(**world_overrides)
+    if staged is not None:
+        world["staged"] = staged
+    if tree is not None:
+        world["tree"] = tree
+    if regions is not None:
+        world["regions"] = regions
+    return (
+        ok([]),               # GET /appliance/discovered — the nudge
+        ok(world["staged"]),  # GET /gms/appliance/preconfiguration
+        ok(world["approved"]),  # GET /appliance/approved
+        ok(world["tree"]),    # GET /appliance
+        ok(world["regions"]),  # GET /regions/appliances
     )
 
 
@@ -546,6 +626,12 @@ def test_execute_happy_path_console_sequence_and_poll3(
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
+        # ---- preconfig convergence gate (first-iteration fast path)
+        ("GET", ORCH_BASE + "/appliance/discovered"),        # the nudge
+        ("GET", ORCH_BASE + "/gms/appliance/preconfiguration"),
+        ("GET", ORCH_BASE + "/appliance/approved"),
+        ("GET", ORCH_BASE + "/appliance"),
+        ("GET", ORCH_BASE + "/regions/appliances"),
     ]
 
     # ---- ONE ps read for both appliances, re-read shape ------------
@@ -584,6 +670,8 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert [call["method"] for call in calls] == [
         "GET", "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
         "GET", "GET", "GET",
+        # the convergence gate's five reads (no writes, no sleeps)
+        "GET", "GET", "GET", "GET", "GET",
     ]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "ecv_register" for call in calls)
@@ -594,8 +682,10 @@ def test_execute_happy_path_console_sequence_and_poll3(
     assert calls[5]["path"] == "<EVE_HOST>:51701"
     assert calls[5]["status"] == "registered"
     assert calls[6]["path"] == "<EVE_HOST>:51702"
-    # polls: the shared ExecuteHttp ledger continues 5,6,7
-    assert [call["seq"] for call in calls[7:]] == [5, 6, 7]
+    # polls: the shared ExecuteHttp ledger continues 5,6,7 — the five
+    # gate reads follow (12..16) with NO further sleep
+    assert [call["seq"] for call in calls[7:10]] == [5, 6, 7]
+    assert [call["seq"] for call in calls[10:]] == [8, 9, 10, 11, 12]
 
     # ---- artifact booleans (R10) ---------------------------------------
     detail = execute_detail(tmp_path)
@@ -667,7 +757,8 @@ def test_console_already_authenticated_never_resends_credentials(
         ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
-                               ok(DISCOVERED_ROWS))
+                               ok(DISCOVERED_ROWS),
+                               *gate_outcomes())     # convergence gate
     console = FakeConsole(scripts)
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
@@ -702,7 +793,9 @@ def test_idempotent_discovery_precheck_zero_console_writes(
     tags -> ZERO console writes (no ps, no telnet, no registration), a
     discovery fast-path entry per appliance, zero polls."""
     set_eve_env(monkeypatch)
-    fake = FakeTransport().add(ok(portal_config()), ok(DISCOVERED_ROWS))
+    fake = FakeTransport().add(ok(portal_config()), ok(DISCOVERED_ROWS),
+                               ok([]),               # approved pre-check
+                               *gate_outcomes())     # convergence gate
     ssh, console = install_seams(monkeypatch)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -710,10 +803,21 @@ def test_idempotent_discovery_precheck_zero_console_writes(
     assert result.ok, result.summary
     assert fake.outcomes == []
     assert ssh.calls == [] and console.opens == []   # ZERO console work
-    # config + discovered pre-check + approved pre-check (2026-12-08)
-    assert len(io.calls) == 3
+    # config + discovered pre-check + approved pre-check (2026-12-08) +
+    # the convergence gate's five reads (first-iteration fast path)
+    assert len(io.calls) == 8
     detail = execute_detail(tmp_path)
     assert detail["discovery"]["polls"] == 0
+    # the gate passed on iteration 1 with ZERO writes (re-run doctrine)
+    gate = detail["preconfig_convergence"]
+    assert gate["fast_path"] is True and gate["iterations"] == 1
+    assert [entry["nePk"] for entry in gate["appliances"]] == \
+        ["19.NE", "20.NE"]
+    assert gate["appliances"][0]["readback"] == {
+        "hostName": "Spring-Taylor-EC01", "site": "SPR1",
+        "ip": "10.10.10.11", "softwareVersion": None,
+        "regionName": "NorthAmerica",
+    }
     for entry in detail["appliances"]:
         assert entry["already_registered"] is True
         assert entry["registered"] is True
@@ -765,6 +869,7 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
         ok(tree_rows),        # 4 GET /appliance tree (lazy, once)
         ok(probe_body),       # 5 liveness probe ec01 -> live
         ok(probe_body),       # 6 liveness probe ec02 -> live
+        *gate_outcomes(ne_pks=("36.NE", "37.NE")),  # convergence gate
     )
     ssh, console = install_seams(monkeypatch)
     io = make_io(tmp_path, fake)
@@ -773,8 +878,9 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
     assert result.ok, result.summary
     assert fake.outcomes == []  # every scripted call consumed, in order
     assert ssh.calls == [] and console.opens == []   # ZERO console work
-    # config + discovered + approved + tree join + 2 probes
-    assert len(io.calls) == 6
+    # config + discovered + approved + tree join + 2 probes + the
+    # convergence gate's five reads (reconciled nePks 36.NE/37.NE)
+    assert len(io.calls) == 11
     assert [call["path"] for call in io.calls] == [
         "/spPortal/config",
         "/appliance/discovered",
@@ -782,6 +888,11 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
         "/appliance",
         "/appliance/rest?nePk=36.NE&url=deployment",
         "/appliance/rest?nePk=37.NE&url=deployment",
+        "/appliance/discovered",
+        "/gms/appliance/preconfiguration",
+        "/appliance/approved",
+        "/appliance",
+        "/regions/appliances",
     ]
     detail = execute_detail(tmp_path)
     assert detail["discovery"]["polls"] == 0
@@ -834,6 +945,7 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
         ok([]),                       # 7 denied pre-check (R9b, both pending)
         ok([]),                       # 8 poll 1 -> still pending
         ok(DISCOVERED_ROWS),          # 9 poll 2 -> both tags discovered
+        *gate_outcomes(),              # convergence gate
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
@@ -851,6 +963,8 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
     assert [call["method"] for call in io.calls] == [
         "GET", "GET", "GET", "GET", "GET", "GET", "GET",
         "SSH-EXEC", "TELNET", "TELNET", "GET", "GET",
+        # the convergence gate's five reads (no writes, no sleeps)
+        "GET", "GET", "GET", "GET", "GET",
     ]
     assert [call["path"] for call in io.calls] == [
         "/spPortal/config",
@@ -865,6 +979,12 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
         "<EVE_HOST>:51702",
         "/appliance/discovered",
         "/appliance/discovered",
+        # the convergence gate (first-iteration fast path)
+        "/appliance/discovered",
+        "/gms/appliance/preconfiguration",
+        "/appliance/approved",
+        "/appliance",
+        "/regions/appliances",
     ]
     probe_records = [call for call in io.calls
                      if "/appliance/rest" in call["path"]]
@@ -934,6 +1054,7 @@ def test_stale_console_tag_no_orch_row_clears_and_reregisters(
         ok([]),               # denied pre-check (R9b, 2026-12-10)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+        *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
@@ -1009,6 +1130,7 @@ def test_denied_rows_for_our_tags_are_unlocked_before_the_poll(
         ok(None),             # POST rediscoverAppliance?id=44 (ec02)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2 -> both tags
+        *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole(happy_console_scripts())
     install_seams(monkeypatch, console=console)
@@ -1138,6 +1260,7 @@ def test_wrong_console_tag_clears_then_resets(
         ok([]),               # approved pre-check (2026-12-08)
         ok([]),               # poll 1
         ok(DISCOVERED_ROWS),  # poll 2
+        *gate_outcomes(),     # convergence gate
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
@@ -1357,7 +1480,8 @@ def test_verify_show_settles_within_budget(
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
-                               ok(DISCOVERED_ROWS))
+                               ok(DISCOVERED_ROWS),
+                               *gate_outcomes())     # convergence gate
     console = FakeConsole({NODE_PORTS[node]: script,
                            NODE_PORTS[node2]: script2})
     install_seams(monkeypatch, console=console)
@@ -1807,6 +1931,8 @@ def test_build_fast_path_runs_clean_and_stops_before_orch_group(
     fake = FakeTransport().add(
         ok(portal_config()),
         ok(DISCOVERED_ROWS),
+        ok([]),               # approved pre-check (nothing pends -> no R9b)
+        *gate_outcomes(),     # convergence gate
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
@@ -1822,8 +1948,9 @@ def test_build_fast_path_runs_clean_and_stops_before_orch_group(
 
     assert exit_code == 0 and report["ok"] is True
     assert report["stages_run"] == ["ecv_register"]
-    # config + discovered + approved pre-checks (2026-12-08)
-    assert report["landed_calls"] == 3
+    # config + discovered + approved pre-checks (2026-12-08) + the
+    # convergence gate's five reads
+    assert report["landed_calls"] == 8
     no_secrets_anywhere(json.dumps(report))
 
 
@@ -1941,3 +2068,141 @@ def test_silent_console_never_settles_fails_as_boot_not_credentials(
     assert "fix the credential source" not in result.summary
     # the very first silent open raised — no credential ever attempted
     assert all("admin" not in (s.sent or []) for s in console.sessions)
+
+
+# ============================================ preconfig convergence gate
+def _gate_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+              gate_tail: tuple[Any, ...],
+              **manifest_overrides: Any
+              ) -> tuple[Any, FakeTransport, StageIO, list[float]]:
+    """Run the stage against a scripted gate world: the pre-check finds
+    both tags (nothing pends -> no denied read, no poll, no console) and
+    then the gate consumes ``gate_tail``."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    install_seams(monkeypatch)
+    fake = FakeTransport().add(ok(portal_config()), ok(DISCOVERED_ROWS),
+                               ok([]), *gate_tail)
+    io = make_io(tmp_path, fake)
+    return ecv_register.run(make_ctx(**manifest_overrides), io), fake, io, sleeps
+
+
+def test_gate_nudges_until_the_starving_row_applies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[live ORO1, 2026-12-11] the orch's autoApply queue drains ONE
+    staged row per ``/appliance/discovered`` refresh: iteration 1 sees
+    row 31 unapplied (taskstatus 0), the second nudge lands it and
+    iteration 2 passes.  Budget stays generous; the interval sleep is
+    the only wait."""
+    # a small budget under patched sleep: iteration 2 is deterministic, so
+    # the deadline is never reached — and a regression fails in ms, not 1800s
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 5.0)
+    world = gate_world()
+    starving = [
+        world["staged"][0],
+        dict(world["staged"][1], taskstatus=0, completionstatus=False,
+             nepk=""),
+    ]
+    round1 = gate_outcomes(staged=starving)
+    result, fake, _io, sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        # /regions/appliances is read only by a PASSING iteration, so the
+        # starving round scripts exactly the four reads every iteration makes
+        gate_tail=(*round1[:4], *gate_outcomes()))
+
+    assert result.ok, result.summary
+    gate = execute_detail(tmp_path)["preconfig_convergence"]
+    assert gate["iterations"] == 2
+    assert gate["fast_path"] is False
+    # ONE staged-list read per iteration (the id=N param does not filter)
+    staged_reads = [c for c in fake.seen
+                    if c["url"].endswith("/appliance/preconfiguration")]
+    assert len(staged_reads) == 2
+    # one pre-check discovery read + EXACTLY TWO NUDGES (the reads that
+    # drain the orch's autoApply queue — one staged row per refresh)
+    nudge_reads = [c for c in fake.seen
+                   if c["url"].endswith("/appliance/discovered")]
+    assert len(nudge_reads) == 3
+    assert sleeps == [ecv_register.PRECONFIG_GATE_INTERVAL_S]
+
+
+def test_gate_budget_expiry_names_the_lagging_box(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget expiry fails LOUDLY: the lagging box, its row id and the
+    exact taskstatus/completionstatus that never converged."""
+    world = gate_world()
+    lagging = [
+        world["staged"][0],
+        dict(world["staged"][1], taskstatus=0, completionstatus=False,
+             nepk=""),
+    ]
+    result, _fake, _io, sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes(staged=lagging))
+
+    assert result.ok is False
+    assert "preconfig convergence gate expired after 0s" in result.summary
+    assert "ec02 (Spring-Taylor-EC02)" in result.summary
+    assert "taskstatus=0" in result.summary
+    assert "completionstatus=False" in result.summary
+    assert "nepk='<empty>'" in result.summary
+    assert sleeps == []          # budget 0: no sleep, no spin
+
+
+def test_gate_readbacks_name_the_box_and_the_field(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every readback miss FAILS NAMING THE BOX AND THE FIELD: hostName,
+    site, IP, the ecos_version pin and the region."""
+    world = gate_world()
+
+    def tree_with(**overrides: Any) -> list[dict[str, Any]]:
+        tree = [dict(row) for row in world["tree"]]
+        tree[0] = dict(tree[0], **overrides)
+        return tree
+
+    cases: list[tuple[dict[str, Any], dict[str, Any], str]] = [
+        ({"tree": tree_with(hostName="Someone-Else-EC01")}, {},
+         "hostName == 'Someone-Else-EC01'"),
+        ({"tree": tree_with(applianceInfo={"site": "SPR9"})}, {},
+         "site == 'SPR9'"),
+        ({"tree": tree_with(ip="")}, {}, "IP is empty"),
+        ({"tree": tree_with(softwareVersion="10.3.0.0")},
+         {"ecos_version": "10.4.2.1"},
+         "softwareVersion == '10.3.0.0'"),
+        ({"regions": {"19.NE": {"regionId": 2, "regionName": "EMEA"},
+                      "20.NE": {"regionId": 2, "regionName": "EMEA"}}}, {},
+         "regionName == 'EMEA'"),
+    ]
+    for index, (gate_kwargs, manifest_kwargs, fragment) in enumerate(cases):
+        out = tmp_path / f"case-{index}"
+        result, _fake, _io, _sleeps = _gate_run(
+            out, monkeypatch, gate_tail=gate_outcomes(**gate_kwargs),
+            **manifest_kwargs)
+        assert result.ok is False, result.summary
+        assert fragment in result.summary, result.summary
+        # the box is named alongside the field
+        assert "ec01 (Spring-Taylor-EC01)" in result.summary
+        no_secrets_anywhere(result.summary)
+
+
+def test_gate_is_skipped_in_the_wizard_lane(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wizard lane has no staged preconfig rows: the gate is
+    lane-gated, so its golden run never reads /gms/appliance/
+    preconfiguration and the detail carries no convergence block."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    install_seams(monkeypatch)
+    # 3 reads only: portal + discovery pre-check (both tags found) +
+    # approved pre-check -> nothing pends, so no denied read, no poll,
+    # no console and no staged-preconfig read at all
+    fake = FakeTransport().add(ok(portal_config()), ok(DISCOVERED_ROWS),
+                               ok([]))
+    io = make_io(tmp_path, fake)
+    # NOTE: the manifest key is deployment_lane — "lane" would silently
+    # default back to preconfig_ztp and run the gate
+    result = ecv_register.run(make_ctx(deployment_lane="wizard"), io)
+
+    assert result.ok, result.summary
+    assert not any(c["url"].endswith("/appliance/preconfiguration")
+                   for c in fake.seen)
+    assert "preconfig_convergence" not in execute_detail(tmp_path)

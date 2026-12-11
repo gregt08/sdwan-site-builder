@@ -521,6 +521,292 @@ def _portal_config(io: StageIO) -> tuple[str, str, str]:
 
 
 # -------------------------------------------------------------- execute
+#: [Greg 2026-12-11, preconfig-only lane] the convergence gate after
+#: registration: wait for the orch's autoApply to finish applying the
+#: staged preconfig row, then prove the box carries the manifest's own
+#: identity.  Budget / cadence follow the discovery-poll rhythm.
+PRECONFIG_GATE_BUDGET_S = 1800.0
+PRECONFIG_GATE_INTERVAL_S = 15.0
+
+
+def _staged_preconfig_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``GET /gms/appliance/preconfiguration`` to row dicts.
+
+    NOTE (live): the route's ``id=N`` query param does NOT filter — the
+    stage always reads the whole list and filters CLIENT-SIDE by row id
+    (or by the row's name/tag for the per-appliance match).  Both the
+    bare list and the enveloped / id-keyed shapes are tolerated so an
+    unexpected live envelope degrades legibly instead of crashing.
+    """
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("preconfigurations", "rows", "data", "appliances"):
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [row for row in inner if isinstance(row, dict)]
+        # id-keyed map: carry the key as the row id
+        out: list[dict[str, Any]] = []
+        for key, value in payload.items():
+            if isinstance(value, dict) and value.get("id") is None:
+                out.append(dict(value, id=key))
+            elif isinstance(value, dict):
+                out.append(value)
+        return out
+    return []
+
+
+def _staged_row_ne_pk(row: dict[str, Any]) -> str:
+    """The staged row's nePk (empty until the apply lands)."""
+    for key in ("nepk", "nePk", "ne_pk"):
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _match_staged_row(rows: list[dict[str, Any]], hostname: str,
+                      tag: str, ne_pk: str) -> dict[str, Any] | None:
+    """The staged preconfig row for ONE appliance.
+
+    nePk first (authoritative once the apply has landed), then the row's
+    own ``name``/``tag`` — preconfig_ztp stages the row with
+    ``name = <manifest hostname>`` and ``tag = <CODE-EC0n>``, so the
+    match never depends on list order.
+    """
+    if ne_pk:
+        for row in rows:
+            if _staged_row_ne_pk(row) == ne_pk:
+                return row
+    want_host = hostname.strip().lower()
+    want_tag = tag.strip().upper()
+    for row in rows:
+        name = str(row.get("name") or row.get("preconfigName")
+                   or row.get("preconfig_name") or "").strip().lower()
+        row_tag = str(row.get("tag") or "").strip().upper()
+        if (want_host and name == want_host) or (want_tag and row_tag == want_tag):
+            return row
+    return None
+
+
+def _tree_row_by_ne_pk(tree_rows: list[dict[str, Any]],
+                       ne_pk: str) -> dict[str, Any] | None:
+    for row in tree_rows:
+        for key in ("nePk", "nepk", "ne_pk"):
+            if str(row.get(key) or "").strip() == ne_pk:
+                return row
+    return None
+
+
+def _tree_field(row: dict[str, Any], *keys: str) -> str:
+    """A field from a ``GET /appliance`` row, top-level first then under
+    ``applianceInfo`` (both spellings seen live)."""
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, dict) else {}
+    for key in keys:
+        for source in (row, info):
+            value = source.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+    return ""
+
+
+def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
+                                tags: dict[str, str]) -> dict[str, Any]:
+    """[Greg 2026-12-11] wait for the staged preconfig to converge, then
+    prove every box carries the manifest's identity.
+
+    Why the gate exists — the starvation evidence (live 2026-12-11,
+    ORO1): the orch's autoApply queue drains ONE staged row per
+    ``GET /appliance/discovered`` refresh, so a row only applied when
+    something read the discovered list.  Row 30 applied at 15:46:19 on
+    the next discovered read; row 31 was never attempted until a manual
+    apply.  Every iteration therefore RE-READS ``/appliance/discovered``
+    (the nudge), then the staged rows and the appliance tree.
+
+    PASS per appliance: its staged row shows ``taskstatus == 2`` AND
+    ``completionstatus == true`` AND a non-empty ``nepk``, and that nePk
+    is in the approved list.  Then the readbacks are asserted and a miss
+    FAILS NAMING THE BOX AND THE FIELD.
+
+    Reads only — the fast path (everything already true on the first
+    iteration) therefore writes nothing (re-run doctrine).  Budget
+    expiry fails with the lagging box and its row taskstatus named.
+    """
+    from . import orch_group
+
+    deadline = time.monotonic() + PRECONFIG_GATE_BUDGET_S
+    attempts = 0
+    detail: dict[str, Any] = {
+        "budget_s": PRECONFIG_GATE_BUDGET_S,
+        "interval_s": PRECONFIG_GATE_INTERVAL_S,
+        "nudge": ("every iteration re-GETs /appliance/discovered — the "
+                  "read that drains the orch's autoApply queue (one "
+                  "staged row per refresh; ORO1 2026-12-11: row 30 "
+                  "applied 15:46:19 on the next read, row 31 never "
+                  "attempted until a manual apply)"),
+        "appliances": [],
+        "fast_path": False,
+    }
+    while True:
+        attempts += 1
+        # 1) the nudge read (documented side effect: drains autoApply)
+        io.call(STAGE, "orch", "GET", "/appliance/discovered")
+        # 2) the staged rows (whole list — id=N does NOT filter)
+        staged = _staged_preconfig_rows(
+            io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration"))
+        # 3) the approved list (the autoApply approves in one motion)
+        approved_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        approved_ne = set()
+        for row in approved_rows:
+            for key in ("nePk", "nepk", "ne_pk"):
+                value = row.get(key)
+                if value is not None and str(value).strip():
+                    approved_ne.add(str(value).strip())
+        # 4) the appliance tree (hostname / site / IP / version readbacks)
+        tree = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance"))
+
+        lagging: list[str] = []
+        converged: dict[Appliance, dict[str, Any]] = {}
+        for appliance in ctx.appliances:
+            hostname = ctx.hostnames[appliance]
+            tag = tags[appliance]
+            approved_row = orch_group._match_discovered(approved_rows, tag)
+            ne_pk = ""
+            if approved_row is not None:
+                for key in ("nePk", "nepk", "ne_pk"):
+                    value = approved_row.get(key)
+                    if value is not None and str(value).strip():
+                        ne_pk = str(value).strip()
+            if not ne_pk:
+                # [live shape] approved rows may carry no nePk — join it
+                # from the appliance tree by hostname, exactly as
+                # orch_deploy's reconcile does.
+                for tree_row in tree:
+                    if _tree_field(tree_row, "hostName",
+                                   "hostname").lower() == hostname.lower():
+                        ne_pk = _tree_field(tree_row, "nePk", "nepk",
+                                            "ne_pk")
+                        break
+            row = _match_staged_row(staged, hostname, tag, ne_pk)
+            if row is None:
+                lagging.append(
+                    f"{appliance} ({hostname}): no staged preconfig row "
+                    f"matched by nePk/name/tag (staged rows: "
+                    f"{len(staged)})"
+                )
+                continue
+            taskstatus = row.get("taskstatus")
+            completion = row.get("completionstatus")
+            row_ne = _staged_row_ne_pk(row)
+            if taskstatus != 2 or completion is not True or not row_ne:
+                lagging.append(
+                    f"{appliance} ({hostname}): staged row "
+                    f"{row.get('id')!r} taskstatus={taskstatus!r} "
+                    f"completionstatus={completion!r} "
+                    f"nepk={row_ne or '<empty>'!r}"
+                )
+                continue
+            if row_ne not in approved_ne:
+                lagging.append(
+                    f"{appliance} ({hostname}): staged row applied nePk "
+                    f"{row_ne} is not in the approved list yet"
+                )
+                continue
+            converged[appliance] = {
+                "appliance": appliance,
+                "hostname": hostname,
+                "nePk": row_ne,
+                "staged_row_id": row.get("id"),
+                "taskstatus": taskstatus,
+                "completionstatus": completion,
+            }
+        if not lagging:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"preconfig convergence gate expired after "
+                f"{PRECONFIG_GATE_BUDGET_S:.0f}s ({attempts} iteration(s)) "
+                f"— still lagging: " + "; ".join(lagging)
+            )
+        time.sleep(PRECONFIG_GATE_INTERVAL_S)
+
+    detail["iterations"] = attempts
+    detail["fast_path"] = attempts == 1
+
+    # ---- readbacks: name the box AND the field on any miss -------------
+    region_payload = io.call(STAGE, "orch", "GET", "/regions/appliances")
+    region_map = region_payload if isinstance(region_payload, dict) else {}
+    ecos_pin = str(ctx.manifest.get("ecos_version") or "").strip()
+    expected_region = str(ctx.manifest.get("region") or "")
+    for appliance in ctx.appliances:
+        entry = converged[appliance]
+        ne_pk = entry["nePk"]
+        hostname = ctx.hostnames[appliance]
+        tree_row = _tree_row_by_ne_pk(tree, ne_pk)
+        if tree_row is None:
+            raise ValueError(
+                f"preconfig convergence readback for {appliance} "
+                f"({hostname}) [{ne_pk}]: NO row in GET /appliance carries this nePk"
+            )
+        observed_host = _tree_field(tree_row, "hostName", "hostname")
+        if observed_host.lower() != hostname.lower():
+            raise ValueError(
+                f"preconfig convergence readback for {appliance} "
+                f"({hostname}) [{ne_pk}]: hostName == {observed_host!r}, manifest "
+                f"expects {hostname!r}"
+            )
+        observed_site = _tree_field(tree_row, "site")
+        if observed_site != ctx.code:
+            raise ValueError(
+                f"preconfig convergence readback for {appliance} "
+                f"({hostname}) [{ne_pk}]: site == {observed_site!r}, manifest expects "
+                f"{ctx.code!r}"
+            )
+        observed_ip = _tree_field(tree_row, "ip", "mgmtIp", "managementIp",
+                                  "ipAddress")
+        if not observed_ip:
+            raise ValueError(
+                f"preconfig convergence readback for {appliance} "
+                f"({hostname}) [{ne_pk}]: IP is empty (the box never reported an "
+                f"address)"
+            )
+        if ecos_pin:
+            observed_version = _tree_field(tree_row, "softwareVersion",
+                                           "version")
+            if observed_version != ecos_pin:
+                raise ValueError(
+                    f"preconfig convergence readback for {appliance} "
+                    f"({hostname}) [{ne_pk}]: softwareVersion == {observed_version!r}, "
+                    f"manifest ecos_version pin is {ecos_pin!r}"
+                )
+        if expected_region:
+            region_entry = region_map.get(ne_pk)
+            observed_region = ""
+            if isinstance(region_entry, dict):
+                observed_region = str(region_entry.get("regionName") or "")
+            if observed_region != expected_region:
+                raise ValueError(
+                    f"preconfig convergence readback for {appliance} "
+                    f"({hostname}) [{ne_pk}]: GET /regions/appliances regionName == "
+                    f"{observed_region!r}, manifest expects "
+                    f"{expected_region!r}"
+                )
+        entry["readback"] = {
+            "hostName": observed_host,
+            "site": observed_site,
+            "ip": observed_ip,
+            "softwareVersion": (_tree_field(tree_row, "softwareVersion",
+                                            "version")
+                                if ecos_pin else None),
+            "regionName": expected_region,
+        }
+        detail["appliances"].append(entry)
+    return detail
+
+
 def _execute(ctx: BuildContext, io: StageIO,
              tags: dict[str, str]) -> dict[str, Any]:
     """Live registration + discovery poll (spec §1.2, R1-R10).
@@ -752,7 +1038,16 @@ def _execute(ctx: BuildContext, io: StageIO,
         entry["elapsed_s"] = round(
             time.monotonic() - poll_started, 1)
 
-    return {
+    # ---- [Greg 2026-12-11] preconfig convergence gate (default lane) ---
+    # The preconfig-only lane's last responsibility for the EC-Vs:
+    # wait for autoApply to land the staged row, then prove hostname /
+    # site / IP / ECOS pin / region.  The wizard lane has no staged rows
+    # and keeps its byte-identical run, so the gate is lane-gated.
+    gate: dict[str, Any] | None = None
+    if ctx.lane == "preconfig_ztp":
+        gate = _preconfig_convergence_gate(ctx, io, tags)
+
+    detail: dict[str, Any] = {
         "code": ctx.code,
         "account_config": {
             "ok": True,
@@ -770,6 +1065,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                             "refresh (documented read with a side effect)"),
         },
     }
+    if gate is not None:
+        detail["preconfig_convergence"] = gate
+    return detail
 
 
 def _poll_failure_text(ctx: BuildContext, still_pending: list[Appliance],
