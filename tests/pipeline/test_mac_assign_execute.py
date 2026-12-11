@@ -9,6 +9,11 @@ one set of fakes, no duplicated ladder.  No HTTP transport is injected
 at all: the stage never contacts the Orchestrator, and any ``io.call``
 would raise loudly.
 
+The ``show interfaces`` fixture text is the LIVE captured format (a
+fresh ec02, ``Interface <name> state`` headers with indented fields) —
+the imagined ``Interface: <name>`` header the parser was first
+calibrated against is gone.
+
 Covered here:
 
 1. dry-run parity — ``mac-assign.json`` plan, ZERO calls;
@@ -263,16 +268,249 @@ def login_script(node: str) -> list[str]:
     return [f"{node} login:", "Password:", f"{node} > ", f"{node} # "]
 
 
+#: The REAL ``show interfaces`` block text — verbatim from the live
+#: fresh-ec02 capture (``/root/.hermes/cache/scratch/si_ec02_live.txt``),
+#: trimmed to the blocks this stage reads: the eth0..eth3 pool plus the
+#: four targets (mgmt0, lan0, wan0, wan1).  Exact spacing, exact field
+#: lines: each block is an ``Interface <name> state`` header at column
+#: zero with INDENTED fields, and the ``HW address:`` value is the
+#: ``__MAC__`` sentinel substituted per call (``Unassigned`` on a fresh
+#: box, a pool MAC once assigned).
+_BLOCKS: dict[str, str] = {
+    "eth0": (
+        """
+Interface eth0 state
+   Admin up:           yes
+   Link up:            yes
+   IPv4 address:       192.168.254.35
+   Netmask:            255.255.255.0
+   IPv6 address:       fe80::5001:ff:fe02:1600/64
+   Speed:              N/A
+   Duplex:             N/A
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           1752154
+   RX packets:         15354
+   RX mcast packets:   0
+   RX discards:        2
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           124720
+   TX packets:         930
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "eth1": (
+        """
+Interface eth1 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::5001:ff:fe02:1601/64
+   Speed:              N/A
+   Duplex:             N/A
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           313
+   RX packets:         1
+   RX mcast packets:   0
+   RX discards:        1
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           92140
+   TX packets:         274
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "eth2": (
+        """
+Interface eth2 state
+   Admin up:           yes
+   Link up:            yes
+   IPv4 address:       192.168.254.34
+   Netmask:            255.255.255.0
+   IPv6 address:       fe80::5001:ff:fe02:1602/64
+   Speed:              N/A
+   Duplex:             N/A
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           1529661
+   RX packets:         14654
+   RX mcast packets:   0
+   RX discards:        2
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           1552
+   TX packets:         10
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "eth3": (
+        """
+Interface eth3 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::5001:ff:fe02:1603/64
+   Speed:              N/A
+   Duplex:             N/A
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           39672
+   RX packets:         116
+   RX mcast packets:   0
+   RX discards:        0
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           92482
+   TX packets:         275
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "mgmt0": (
+        """
+Interface mgmt0 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::7cfe:e3ff:feff:5746/64
+   Speed:              1000Mb/s
+   Duplex:             full
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           0
+   RX packets:         0
+   RX mcast packets:   0
+   RX discards:        0
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           0
+   TX packets:         0
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "lan0": (
+        """
+Interface lan0 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::4bb:1dff:fe44:401/64
+   Speed:              1000Mb/s
+   Duplex:             full
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           0
+   RX packets:         0
+   RX mcast packets:   0
+   RX discards:        0
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           0
+   TX packets:         0
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "wan0": (
+        """
+Interface wan0 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::1c44:69ff:fe11:b9fd/64
+   Speed:              1000Mb/s
+   Duplex:             full
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           0
+   RX packets:         0
+   RX mcast packets:   0
+   RX discards:        0
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           0
+   TX packets:         0
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+    "wan1": (
+        """
+Interface wan1 state
+   Admin up:           yes
+   Link up:            yes
+   IPv6 address:       fe80::c02c:e1ff:fe71:e703/64
+   Speed:              1000Mb/s
+   Duplex:             full
+   Interface type:     ethernet
+   MTU:                1500
+   HW address:         __MAC__
+   RX bytes:           0
+   RX packets:         0
+   RX mcast packets:   0
+   RX discards:        0
+   RX errors:          0
+   RX overruns:        0
+   RX frame:           0
+   TX bytes:           0
+   TX packets:         0
+   TX discards:        0
+   TX errors:          0
+   TX overruns:        0
+   TX carrier:         0
+   TX collisions:      0
+        """
+    ),
+}
+
+
 def show_interfaces(node: str, macs: dict[str, str]) -> str:
-    """A ``show interfaces`` dump: eth0..eth3 (THE POOL) plus every
-    target block, each carrying its ``HW address:`` line."""
-    lines = ["show interfaces"]
+    """A REAL-format ``show interfaces`` dump (live ec02 capture shape):
+    eth0..eth3 (THE POOL) plus every target block, each carrying its
+    indented ``HW address:`` line, closed by the privileged prompt
+    landmark the console read waits on."""
+    parts = [f"{node} # show interfaces"]
     for name in ("eth0", "eth1", "eth2", "eth3", *TARGETS):
-        lines.append(f"Interface: {name}")
-        lines.append("  Status: up")
-        lines.append(f"  HW address: {macs[name]}")
-    lines.append(f"{node} # ")
-    return "\n".join(lines) + "\n"
+        parts.append(_BLOCKS[name].strip("\n").replace("__MAC__",
+                                                        macs[name]))
+    parts.append(f"{node} # ")
+    return "\n".join(parts) + "\n"
 
 
 def macs_for(*, targets: str) -> dict[str, str]:
