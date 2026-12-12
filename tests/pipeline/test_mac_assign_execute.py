@@ -34,7 +34,12 @@ Covered here:
    phase; a readback that still shows ``Unassigned`` fails in the
    ``verify`` phase;
 6. non-edge_ha — orch_deploy's original gate: zero calls, zero
-   connections, recorded skip.
+   connections, recorded skip;
+7. the two LIVE read fixes (run 4ab5556e): every login's
+   stale-prompt drain read (nudge + read, so a console already at
+   ``#`` cannot hand its residual prompt to ``show interfaces``), and
+   the 180 s streaming cap carried by BOTH ``show interfaces`` reads
+   while every other read keeps the shared 20 s budget.
 """
 from __future__ import annotations
 
@@ -190,17 +195,21 @@ class FakeSsh:
 class FakeSession:
     """One scripted console session: reads pop a fixed script, sends are
     recorded.  Reads assert the landmark so a wrong sequence fails
-    loudly."""
+    loudly, and every read's TIMEOUT CAP is recorded so a test can pin
+    which reads carry the 180 s ``show interfaces`` budget."""
 
     def __init__(self, script: list[str]) -> None:
         self.script = list(script)
         self.sent: list[str] = []
+        self.read_timeouts: list[float] = []
         self.closed = False
 
     def read_until(self, pattern: str, timeout: float) -> str:
+        self.read_timeouts.append(timeout)
         return self._pop([pattern])
 
     def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        self.read_timeouts.append(timeout)
         return self._pop(patterns)
 
     def _pop(self, patterns: list[str]) -> str:
@@ -266,6 +275,16 @@ def login_script(node: str) -> list[str]:
     """The live login ladder: ``login:`` -> admin -> ``Password:`` ->
     admin -> operator ``>`` -> enable -> privileged ``#``."""
     return [f"{node} login:", "Password:", f"{node} > ", f"{node} # "]
+
+
+def drain_prompt(node: str) -> str:
+    """The stale-prompt drain read mac_assign runs AFTER each login:
+    the bare-newline nudge reprints the guest tty's prompt and this
+    read consumes it (a fresh login just reprints the prompt already
+    consumed — one harmless roundtrip; a console already at ``#``
+    surfaces its leftover 19-byte prompt here instead of handing it to
+    the ``show interfaces`` read)."""
+    return f"{node} # "
 
 
 #: The REAL ``show interfaces`` block text — verbatim from the live
@@ -550,7 +569,8 @@ def set_sessions(node: str, *, before: str,
                  after: str) -> list[list[str]]:
     """Three sessions for one appliance that needs MAC writes: the
     login+set flow, the post-reboot ``login:`` probe, the re-login +
-    verify read.
+    verify read.  Each login is followed by the stale-prompt drain
+    read (bare-newline nudge + read) before ``show interfaces``.
 
     The scripted writes mirror the TARGETS that are Unassigned in the
     ``before`` state — a pre-set target (mgmt0 on the live box) never
@@ -562,6 +582,7 @@ def set_sessions(node: str, *, before: str,
     ]
     return [
         login_script(node) + [
+            drain_prompt(node),                             # the drain
             show_interfaces(node, macs_for(targets=before)),  # one read
             f"{node}(config)#",                               # configure
             *[mac_write_reply(node) for _ in writes],         # the writes
@@ -570,14 +591,17 @@ def set_sessions(node: str, *, before: str,
         ],
         [f"{node} login:"],                                  # the probe
         login_script(node) + [
+            drain_prompt(node),                             # the drain
             show_interfaces(node, macs_for(targets=after)),   # verify
         ],
     ]
 
 
 def fast_sessions(node: str) -> list[list[str]]:
-    """One session: login + the single read that proves the fast path."""
+    """One session: login + the drain + the single read that proves the
+    fast path."""
     return [login_script(node) + [
+        drain_prompt(node),
         show_interfaces(node, macs_for(targets="assigned")),
     ]]
 
@@ -651,6 +675,7 @@ def test_execute_full_set_save_reboot_verify(
             "",                                # the connect nudge
             "admin", "admin",                  # factory login
             "enable",                          # -> privileged
+            "",                                # the stale-prompt drain
             "show interfaces",                 # the ONE pool+state read
             "configure terminal",              # -> (config)#
             *[f"interface {name} mac address {POOL[i]}"
@@ -663,8 +688,24 @@ def test_execute_full_set_save_reboot_verify(
     for session in console.sessions[2::3]:
         assert session.sent == [
             "", "admin", "admin", "enable",    # re-login ladder
+            "",                                # the stale-prompt drain
             "show interfaces",                 # the verify read
         ]
+
+    # ---- read budgets: ONLY the two show interfaces reads carry the
+    # 180 s streaming cap (live: ~37 KB at ~400 B/s = 90-100 s); the
+    # login ladder, the drain, the config replies and the reboot
+    # banner keep ecv_register's shared 20 s per-read budget ------
+    for session in console.sessions[::3]:
+        # 4 login reads + the drain, then configure, 4 writes, write
+        # memory and the reboot banner all at 20 s (13 reads total)
+        assert session.read_timeouts == [20.0] * 5 + [180.0] \
+            + [20.0] * 7
+    for session in console.sessions[1::3]:
+        assert session.read_timeouts == [20.0]      # the login: probe
+    for session in console.sessions[2::3]:
+        # 4 login reads + the drain, then the verify show interfaces
+        assert session.read_timeouts == [20.0] * 5 + [180.0]
     assert all(session.closed for session in console.sessions)
     # three opens per appliance: login, the login: probe, the re-login
     assert [port for _host, port in console.opens] == \
@@ -733,6 +774,7 @@ def test_execute_partial_state_writes_only_the_missing_three(
     for session in console.sessions[::3]:
         assert session.sent == [
             "", "admin", "admin", "enable",
+            "",                                # the stale-prompt drain
             "show interfaces",
             "configure terminal",
             "interface lan0 mac address 52:01:00:01:16:01",
@@ -782,6 +824,7 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
     assert [port for _host, port in console.opens] == [51701, 51702]
     for session in console.sessions:
         assert session.sent == ["", "admin", "admin", "enable",
+                                "",            # the stale-prompt drain
                                 "show interfaces"]
         assert session.closed
     # the ledger still proves the work: ssh + one telnet per box
@@ -804,6 +847,45 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
 
 
 # ----------------------------------------------------------- refusals
+def test_stale_prompt_console_is_drained_before_show_interfaces(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[LIVE repro, run 4ab5556e] a console ALREADY at ``#`` when the
+    stage attaches: ``_console_login`` short-circuits (0.0 s — the
+    ladder adopts the privileged prompt without consuming the nudge's
+    reprint) and the FIRST ``show interfaces`` read would otherwise
+    match that RESIDUAL prompt instantly (19 bytes, ``{}`` parsed ->
+    the pool refusal on every warm re-run).  The post-login drain
+    consumes it, so the dump read still lands — and the fast path
+    completes on an already-assigned box."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+
+    def stale_sessions(node: str) -> list[list[str]]:
+        # login's first read adopts the already-privileged prompt, the
+        # drain consumes the pending reprint, then the real dump.
+        return [[f"{node} # ", drain_prompt(node),
+                 show_interfaces(node, macs_for(targets="assigned"))]]
+
+    console = make_console({
+        "Spring-Taylor-ec01": stale_sessions("Spring-Taylor-ec01"),
+        "Spring-Taylor-ec02": stale_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert sleeps == []
+    # nudge (login) + nudge (drain) + the command; the residual prompt
+    # is consumed by the DRAIN read, never by the dump read.
+    for session in console.sessions:
+        assert session.sent == ["", "", "show interfaces"]
+        assert session.read_timeouts == [20.0, 20.0, 180.0]
+    assert [call["status"] for call in io.calls] == \
+        ["exit 0", "fast-path", "fast-path"]
+
+
 def test_pool_short_refuses_before_configure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """eth1..eth3 carry no usable HW address while three targets are
@@ -817,7 +899,8 @@ def test_pool_short_refuses_before_configure(
                    "eth3": "Unassigned"})
     script = [
         login_script("Spring-Taylor-ec01")
-        + [show_interfaces("Spring-Taylor-ec01", broken)],
+        + [drain_prompt("Spring-Taylor-ec01"),
+           show_interfaces("Spring-Taylor-ec01", broken)],
     ]
     console = FakeConsole({51701: script})
     install_seams(monkeypatch, console=console)
@@ -831,6 +914,7 @@ def test_pool_short_refuses_before_configure(
     # one session, stopped at the read — no configure, no writes
     assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
     assert console.sessions[0].sent == ["", "admin", "admin", "enable",
+                                        "",    # the stale-prompt drain
                                         "show interfaces"]
     assert sleeps == []
     # the failed telnet is recorded, redacted, alongside the ssh read
@@ -884,6 +968,7 @@ def test_verify_failure_names_the_box_and_phase(
     sessions = set_sessions("Spring-Taylor-ec01", before="unassigned",
                             after="assigned")
     sessions[2] = login_script("Spring-Taylor-ec01") + [
+        drain_prompt("Spring-Taylor-ec01"),
         show_interfaces("Spring-Taylor-ec01", broken_after),
     ]
     console = FakeConsole({51701: sessions})

@@ -56,6 +56,17 @@ lane is untouched — ``orch_deploy`` keeps its own orch-proxy write of
 the very same beat (one implementation per lane, each at its own
 transport).
 
+**Console-read budgets (LIVE fixes, run 4ab5556e, 2026-12-12)** —
+``show interfaces`` is a ~37 KB dump streaming at ~400 B/s (~90-100 s
+to arrive), so BOTH of its reads carry
+:data:`SHOW_INTERFACES_READ_TIMEOUT_S` (a 180 s safety cap) instead of
+``ecv_register``'s 20 s per-read budget: 20 s truncated the stream
+before the target blocks (16-20 KB in) and every target parsed as
+absent -> Unassigned -> the pool refusal.  And after EACH login the
+flow nudges and reads once (:func:`_drain_prompt`) so a console
+already sitting at ``#`` cannot hand the ``show interfaces`` read its
+residual prompt (live repro: a 19-byte, 0.0 s instant return).
+
 Fast path (re-run doctrine): the first ``show interfaces`` shows EVERY
 target already carrying a valid MAC -> zero writes, no ``write
 memory``, no reboot, zero sleeps, and the summary says so.
@@ -114,6 +125,21 @@ REBOOT_WAIT_INTERVAL_S = 10.0
 #: shutdown initiated -- logging off.``) — read once, then the port is
 #: polled for ``login:``.
 REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
+
+#: [LIVE — run 4ab5556e, 2026-12-12] the read budget for ONE
+#: ``show interfaces`` dump.  The live output is ~37 KB at ~400 B/s,
+#: i.e. ~90-100 s to stream (measured: a full capture needed a ~100 s
+#: window on a fresh ec02), and the TARGET blocks (mgmt0/lan0/wan0/
+#: wan1) sit 16-20 KB into it — past the 20 s
+#: ``CONSOLE_READ_TIMEOUT_S`` this stage inherits from
+#: ``ecv_register`` for its SHORT replies (config answers, the reboot
+#: banner).  Under that 20 s window the parse never saw the targets,
+#: defaulted all four to Unassigned and refused on the pool
+#: (``mac_assign set phase failed ... mgmt0=<no eth0 HW address>``).
+#: 180 s is only a SAFETY CAP: the read still TERMINATES at the final
+#: prompt (``silverpeak-xxxxxx #`` matches READ_PROMPTS' `` #``) the
+#: moment the dump is complete.
+SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 
 #: [LIVE ground truth — fresh ec02 capture 2026-12-11] ``show
 #: interfaces`` names every block ``Interface <name> state`` — capital
@@ -213,13 +239,43 @@ def _send(session: Any, line: str, appliance: Appliance, port: int,
 
 
 def _read(session: Any, appliance: Appliance, port: int, phase: str,
-          prompts: Any = READ_PROMPTS) -> str:
+          prompts: Any = READ_PROMPTS, *,
+          timeout: float = CONSOLE_READ_TIMEOUT_S) -> str:
     """One prompt-bounded console read (operator / configure /
-    privileged, or an explicit landmark list such as the reboot banner)."""
+    privileged, or an explicit landmark list such as the reboot banner).
+
+    ``timeout`` is the CAP, not a wait: a read returns the moment a
+    landmark arrives, and only the ``show interfaces`` reads widen it
+    (:data:`SHOW_INTERFACES_READ_TIMEOUT_S`) — every other reply here
+    is short and keeps the shared 20 s budget.
+    """
     try:
-        return session.read_until_any(list(prompts), CONSOLE_READ_TIMEOUT_S)
+        return session.read_until_any(list(prompts), timeout)
     except (TimeoutError, OSError) as exc:
         raise _phase_failure(exc, appliance, port, phase) from exc
+
+
+def _drain_prompt(session: Any, appliance: Appliance, port: int,
+                  phase: str) -> None:
+    """Consume whatever prompt a login can leave pending (stale-prompt
+    drain) — nudge, then read.
+
+    [LIVE repro — run 4ab5556e, 2026-12-12] driving the deployed code
+    against a live console, ``_console_login`` returned in 0.0 s (the
+    box was ALREADY at ``#``, so the ladder short-circuits without
+    consuming the prompt) and the FIRST ``read_until_any`` after
+    ``send_line("show interfaces")`` matched that RESIDUAL prompt
+    instantly — 19 bytes, ``silverpeak-911816 #``, parsed to ``{}``
+    -> the same pool refusal on any warm re-run.
+
+    The bare-newline nudge reprints whatever the guest tty is at: on a
+    fresh login it reprints the just-consumed prompt (one harmless
+    extra roundtrip), on a stale-at-``#`` console it surfaces the
+    leftover prompt so THIS read consumes it and the ``show
+    interfaces`` read that follows starts clean.
+    """
+    _send(session, "", appliance, port, phase)
+    _read(session, appliance, port, phase)
 
 
 def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
@@ -306,10 +362,14 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
     try:
         session, _login_evidence, _prompt_evidence = _console_login(
             host, port, appliance)
+        # a console already at ``#`` hands its RESIDUAL prompt to the
+        # first read otherwise (live: 19-byte instant return).
+        _drain_prompt(session, appliance, port, phase)
 
         # ---- ONE read: the pool AND every target's current state ----
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read(session, appliance, port, phase)
+        raw = _read(session, appliance, port, phase,
+                    timeout=SHOW_INTERFACES_READ_TIMEOUT_S)
         state = _parse_show_interfaces(raw, (*POOL_IFS, *targets))
         pool = [str(state.get(eth) or "") for eth in POOL_IFS]
         current = {t: str(state.get(t) or "") for t in targets}
@@ -403,8 +463,11 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         session, _login_evidence, _prompt_evidence = _console_login(
             host, port, appliance)
         phase = "verify"
+        # same stale-prompt drain as the set-phase login.
+        _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read(session, appliance, port, phase)
+        raw = _read(session, appliance, port, phase,
+                    timeout=SHOW_INTERFACES_READ_TIMEOUT_S)
         after = _parse_show_interfaces(raw, targets)
         problems: list[str] = []
         for target in targets:
