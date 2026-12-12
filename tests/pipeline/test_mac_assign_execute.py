@@ -5,9 +5,9 @@ Mocked seams ONLY: the console machinery is ecv_register's own (the
 stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
 regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
 so the seams are patched ONCE on ``ecv_register`` — one login ladder,
-one set of fakes, no duplicated ladder.  No HTTP transport is injected
-at all: the stage never contacts the Orchestrator, and any ``io.call``
-would raise loudly.
+one set of fakes, no duplicated ladder.  The only Orchestrator call is
+the appliance-tree credential read; its fake returns no credential by
+default so the cold-box factory path remains the baseline.
 
 The ``show interfaces`` fixture text is the LIVE captured format (a
 fresh ec02, ``Interface <name> state`` headers with indented fields) —
@@ -56,7 +56,10 @@ from typing import Any
 import pytest
 
 from pipeline.ctx import BuildContext
+from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import StageIO, ecv_register, mac_assign
+
+ORCH_BASE = "https://orch.example/gms/rest"
 
 #: Obviously-fake EVE ssh transport env — a PATH, never a value; the
 #: ledger record scrubs the host into ``<EVE_HOST>``.
@@ -81,6 +84,8 @@ POOL: list[str] = [
 
 #: The deployment's distinct ifNames, in the FIXED positional order.
 TARGETS: list[str] = ["mgmt0", "lan0", "wan0", "wan1"]
+TREE_PASSWORD_1 = "A" * 39
+TREE_PASSWORD_2 = "B" * 39
 
 #: Production budgets captured at import (a test still pins them after
 #: the timeout test monkeypatches the module value).
@@ -166,14 +171,29 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return sleeps
 
 
-def make_io(tmp_path: Path) -> StageIO:
-    """Execute-mode StageIO with NO transport injected.
+class FakeTransport:
+    """One appliance-tree read; credential values never enter call logs."""
 
-    The stage never calls the Orchestrator — an accidental ``io.call``
-    would raise ``execute transport not injected`` instead of silently
-    reaching a fake.
-    """
-    return StageIO(dry_run=False, out_dir=tmp_path / "out")
+    def __init__(self, tree: list[dict[str, Any]] | None = None) -> None:
+        self.tree = tree or []
+        self.seen: list[str] = []
+
+    def __call__(self, request: Any, timeout: float) -> tuple[int, bytes]:
+        self.seen.append(request.full_url)
+        return 200, json.dumps(self.tree).encode("utf-8")
+
+
+def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None
+            ) -> StageIO:
+    """Execute-mode StageIO with the appliance-tree transport injected."""
+    ledger = CallLedger()
+    provider = Provider(name="orch", base=ORCH_BASE,
+                        headers={"X-Auth-Token": "fake-orch-key-macassign"})
+    return StageIO(
+        dry_run=False, out_dir=tmp_path / "out",
+        http=ExecuteHttp({"orch": provider}, ledger,
+                         transport=FakeTransport(tree)),
+    )
 
 
 # ---------------------------------------------------------------- fakes
@@ -620,6 +640,13 @@ def fast_sessions(node: str) -> list[list[str]]:
     ]]
 
 
+def rejected_login_sessions(count: int = 4) -> list[list[str]]:
+    """A visible credential verdict: password accepted as input, then
+    ECOS prints ``Login incorrect`` and returns to ``login:``."""
+    return [["box login:", "Password:", "Login incorrect\nbox login:"]
+            for _ in range(count)]
+
+
 def make_console(scripts: dict[str, list[list[str]]]) -> FakeConsole:
     """Node-name keyed session scripts -> the port-keyed fake."""
     return FakeConsole({NODE_PORTS[node]: sessions
@@ -733,21 +760,22 @@ def test_execute_full_set_save_reboot_verify(
     assert [port for _host, port in console.opens] == \
         [51701] * 3 + [51702] * 3
 
-    # ---- ledger: one ssh-exec + one telnet per appliance, no orch ----
+    # ---- ledger: one credential read + ssh-exec + one telnet per box
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["SSH-EXEC", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
-    assert all(call["provider"] == "eve" for call in calls)
-    assert calls[0]["status"] == "exit 0"
-    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[1]["status"] == "macs-set"
-    assert calls[2]["path"] == "<EVE_HOST>:51702"
+    assert calls[0]["provider"] == "orch"
+    assert all(call["provider"] == "eve" for call in calls[1:])
+    assert calls[1]["status"] == "exit 0"
+    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[2]["status"] == "macs-set"
+    assert calls[3]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
-    assert detail["console"]["orchestrator"].startswith("never contacted")
+    assert detail["console"]["credential_source"].startswith("GET /appliance")
     entry = detail["interface_macs"][0]
     assert entry["appliance"] == "ec01"
     assert entry["console_port"] == 51701
@@ -851,9 +879,9 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: ssh + one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["SSH-EXEC", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert [call["status"] for call in io.calls] == \
-        ["exit 0", "fast-path", "fast-path"]
+        ["200", "exit 0", "fast-path", "fast-path"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -866,6 +894,74 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         "(zero writes); ec02: fast path — all targets assigned "
         "(zero writes)"
     )
+
+
+def test_tree_credential_is_tried_first_and_succeeds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An enrolled appliance uses its authoritative tree credential before
+    the factory fallback; values never enter summaries or ledger records."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    tree = [
+        {"nePk": "41.NE", "hostName": "Spring-Taylor-EC01",
+         "userName": "admin", "password": TREE_PASSWORD_1},
+        {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02",
+         "userName": "admin", "password": TREE_PASSWORD_2},
+    ]
+    io = make_io(tmp_path, tree=tree)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert console.sessions[0].sent[:3] == ["", "admin", TREE_PASSWORD_1]
+    assert console.sessions[1].sent[:3] == ["", "admin", TREE_PASSWORD_2]
+    recorded = result.summary + json.dumps(io.calls) + json.dumps(
+        mac_detail(tmp_path))
+    assert TREE_PASSWORD_1 not in recorded
+    assert TREE_PASSWORD_2 not in recorded
+
+
+def test_tree_row_absent_keeps_factory_login_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold box absent from the appliance tree retains admin/admin."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path, tree=[]))
+
+    assert result.ok, result.summary
+    assert all(session.sent[:3] == ["", "admin", "admin"]
+               for session in console.sessions)
+
+
+def test_tree_and_factory_rejection_names_sources_without_secret(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exactly two attempts per defined source, then a source-naming stop
+    whose summary and ledger contain no appliance password value."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    console = FakeConsole({51701: rejected_login_sessions()})
+    install_seams(monkeypatch, console=console)
+    tree = [{"nePk": "41.NE", "hostName": "Spring-Taylor-EC01",
+             "userName": "admin", "password": TREE_PASSWORD_1}]
+    io = make_io(tmp_path, tree=tree)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert len(console.opens) == 4
+    assert "ORCHESTRATOR appliance-tree credential" in result.summary
+    assert "FACTORY credential admin/admin" in result.summary
+    assert "2 attempts per source" in result.summary
+    recorded = result.summary + json.dumps(io.calls)
+    assert TREE_PASSWORD_1 not in recorded
 
 
 # ----------------------------------------------------------- refusals
@@ -909,7 +1005,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["exit 0", "fast-path", "fast-path"]
+        ["200", "exit 0", "fast-path", "fast-path"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -1014,10 +1110,11 @@ def test_pool_short_refuses_before_configure(
                                         "show interfaces"]
     assert sleeps == []
     # the failed telnet is recorded, redacted, alongside the ssh read
-    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
-    assert "set phase" in (io.calls[1]["error"] or "")
+    assert [call["method"] for call in io.calls] == \
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
+    assert "set phase" in (io.calls[2]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -1047,9 +1144,10 @@ def test_reboot_timeout_names_the_box_and_phase(
     # the set/save/reboot console writes all landed before the wait
     assert console.sessions[0].sent[-1] == "reboot noconfirm"
     assert sleeps == [1.0] * 7     # configure + 4 writes + save + reboot
-    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
+    assert [call["method"] for call in io.calls] == \
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -1077,9 +1175,10 @@ def test_verify_failure_names_the_box_and_phase(
     assert "port 51701" in result.summary
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [1.0] * 7
-    assert [call["method"] for call in io.calls] == ["SSH-EXEC", "TELNET"]
-    assert io.calls[1]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[1]["error"] or "")
+    assert [call["method"] for call in io.calls] == \
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[2]["error"] or "")
 
 
 def test_not_edge_ha_skips_with_zero_calls(tmp_path: Path) -> None:

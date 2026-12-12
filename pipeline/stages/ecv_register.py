@@ -159,9 +159,11 @@ READ_PROMPTS = [PROMPT_OP, PROMPT_CONF, PROMPT_PRIV]
 REGISTRATION_SETTLE_BUDGET_S = 300.0
 REGISTRATION_SETTLE_INTERVAL_S = 15.0
 
-#: Factory credentials (pitfalls #21): a fresh EC-V accepts admin/admin
-#: UNTIL enrollment.  On rejection: stop after two attempts, loudly,
-#: naming the credential problem — never guess.
+#: Credential doctrine (pitfalls #21): a fresh EC-V accepts admin/admin
+#: UNTIL enrollment; post-enrollment callers must source the authoritative
+#: ``userName``/``password`` pair from the Orchestrator appliance tree.
+#: On rejection: stop after two attempts per explicitly supplied source,
+#: loudly naming the source — never guess, never expose a password value.
 CONSOLE_USER = "admin"
 CONSOLE_PASSWORD = "admin"
 #: The factory-credential ladder's own bound (AC7, UNCHANGED): a
@@ -1619,8 +1621,18 @@ def _is_transient_no_prompt(exc: BaseException) -> bool:
     return True
 
 
-def _console_login(host: str, port: int, appliance: Appliance):
-    """R4 — console session at a shell prompt, admin/admin.
+def _console_login(host: str, port: int, appliance: Appliance, *,
+                   credential_sources: tuple[tuple[str, str, str], ...]
+                   | None = None):
+    """R4 — console session at a shell prompt using bounded credentials.
+
+    ``credential_sources`` is an ordered tuple of ``(source, username,
+    password)`` entries.  The default remains the one factory source, so
+    existing registration callers retain their exact admin/admin doctrine.
+    A caller with an authoritative enrolled-appliance credential may supply
+    it first and factory second; each source gets exactly
+    :data:`FACTORY_ATTEMPTS` rejection attempts.  Password values are used
+    only for the console write and are removed from every captured tail.
 
     Three failure KINDS, three budgets:
 
@@ -1651,17 +1663,21 @@ def _console_login(host: str, port: int, appliance: Appliance):
       The box was probed STABLE at ``login:`` minutes later, so this
       is a transient console STATE in the handoff window — never a
       payload bug and never a credential verdict.
-    - **rejection** (a prompt IS visible but the factory login loops
-      back to ``login:``) — retried ONCE (:data:`FACTORY_ATTEMPTS`),
-      then the stage STOPS with a loud refusal naming the credential
-      problem.  NEVER retried by the transient budget above: a wrong
-      password fails loudly on its own terms.  Factory credentials
-      only: an enrolled box needs its stored appliance credential,
-      which this stage will never guess (pitfalls #21).
+    - **rejection** (a prompt IS visible but login loops back to
+      ``login:``) — retried ONCE per explicitly supplied source
+      (:data:`FACTORY_ATTEMPTS`), then the stage STOPS with a loud refusal
+      naming every tried source.  NEVER retried by the transient budget
+      above: a wrong password fails loudly on its own terms.  An enrolled
+      box's authoritative source is the Orchestrator appliance-tree
+      ``userName``/``password`` pair; factory admin/admin is the cold-box
+      fallback (pitfalls #21).
     """
+    sources = credential_sources or (("FACTORY credential admin/admin",
+                                      CONSOLE_USER, CONSOLE_PASSWORD),)
     deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
     rejections = 0
+    source_index = 0
     transient = 0
     transient_started: float | None = None
     while True:
@@ -1679,9 +1695,12 @@ def _console_login(host: str, port: int, appliance: Appliance):
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
             # credential failure: settle-retry within the budget.
+            tail = _console_tail(exc)
+            for _source, _username, secret in sources:
+                if secret:
+                    tail = tail.replace(secret, "<REDACTED>")
             last = (f"{type(exc).__name__}: "
-                    + (_console_tail(exc)
-                       or "console silent (no prompt after the nudge)"))
+                    + (tail or "console silent (no prompt after the nudge)"))
             if session is not None:
                 try:
                     session.close()
@@ -1713,11 +1732,12 @@ def _console_login(host: str, port: int, appliance: Appliance):
                 return (session, first.strip()[:120],
                         first.strip()[:120])
             else:
+                _source, username, password = sources[source_index]
                 prompt_line = first
-                session.send_line(CONSOLE_USER)
+                session.send_line(username)
                 session.read_until(PASSWORD_PROMPT,
                                    CONSOLE_READ_TIMEOUT_S)
-                session.send_line(CONSOLE_PASSWORD)
+                session.send_line(password)
                 session.read_until(PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
             # [2026-12-08 live calibration] `configure terminal` and
             # `show system registration` exist ONLY at the privileged
@@ -1733,8 +1753,12 @@ def _console_login(host: str, port: int, appliance: Appliance):
             # The raw tail may carry console bytes — redact it the same
             # way the mid-registration seam does (never a secret in the
             # refusal message or the telnet ledger error).
+            tail = _console_tail(exc)
+            for _source, _username, secret in sources:
+                if secret:
+                    tail = tail.replace(secret, "<REDACTED>")
             last = (f"{type(exc).__name__}: "
-                    + (_console_tail(exc) or "console output redacted"))
+                    + (tail or "console output redacted"))
             if session is not None:
                 try:
                     session.close()
@@ -1768,6 +1792,21 @@ def _console_login(host: str, port: int, appliance: Appliance):
             if rejections < FACTORY_ATTEMPTS:
                 time.sleep(CONSOLE_PACE_S)
                 continue
+            if source_index + 1 < len(sources):
+                source_index += 1
+                rejections = 0
+                time.sleep(CONSOLE_PACE_S)
+                continue
+            tried = ", then ".join(source for source, _user, _secret
+                                   in sources)
+            if credential_sources is not None:
+                raise ValueError(
+                    f"console login for {appliance} (port {port}) rejected "
+                    f"each of {len(sources)} defined credential sources "
+                    f"after {FACTORY_ATTEMPTS} attempts per source "
+                    f"({tried}; {last}) — no password value is recorded and "
+                    "no other credential source will be guessed (pitfalls #21)"
+                )
             raise ValueError(
                 f"console login for {appliance} (port {port}) failed after "
                 f"{FACTORY_ATTEMPTS} attempts with the FACTORY credential "

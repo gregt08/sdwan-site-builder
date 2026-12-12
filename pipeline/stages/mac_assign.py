@@ -47,14 +47,13 @@ day — this is ground truth, not a derivation):
   target block's ``HW address:`` must be a valid MAC (``_MAC_RE``),
   never ``Unassigned``.
 
-**No Orchestrator at all.**  The approval wait shipped only in PR #156
-is gone together with the orch-proxy transport it guarded (``GET
-/interfaceState``, ``POST .../networkInterfaces``, the approved-rows
-nePk reconcile): the stage signs into the bare appliance with the
-factory credential and never needs nePk/approval/orch.  The wizard
-lane is untouched — ``orch_deploy`` keeps its own orch-proxy write of
-the very same beat (one implementation per lane, each at its own
-transport).
+**Credential source (pitfalls #21; live run ae2b5871, 2026-12-12).**
+Post-enrollment factory admin/admin is rejected (``Login incorrect``).
+Before the set phase the stage reads ``GET /appliance`` and matches each
+box by hostName/nePk.  A row carrying top-level ``userName``/``password``
+supplies the authoritative first login source; factory admin/admin remains
+the cold-box fallback.  Each defined source gets two attempts, and password
+values remain in memory only — never an artifact, ledger error or summary.
 
 **Console-read budgets (LIVE fixes, run 4ab5556e, 2026-12-12)** —
 ``show interfaces`` is a ~37 KB dump streaming at ~400 B/s (~90-100 s
@@ -92,6 +91,7 @@ from typing import Any
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
 from . import ecv_register
+from . import orch_group
 # Console machinery imported from ecv_register — helpers, never copies:
 # the login ladder, the prompt landmarks, the read/pace budgets, the
 # ps-port regexes and the redaction path must stay single-sourced (the
@@ -395,7 +395,9 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
 # ----------------------------------------------------- the console flow
 def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        host: str, port: int, ledger: Any,
-                       _adopt: Any) -> dict[str, Any]:
+                       _adopt: Any, *,
+                       credential_sources: tuple[tuple[str, str, str], ...]
+                       | None = None) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
     One telnet record per appliance (``path`` = host:port, scrubbed),
@@ -406,7 +408,9 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
     try:
-        detail = _console_flow(ctx, appliance, host, port)
+        detail = _console_flow(
+            ctx, appliance, host, port,
+            credential_sources=credential_sources)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -421,7 +425,9 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 
 
 def _console_flow(ctx: BuildContext, appliance: Appliance,
-                  host: str, port: int) -> dict[str, Any]:
+                  host: str, port: int, *,
+                  credential_sources: tuple[tuple[str, str, str], ...]
+                  | None = None) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
     Fast path: every target already carries a valid MAC -> ONE read,
@@ -432,7 +438,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
     session = None
     try:
         session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance)
+            host, port, appliance,
+            credential_sources=credential_sources)
         # a console already at ``#`` hands its RESIDUAL prompt to the
         # first read otherwise (live: 19-byte instant return).
         _drain_prompt(session, appliance, port, phase)
@@ -531,7 +538,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
         session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance)
+            host, port, appliance,
+            credential_sources=credential_sources)
         phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
@@ -626,13 +634,61 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
     return ports
 
 
+# ------------------------------------------------------ credential source
+def _tree_field(row: dict[str, Any], *keys: str) -> str:
+    """Read a non-empty appliance-tree field, top-level then nested."""
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, dict) else {}
+    for key in keys:
+        for source in (row, info):
+            value = source.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+    return ""
+
+
+def _credential_sources(ctx: BuildContext, tree_payload: Any
+                        ) -> dict[Appliance,
+                                  tuple[tuple[str, str, str], ...] | None]:
+    """Per-box login sources from the appliance tree, then factory.
+
+    Matching is deterministic by manifest hostname first and planned nePk
+    second.  An incomplete tree credential is treated as absent, preserving
+    the cold/fresh factory-only path.  No returned password is serialized.
+    """
+    rows = orch_group._discovered_rows(tree_payload)
+    found: dict[Appliance, tuple[tuple[str, str, str], ...] | None] = {}
+    for appliance in ctx.appliances:
+        hostname = ctx.hostnames[appliance].lower()
+        planned_ne_pk = ctx.ne_pk(appliance)
+        row = next((candidate for candidate in rows
+                    if _tree_field(candidate, "hostName", "hostname").lower()
+                    == hostname), None)
+        if row is None:
+            row = next((candidate for candidate in rows
+                        if _tree_field(candidate, "nePk", "nepk", "ne_pk")
+                        == planned_ne_pk), None)
+        username = _tree_field(row or {}, "userName", "username")
+        password = _tree_field(row or {}, "password")
+        if username and password:
+            found[appliance] = (
+                ("ORCHESTRATOR appliance-tree credential", username, password),
+                ("FACTORY credential admin/admin",
+                 ecv_register.CONSOLE_USER, ecv_register.CONSOLE_PASSWORD),
+            )
+        else:
+            found[appliance] = None
+    return found
+
+
 # ------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Console MAC assignment for every appliance.
 
-    Call order: EVE ssh env gate (before ANY connection) -> ONE ps port
-    read -> per appliance: telnet login -> ``show interfaces`` -> [set /
-    save / reboot / verify] -> re-login -> ``show interfaces``.
+    Call order: EVE ssh env gate (before ANY connection) -> appliance-tree
+    credential read -> ONE ps port read -> per appliance: telnet login ->
+    ``show interfaces`` -> [set / save / reboot / verify] -> re-login ->
+    ``show interfaces``.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
@@ -661,10 +717,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     def _adopt(before: int) -> None:
         io.calls.extend(ledger.records[before:])
 
+    credential_sources = _credential_sources(
+        ctx, io.call(STAGE, "orch", "GET", "/appliance"))
     ports = _discover_ports(ctx, ledger, _adopt)
     details = [
         _assign_on_console(ctx, appliance, host, ports[appliance],
-                           ledger, _adopt)
+                           ledger, _adopt,
+                           credential_sources=credential_sources[appliance])
         for appliance in ctx.appliances
     ]
     return {
@@ -688,10 +747,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
-            "orchestrator": ("never contacted — no approval wait, no nePk "
-                             "reconcile, no interfaceState read (PR #156's "
-                             "wait is obsolete: the stage signs into the "
-                             "bare appliance)"),
+            "credential_source": (
+                "GET /appliance userName/password when the box is enrolled; "
+                "factory admin/admin only when no complete tree credential "
+                "exists (values never recorded)"),
         },
         "interface_macs": details,
     }
@@ -709,7 +768,9 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "only ever ran for the HA pair; zero calls)"
             if not ctx.is_edge_ha else
             "CONSOLE flow per appliance: EVE ps port discovery (re-read "
-            "every run) -> console login (admin/admin -> enable -> "
+            "every run) -> GET /appliance credential lookup -> console "
+            "login (tree credential when enrolled, otherwise admin/admin; "
+            "then enable -> "
             "privileged) -> `show interfaces` (ONE read: the eth0..eth3 "
             "HW-address pool + every target's current HW address) -> "
             "[only when a target is Unassigned] `configure terminal` -> "
@@ -728,10 +789,12 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "port_discovery": (
                 "ps -eo args | grep qemu_wrapper -> -t <node name> "
                 "-C <port> (re-read every run, never cached)"),
-            "login": ("factory admin/admin -> operator prompt -> enable "
-                      "(no password) -> privileged -> configure "
-                      "terminal -> (config)# (ecv_register's ladder, "
-                      "imported — never duplicated)"),
+            "login": ("appliance-tree userName/password first when "
+                      "enrolled; factory admin/admin fallback -> operator "
+                      "prompt -> enable (no password) -> privileged -> "
+                      "configure terminal -> (config)# (ecv_register's "
+                      "ladder, imported — never duplicated; password values "
+                      "never recorded)"),
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
@@ -740,11 +803,11 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
                 "2026-12-11); 2026-12-08 live evidence: Unassigned MACs "
                 "silence HA/LAN; Greg's console recipe live-proven on "
                 "ec01 the same day"),
-        "never": ("never guesses a MAC — every Unassigned target needs "
-                  "its own positionally-mapped eth HW address; never "
-                  "approves, never reads the Orchestrator: the stage "
-                  "signs into the bare appliance (PR #156's approval "
-                  "wait removed)"),
+        "never": ("never guesses a MAC or credential — every Unassigned "
+                  "target needs its own positionally-mapped eth HW address; "
+                  "never approves and never uses orch-proxy interface "
+                  "writes (only GET /appliance supplies an enrolled box's "
+                  "credential; PR #156's approval wait remains removed)"),
     }
 
 
