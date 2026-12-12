@@ -157,10 +157,11 @@ class FakeEve:
     """
 
     def __init__(self, *, running: int = 0, exists: bool = True,
-                 sha: str | None = None,
+                 sha: str | None = None, reap_ok: bool = True,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
         self.running = running
         self.exists = exists
+        self.reap_ok = reap_ok
         self.sha = sha
         self.fail = fail or {}
         self.connects: list[tuple[str, str, str]] = []
@@ -194,6 +195,11 @@ class _FakeSession:
         eve = self._eve
         if command.startswith("ps aux"):
             return 0, f"{eve.running}\n", ""
+        if command.startswith("P=("):
+            # orphan reaper: first line = pids killed, last = remainder
+            pids = " ".join(str(900000 + i) for i in range(eve.running))
+            rest = 0 if eve.reap_ok else eve.running
+            return 0, f"{pids} \n{rest}\n", ""
         if command.startswith("test -f"):
             return (0, "", "") if eve.exists else (1, "", "")
         if command.startswith("sha256sum"):
@@ -339,14 +345,17 @@ def test_execute_running_lab_skips_upload_zero_writes(
     assert "RUNNING" in result.summary
     assert "3 live process line" in result.summary
     assert "never overwritten" in result.summary
-    # zero writes: only the read-only running check ever ran
+    # zero writes: the read-only running check + the file corroboration
+    # (a missing .unl would make the matched lines ORPHANS, not a lab)
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
         "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
         "| grep -v grep | wc -l",
+        f"test -f {REMOTE}",
     ]
     assert fake.puts == []
     assert fake.closed == 1
-    assert len(io.calls) == 1 and io.calls[0]["ok"] is True
+    # two read-only probes recorded (stem count + file corroboration)
+    assert len(io.calls) == 2 and all(c["ok"] is True for c in io.calls)
     # the skip is recorded in the execute artifact
     detail = execute_detail(tmp_path)
     assert detail["skipped"] == "running"
@@ -709,6 +718,61 @@ def test_dry_run_with_env_set_still_never_connects(
 
 
 # ------------------------------------------------------------ helpers
+# ------------------------------------------------- orphan-lab reaping
+def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[2026-12-12 live ALP1] Matched node processes + NO lab file means
+    the lab was DELETED and its strays are holding this lab's taps and
+    console ports.  They are reaped and the upload proceeds — the old
+    behaviour (declare RUNNING, skip) left eve_start to 404 with
+    'Lab does not exist' and blocked every later run."""
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(running=2, exists=False)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_lab.run(make_ctx(), io)
+
+    assert result.ok is True, result.summary
+    assert "reaped 2 orphan node process(es)" in result.summary
+    assert "no prior lab file" in result.summary
+    exec_cmds = [no_stamp(cmd) for cmd, _s, _o in fake.execs]
+    # the reaper runs BEFORE the backup probe / upload, and both grep the
+    # SAME stem as the running check (nothing outside this site is touched)
+    assert exec_cmds[0].startswith(
+        "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l")
+    assert exec_cmds[1] == f"test -f {REMOTE}"
+    reaper = exec_cmds[2]
+    assert reaper.startswith("P=(")
+    assert "kill -TERM ${P}" in reaper and "kill -9 ${Q}" in reaper
+    assert "-e SPR1 -e Spring-Taylor" in reaper
+    # upload path unchanged: probe(absent) -> mv -> perms -> sha readback
+    assert f"test -f {REMOTE}" in exec_cmds[3:]
+    assert f"mv {REMOTE}.tmp-<STAMP> {REMOTE}" in exec_cmds
+    assert f"sha256sum {REMOTE}" in exec_cmds
+    assert len(fake.puts) == 1
+    detail = execute_detail(tmp_path)
+    assert detail["orphan_nodes_reaped"] == {
+        "pids": [900000, 900001], "count": 2, "remaining": 0}
+    assert detail["sha256_verified"] is True
+    assert "skipped" not in detail
+
+
+def test_unreapable_orphans_refuse_the_upload(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stray that survives SIGTERM+SIGKILL is a loud failure: uploading
+    over it would boot into a tap/port collision and fail later, deeper."""
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(running=3, exists=False, reap_ok=False)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_lab.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "refusing to upload" in result.summary
+    assert fake.puts == []                     # nothing was written
+    assert not any(cmd.startswith("mv ") for cmd, _s, _o in fake.execs)
+
+
 def test_running_count_shapes() -> None:
     """Only a legible integer line counts; garbage refuses (never read
     as 'not running')."""

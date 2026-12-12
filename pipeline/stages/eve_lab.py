@@ -321,6 +321,48 @@ def _sha256_from(out: str) -> str:
     return match.group(1).lower()
 
 
+def _reap_orphan_nodes(ctx: Any, exec_fn: Any, scrub: Any) -> dict[str, Any]:
+    """Kill EVE node processes left behind by a DELETED lab file.
+
+    Called ONLY when the lab file is absent: there is no live lab to
+    protect, and those strays hold this lab's deterministic tap names and
+    console ports, so the fresh boot would collide with them (the ALP1 vEX
+    wrappers survived 27 h after their .unl was deleted and made every
+    later run skip its upload).
+
+    The pid set comes from the SAME stem grep the running check uses, so
+    nothing outside this site's node processes can be touched; SIGTERM
+    first, SIGKILL only for stragglers, and a non-zero remainder is a loud
+    failure rather than a silent collision later.
+    """
+    stem = (f"ps aux | grep -iF -e {shlex.quote(ctx.code)} "
+            f"-e {shlex.quote(ctx.name)} | grep -v grep")
+    pids_of = f"{stem} | awk '{{print $2}}' | tr '\\n' ' '"
+    script = (
+        f"P=({pids_of}); echo \"${{P}}\"; "
+        "[ -n \"${P// /}\" ] && kill -TERM ${P} 2>/dev/null; sleep 6; "
+        "Q=(" + pids_of + "); [ -n \"${Q// /}\" ] && kill -9 ${Q} "
+        "2>/dev/null; sleep 2; "
+        f"{stem} | wc -l"
+    )
+    _, out = exec_fn(script, timeout=60)
+    lines = [line for line in (out or "").splitlines() if line.strip()]
+    pids = [int(p) for p in (lines[0].split() if lines else []) if p.isdigit()]
+    remaining = int(lines[-1].strip()) if lines and \
+        lines[-1].strip().isdigit() else -1
+    detail = {"pids": pids, "count": len(pids), "remaining": remaining}
+    if remaining != 0:
+        raise ValueError(
+            f"{len(pids)} orphaned {ctx.code} node process(es) held the EVE "
+            f"host for a lab file that no longer exists, and reaping left "
+            f"{remaining if remaining >= 0 else 'an unreadable count of'} "
+            "line(s) behind — refusing to upload: the fresh boot would "
+            "collide with their taps/ports (kill them on the EVE host, then "
+            "re-run)"
+        )
+    return detail
+
+
 def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     """Live ssh upload for this stage (issue #33 chunk 9).
 
@@ -414,20 +456,33 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l"
         )
         running = _running_count(out)
+        orphans: dict[str, Any] | None = None
         if running:
-            return {
-                "code": ctx.code,
-                "dest": remote_path,
-                "skipped": "running",
-                "running_check": {"live_process_lines": running},
-                "reason": (
-                    f"lab {ctx.code}.unl is RUNNING on the EVE host "
-                    f"({running} live process line(s) reference the "
-                    f"{ctx.code} stem) — upload skipped, a running lab "
-                    "is never overwritten; the Orchestrator/Mist stages "
-                    "expect the lab up"
-                ),
-            }
+            # [2026-12-12 live ALP1] The stem grep also catches ORPHANED
+            # node processes left behind when a lab file was DELETED —
+            # ALP1's vEX wrappers were still up 27 h after its .unl was
+            # gone, so the stage declared "RUNNING", skipped the upload,
+            # and the next stage 404'd ("Lab does not exist").  Corroborate
+            # with the FILE: a lab that no longer exists has nothing to
+            # protect, and its strays hold this lab's deterministic taps
+            # and console ports — reap them, then upload normally.
+            status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
+                              ok_when=lambda code: code in (0, 1))
+            if status == 0:
+                return {
+                    "code": ctx.code,
+                    "dest": remote_path,
+                    "skipped": "running",
+                    "running_check": {"live_process_lines": running},
+                    "reason": (
+                        f"lab {ctx.code}.unl is RUNNING on the EVE host "
+                        f"({running} live process line(s) reference the "
+                        f"{ctx.code} stem) — upload skipped, a running lab "
+                        "is never overwritten; the Orchestrator/Mist stages "
+                        "expect the lab up"
+                    ),
+                }
+            orphans = _reap_orphan_nodes(ctx, _exec, scrub)
 
         # 2 ---- backup the existing lab BEFORE any write (AC ordering)
         status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
@@ -485,6 +540,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         "sha256_verified": True,
         "backup": backup,
         "running_check": {"live_process_lines": running},
+        "orphan_nodes_reaped": orphans,
         "upload": {"via": "sftp tmp + server-side atomic mv",
                    "tmp_name": tmp_path},
         "owner": "www-data:www-data",
@@ -502,5 +558,10 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
     backup = detail["backup"]
     note = (f"backup {backup['path']}" if backup["performed"]
             else "no prior lab file (no backup)")
+    reaped = detail.get("orphan_nodes_reaped") or {}
+    if reaped.get("count"):
+        note = (f"reaped {reaped['count']} orphan node process(es) of a "
+                f"DELETED lab file (pids {','.join(str(p) for p in reaped['pids'])}), "
+                f"then {note}")
     return (f"{base}; uploaded {detail['bytes']} B to {detail['dest']} "
             f"(sftp tmp + atomic mv, www-data 644, sha256 verified, {note})")
