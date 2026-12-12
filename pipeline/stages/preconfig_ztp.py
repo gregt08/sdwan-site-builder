@@ -224,7 +224,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
                    firewall_mode: str = "statefulSNAT",
                    behind_nat: str = "none",
                    bandwidth: bool = True, in_totals: bool = True,
-                   intf_mode: str = "",
+                   addressing_mode: str = "",
                    comment: str = "") -> dict[str, Any]:
     """One WAN entry of ``deploymentInfo.deploymentInterfaces``.
 
@@ -242,11 +242,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
         "label": label,
         "ip_address_mask": ip_address_mask,
         "next_hop": next_hop,
-        # [live 2026-12-08] intf_mode "dhcpv4" (with EMPTY mask/nextHop)
-        # is the live-validated DHCP spelling — the validator rejects
-        # dhcpClient/dhcp/addressingMode/mode; "static" entries OMIT the
-        # field entirely (the all-static YAML validated 200 without it)
-        "intf_mode": intf_mode,
+        "addressing_mode": addressing_mode,
         "segment": "",
         "zone": zone,
         "firewall_mode": firewall_mode,
@@ -305,7 +301,7 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
             ip_address_mask="",
             label=labels[0] if labels else "",
             next_hop="",
-            intf_mode="dhcpv4",
+            addressing_mode="dhcpv4",
             comment=f"WAN {labels[0]}" if labels else "WAN",
         ))
     else:
@@ -325,7 +321,7 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
                 interfaces.append(_wan_interface(
                     name=f"wan0.{link.vlan}",
                     ip_address_mask="", label=label, next_hop="",
-                    intf_mode="dhcpv4",
+                    addressing_mode="dhcpv4",
                     comment=f"WAN {label}",
                 ))
             else:
@@ -457,6 +453,26 @@ def _local_route_entries(ctx: BuildContext) -> list[dict[str, Any]]:
     return []
 
 
+LICENSE_BANDWIDTH_LEVELS: tuple[tuple[int, int | str], ...] = (
+    # Orchestrator's documented kbps values; 1 Tbps is spelled "unlimited".
+    (50_000, 50_000), (200_000, 200_000), (500_000, 500_000),
+    (1_000_000, 1_000_000), (2_000_000, 2_000_000),
+    (1_000_000_000, "unlimited"),
+)
+
+
+def _license_bandwidth_level(value: Any) -> int | str:
+    """Return the closest numeric Orchestrator bandwidthLevel enum."""
+    if isinstance(value, str) and value.strip().lower() in {"mini", "base", "plus"}:
+        return value.strip().lower()
+    try:
+        bandwidth = int(value)
+    except (TypeError, ValueError):
+        bandwidth = 1_000_000_000
+    return min(LICENSE_BANDWIDTH_LEVELS,
+               key=lambda level: abs(level[0] - bandwidth))[1]
+
+
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
     """Template variables for one appliance (pure, manifest-derived)."""
     site = ctx.manifest.get("site") or {}
@@ -564,7 +580,8 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "interfaces": interfaces,
         "lan_segment": LAN_SEGMENT,
         "use_default_account": USE_DEFAULT_ACCOUNT,
-        "bandwidth_level": int(tier.get("bandwidth") or 0),
+        "bandwidth_level": _license_bandwidth_level(tier.get("bandwidth")),
+        "license_tier_display": str(tier.get("display") or ""),
         "boost": BOOST,
     }
 
@@ -612,6 +629,7 @@ def build_form_data(ctx: BuildContext, appliance: Appliance,
 def build_api_artifact(ctx: BuildContext, appliance: Appliance, *,
                        path: str, form: dict[str, Any],
                        note: str) -> dict[str, Any]:
+    tier = ctx.manifest.get("base_license_tier") or {}
     return {
         "method": "POST",
         "path": path,
@@ -621,6 +639,10 @@ def build_api_artifact(ctx: BuildContext, appliance: Appliance, *,
         "content_type": "application/json",
         "data": form,
         "yaml_artifact": f"preconfig-{appliance}.yaml",
+        "base_license_tier": {
+            "display": str(tier.get("display") or ""),
+            "bandwidthLevel": _license_bandwidth_level(tier.get("bandwidth")),
+        },
         "note": note,
     }
 
@@ -653,6 +675,18 @@ def build_create_artifact(ctx: BuildContext, appliance: Appliance,
     )
 
 
+def _license_tier_warning(ctx: BuildContext) -> str:
+    tier_display = str(
+        (ctx.manifest.get("base_license_tier") or {}).get("display") or ""
+    )
+    if not tier_display:
+        return ""
+    return (
+        f"; WARNING: base_license_tier.display={tier_display!r} is "
+        "portal/account-assigned and cannot be expressed in preconfig YAML"
+    )
+
+
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write per-appliance YAML + validate/create form-data artifacts."""
     artifacts: list[str] = []
@@ -674,13 +708,11 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(STAGE, False, artifacts, str(exc))
 
     if io.dry_run:
-        # Byte-identical dry-run output: the live corrections (tag-based
-        # staging, list-gate) live only in the execute block below
-        # (issue #33 chunk 5, AC "dry-run parity").
         return StageResult(
             STAGE, True, artifacts,
             f"{ctx.lane}: {len(ctx.appliances)} preconfig YAML(s) + "
-            f"validate/create form-data (autoApply={str(AUTO_APPLY).lower()})",
+            f"validate/create form-data (autoApply={str(AUTO_APPLY).lower()})"
+            f"{_license_tier_warning(ctx)}",
         )
 
     # ---- execute (issue #33 chunk 5) ------------------------------------
@@ -695,7 +727,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(STAGE, False, artifacts,
                            f"{type(exc).__name__}: {exc}")
     artifacts.append(io.write_json("preconfig-execute.json", detail))
-    return StageResult(STAGE, True, artifacts, _execute_summary(detail))
+    return StageResult(
+        STAGE, True, artifacts,
+        f"{_execute_summary(detail)}{_license_tier_warning(ctx)}",
+    )
 
 
 # ------------------------------------------------------- execute helpers

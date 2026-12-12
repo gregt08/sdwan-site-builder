@@ -348,9 +348,10 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
          "apply": ("skipped — appliance not discovered yet; autoApply "
                    "at discovery owns it (fresh-build path)")},
     ]
-    assert result.summary == (
+    assert result.summary.startswith(
         "execute: 2 preconfig(s) staged by tag, 0 skipped (list-gate)"
     )
+    assert "WARNING: base_license_tier.display='Unlimited'" in result.summary
     # the dry-run artifacts stay first, the execute detail last
     assert result.artifacts[0] == "preconfig-ec01.yaml"
     assert result.artifacts[-1] == "preconfig-execute.json"
@@ -455,9 +456,10 @@ def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
          "reason": "preconfig with the same name exists (list-gate; row "
                    "carries no configData to diff)"},
     ]
-    assert result.summary == (
+    assert result.summary.startswith(
         "idempotent re-run: 2 preconfig(s) already staged (list-gate), 0 POSTs"
     )
+    assert "WARNING: base_license_tier.display='Unlimited'" in result.summary
 
 
 def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
@@ -486,9 +488,10 @@ def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
         "apply": ("skipped — appliance not discovered yet; autoApply "
                   "at discovery owns it (fresh-build path)"),
     }
-    assert result.summary == (
+    assert result.summary.startswith(
         "execute: 1 preconfig(s) staged by tag, 1 skipped (list-gate)"
     )
+    assert "WARNING: base_license_tier.display='Unlimited'" in result.summary
 
 
 def test_execute_list_gate_matches_case_insensitive(tmp_path: Path) -> None:
@@ -702,10 +705,11 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     ]
     # the exact pre-execute summary string (autoApply=true: the orch
     # applies the tag-matched row at discovery — zero-touch, 2026-12-09)
-    assert result.summary == (
+    assert result.summary.startswith(
         "preconfig_ztp: 2 preconfig YAML(s) + validate/create form-data "
         "(autoApply=true)"
     )
+    assert "WARNING: base_license_tier.display='Unlimited'" in result.summary
     assert io.calls == []
     assert not (tmp_path / "out" / "preconfig-execute.json").exists()
     # dry-run artifact bytes unchanged: tag/serialNum stay the empty
