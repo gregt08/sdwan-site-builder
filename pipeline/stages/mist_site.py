@@ -285,6 +285,14 @@ ECOS_READ_BUDGET_S = 300.0
 #: this budget instead of failing the run on a race (the boxes appeared
 #: ~3 minutes after apply on the Orono build).  Interval follows the
 #: ecv_register discovery-poll rhythm.
+#: [Live 2026-12-12, cold ALP1] `hpe-integration mist enable` + the
+#: registration apply only START the box's Mist onboarding: a freshly
+#: enabled EC-V phones home over its (DHCP) WAN minutes later, so the
+#: first `mist/status` read after the apply answers "no deviceId yet".
+#: Poll it like the inventory phone-home instead of failing on read #1.
+MIST_DEVICE_ID_BUDGET_S = 900.0
+MIST_DEVICE_ID_INTERVAL_S = 20.0
+
 MIST_PHONE_HOME_BUDGET_S = 300.0
 MIST_PHONE_HOME_INTERVAL_S = 15.0
 
@@ -979,7 +987,39 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # reports its deviceId itself (mist/status -> registration
     # context) right after the apply — ground truth, no derivation.
     mac_detail: list[dict[str, Any]] = []
+    read_attempts = 0
+    id_deadline = time.monotonic() + MIST_DEVICE_ID_BUDGET_S
+    while True:
+        read_attempts += 1
+        for appliance in ctx.appliances:
+            if macs[appliance]:
+                continue          # manifest value or an earlier round won
+            entered = macs[appliance]
+            status_payload = io.call(
+                STAGE, "orch", "GET", "/appliance/rest",
+                params={"nePk": ne_pks[appliance],
+                        "url": "mist/status"})
+            device_id = _mist_device_id(status_payload)
+            if device_id:
+                macs[appliance] = device_id
+                mac_detail.append({
+                    "appliance": appliance, "nePk": ne_pks[appliance],
+                    "manifest_mac": entered, "live_device_id": device_id,
+                    "read_attempt": read_attempts,
+                    "resolution": (
+                        "LIVE deviceId — the manifest carried no MAC "
+                        "(zero-touch derivation; the box phoned home "
+                        f"after {read_attempts} read(s))"),
+                })
+        if (all(macs[app] for app in ctx.appliances)
+                or time.monotonic() >= id_deadline):
+            break
+        time.sleep(MIST_DEVICE_ID_INTERVAL_S)
+
+    covered = {entry["appliance"] for entry in mac_detail}
     for appliance in ctx.appliances:
+        if appliance in covered:
+            continue                  # the poll above already recorded it
         entered = macs[appliance]
         status_payload = io.call(
             STAGE, "orch", "GET", "/appliance/rest",

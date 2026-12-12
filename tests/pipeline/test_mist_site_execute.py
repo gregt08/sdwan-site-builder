@@ -989,10 +989,13 @@ def test_execute_missing_manifest_macs_derives_from_live_device_id(
 
 
 def test_execute_missing_manifest_macs_refuses_without_device_id(
-        tmp_path: Path) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Manifest-less AND the box reports no registration deviceId ->
     loud refusal BEFORE the inventory poll — the builder never guesses
-    a MAC (skill rule 8); enabling Mist and re-running is the path."""
+    a MAC (skill rule 8); enabling Mist and re-running is the path.
+    (Device-id settle budget zeroed: it expires on its FIRST round.)"""
+    monkeypatch.setattr(mist_site, "MIST_DEVICE_ID_BUDGET_S", 0.0)
+    monkeypatch.setattr(mist_site, "MIST_DEVICE_ID_INTERVAL_S", 0.0)
     no_reg = {"isMistSupported": True, "stages": [
         {"id": "wanAssuranceEnabled", "status": "success"}]}
     ctx = make_ctx(with_macs=False)
@@ -1017,6 +1020,49 @@ def test_execute_missing_manifest_macs_refuses_without_device_id(
     assert result.summary.startswith("ValueError:")
     assert "no MAC" in result.summary
     assert "never guesses" in result.summary
+
+
+def test_execute_device_id_settles_until_the_box_phones_home(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-12, cold ALP1] `hpe-integration mist enable` + the
+    registration apply only START onboarding: a factory EC-V answers
+    `mist/status` with NO deviceId for a while (the real run failed on
+    read #1 after 20 s).  The stage must SETTLE — first answer no-reg,
+    second answer the real deviceId is a PASS, not a refusal."""
+    monkeypatch.setattr(mist_site, "MIST_DEVICE_ID_INTERVAL_S", 0.0)
+    no_reg = {"isMistSupported": True, "stages": [
+        {"id": "wanAssuranceEnabled", "status": "success"}]}
+    ctx = make_ctx(with_macs=False)
+    fake = FakeTransport().add(
+        ok(approved_rows()),
+        ok(approved_rows()),          # GET /appliance tree join
+        ok(SOFTWARE_VERSIONS),        # ECOS gate ec01
+        ok(SOFTWARE_VERSIONS),        # ECOS gate ec02
+        ok(SITES_CURRENT),
+        ok({"id": SITE_ID, "name": ctx.name}),
+        ok([YODER_ROW, site_row(ctx)]),
+        ok(True),                      # broadcastCli
+        ok(INVENTORY_PRE_REG),         # adopted-gate read
+        ok({"registrationCode": JWT_EC01}),
+        ok(True),                      # apply ec01
+        ok({"registrationCode": JWT_EC02}),
+        ok(True),                      # apply ec02
+        ok(no_reg),                    # round 1: ec01 not home yet
+        ok(mist_status(MAC02)),        # round 1: ec02 home
+        ok(mist_status(MAC01)),        # round 2: ec01 home
+        ok(INVENTORY_CURRENT),         # inventory gate
+        ok(True),                      # assign PUT
+    )
+    io = make_io(tmp_path, fake)
+    result = mist_site.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert "no MAC" not in result.summary
+    detail = mist_detail(tmp_path)
+    by_app = {e["appliance"]: e for e in detail["mist_device_ids"]}
+    assert by_app["ec01"]["live_device_id"] == MAC01
+    assert by_app["ec01"]["read_attempt"] == 2      # settled on round two
+    assert fake.outcomes == []                      # every call consumed
 
 
 def test_execute_redundant_apply_500_is_a_skip(
