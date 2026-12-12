@@ -84,8 +84,6 @@ POOL: list[str] = [
 
 #: The deployment's distinct ifNames, in the FIXED positional order.
 TARGETS: list[str] = ["mgmt0", "lan0", "wan0", "wan1"]
-TREE_PASSWORD_1 = "A" * 39
-TREE_PASSWORD_2 = "B" * 39
 
 #: Production budgets captured at import (a test still pins them after
 #: the timeout test monkeypatches the module value).
@@ -775,7 +773,7 @@ def test_execute_full_set_save_reboot_verify(
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
-    assert detail["console"]["credential_source"].startswith("GET /appliance")
+    assert detail["console"]["post_join"].startswith("GET /appliance")
     entry = detail["interface_macs"][0]
     assert entry["appliance"] == "ec01"
     assert entry["console_port"] == 51701
@@ -896,33 +894,24 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
     )
 
 
-def test_tree_credential_is_tried_first_and_succeeds(
+def test_enrolled_boxes_use_orch_state_with_zero_console_or_ssh(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An enrolled appliance uses its authoritative tree credential before
-    the factory fallback; values never enter summaries or ledger records."""
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    console = make_console({
-        "Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01"),
-        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
-    })
-    install_seams(monkeypatch, console=console)
+    """Tree presence is the hard post-join boundary: no port discovery,
+    login, show command, or console write is legitimate."""
+    ssh, console = install_seams(monkeypatch)
     tree = [
-        {"nePk": "41.NE", "hostName": "Spring-Taylor-EC01",
-         "userName": "admin", "password": TREE_PASSWORD_1},
-        {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02",
-         "userName": "admin", "password": TREE_PASSWORD_2},
+        {"nePk": "41.NE", "hostName": "Spring-Taylor-EC01"},
+        {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02"},
     ]
     io = make_io(tmp_path, tree=tree)
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert console.sessions[0].sent[:3] == ["", "admin", TREE_PASSWORD_1]
-    assert console.sessions[1].sent[:3] == ["", "admin", TREE_PASSWORD_2]
-    recorded = result.summary + json.dumps(io.calls) + json.dumps(
-        mac_detail(tmp_path))
-    assert TREE_PASSWORD_1 not in recorded
-    assert TREE_PASSWORD_2 not in recorded
+    assert ssh.calls == []
+    assert console.opens == []
+    assert [call["method"] for call in io.calls] == ["GET"]
+    assert "fast path — enrolled" in result.summary
+    assert "zero console reads, zero writes" in result.summary
 
 
 def test_tree_row_absent_keeps_factory_login_path(
@@ -942,26 +931,29 @@ def test_tree_row_absent_keeps_factory_login_path(
                for session in console.sessions)
 
 
-def test_tree_and_factory_rejection_names_sources_without_secret(
+def test_cold_lockout_waits_without_burning_factory_attempt(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exactly two attempts per defined source, then a source-naming stop
-    whose summary and ledger contain no appliance password value."""
+    """A stated account-lock window is waited out; the lock consumes no
+    factory rejection, proven by a later rejection followed by success."""
     set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    console = FakeConsole({51701: rejected_login_sessions()})
+    sleeps = patch_sleep(monkeypatch)
+    locked = ["box login:", "Password:",
+              "account is locked; 2 minute left to unlock\nbox login:"]
+    rejected = rejected_login_sessions(1)[0]
+    console = FakeConsole({
+        51701: [locked, rejected,
+                *fast_sessions("Spring-Taylor-ec01")],
+        51702: fast_sessions("Spring-Taylor-ec02"),
+    })
     install_seams(monkeypatch, console=console)
-    tree = [{"nePk": "41.NE", "hostName": "Spring-Taylor-EC01",
-             "userName": "admin", "password": TREE_PASSWORD_1}]
-    io = make_io(tmp_path, tree=tree)
+    io = make_io(tmp_path, tree=[])
     result = mac_assign.run(make_ctx(), io)
 
-    assert result.ok is False
-    assert len(console.opens) == 4
-    assert "ORCHESTRATOR appliance-tree credential" in result.summary
-    assert "FACTORY credential admin/admin" in result.summary
-    assert "2 attempts per source" in result.summary
-    recorded = result.summary + json.dumps(io.calls)
-    assert TREE_PASSWORD_1 not in recorded
+    assert result.ok, result.summary
+    assert [port for _host, port in console.opens].count(51701) == 3
+    assert sleeps == [120.0, 1.0]
+    assert all(session.sent[:3] == ["", "admin", "admin"]
+               for session in console.sessions[:3])
 
 
 # ----------------------------------------------------------- refusals
