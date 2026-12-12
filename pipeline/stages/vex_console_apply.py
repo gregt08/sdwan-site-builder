@@ -95,6 +95,12 @@ CONSOLE_USER = "root"
 CONSOLE_PASSWORD = "root"
 LOGIN_PROMPT = "login:"
 PASSWORD_PROMPT = "Password:"
+#: [Live 2026-12-12, cold ALP1] bounded console-open retries: a freshly
+#: started vEX accepts the telnet connection while its tty is still silent
+#: or mid-boot, and open:cli then starves for the whole read budget.
+CONSOLE_OPEN_ATTEMPTS = 3
+CONSOLE_OPEN_RETRY_S = 20.0
+
 PROMPT_SHELL = ">"
 PROMPT_CONF = "#"
 CONSOLE_READ_TIMEOUT_S = 90.0
@@ -650,25 +656,57 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
         return reply
 
     def _open_session() -> Any:
+        # [Live 2026-12-12, cold ALP1] a factory vEX that has just been
+        # started answers its telnet port but its tty can stay silent for
+        # the whole 90 s read (mid-boot / a stale tty from the previous
+        # session), failing the whole stage on session #1.  Sessions are
+        # cheap and stateless until `configure` — reconnect FRESH and
+        # retry a bounded number of times before failing.
+        last: Exception | None = None
+        for attempt in range(1, CONSOLE_OPEN_ATTEMPTS + 1):
+            try:
+                return _open_session_once()
+            except ValueError as exc:
+                # ONLY the silent-tty read is transient: a login refusal
+                # (bad credential, unreachable host) is a real answer and
+                # must fail fast, never burn the retry budget.
+                if "open:cli" not in str(exc):
+                    raise
+                last = exc
+                if attempt >= CONSOLE_OPEN_ATTEMPTS:
+                    raise
+                time.sleep(CONSOLE_OPEN_RETRY_S)
+        raise last if last is not None else RuntimeError(
+            "vex_console_apply: no console session could be opened")
+
+    def _open_session_once() -> Any:
         sess = open_console(host, int(port))
-        _login(sess, host=host, port=port)
-        # [Live 2026-12-10, run 70d2a62e] a FRESH login lands at the csh
-        # SHELL ("root@:~ # "), not the Junos CLI — `configure` there is
-        # "Command not found" and the open:configure read starves.  `cli`
-        # bridges shell -> CLI; at an already-open CLI it is a harmless
-        # unknown command that re-prints the prompt.  The runbook's own
-        # sessions always crossed this bridge; the driver never did, and
-        # every prior "success" had adopted a tty already inside the CLI.
-        _send(sess, "cli")
         try:
-            sess.read_until_any([PROMPT_SHELL, PROMPT_CONF],
-                                CONSOLE_READ_TIMEOUT_S)
-        except (TimeoutError, OSError) as exc:
-            raise _console_failure(exc, host=host, port=port,
-                                   step="open:cli") from None
-        _send(sess, "configure")
-        _expect(sess, host=host, port=port, step="open:configure")
-        return sess
+            _login(sess, host=host, port=port)
+            # [Live 2026-12-10, run 70d2a62e] a FRESH login lands at the csh
+            # SHELL ("root@:~ # "), not the Junos CLI — `configure` there is
+            # "Command not found" and the open:configure read starves.  `cli`
+            # bridges shell -> CLI; at an already-open CLI it is a harmless
+            # unknown command that re-prints the prompt.  The runbook's own
+            # sessions always crossed this bridge; the driver never did, and
+            # every prior "success" had adopted a tty already inside the CLI.
+            _send(sess, "cli")
+            try:
+                sess.read_until_any([PROMPT_SHELL, PROMPT_CONF],
+                                    CONSOLE_READ_TIMEOUT_S)
+            except (TimeoutError, OSError) as exc:
+                raise _console_failure(exc, host=host, port=port,
+                                       step="open:cli") from None
+            _send(sess, "configure")
+            _expect(sess, host=host, port=port, step="open:configure")
+            return sess
+        except BaseException:
+            # never leak a socket per retry attempt
+            try:
+                sess.close()
+            except Exception:  # pragma: no cover - best-effort
+                pass
+            raise
 
     def _close_session(sess: Any) -> None:
         # exit configure (nothing uncommitted after a gated commit) and
