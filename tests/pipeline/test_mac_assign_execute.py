@@ -39,7 +39,13 @@ Covered here:
    stale-prompt drain read (nudge + read, so a console already at
    ``#`` cannot hand its residual prompt to ``show interfaces``), and
    the 180 s streaming cap carried by BOTH ``show interfaces`` reads
-   while every other read keeps the shared 20 s budget.
+   while every other read keeps the shared 20 s budget;
+8. the drain's off-by-one (runs 196a7580 / d390059d): the drain's
+   nudge manufactures a prompt P2 that SURVIVES the drain, so the
+   show read is a LOOP that re-reads a prompt-only chunk (extra read,
+   no re-send) until a real block header arrives — happy-path scripts
+   are unchanged, only the timeout assertions became ranges (the loop
+   passes the REMAINING 180 s budget, not the full 180.0).
 """
 from __future__ import annotations
 
@@ -566,11 +572,18 @@ def mac_write_reply(node: str) -> str:
 
 
 def set_sessions(node: str, *, before: str,
-                 after: str) -> list[list[str]]:
+                 after: str, stale_first_chunk: bool = False
+                 ) -> list[list[str]]:
     """Three sessions for one appliance that needs MAC writes: the
     login+set flow, the post-reboot ``login:`` probe, the re-login +
     verify read.  Each login is followed by the stale-prompt drain
     read (bare-newline nudge + read) before ``show interfaces``.
+
+    ``stale_first_chunk`` scripts the drain's off-by-one (runs
+    196a7580 / d390059d): the FIRST ``show interfaces`` read answers
+    a prompt-only chunk (the P2 the drain's nudge manufactured and
+    did not consume) BEFORE the real dump — the read loop has to
+    skip it.
 
     The scripted writes mirror the TARGETS that are Unassigned in the
     ``before`` state — a pre-set target (mgmt0 on the live box) never
@@ -583,6 +596,7 @@ def set_sessions(node: str, *, before: str,
     return [
         login_script(node) + [
             drain_prompt(node),                             # the drain
+            *([f"{node} # "] if stale_first_chunk else []),  # stale P2
             show_interfaces(node, macs_for(targets=before)),  # one read
             f"{node}(config)#",                               # configure
             *[mac_write_reply(node) for _ in writes],         # the writes
@@ -695,17 +709,25 @@ def test_execute_full_set_save_reboot_verify(
     # ---- read budgets: ONLY the two show interfaces reads carry the
     # 180 s streaming cap (live: ~37 KB at ~400 B/s = 90-100 s); the
     # login ladder, the drain, the config replies and the reboot
-    # banner keep ecv_register's shared 20 s per-read budget ------
+    # banner keep ecv_register's shared 20 s per-read budget.  The
+    # show reads get `remaining` of that budget (deadline minus now),
+    # i.e. 180.0 minus the elapsed microseconds — asserted as a range.
     for session in console.sessions[::3]:
-        # 4 login reads + the drain, then configure, 4 writes, write
-        # memory and the reboot banner all at 20 s (13 reads total)
-        assert session.read_timeouts == [20.0] * 5 + [180.0] \
-            + [20.0] * 7
+        # 4 login reads + the drain, then the show read, then
+        # configure, 4 writes, write memory and the reboot banner
+        # all at 20 s (13 reads total)
+        assert len(session.read_timeouts) == 13
+        assert 170.0 <= session.read_timeouts[5] <= 180.0
+        assert [t for i, t in enumerate(session.read_timeouts)
+                if i != 5] == [20.0] * 12
     for session in console.sessions[1::3]:
         assert session.read_timeouts == [20.0]      # the login: probe
     for session in console.sessions[2::3]:
-        # 4 login reads + the drain, then the verify show interfaces
-        assert session.read_timeouts == [20.0] * 5 + [180.0]
+        # 4 login reads + the drain, then the verify show read
+        assert len(session.read_timeouts) == 6
+        assert 170.0 <= session.read_timeouts[5] <= 180.0
+        assert [t for i, t in enumerate(session.read_timeouts)
+                if i != 5] == [20.0] * 5
     assert all(session.closed for session in console.sessions)
     # three opens per appliance: login, the login: probe, the re-login
     assert [port for _host, port in console.opens] == \
@@ -881,9 +903,83 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
     # is consumed by the DRAIN read, never by the dump read.
     for session in console.sessions:
         assert session.sent == ["", "", "show interfaces"]
-        assert session.read_timeouts == [20.0, 20.0, 180.0]
+        # 20 s on the login + drain reads, the show read carrying the
+        # REMAINING 180 s budget (deadline minus now)
+        assert session.read_timeouts[:2] == [20.0, 20.0]
+        assert len(session.read_timeouts) == 3
+        assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
         ["exit 0", "fast-path", "fast-path"]
+
+
+def test_show_read_skips_a_stale_prompt_chunk(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[LIVE — runs 196a7580 / d390059d] the drain's off-by-one: its
+    nudge manufactures a SECOND prompt P2 while its read consumes only
+    P1 (FIFO), so P2 SURVIVES the drain and the FIRST ``show
+    interfaces`` read matches it INSTANTLY — a prompt-only chunk,
+    parsed to ``{}`` -> the deterministic pool refusal, run after run.
+
+    ``_read_show`` loops instead: a chunk with no ``Interface <name>
+    state`` header is re-read (never re-sent) from the same stream
+    within the SAME 180 s budget, so the real dump that follows is
+    parsed, the pool guard is passed and the four writes land."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions("Spring-Taylor-ec01",
+                                           before="unassigned",
+                                           after="assigned",
+                                           stale_first_chunk=True),
+        "Spring-Taylor-ec02": set_sessions("Spring-Taylor-ec02",
+                                           before="unassigned",
+                                           after="assigned",
+                                           stale_first_chunk=True),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    # The stale chunk costs an EXTRA READ and never an extra SEND: the
+    # loop re-reads the same stream instead of re-sending the command.
+    for session in console.sessions[::3]:
+        assert session.sent == [
+            "", "admin", "admin", "enable",
+            "",                                # the stale-prompt drain
+            "show interfaces",                 # sent ONCE
+            "configure terminal",
+            *[f"interface {name} mac address {POOL[i]}"
+              for i, name in enumerate(TARGETS)],
+            "write memory",
+            "reboot noconfirm",
+        ]
+        # 4 login + drain + STALE chunk + real dump + configure + 4
+        # writes + write memory + banner = 14 reads.  Both show reads
+        # carry the REMAINING 180 s budget (deadline minus now); every
+        # other read keeps the shared 20 s budget.
+        assert len(session.read_timeouts) == 14
+        assert all(170.0 <= t <= 180.0
+                   for t in session.read_timeouts[5:7])
+        assert [t for i, t in enumerate(session.read_timeouts)
+                if i not in (5, 6)] == [20.0] * 12
+    for session in console.sessions[2::3]:
+        assert len(session.read_timeouts) == 6
+        assert 170.0 <= session.read_timeouts[5] <= 180.0
+        assert [t for i, t in enumerate(session.read_timeouts)
+                if i != 5] == [20.0] * 5
+
+    # past the pool guard: 4 writes per box, then save + reboot
+    assert sleeps == [1.0] * 14
+    detail = mac_detail(tmp_path)
+    for entry in detail["interface_macs"]:
+        assert [w["ifname"] for w in entry["writes"]] == TARGETS
+        assert entry["rebooted"] is True and entry["verified"] is True
+    assert result.summary == (
+        "console mac_assign: ec01: 4 set + reboot + verified; "
+        "ec02: 4 set + reboot + verified"
+    )
 
 
 def test_pool_short_refuses_before_configure(
