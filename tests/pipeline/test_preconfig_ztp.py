@@ -187,15 +187,15 @@ _INTERFACE_KEYS = {
     "interfaceName", "interfaceType", "interfaceComment", "interfaceLabel",
     "ipAddressMask", "nextHop", "segment", "zone", "firewallMode",
     "behindNat", "inboundMaxBandwidth", "outboundMaxBandwidth",
+    "addressingMode",
 }
 
 
 def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     """[Live calibration 2026-12-08, Greg directive] the lab WAN bridge
     is SHARED across site labs — a DHCP wan link renders the
-    live-validated DHCP spelling: EMPTY ipAddressMask, NO nextHop,
-    ``intf_mode: dhcpv4`` (the orch validator rejects dhcpClient/dhcp/
-    addressingMode; static entries keep omitting the field entirely).
+    documented preconfig spelling: ``addressingMode: dhcpv4`` with no
+    static mask or next hop.
     [2026-12-09 edge_ha reshape] the render carries NO wan1 cross-connect
     entries at all (haConfig owns the HA links)."""
     from pipeline.ctx import WanLink
@@ -210,11 +210,24 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     doc = yaml.safe_load(text)
     interfaces = doc["deploymentInfo"]["deploymentInterfaces"]
     entry = next(e for e in interfaces if e["interfaceName"] == "wan0.92")
-    assert entry["ipAddressMask"] == ""
-    assert "nextHop" not in entry or entry["nextHop"] == ""
-    assert entry["intf_mode"] == "dhcpv4"
+    assert "ipAddressMask" not in entry or entry["ipAddressMask"] == ""
+    assert "nextHop" not in entry
+    assert entry["addressingMode"] == "dhcpv4"
     # no manual HA cross-connects — haConfig owns them
     assert not [e for e in interfaces if e["interfaceName"].startswith("wan1.")]
+
+
+def test_rendered_static_wan_shape_is_unchanged() -> None:
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    entry = next(
+        intf for intf in yaml.safe_load(
+            preconfig_ztp.render_preconfig(ctx, "ec01")
+        )["deploymentInfo"]["deploymentInterfaces"]
+        if intf["interfaceName"] == "wan0.92"
+    )
+    assert entry["ipAddressMask"] == "192.168.92.30/24"
+    assert entry["nextHop"] == "192.168.92.1"
+    assert "addressingMode" not in entry
 
 
 @pytest.mark.parametrize(
@@ -316,8 +329,46 @@ def test_rendered_yaml_is_valid_and_shaped(
     assert "segmentLocalRoutes" not in doc
     assert "localRoutes" not in doc  # top-level form deliberately unused
     licensing = doc["ecLicensing"]
-    assert licensing == {"useDefaultAccount": True, "bandwidthLevel": 1000000000,
-                         "boost": 0}
+    assert licensing == {
+        "useDefaultAccount": True,
+        "bandwidthLevel": "unlimited",
+        "boost": 0,
+        "ecFeatureLicenses": [
+            {"featureKey": "adv_sec_unlimited", "featureEnable": True},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "bandwidth,expected",
+    [(50_000, 50_000), (200_000, 200_000), (500_000, 500_000),
+     (1_000_000, 1_000_000), (2_000_000, 2_000_000),
+     (1_000_000_000, "unlimited"), (190_000, 200_000)],
+)
+def test_license_bandwidth_uses_closest_documented_value(
+    bandwidth: int, expected: int | str,
+) -> None:
+    ctx = make_ctx(base_license_tier={"display": "Advanced",
+                                      "bandwidth": bandwidth})
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    assert doc["ecLicensing"]["bandwidthLevel"] == expected
+
+
+@pytest.mark.parametrize(
+    "enabled,expected",
+    [
+        (True, [{"featureKey": "adv_sec_unlimited", "featureEnable": True}]),
+        (False, None),
+    ],
+)
+def test_advanced_security_feature_license_render(
+    enabled: bool, expected: list[dict[str, Any]] | None,
+) -> None:
+    ctx = make_ctx(advanced_security_license=enabled)
+    licensing = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01")
+    )["ecLicensing"]
+    assert licensing["ecFeatureLicenses"] == expected
 
 
 # ------------------------------------------- Edge HA haConfig (2026-12-09)
@@ -509,6 +560,8 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
     io = StageIO(dry_run=True, out_dir=tmp_path / "out")
     result = preconfig_ztp.run(ctx, io)
     assert result.ok, result.summary
+    assert "WARNING:" in result.summary
+    assert "base_license_tier.display='Unlimited'" in result.summary
     assert result.artifacts == [
         "preconfig-ec01.yaml", "preconfig-validate-ec01.json",
         "preconfig-create-ec01.json",
@@ -526,6 +579,12 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
     assert "dhcpInfo:" not in text
     doc = yaml.safe_load(text)
     assert "vrrp" not in doc and "ipSlaRule" not in doc
+    artifact = json.loads(
+        (io.out_dir / "preconfig-create-ec01.json").read_text(encoding="utf-8")
+    )
+    assert artifact["base_license_tier"] == {
+        "display": "Unlimited", "bandwidthLevel": "unlimited",
+    }
 
 
 # ------------------------------------------------------------------ CLI lanes

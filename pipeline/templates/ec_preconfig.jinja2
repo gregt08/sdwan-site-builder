@@ -100,12 +100,14 @@ deploymentInfo:
 {% if intf.label %}
       interfaceLabel: {{ intf.label | quote }}
 {% endif %}
+{% if intf.ip_address_mask %}
       ipAddressMask: {{ intf.ip_address_mask | quote }}
+{% endif %}
 {% if intf.next_hop %}
       nextHop: {{ intf.next_hop | quote }}
 {% endif %}
-{% if intf.get("intf_mode") %}
-      intf_mode: {{ intf.get("intf_mode") | quote }}
+{% if intf.get("addressing_mode") %}
+      addressingMode: {{ intf.get("addressing_mode") | quote }}
 {% endif %}
 {% if intf.segment %}
       segment: {{ intf.segment | quote }}
@@ -166,9 +168,18 @@ deploymentInfo:
 # nothing else; VRRP + its ipsla monitor are gone from the lane
 # entirely (verify dropped its master/backup assertions with them).
 ecLicensing:
+# Manifest tier: {{ license_tier_display or "unspecified" }}. The license tier
+# (Standard/Advanced/Enterprise-class) is portal/account-assigned and is not
+# expressible in the preconfiguration ecLicensing schema; do not invent a field.
   useDefaultAccount: {{ use_default_account | lower }}
   bandwidthLevel: {{ bandwidth_level }}
   boost: {{ boost }}
+  ecFeatureLicenses:
+{% if advanced_security_license %}
+    # Live-calibrated orch key for EC-AS-UL; one key per feature group.
+    - featureKey: 'adv_sec_unlimited'
+      featureEnable: true
+{% endif %}
 
 # [GET /gms/appliance/preconfiguration/default, live 2026-12-11] the
 # orch's own IDS/IPS section: exactly ``mode`` + ``profile``, enum
