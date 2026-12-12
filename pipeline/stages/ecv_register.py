@@ -160,10 +160,10 @@ REGISTRATION_SETTLE_BUDGET_S = 300.0
 REGISTRATION_SETTLE_INTERVAL_S = 15.0
 
 #: Credential doctrine (pitfalls #21): a fresh EC-V accepts admin/admin
-#: UNTIL enrollment; post-enrollment callers must source the authoritative
-#: ``userName``/``password`` pair from the Orchestrator appliance tree.
-#: On rejection: stop after two attempts per explicitly supplied source,
-#: loudly naming the source — never guess, never expose a password value.
+#: UNTIL enrollment.  Post-enrollment the console password is UNKNOWABLE by
+#: design (the Orchestrator-held tree value is not a usable console secret),
+#: so enrolled boxes must never be opened on console.  Cold-path rejection
+#: stops after two factory attempts — never guess another credential.
 CONSOLE_USER = "admin"
 CONSOLE_PASSWORD = "admin"
 #: The factory-credential ladder's own bound (AC7, UNCHANGED): a
@@ -1050,8 +1050,6 @@ def _execute(ctx: BuildContext, io: StageIO,
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
-    tree_rows: list[dict[str, Any]] | None = None
-    ghost_rows: dict[str, dict[str, Any]] = {}
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     for appliance in ctx.appliances:
@@ -1063,7 +1061,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "hostname": ctx.hostnames[appliance],
                 "tag": tag,
                 "already_registered": True,
-                "skip_reason": "discovery row already carries the tag",
+                "skip_reason": ("registration verified from orch state "
+                                "(site tag present; zero console reads)"),
                 "console_port": None,
                 "registered": True,
                 "tag_matches": True,
@@ -1075,44 +1074,52 @@ def _execute(ctx: BuildContext, io: StageIO,
             continue
         row = match_discovered_row(approved_rows, tag)
         if row is not None:
-            # [ALP1 41ef838b, 2026-12-10] LIVENESS pre-flight: an
-            # approved row carrying the tag can be a GHOST (the box
-            # behind it wiped/re-imaged/deleted) and every downstream
-            # stage would trust it straight into a deploy-500.  Join the
-            # real nePk from the appliance tree, then probe the control
-            # tunnel with the proxied deployment read: 200 = live and
-            # the skip stands; anything else = ghost -> console path,
-            # which re-registers the actual box and converges.
-            if tree_rows is None:
-                tree_rows = orch_group._discovered_rows(
-                    io.call(STAGE, "orch", "GET", "/appliance"))
-            ne_pk = _tree_ne_pk(tree_rows, row,
-                                ctx.hostnames[appliance])
-            if ne_pk is not None and _appliance_live(io, ne_pk):
-                entries[appliance] = {
-                    "appliance": appliance,
-                    "hostname": ctx.hostnames[appliance],
-                    "tag": tag,
-                    "already_registered": True,
-                    "skip_reason": "already approved on the Orchestrator "
-                                   "(graduated past discovery — spec §4 "
-                                   "reconciliation, live-probe ok)",
-                    "console_port": None,
-                    "registered": True,
-                    "tag_matches": True,
-                    "cleared_previous_tag": None,
-                    "discovery_id": None,
-                    "approved_id": row.get("id"),
-                    "serial": _row_serial(row) or None,
-                    "poll_attempts": 0,
-                    "live_probe_ne_pk": ne_pk,
-                }
-                continue
-            ghost_rows[appliance] = {
+            entries[appliance] = {
+                "appliance": appliance,
+                "hostname": ctx.hostnames[appliance],
+                "tag": tag,
+                "already_registered": True,
+                "skip_reason": ("registration verified from orch state "
+                                "(site tag present; zero console reads)"),
+                "console_port": None,
+                "registered": True,
+                "tag_matches": True,
+                "cleared_previous_tag": None,
+                "discovery_id": None,
                 "approved_id": row.get("id"),
-                "tree_ne_pk": ne_pk,
+                "serial": _row_serial(row) or None,
+                "poll_attempts": 0,
             }
+            continue
         pending.append(appliance)
+
+    # Greg's post-join invariant: tree presence forbids console access even
+    # when the expected site tag is missing.  That is inconsistent orch
+    # state to repair outside this pre-join registration path, never a reason
+    # to guess the unknowable post-enrollment console password.
+    if pending:
+        tree_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance"))
+        enrolled_pending = []
+        for appliance in pending:
+            hostname = ctx.hostnames[appliance].lower()
+            ne_pk = ctx.ne_pk(appliance)
+            if any(
+                _tree_field(row, "hostName", "hostname").lower() == hostname
+                or _tree_field(row, "nePk", "nepk", "ne_pk") == ne_pk
+                for row in tree_rows
+            ):
+                enrolled_pending.append(appliance)
+        if enrolled_pending:
+            names = ", ".join(
+                f"{appliance} ({ctx.hostnames[appliance]})"
+                for appliance in enrolled_pending)
+            raise ValueError(
+                f"registration orch-state inconsistency for {names}: box is "
+                "enrolled in GET /appliance but the expected site tag is "
+                "absent from discovered/approved state — zero console calls "
+                "by post-join invariant; repair/reset the orch record"
+            )
 
     # ---- R9b: denied rows wall re-discovery — clear OURS, never others' --
     # [live 2026-12-10, runs 2dd9a7b2/76a3b4d8] deleting site appliances in
@@ -1175,12 +1182,6 @@ def _execute(ctx: BuildContext, io: StageIO,
         entries[appliance] = _register_on_console(
             ctx, io, ledger, _adopt, host, console_ports[appliance],
             appliance, tags[appliance], key, account, group)
-        if appliance in ghost_rows:
-            # the approved row was a GHOST — the live probe failed and
-            # the console path re-registered the actual box.  Recorded
-            # for the run report; the approval/discovery flow replaces
-            # the dead row as its normal idempotent convergence.
-            entries[appliance]["ghost_row_replaced"] = ghost_rows[appliance]
 
     # ---- R9: discovery poll until every pending tag appears ----------
     # [Live 2026-12-11, ORO1 build 66cfa922 — FALSE NEGATIVE] ec01 was
@@ -1621,18 +1622,8 @@ def _is_transient_no_prompt(exc: BaseException) -> bool:
     return True
 
 
-def _console_login(host: str, port: int, appliance: Appliance, *,
-                   credential_sources: tuple[tuple[str, str, str], ...]
-                   | None = None):
-    """R4 — console session at a shell prompt using bounded credentials.
-
-    ``credential_sources`` is an ordered tuple of ``(source, username,
-    password)`` entries.  The default remains the one factory source, so
-    existing registration callers retain their exact admin/admin doctrine.
-    A caller with an authoritative enrolled-appliance credential may supply
-    it first and factory second; each source gets exactly
-    :data:`FACTORY_ATTEMPTS` rejection attempts.  Password values are used
-    only for the console write and are removed from every captured tail.
+def _console_login(host: str, port: int, appliance: Appliance):
+    """R4 — cold-box console session at a shell prompt, admin/admin.
 
     Three failure KINDS, three budgets:
 
@@ -1663,21 +1654,17 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
       The box was probed STABLE at ``login:`` minutes later, so this
       is a transient console STATE in the handoff window — never a
       payload bug and never a credential verdict.
+    - **lockout** (``account is locked ... N minute left to unlock``) —
+      waits the stated window and retries factory without burning one of
+      :data:`FACTORY_ATTEMPTS` (four rapid live failures locked both boxes).
     - **rejection** (a prompt IS visible but login loops back to
-      ``login:``) — retried ONCE per explicitly supplied source
-      (:data:`FACTORY_ATTEMPTS`), then the stage STOPS with a loud refusal
-      naming every tried source.  NEVER retried by the transient budget
-      above: a wrong password fails loudly on its own terms.  An enrolled
-      box's authoritative source is the Orchestrator appliance-tree
-      ``userName``/``password`` pair; factory admin/admin is the cold-box
-      fallback (pitfalls #21).
+      ``login:``) — retried ONCE (:data:`FACTORY_ATTEMPTS`), then the cold
+      path STOPS loudly.  NEVER retried by the transient budget above.
+      Enrolled boxes never reach this helper (pitfalls #21).
     """
-    sources = credential_sources or (("FACTORY credential admin/admin",
-                                      CONSOLE_USER, CONSOLE_PASSWORD),)
     deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
     rejections = 0
-    source_index = 0
     transient = 0
     transient_started: float | None = None
     while True:
@@ -1695,12 +1682,9 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
             # credential failure: settle-retry within the budget.
-            tail = _console_tail(exc)
-            for _source, _username, secret in sources:
-                if secret:
-                    tail = tail.replace(secret, "<REDACTED>")
             last = (f"{type(exc).__name__}: "
-                    + (tail or "console silent (no prompt after the nudge)"))
+                    + (_console_tail(exc)
+                       or "console silent (no prompt after the nudge)"))
             if session is not None:
                 try:
                     session.close()
@@ -1732,12 +1716,11 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 return (session, first.strip()[:120],
                         first.strip()[:120])
             else:
-                _source, username, password = sources[source_index]
                 prompt_line = first
-                session.send_line(username)
+                session.send_line(CONSOLE_USER)
                 session.read_until(PASSWORD_PROMPT,
                                    CONSOLE_READ_TIMEOUT_S)
-                session.send_line(password)
+                session.send_line(CONSOLE_PASSWORD)
                 session.read_until(PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
             # [2026-12-08 live calibration] `configure terminal` and
             # `show system registration` exist ONLY at the privileged
@@ -1753,17 +1736,19 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             # The raw tail may carry console bytes — redact it the same
             # way the mid-registration seam does (never a secret in the
             # refusal message or the telnet ledger error).
-            tail = _console_tail(exc)
-            for _source, _username, secret in sources:
-                if secret:
-                    tail = tail.replace(secret, "<REDACTED>")
             last = (f"{type(exc).__name__}: "
-                    + (tail or "console output redacted"))
+                    + (_console_tail(exc) or "console output redacted"))
             if session is not None:
                 try:
                     session.close()
                 except Exception:  # pragma: no cover - best-effort
                     pass
+            lock = re.search(
+                r"account\s+is\s+locked.*?(\d+)\s+minute",
+                str(exc), re.IGNORECASE | re.DOTALL)
+            if lock is not None:
+                time.sleep(int(lock.group(1)) * 60.0)
+                continue
             if _is_transient_no_prompt(exc):
                 # [LIVE — run 7ec22e73] a prompt WAS visible and a later
                 # prompt read still timed out with build/version text:
@@ -1792,28 +1777,13 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             if rejections < FACTORY_ATTEMPTS:
                 time.sleep(CONSOLE_PACE_S)
                 continue
-            if source_index + 1 < len(sources):
-                source_index += 1
-                rejections = 0
-                time.sleep(CONSOLE_PACE_S)
-                continue
-            tried = ", then ".join(source for source, _user, _secret
-                                   in sources)
-            if credential_sources is not None:
-                raise ValueError(
-                    f"console login for {appliance} (port {port}) rejected "
-                    f"each of {len(sources)} defined credential sources "
-                    f"after {FACTORY_ATTEMPTS} attempts per source "
-                    f"({tried}; {last}) — no password value is recorded and "
-                    "no other credential source will be guessed (pitfalls #21)"
-                )
             raise ValueError(
                 f"console login for {appliance} (port {port}) failed after "
                 f"{FACTORY_ATTEMPTS} attempts with the FACTORY credential "
-                f"admin/admin ({last}) — the box may already be enrolled and "
-                "needs its stored appliance credential. NO other credential "
-                "will be tried: fix the credential source and re-run "
-                "(pitfalls #21)"
+                f"admin/admin ({last}) — this factory-only path is valid "
+                "only before enrollment. An enrolled box must be handled "
+                "from Orchestrator state with ZERO console calls; its "
+                "console password is unknowable by design (pitfalls #21)"
             )
     # unreachable: every path returns or raises
 
@@ -1832,8 +1802,8 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
             if entry["appliance"] in registered)
         parts.append(f"registered on console: {tags}")
     if already:
-        parts.append("already registered (zero console writes): "
-                     + ", ".join(already))
+        parts.append("registration verified from orch state (site tag "
+                     "present; zero console reads): " + ", ".join(already))
     polls = detail["discovery"]["polls"]
     if polls:
         parts.append(f"every tag discovered on poll {polls}/{polls} "

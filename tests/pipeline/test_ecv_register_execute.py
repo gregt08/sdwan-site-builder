@@ -64,7 +64,7 @@ from pipeline.stages import (
     ZTP_LANE_STAGES,
     stages_for_lane,
 )
-from pipeline.stages import ecv_register, orch_group, preconfig_ztp
+from pipeline.stages import ecv_register, mac_assign, orch_group, preconfig_ztp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_LAB = REPO_ROOT / "tests" / "fixtures" / "spr1" / "Yoder-Taylor.unl"
@@ -521,7 +521,8 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok(portal_config()),   # 1 GET /spPortal/config
         ok([]),               # 2 discovery pre-check
         ok([]),               # 3 approved pre-check (2026-12-08)
-        ok([]),               # 4 denied pre-check (2026-12-10, R9b)
+        ok([]),               # 4 appliance tree: both boxes cold
+        ok([]),               # 5 denied pre-check (2026-12-10, R9b)
         ok([]),               # 5 poll 1 — discovered
         ok([]),               # 5 poll 1 — approved (both-lists poll)
         ok([]),               # 6 poll 2 — discovered
@@ -629,6 +630,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
         ("GET", ORCH_BASE + "/spPortal/config"),
         ("GET", ORCH_BASE + "/appliance/discovered"),
         ("GET", ORCH_BASE + "/appliance/approved"),   # 2026-12-08
+        ("GET", ORCH_BASE + "/appliance"),            # cold/enrolled gate
         ("GET", ORCH_BASE + "/appliance/denied"),     # 2026-12-10, R9b
         # [2026-12-11 both-lists poll] every iteration reads BOTH lists
         ("GET", ORCH_BASE + "/appliance/discovered"),
@@ -679,7 +681,7 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # ---- ledger: shared record shape, every call ok -------------------
     calls = io.calls
     assert [call["method"] for call in calls] == [
-        "GET", "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
+        "GET", "GET", "GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET",
         # the both-lists poll: discovered + approved per iteration x3
         "GET", "GET", "GET", "GET", "GET", "GET",
         # the convergence gate's five reads (no writes, no sleeps)
@@ -690,14 +692,14 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # the R1 record carries the PATH only — the body never lands
     assert calls[0]["path"] == "/spPortal/config"
     # ssh/telnet records: local ledger (seq restarts), scrubbed host
-    assert calls[4]["status"] == "exit 0"
-    assert calls[5]["path"] == "<EVE_HOST>:51701"
-    assert calls[5]["status"] == "registered"
-    assert calls[6]["path"] == "<EVE_HOST>:51702"
-    # polls: the shared ExecuteHttp ledger continues 5..10 — the five
-    # gate reads follow (11..15) with NO further sleep
-    assert [call["seq"] for call in calls[7:13]] == [5, 6, 7, 8, 9, 10]
-    assert [call["seq"] for call in calls[13:]] == [11, 12, 13, 14, 15]
+    assert calls[5]["status"] == "exit 0"
+    assert calls[6]["path"] == "<EVE_HOST>:51701"
+    assert calls[6]["status"] == "registered"
+    assert calls[7]["path"] == "<EVE_HOST>:51702"
+    # polls: the shared ExecuteHttp ledger continues 6..11 — the five
+    # gate reads follow (12..16) with NO further sleep
+    assert [call["seq"] for call in calls[8:14]] == [6, 7, 8, 9, 10, 11]
+    assert [call["seq"] for call in calls[14:]] == [12, 13, 14, 15, 16]
 
     # ---- artifact booleans (R10) ---------------------------------------
     detail = execute_detail(tmp_path)
@@ -767,7 +769,7 @@ def test_console_already_authenticated_never_resends_credentials(
             "Configuration saved\n" + f"{node} # ",
             show_block(tag, prompt=f"{node} # "),
         ]
-    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+        fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
                                ok(DISCOVERED_ROWS),  # poll — discovered
                                ok([]),               # poll — approved
@@ -839,11 +841,36 @@ def test_idempotent_discovery_precheck_zero_console_writes(
         assert entry["poll_attempts"] == 0
         assert entry["serial"] in ("1111222233334444",
                                     "5555666677778888")
-    assert "already registered (zero console writes): ec01, ec02" \
+    assert ("registration verified from orch state (site tag present; "
+            "zero console reads): ec01, ec02") \
         in result.summary
     assert "every tag already in discovery (zero polls)" in result.summary
     no_secrets_anywhere(result.summary, json.dumps(io.calls),
                         json.dumps(detail))
+
+
+def test_enrolled_combined_mac_assign_and_register_never_touch_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The post-join boundary holds across both stages in sequence: tree
+    enrollment fast-paths MAC assignment and the orch site tags verify
+    registration, with no SSH port discovery or TELNET open anywhere."""
+    set_eve_env(monkeypatch)
+    tree = gate_world()["tree"]
+    mac_fake = FakeTransport().add(ok(tree))
+    ssh, console = install_seams(monkeypatch)
+    mac_result = mac_assign.run(make_ctx(), make_io(tmp_path, mac_fake))
+
+    register_fake = FakeTransport().add(
+        ok(portal_config()), ok(DISCOVERED_ROWS), ok([]), *gate_outcomes())
+    register_result = ecv_register.run(
+        make_ctx(), make_io(tmp_path, register_fake))
+
+    assert mac_result.ok, mac_result.summary
+    assert register_result.ok, register_result.summary
+    assert ssh.calls == []
+    assert console.opens == []
+    assert "fast path — enrolled" in mac_result.summary
+    assert "registration verified from orch state" in register_result.summary
 
 
 def test_idempotent_approved_reconciliation_zero_console_writes(
@@ -856,10 +883,8 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
     burning the whole discovery budget waiting for a row that cannot
     exist.
 
-    [ALP1 41ef838b, 2026-12-10] the approved skip now ALSO carries the
-    liveness pre-flight: the real nePk joined from GET /appliance and a
-    200 control-tunnel probe — a LIVE box skips with
-    ``live_probe_ne_pk`` recorded, still ZERO console writes.
+    Post-join doctrine: the approved site tag is the registration record;
+    no liveness outcome can authorize a console touch on an enrolled box.
     """
     set_eve_env(monkeypatch)
     approved = [   # live shape: applianceInfo.site carries the tag,
@@ -870,18 +895,10 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
          "applianceInfo": {"site": "SPR1-EC02",
                            "serial": "5555666677778888"}},
     ]
-    tree_rows = [   # GET /appliance: the nePk + hostName join source
-        {"nePk": "36.NE", "hostName": "Spring-Taylor-EC01"},
-        {"nePk": "37.NE", "hostName": "Spring-Taylor-EC02"},
-    ]
-    probe_body = {"nePk": "36.NE", "status": "ok"}  # 200 = tunnel live
     fake = FakeTransport().add(
         ok(portal_config()),  # 1 R1 portal config
         ok([]),               # 2 discovery pre-check
         ok(approved),         # 3 approved pre-check (2026-12-08)
-        ok(tree_rows),        # 4 GET /appliance tree (lazy, once)
-        ok(probe_body),       # 5 liveness probe ec01 -> live
-        ok(probe_body),       # 6 liveness probe ec02 -> live
         *gate_outcomes(ne_pks=("36.NE", "37.NE")),  # convergence gate
     )
     ssh, console = install_seams(monkeypatch)
@@ -891,16 +908,12 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
     assert result.ok, result.summary
     assert fake.outcomes == []  # every scripted call consumed, in order
     assert ssh.calls == [] and console.opens == []   # ZERO console work
-    # config + discovered + approved + tree join + 2 probes + the
-    # convergence gate's five reads (reconciled nePks 36.NE/37.NE)
-    assert len(io.calls) == 11
+    # config + discovered + approved + the convergence gate's five reads
+    assert len(io.calls) == 8
     assert [call["path"] for call in io.calls] == [
         "/spPortal/config",
         "/appliance/discovered",
         "/appliance/approved",
-        "/appliance",
-        "/appliance/rest?nePk=36.NE&url=deployment",
-        "/appliance/rest?nePk=37.NE&url=deployment",
         "/appliance/discovered",
         "/gms/appliance/preconfiguration",
         "/appliance/approved",
@@ -914,12 +927,9 @@ def test_idempotent_approved_reconciliation_zero_console_writes(
         assert entry["tag_matches"] is True
         assert entry["console_port"] is None
         assert entry["poll_attempts"] == 0
-        assert "approved" in entry["skip_reason"]
-        # the skip names the REAL nePk the probe traversed
-        assert entry["live_probe_ne_pk"] in ("36.NE", "37.NE")
+        assert "registration verified from orch state" in entry["skip_reason"]
+        assert "live_probe_ne_pk" not in entry
         assert "ghost_row_replaced" not in entry
-    assert {entry["live_probe_ne_pk"] for entry in detail["appliances"]} \
-        == {"36.NE", "37.NE"}
     no_secrets_anywhere(result.summary, json.dumps(io.calls),
                         json.dumps(detail))
 
@@ -945,6 +955,7 @@ def test_poll_matches_box_approved_before_the_poll_started(
         ok(portal_config()),
         ok([]),                      # discovery pre-check — empty
         ok([]),                      # approved pre-check — empty
+        ok([]),                      # appliance tree — cold
         ok([]),                      # denied pre-check (R9b)
         ok([]),                      # poll 1 — discovered: EMPTY
         ok(world["approved"]),       # poll 1 — approved: both tags
@@ -962,6 +973,7 @@ def test_poll_matches_box_approved_before_the_poll_started(
     assert paths == [
         "/spPortal/config",
         "/appliance/discovered", "/appliance/approved",   # pre-check
+        "/appliance",                                    # cold gate
         "/appliance/denied",                              # R9b
         "/appliance/discovered", "/appliance/approved",   # poll 1
         # the convergence gate (first-iteration fast path)
@@ -1003,7 +1015,7 @@ def test_poll_iteration_reads_both_lists_and_can_match_either(
     world = gate_world()
     fake = FakeTransport().add(
         ok(portal_config()),
-        ok([]), ok([]), ok([]),              # pre-checks: both pending
+        ok([]), ok([]), ok([]), ok([]),      # pre-checks + cold tree
         ok([]), ok([]),                      # poll 1: neither list
         ok([DISCOVERED_ROWS[0]]),            # poll 2 — discovered: ec01
         ok([world["approved"][1]]),          # poll 2 — approved: ec02
@@ -1021,6 +1033,7 @@ def test_poll_iteration_reads_both_lists_and_can_match_either(
     assert paths == [
         "/spPortal/config",
         "/appliance/discovered", "/appliance/approved",
+        "/appliance",
         "/appliance/denied",
         "/appliance/discovered", "/appliance/approved",   # poll 1
         "/appliance/discovered", "/appliance/approved",   # poll 2
@@ -1049,17 +1062,12 @@ def test_poll_iteration_reads_both_lists_and_can_match_either(
                         json.dumps(detail))
 
 
-def test_approved_ghost_row_falls_through_to_console_reregistration(
+def test_approved_tag_never_falls_through_to_console(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """[ALP1 41ef838b, 2026-12-10] The liveness gate's OTHER arm: an
-    APPROVED row carrying the tag can be a GHOST (the box behind it was
-    wiped/re-imaged/deleted while the approval record survives).  The
-    proxied deployment probe answers HTTP 500 (live: PortalWebSocket-
-    Exception) instead of 200, so the approved fast-path MUST NOT skip —
-    the stage falls through to the console path, re-registers the real
-    box, and records ``ghost_row_replaced`` (approved id + tree nePk)."""
+    """Post-join invariant supersedes the old ghost-row console recovery:
+    an approved site tag is orch registration state and never authorizes
+    SSH port discovery or a console open."""
     set_eve_env(monkeypatch)
-    sleeps = patch_sleep(monkeypatch)
     approved = [
         {"id": 32, "approved": True,
          "applianceInfo": {"site": "SPR1-EC01",
@@ -1068,116 +1076,19 @@ def test_approved_ghost_row_falls_through_to_console_reregistration(
          "applianceInfo": {"site": "SPR1-EC02",
                            "serial": "5555666677778888"}},
     ]
-    tree_rows = [
-        {"nePk": "36.NE", "hostName": "Spring-Taylor-EC01"},
-        {"nePk": "37.NE", "hostName": "Spring-Taylor-EC02"},
-    ]
-    ghost_body = {"error": "PortalWebSocketException"}
     fake = FakeTransport().add(
-        ok(portal_config()),          # 1 R1 portal config
-        ok([]),                       # 2 discovery pre-check
-        ok(approved),                 # 3 approved pre-check (tag matched)
-        ok(tree_rows),                # 4 GET /appliance tree (lazy, once)
-        ("return", 500, ghost_body),  # 5 probe ec01 -> GHOST
-        ("return", 500, ghost_body),  # 6 probe ec02 -> GHOST
-        ok([]),                       # 7 denied pre-check (R9b, both pending)
-        ok([]),                       # 8 poll 1 — discovered: still pending
-        ok([]),                       # 8 poll 1 — approved (both-lists)
-        ok(DISCOVERED_ROWS),          # 9 poll 2 — discovered -> both tags
-        ok([]),                       # 9 poll 2 — approved
-        *gate_outcomes(),              # convergence gate
+        ok(portal_config()), ok([]), ok(approved), *gate_outcomes(),
     )
-    console = FakeConsole({
-        NODE_PORTS["Spring-Taylor-ecv01"]:
-            fresh_console_script("ecv01", "SPR1-EC01"),
-        NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
-    })
-    ssh, console = install_seams(monkeypatch, console=console)
+    ssh, console = install_seams(monkeypatch)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert fake.outcomes == []  # every scripted call consumed, in order
-    # ---- the probes ran (both named the real tree nePk) and FAILED --
-    assert [call["method"] for call in io.calls] == [
-        "GET", "GET", "GET", "GET", "GET", "GET", "GET",
-        "SSH-EXEC", "TELNET", "TELNET",
-        # the both-lists poll: discovered + approved per iteration x2
-        "GET", "GET", "GET", "GET",
-        # the convergence gate's five reads (no writes, no sleeps)
-        "GET", "GET", "GET", "GET", "GET",
-    ]
-    assert [call["path"] for call in io.calls] == [
-        "/spPortal/config",
-        "/appliance/discovered",
-        "/appliance/approved",
-        "/appliance",
-        "/appliance/rest?nePk=36.NE&url=deployment",
-        "/appliance/rest?nePk=37.NE&url=deployment",
-        "/appliance/denied",
-        "ps -eo args | grep qemu_wrapper | grep -v grep",
-        "<EVE_HOST>:51701",
-        "<EVE_HOST>:51702",
-        "/appliance/discovered",
-        "/appliance/approved",      # both-lists poll
-        "/appliance/discovered",
-        "/appliance/approved",
-        # the convergence gate (first-iteration fast path)
-        "/appliance/discovered",
-        "/gms/appliance/preconfiguration",
-        "/appliance/approved",
-        "/appliance",
-        "/regions/appliances",
-    ]
-    probe_records = [call for call in io.calls
-                     if "/appliance/rest" in call["path"]]
-    assert [call["status"] for call in probe_records] == ["500", "500"]
-    assert all(call["ok"] is False for call in probe_records)
-    # ---- console path taken: ONE ps read, one fresh registration each
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
-    assert console.opens == [("eve-host-fake-ecvreg", 51701),
-                             ("eve-host-fake-ecvreg", 51702)]
-    ec01, ec02 = console.sessions
-    for session, tag in ((ec01, "SPR1-EC01"), (ec02, "SPR1-EC02")):
-        # the fresh registration path exactly (no clear path: the box
-        # shows no registration at all)
-        assert session.sent == [
-            "",              # the connect nudge (idle getty reprints)
-            "admin", "admin",
-            "enable",
-            "show system registration",
-            "configure terminal",
-            f'system registration {PORTAL_KEY} "{PORTAL_ACCOUNT}" '
-            f"{PORTAL_GROUP} {tag}",
-            "exit",
-            "write memory",
-            "show system registration",
-        ]
-    assert all(session.closed for session in console.sessions)
-
+    assert ssh.calls == [] and console.opens == []
+    assert not any("/appliance/rest" in call["path"] for call in io.calls)
     detail = execute_detail(tmp_path)
-    assert detail["discovery"]["polls"] == 2
-    for entry, ne_pk, approved_id in zip(detail["appliances"],
-                                         ("36.NE", "37.NE"),
-                                         (32, 33)):
-        # a GHOST never reads as a skip
-        assert entry["already_registered"] is False
-        assert "skip_reason" not in entry
-        assert "live_probe_ne_pk" not in entry
-        # the ghost is recorded with the approved row id + real nePk
-        assert entry["ghost_row_replaced"] == {
-            "approved_id": approved_id, "tree_ne_pk": ne_pk}
-        assert entry["registered"] is True
-        assert entry["tag_matches"] is True
-        assert entry["console_port"] in (51701, 51702)
-        assert entry["poll_attempts"] == 2
-    assert "registered on console: ec01=SPR1-EC01, ec02=SPR1-EC02" \
-        in result.summary
-    # 6 paces per appliance + the single 15 s wait between the two polls
-    assert sleeps == [1.0] * 12 + [15.0]
-    no_secrets_anywhere(result.summary, json.dumps(io.calls),
-                        json.dumps(detail))
+    assert all("zero console reads" in entry["skip_reason"]
+               for entry in detail["appliances"])
 
 
 def test_stale_console_tag_no_orch_row_clears_and_reregisters(
@@ -1195,6 +1106,7 @@ def test_stale_console_tag_no_orch_row_clears_and_reregisters(
         ok(portal_config()),
         ok([]),               # discovery pre-check: nothing yet
         ok([]),               # approved pre-check (2026-12-08)
+        ok([]),               # appliance tree: cold
         ok([]),               # denied pre-check (R9b, 2026-12-10)
         ok([]),               # poll 1 — discovered
         ok([]),               # poll 1 — approved (both-lists)
@@ -1271,6 +1183,7 @@ def test_denied_rows_for_our_tags_are_unlocked_before_the_poll(
         ok(portal_config()),
         ok([]),               # discovery pre-check
         ok([]),               # approved pre-check
+            ok([]),               # appliance tree: cold
         ok(denied_rows),      # denied pre-check (R9b)
         ok(None),             # POST rediscoverAppliance?id=41 (ec01)
         ok(None),             # POST rediscoverAppliance?id=44 (ec02)
@@ -1310,6 +1223,7 @@ def test_denied_row_without_id_refuses_loudly(
         ok(portal_config()),
         ok([]),
         ok([]),
+        ok([]),
         ok([{"applianceInfo": {"site": "SPR1-EC01",
                                "serial": "001BBC463332",
                                "hostname": "silverpeak-866609"}}]),
@@ -1341,6 +1255,7 @@ def test_zero_serial_row_never_satisfies_the_poll(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+            ok([]),        # appliance tree: cold
         ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows), # poll 1 — discovered: zero-serial rows never satisfy
         ok([]),        # poll 1 — approved (both-lists)
@@ -1379,6 +1294,7 @@ def test_calibration_stop_hostname_row_with_different_site(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+        ok([]),        # appliance tree: cold
         ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(off_rows),  # poll 1 — discovered: hostname/site mismatch
         ok([]),        # poll 1 — approved (both-lists)
@@ -1408,6 +1324,7 @@ def test_wrong_console_tag_clears_then_resets(
         ok(portal_config()),
         ok([]),               # discovery pre-check
         ok([]),               # approved pre-check (2026-12-08)
+        ok([]),               # appliance tree: cold
         ok([]),               # denied pre-check (R9b, 2026-12-10)
         ok([]),               # poll 1 — discovered
         ok([]),               # poll 1 — approved (both-lists)
@@ -1466,7 +1383,7 @@ def test_login_rejection_stops_after_two_attempts(
     assert result.summary.startswith("ValueError:")
     assert "failed after 2 attempts" in result.summary
     assert "admin/admin" in result.summary
-    assert "NO other credential" in result.summary
+    assert "console password is unknowable by design" in result.summary
     assert len(console.opens) == 2            # exactly LOGIN_ATTEMPTS
     for session in console.sessions:
         assert session.sent == ["", "admin"]  # nudge + user only: password never reached
@@ -1583,7 +1500,7 @@ def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
     assert result2.summary.startswith("ValueError:")
     assert "failed after 2 attempts" in result2.summary
     assert "admin/admin" in result2.summary
-    assert "NO other credential" in result2.summary
+    assert "console password is unknowable by design" in result2.summary
     # the ladder's OWN two attempts (the unchanged stop-after-two
     # doctrine): the transient budget (LOGIN_ATTEMPTS) adds ZERO
     # opens — a wrong password never reaches a third attempt, and the
@@ -1747,7 +1664,7 @@ def test_verify_show_settles_within_budget(
         "Configuration saved\n" + f"{node2} # ",
         show_block("SPR1-EC02", prompt=f"{node2} # "),
     ]
-    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]), ok([]),
                                ok([]),               # denied pre-check (R9b)
                                ok(DISCOVERED_ROWS),  # poll — discovered
                                ok([]),               # poll — approved
@@ -2158,6 +2075,7 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
         ok(portal_config()),
         ok([]),        # discovery pre-check
         ok([]),        # approved pre-check (2026-12-08)
+            ok([]),        # appliance tree: cold
         ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows), # poll — discovered: zero-serial rows never satisfy
         ok([]),        # poll — approved (both-lists)
@@ -2188,7 +2106,7 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     # +1: the approved pre-check reconciliation GET (2026-12-08); +1 more:
     # the denied pre-check GET (R9b, 2026-12-10); +1 more: the both-lists
     # poll's approved read (2026-12-11)
-    assert report["landed_calls"] == 9
+    assert report["landed_calls"] == 10
 
 
 def test_build_fast_path_runs_clean_and_stops_before_orch_group(
