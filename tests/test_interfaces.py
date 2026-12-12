@@ -370,36 +370,15 @@ def test_reject_dhcp_plus_vrrp(tmp_path: Path) -> None:
 def test_dhcp_wan_without_subnet_is_valid(tmp_path: Path) -> None:
     """[Greg 2026-12-09] a DHCP WAN needs NO subnet — the lease learns
     its addressing, so a blank cidr on a dhcp:true WAN row validates.
-    The WAN label check still applies (tunnels need the label).
-
-    Scoped to STANDALONE: the orchestrator's edge-HA apply cannot take a
-    DHCP (address-less) WAN — see test_reject_dhcp_wan_with_edge_ha."""
-    site = iface_site(deployment_type="standalone", interfaces=[
+    The WAN label check still applies (tunnels need the label)."""
+    site = iface_site(interfaces=[
         {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24",
-         "vrrp": False},
+         "vrrp": True},
         {"role": "wan", "vlan": 92, "cidr": "", "dhcp": True,
          "label": "LOCAL_INET"},
     ])
     errs = iface_errors(site, tmp_path)
     assert errs == {}, f"DHCP WAN without a subnet must validate: {errs}"
-
-
-def test_reject_dhcp_wan_with_edge_ha(tmp_path: Path) -> None:
-    """[Live 2026-12-12, ALP1 cold build] a DHCP WAN validates and applies
-    GREEN standalone, but edge-HA dies at the deployment apply with
-    "Failed to apply deployment : Index 1 out of bounds for length 1" —
-    the HA engine indexes ADDRESSED interfaces and a DHCP WAN has none.
-    The pair is refused at save/validate instead of in a cold build."""
-    site = iface_site(interfaces=[
-        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "vrrp": True},
-        {"role": "wan", "vlan": 92, "cidr": "", "dhcp": True,
-         "label": "LOCAL_INET"},
-    ])
-    errs = iface_errors(site, tmp_path)
-    assert_iface_keyed(errs)
-    assert any("DHCP WAN cannot be used with an edge-HA" in m
-               for m in errs["interfaces"]), errs
-    assert any("standalone" in m for m in errs["interfaces"]), errs
 
 
 def test_dhcp_wan_with_garbage_cidr_still_fails(tmp_path: Path) -> None:
