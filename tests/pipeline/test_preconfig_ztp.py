@@ -212,7 +212,10 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     entry = next(e for e in interfaces if e["interfaceName"] == "wan0.92")
     assert "ipAddressMask" not in entry or entry["ipAddressMask"] == ""
     assert "nextHop" not in entry
-    assert entry["addressingMode"] == "dhcpv4"
+    # [Greg 2026-12-12] DHCP is the orchestrator DEFAULT: an explicit
+    # dhcpv4 mode is what the HA apply rejects (and the validator forbids
+    # ipAddressMask/nextHop beside it), so the render omits the field.
+    assert "addressingMode" not in entry or entry["addressingMode"] in ("", None)
     # no manual HA cross-connects — haConfig owns them
     assert not [e for e in interfaces if e["interfaceName"].startswith("wan1.")]
 
