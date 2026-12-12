@@ -54,6 +54,10 @@ LOCATIONS_URL = ORCH_BASE + "/thirdPartyServices/axis/locations"
 #: account-level /license/portal/appliance/ec/account/license two-step.
 LICENSE_URL = ORCH_BASE + "/license/portal/ec"
 LICENSE_READ_URL = ORCH_BASE + "/license/portal/appliance"
+#: [2026-12-12, overlay ensure] the Business-Intent-Overlay association
+#: endpoint (orch_extras' route) — the stage re-reads it after nePk
+#: reconciliation and POSTs only the missing (nePk, overlayId) pairs.
+OVERLAY_URL = ORCH_BASE + "/gms/overlays/association"
 
 #: The seven org-wide rows already enabled for OTHER sites (Towson /
 #: Yoder / Sunnyvale / Spring) — verbatim from the live lab read.
@@ -174,6 +178,38 @@ def locations(rows: Any) -> tuple[str, int, bytes]:
     return ok(rows)
 
 
+# ------------------------------------------- the overlay-association beat
+#: [2026-12-12, overlay ensure] the verified ``GET
+#: /gms/overlays/association`` shape (orch_extras calibrated it):
+#: ``{"1": [nePk, …], …}`` — two foreign rows ride every overlay, the
+#: site's RECONCILED nePks ride every overlay except one named id.
+def overlay_map(site_pks: list[str],
+                missing_from: str | None = None) -> dict[str, list[str]]:
+    return {
+        oid: ["14.NE", "15.NE"]
+        + ([] if oid == missing_from else list(site_pks))
+        for oid in ("1", "2", "3", "4", "5")
+    }
+
+
+def overlay_fast_path_outcomes(site_pks: list[str]) -> tuple[Any, ...]:
+    """Complete map on the FIRST read -> zero POSTs, zero re-reads."""
+    return (ok(overlay_map(site_pks)),)
+
+
+def overlay_ensure_outcomes(site_pks: list[str],
+                            *, missing_from: str = "5"
+                            ) -> tuple[Any, ...]:
+    """The gap read -> the POST's **204 / empty body** (never JSON) ->
+    the healed readback (verified on the first re-read, so the bounded
+    settle never sleeps)."""
+    return (
+        ok(overlay_map(site_pks, missing_from=missing_from)),   # gap read
+        ("return", 204, b""),                                   # POST ack
+        ok(overlay_map(site_pks)),                              # readback
+    )
+
+
 @pytest.fixture(autouse=True)
 def deterministic_now(monkeypatch: pytest.MonkeyPatch):
     """New-row timestamps are deterministic; no test touches real time."""
@@ -188,6 +224,16 @@ def license_settle_is_instant(monkeypatch: pytest.MonkeyPatch):
     unit test.  Zeroed here FIRST (before any test body runs): a wrong
     script still fails loudly, it just never hangs."""
     monkeypatch.setattr(swg_enable, "LICENSE_SETTLE_INTERVAL_S", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def overlay_settle_is_instant(monkeypatch: pytest.MonkeyPatch):
+    """[2026-12-12, overlay ensure] the readback-gated overlay POST
+    settles with OVERLAY_SETTLE_ATTEMPTS reads over a ~60s budget —
+    a scripted readback that never heals would otherwise burn that
+    budget inside a unit test.  Zeroed here FIRST (before any test body
+    runs): a wrong script still fails loudly, it just never hangs."""
+    monkeypatch.setattr(swg_enable, "OVERLAY_SETTLE_INTERVAL_S", 0.0)
 
 
 # ---------------------------------------------------- the license beat
@@ -298,6 +344,7 @@ def test_connectivity_settle_poll_rides_the_transient_2(
         ok(approved_rows(ctx)),                      # approved
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),   # tree join
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),          # current: 7 rows
         ok({}),                                      # the POST ack
         interfaces_configured(),
@@ -352,6 +399,7 @@ def test_union_preserves_other_sites_verbatim(tmp_path: Path) -> None:
         ok(approved_rows(ctx)),                      # approved
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),   # tree join
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),          # current: 7 rows
         ok({}),                                      # the POST ack
         interfaces_configured(),
@@ -395,6 +443,7 @@ def test_already_associated_is_a_fast_path_no_write(tmp_path: Path) -> None:
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*current),                   # both present already
         interfaces_configured(),
         locations([]),
@@ -430,6 +479,7 @@ def test_deployed_locations_report_the_gtwan_rows(tmp_path: Path) -> None:
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS,
                          *({"nePk": pk, "priority": 1,
                             "lastUpdateTime": 1796000000000}
@@ -460,6 +510,7 @@ def test_unreadable_locations_shape_refuses_legibly(
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),
         ok({}),
         interfaces_configured(),
@@ -481,6 +532,7 @@ def test_empty_interfaces_read_is_flagged_not_written(
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),
         ok({}),
         ok([]),                                      # interfaces empty
@@ -518,6 +570,7 @@ def test_license_grant_posts_the_proven_delta_body(tmp_path: Path) -> None:
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),
         ok({}),
         interfaces_configured(),
@@ -561,6 +614,7 @@ def test_license_already_granted_is_never_reissued(tmp_path: Path) -> None:
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),
         ok({}),                                      # the POST ack
         interfaces_configured(),
@@ -599,6 +653,7 @@ def test_advanced_security_license_rides_the_adv_sec_feature(
         ok(approved_rows(ctx)),
         ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
             for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),   # overlays 1-5 complete
         association_rows(*OTHER_SITE_ROWS),
         ok({}),
         interfaces_configured(),
@@ -621,3 +676,101 @@ def test_advanced_security_license_rides_the_adv_sec_feature(
     assert staged[0]["licenseRequest"]["fx"]["feature"]["adv_sec_unlimited"] \
         == {"reqValue": 1, "display": "EC-AS-UL"}
     assert "license: 2 granted (verified)" in (result.summary or "")
+
+
+# ------------------------------------- overlay-association ensure (2026-12-12)
+def test_overlay_gap_posts_only_the_missing_pairs(tmp_path: Path) -> None:
+    """A site nePk missing from ONE overlay POSTs exactly those pairs."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_ensure_outcomes(site_pks, missing_from="5"),
+        association_rows(*OTHER_SITE_ROWS,
+                         *({"nePk": pk, "priority": 1,
+                            "lastUpdateTime": 1796000000000}
+                           for pk in site_pks)),
+        interfaces_configured(),
+        locations([]),
+        *license_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+
+    posts = [c for c in fake.seen if c["method"] == "POST"
+             and c["url"] == OVERLAY_URL]
+    assert len(posts) == 1, "exactly one overlay POST"
+    body = json.loads(posts[0]["body"])
+    # ONLY the missing pairs, overlay-major order, reconciled nePks
+    assert body == [{"nePk": pk, "overlayId": "5"} for pk in site_pks]
+    # the 204/empty ack must never be JSON-parsed into the evidence
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    overlays = detail["overlays"]
+    assert overlays["posted"] is True
+    assert overlays["posted_pairs"] == len(site_pks)
+    assert overlays["verified"] is True
+    assert overlays["missing"] == {oid: [] for oid in ("1", "2", "3", "4", "5")}
+    assert "readback verified" in (result.summary or "")
+
+
+def test_overlay_complete_is_a_zero_post_fast_path(tmp_path: Path) -> None:
+    """Every overlay already complete -> no overlay POST at all."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        *overlay_fast_path_outcomes(site_pks),
+        association_rows(*OTHER_SITE_ROWS,
+                         *({"nePk": pk, "priority": 1,
+                            "lastUpdateTime": 1796000000000}
+                           for pk in site_pks)),
+        interfaces_configured(),
+        locations([]),
+        *license_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+    assert not [c for c in fake.seen if c["method"] == "POST"
+                and c["url"] == OVERLAY_URL]
+    detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
+    assert detail["overlays"]["posted"] is False
+    assert detail["overlays"]["posted_pairs"] == 0
+    assert "overlays: already associated (no POST)" in (result.summary or "")
+
+
+def test_overlay_readback_that_never_heals_fails_legibly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settle is bounded: a write the readback never shows fails the
+    stage naming the overlays and the missing nePks (never a silent pass)."""
+    ctx = make_ctx()
+    site_pks = [SITE_NEPKS[app] for app in ctx.appliances]
+    never_heals = [ok(overlay_map(site_pks, missing_from="5")),
+                   ("return", 204, b"")]
+    never_heals += [ok(overlay_map(site_pks, missing_from="5"))
+                    for _ in range(swg_enable.OVERLAY_SETTLE_ATTEMPTS)]
+    fake = FakeTransport().add(
+        connectivity_ok(),
+        ok(approved_rows(ctx)),
+        ok([{"nePk": pk, "hostName": ctx.hostnames[app]}
+            for app, pk in zip(ctx.appliances, site_pks)]),
+        *never_heals,
+        # the stage dies on the overlay gate: nothing after this is read
+        association_rows(*OTHER_SITE_ROWS),
+        interfaces_configured(),
+        locations([]),
+        *license_outcomes(ctx),
+    )
+    result = swg_enable.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is False
+    summary = result.summary or ""
+    assert "overlay association did not verify" in summary
+    assert "overlay 5" in summary and "21.NE" in summary
+    assert f"after {swg_enable.OVERLAY_SETTLE_ATTEMPTS} readback(s)" in summary
+    assert len([c for c in fake.seen if c["method"] == "POST"
+                and c["url"] == OVERLAY_URL]) == 1

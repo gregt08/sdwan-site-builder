@@ -39,6 +39,18 @@ Live-verified API facts (lab orchestrator, 2026-12-09 — no guessing):
 - Subscription preflight: ``GET …/axis/connectivity`` must answer
   ``{"connectivity": 1}`` — subscription state is a human/baseline item,
   so a not-connected orch fails legibly BEFORE any write.
+- **Business-Intent-Overlay association (readback-gated ensure, folded
+  in 2026-12-12)** — the ``preconfig_ztp`` lane dropped ``orch_extras``
+  with it, and orch_extras' ``POST /gms/overlays/association`` write
+  went with it.  Live build db8f1479 (site ORO1) then died on verify's
+  ``orch-tunnels`` check: ``GET /gms/rest/gms/overlays/association``
+  showed overlay ``5`` with NEITHER Orono nePk, while overlays 1-4 had
+  both.  This stage now re-reads that map AFTER nePk reconciliation and
+  POSTs ONLY the missing ``(nePk, overlayId)`` pairs — the endpoint
+  answers **HTTP 204 with an empty body** (never JSON-parsed) — then
+  re-reads and records the per-overlay assigned/missing counts as the
+  stage's evidence.  Fast path: nothing missing = zero POSTs.  A pair
+  still missing after the bounded settle fails the stage legibly.
 - Verification read: ``POST …/axis/locations`` with a **bare JSON
   array** of nePks (``["21.NE","22.NE"]``) answers one row per
   appliance+WAN label (``locationName``/``tunnelId``/``popIps``);
@@ -91,6 +103,15 @@ from .orch_extras import (
     build_license_desired_fx,
     build_license_grant,
 )
+# [2026-12-12, "orch_extras left the lane"] the OVERLAY-ASSOCIATION beat
+# folds in beside the license beat — same provenance: orch_extras'
+# verified readback reader (``_overlay_map`` — the ``{"1": [nePk…]}``
+# shape it was calibrated against), its ``OVERLAY_IDS`` 1-5, and its
+# builder for the ROUTE.  The POST BODY is NOT ``build_overlay_association``
+# output: that reads ``ctx.ne_pks`` (the run-start build-time guesses),
+# while this stage posts the RECONCILED nePks — so the pairs are built
+# from the reconciled list, in the builder's own overlay-major order.
+from .orch_extras import OVERLAY_IDS, _overlay_map, build_overlay_association
 
 STAGE = "swg_enable"
 
@@ -109,6 +130,14 @@ SSE_CONNECTIVITY_INTERVAL_S = 15.0
 #: (``ctx.code``) — ORO1's location is ``ORO1_gtwan``.
 GTWAN_SUFFIX = "_gtwan"
 
+#: [2026-12-12, overlay ensure] bounded readback settle: the orch
+#: applies the overlay association on its own poll cycle, so the first
+#: readback after the POST can still miss the pairs (the same async
+#: class as the SWG location readback).  4 reads / 3 x 20s = ~60s of
+#: budget before the stage refuses — bounded, never an open-ended poll.
+OVERLAY_SETTLE_ATTEMPTS = 4
+OVERLAY_SETTLE_INTERVAL_S = 20.0
+
 
 def sse_enabled(ctx: BuildContext) -> bool:
     """The manifest/UI gate — absent or false means "skip, zero calls"."""
@@ -126,7 +155,10 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "skip — hpe_sse is not enabled in the manifest (no calls)"
             if not sse_enabled(ctx) else
             "GET /thirdPartyServices/axis/connectivity (preflight) -> "
-            "reconcile nePks -> GET " + ASSOCIATION_PATH + " -> read-merge-"
+            "reconcile nePks -> GET /gms/overlays/association "
+            "(readback-gated ensure: POST only the missing (nePk, "
+            "overlayId) pairs on overlays 1-5 -> re-read as evidence) -> "
+            "GET " + ASSOCIATION_PATH + " -> read-merge-"
             "write POST the UNION (site rows appended, every other site's "
             "rows preserved verbatim) -> GET " + INTERFACES_PATH +
             " (record only) -> POST " + LOCATIONS_PATH + " (bare nePk list)"
@@ -134,6 +166,14 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             " -> [not staged] POST " + LICENSE_STAGE_PATH + "?nePk= -> "
             "settle-verify GET (the adv-sec grant folded in from "
             "orch_extras 2026-12-11)"
+        ),
+        "overlay_association": (
+            "readback-gated ensure (folded in from orch_extras "
+            "2026-12-12): the RECONCILED nePks must appear on every "
+            f"overlay {', '.join(OVERLAY_IDS)}; only the missing pairs "
+            "are POSTed (HTTP 204 empty body = success), then re-read "
+            "and recorded per overlay; a pair still missing after the "
+            "bounded settle fails the stage"
         ),
         "license_grant": (
             "GET-first: an appliance whose licenseRequest already mirrors "
@@ -276,6 +316,120 @@ def _location_rows(payload: Any) -> list[dict[str, Any]]:
         f"({type(payload).__name__}) — refusing to report tunnel state "
         f"from a shape it cannot read"
     )
+
+
+def _overlay_missing_pairs(overlay_map: Mapping[str, list[str]],
+                           site_pks: list[str]
+                           ) -> list[tuple[str, str]]:
+    """The ``(nePk, overlayId)`` pairs this site still LACKS on overlays
+    1-5, in the builder's overlay-major order — exactly the POST body
+    (nothing already present is ever re-posted), using the RECONCILED
+    nePks only.
+    """
+    return [(pk, oid) for oid in OVERLAY_IDS for pk in site_pks
+            if pk not in overlay_map.get(oid, [])]
+
+
+def _ensure_overlay_association(io: StageIO, ctx: BuildContext,
+                                site_pks: list[str],
+                                ne_source: str) -> dict[str, Any]:
+    """Readback-gated Business-Intent-Overlay association ensure.
+
+    [2026-12-12, "orch_extras left the lane"] orch_extras' explicit
+    ``POST /gms/overlays/association`` left with it, so ``preconfig_ztp``
+    builds could reach verify with a site nePk absent from an overlay
+    (live: build db8f1479 / ORO1 — overlay ``5`` had NEITHER Orono nePk
+    and verify's ``orch-tunnels`` check failed the run).  The proven
+    fix is the readback-gated POST, so this stage re-reads the map and
+    posts only the gaps:
+
+    - **fast path** — nothing missing: ZERO POSTs (``already
+      associated``), the fresh read is itself the evidence;
+    - **ensure** — POST ONLY the missing pairs; the endpoint answers
+      **HTTP 204 with an EMPTY body** (``None`` through the seam —
+      never JSON-parsed);
+    - **readback** — re-read the map and record the per-overlay
+      assigned/missing counts as the stage's evidence; the orch applies
+      the association asynchronously, so a pair still missing after the
+      bounded settle (``OVERLAY_SETTLE_ATTEMPTS`` reads) is a legible
+      failure, never a silent pass.
+
+    Every request travels through :meth:`StageIO.call` (the call
+    ledger), the write on the stage's 300s orch-write budget.  Raises
+    :class:`ValueError` (legible gate failure) or
+    :class:`~pipeline.http.HttpCallError`.
+    """
+    route = build_overlay_association(ctx)["path"]   # orch_extras' route
+    overlay_map = _overlay_map(_call(io, "GET", route))
+    missing = _overlay_missing_pairs(overlay_map, site_pks)
+    rows_before = sum(len(pks) for pks in overlay_map.values())
+    detail: dict[str, Any] = {
+        "path": route,
+        "mode": "readback-gated ensure",
+        "site_ne_pks": site_pks,
+        "overlay_ids": list(OVERLAY_IDS),
+        "rows_before": rows_before,
+        "nePk_source": ne_source,
+    }
+    if not missing:
+        detail.update({
+            "posted": False,
+            "posted_pairs": 0,
+            "readback_attempts": 0,
+            "reason": "site nePks already associated on every overlay "
+                      "(fast path — no POST)",
+            "assigned": {oid: len(overlay_map.get(oid, []))
+                         for oid in OVERLAY_IDS},
+            "missing": {oid: [] for oid in OVERLAY_IDS},
+            "rows_after": rows_before,
+        })
+        return detail
+
+    # missing pairs only — same overlay-major order as orch_extras'
+    # builder, but on the RECONCILED nePks (never ctx.ne_pks guesses).
+    body = [{"nePk": pk, "overlayId": oid} for pk, oid in missing]
+    _call(io, "POST", route, json=body, timeout=300.0)
+
+    attempts = 0
+    for attempt in range(OVERLAY_SETTLE_ATTEMPTS):
+        if attempt:
+            # sleep BETWEEN reads: the first readback is immediate.
+            time.sleep(OVERLAY_SETTLE_INTERVAL_S)
+        attempts += 1
+        overlay_map = _overlay_map(_call(io, "GET", route))
+        missing = _overlay_missing_pairs(overlay_map, site_pks)
+        if not missing:
+            break
+    assigned = {oid: len(overlay_map.get(oid, [])) for oid in OVERLAY_IDS}
+    still_missing: dict[str, list[str]] = {
+        oid: [pk for pk in site_pks if pk not in overlay_map.get(oid, [])]
+        for oid in OVERLAY_IDS
+    }
+    if missing:
+        gaps = ", ".join(
+            f"overlay {oid}: {', '.join(still_missing[oid])}"
+            for oid in OVERLAY_IDS if still_missing[oid]
+        )
+        raise ValueError(
+            f"overlay association did not verify — nePk(s) still missing "
+            f"from {gaps} after {attempts} readback(s) over "
+            f"~{int((attempts - 1) * OVERLAY_SETTLE_INTERVAL_S)}s; the "
+            f"POST of {len(body)} pair(s) to {route} was accepted but the "
+            f"readback never showed them (orch-side propagation, an "
+            f"unknown overlay id, or a foreign write) — inspect "
+            f"GET {route} and re-run"
+        )
+    detail.update({
+        "posted": True,
+        "posted_pairs": len(body),
+        "posted_body": body,
+        "readback_attempts": attempts,
+        "assigned": assigned,
+        "missing": still_missing,
+        "rows_after": sum(assigned.values()),
+        "verified": True,
+    })
+    return detail
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
@@ -455,7 +609,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     ne_pks, sources, aggregate, ne_pk_detail = _reconcile_ne_pks(io, ctx)
     site_pks = [ne_pks[app] for app in ctx.appliances]
 
-    # ---- 3. association: read-merge-write (the ONE enabling write) ------
+    # ---- 3. Business-Intent-Overlay association (readback-gated) ------
+    # [2026-12-12] folded in from orch_extras when the preconfig_ztp lane
+    # dropped it (live: db8f1479 / ORO1 reached verify with overlay 5
+    # missing BOTH Orono nePks).  Reconciled nePks only; POSTs the
+    # missing pairs alone; 204/empty is success; the readback below is
+    # the stage's evidence.
+    overlay_detail = _ensure_overlay_association(io, ctx, site_pks,
+                                                 aggregate)
+
+    # ---- 4. association: read-merge-write (the ONE enabling write) ------
     current = _sse_enabled(_call(io, "GET", ASSOCIATION_PATH))
     now_ms = int(time.time() * 1000)
     union, added = merge_association(current, site_pks, now_ms)
@@ -488,10 +651,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                       "list (fast path — no write)",
         }
 
-    # ---- 4. interfaces: org-global read, record + flag only ------------
+    # ---- 5. interfaces: org-global read, record + flag only ------------
     interfaces = _interfaces_info(_call(io, "GET", INTERFACES_PATH))
 
-    # ---- 5. locations readback (may be empty — orch builds async) ------
+    # ---- 6. locations readback (may be empty — orch builds async) ------
     rows = _location_rows(_call(io, "POST", LOCATIONS_PATH, json=list(site_pks)))
     names = [str(row.get("locationName") or "") for row in rows]
     gtwan = [name for name in names if name.endswith(GTWAN_SUFFIX)]
@@ -510,7 +673,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "rows": rows,
     }
 
-    # ---- 6. adv-sec license grant (folded in from orch_extras) --------
+    # ---- 7. adv-sec license grant (folded in from orch_extras) --------
     # [2026-12-11] orch_extras left the preconfig_ztp lane, so its
     # license beat had no home — the SSE stage inherits it (it already
     # owns the nePk reconciliation the gate needs).  GET-first skip
@@ -524,6 +687,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "nePk_source": aggregate,
         "ne_pk": {"match_field": "hostname", "appliances": ne_pk_detail},
         "connectivity": {"path": CONNECTIVITY_PATH, "connectivity": 1},
+        "overlays": overlay_detail,
         "association": association,
         "interfaces": interfaces,
         "locations": locations,
@@ -537,6 +701,15 @@ def _execute_summary(detail: Any) -> str:
     locations = detail["locations"]
     pks = ", ".join(association["site_ne_pks"])
     parts = [f"swg_enable for {pks} (nePk_source {detail['nePk_source']})"]
+    overlays = detail.get("overlays") or {}
+    if overlays.get("posted"):
+        parts.append(
+            f"overlays: {overlays['posted_pairs']} missing pair(s) posted, "
+            f"readback verified ({sum(overlays['assigned'].values())} rows "
+            f"across {len(OVERLAY_IDS)} overlays)"
+        )
+    else:
+        parts.append("overlays: already associated (no POST)")
     if association["posted"]:
         parts.append(
             f"association: {association['rows_before']}->"
