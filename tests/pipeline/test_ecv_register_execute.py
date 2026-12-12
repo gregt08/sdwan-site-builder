@@ -2384,7 +2384,8 @@ def test_gate_nudges_until_the_starving_row_applies(
         tmp_path, monkeypatch,
         # /regions/appliances is read only by a PASSING iteration, so the
         # starving round scripts exactly the four reads every iteration makes
-        gate_tail=(*round1[:4], *gate_outcomes()))
+        gate_tail=(*round1[:4], ok({"actionGroupId": 700}),
+                   *gate_outcomes()))
 
     assert result.ok, result.summary
     gate = execute_detail(tmp_path)["preconfig_convergence"]
@@ -2400,6 +2401,153 @@ def test_gate_nudges_until_the_starving_row_applies(
                    if c["url"].endswith("/appliance/discovered")]
     assert len(nudge_reads) == 3
     assert sleeps == [ecv_register.PRECONFIG_GATE_INTERVAL_S]
+
+
+def test_gate_starvation_explicitly_approves_then_applies_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tagged discovery starved past the nudge budget is approved once,
+    joined to the appliance tree by its factory hostname, and applied once."""
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 5.0)
+    monkeypatch.setattr(ecv_register, "APPROVE_NUDGE_BUDGET_S", 0.0)
+    world = gate_world()
+    starving = [
+        dict(world["staged"][0], taskstatus=0, completionstatus=False,
+             nepk=""),
+        world["staged"][1],
+    ]
+    discovered = [{
+        "id": 53,
+        "applianceInfo": {"site": TAGS[0],
+                          "hostname": "silverpeak-911816"},
+    }]
+    approved_ec02 = [world["approved"][1]]
+    factory_tree = [
+        {"nePk": "19.NE", "hostName": "silverpeak-911816"},
+        world["tree"][1],
+    ]
+    group_tree = [{"id": "28.Network", "name": "Spring",
+                   "parentId": "6.Network"}]
+    result, fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=(
+            ok(discovered), ok(starving), ok(approved_ec02), ok(factory_tree),
+            ok(group_tree), ok("19.NE"), ok({"actionGroupId": 701}),
+            *gate_outcomes(),
+        ))
+
+    assert result.ok, result.summary
+    approve_calls = [c for c in fake.seen
+                     if "/appliance/discovered/approve" in c["url"]]
+    assert len(approve_calls) == 1
+    approve = approve_calls[0]
+    assert approve["url"].endswith("/appliance/discovered/approve?id=53")
+    assert json.loads(approve["body"]) == {
+        "id": "28.Network", "latitude": 30.0927438,
+        "longitude": -95.4546079,
+        "networkRole": 0,
+    }
+    apply_calls = [c for c in fake.seen
+                   if "/gms/appliance/preconfiguration/apply" in c["url"]]
+    assert len(apply_calls) == 1
+    assert apply_calls[0]["url"].endswith(
+        "/gms/appliance/preconfiguration/apply?preconfigId=30&nePk=19.NE")
+    assert fake.seen.index(approve) < fake.seen.index(apply_calls[0])
+
+
+def test_gate_approved_in_progress_is_write_free(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An approved row already at taskstatus >= 1 gets no fallback write."""
+    world = gate_world()
+    in_progress = [dict(world["staged"][0], taskstatus=1,
+                        completionstatus=False), world["staged"][1]]
+    result, fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes(staged=in_progress))
+
+    assert result.ok is False
+    writes = [c for c in fake.seen if c["method"] == "POST" and (
+        "/appliance/discovered/approve" in c["url"] or
+        "/gms/appliance/preconfiguration/apply" in c["url"])]
+    assert writes == []
+
+
+def test_gate_approved_but_unapplied_applies_without_second_approve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Approval is authoritative even when its row has a null nePk; the
+    factory hostname supplies nePk from the appliance tree for apply."""
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 5.0)
+    world = gate_world()
+    unapplied = [
+        dict(world["staged"][0], taskstatus=0, completionstatus=False,
+             nepk=""),
+        world["staged"][1],
+    ]
+    approved = [
+        {"id": 53, "nePk": None,
+         "applianceInfo": {"site": TAGS[0],
+                           "hostname": "silverpeak-911816"}},
+        world["approved"][1],
+    ]
+    factory_tree = [
+        {"nePk": "19.NE", "hostName": "silverpeak-911816"},
+        world["tree"][1],
+    ]
+    result, fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=(
+            ok([]), ok(unapplied), ok(approved), ok(factory_tree),
+            ok({"actionGroupId": 702}), *gate_outcomes(),
+        ))
+
+    assert result.ok, result.summary
+    assert not any("/appliance/discovered/approve" in c["url"]
+                   for c in fake.seen)
+    apply_calls = [c for c in fake.seen
+                   if "/gms/appliance/preconfiguration/apply" in c["url"]]
+    assert len(apply_calls) == 1
+    assert apply_calls[0]["url"].endswith(
+        "/gms/appliance/preconfiguration/apply?preconfigId=30&nePk=19.NE")
+
+
+def test_gate_budget_expiry_waits_for_in_flight_apply(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Main-budget expiry cannot kill an orch apply that is still running;
+    the next poll observes its healthy completion and passes."""
+    world = gate_world()
+    in_flight = [
+        dict(world["staged"][0], taskstatus=1, completionstatus=False,
+             starttime=1765518901000, endtime=0),
+        world["staged"][1],
+    ]
+    result, fake, _io, sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=(*gate_outcomes(staged=in_flight)[:4], *gate_outcomes()))
+
+    assert result.ok, result.summary
+    assert execute_detail(tmp_path)["preconfig_convergence"]["iterations"] == 2
+    assert sleeps == [ecv_register.PRECONFIG_GATE_INTERVAL_S]
+    assert not any(c["method"] == "POST" for c in fake.seen)
+
+
+def test_gate_in_flight_apply_absolute_backstop_names_stuck_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A never-ending apply is bounded after the main budget and reports
+    the row id, starttime, and elapsed wait."""
+    monkeypatch.setattr(ecv_register, "APPLY_FINISH_WAIT_S", 0.0)
+    world = gate_world()
+    in_flight = [
+        world["staged"][0],
+        dict(world["staged"][1], taskstatus=1, completionstatus=False,
+             starttime=1765518901000, endtime=0),
+    ]
+    result, _fake, _io, sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=gate_outcomes(staged=in_flight)[:4])
+
+    assert result.ok is False
+    assert "row 31" in result.summary
+    assert "starttime=1765518901000" in result.summary
+    assert "elapsed=" in result.summary
+    assert sleeps == []
 
 
 def test_gate_budget_expiry_names_the_lagging_box(

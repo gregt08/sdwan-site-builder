@@ -555,6 +555,12 @@ def _portal_config(io: StageIO) -> tuple[str, str, str]:
 #: identity.  Budget / cadence follow the discovery-poll rhythm.
 PRECONFIG_GATE_BUDGET_S = 1800.0
 PRECONFIG_GATE_INTERVAL_S = 15.0
+#: How long a staged box may remain visibly discovered but unapproved
+#: before the convergence gate takes over from the starved autoApply queue.
+APPROVE_NUDGE_BUDGET_S = 120.0
+#: Additional absolute wait after the convergence budget for an orch apply
+#: that is demonstrably still running (taskstatus 1, start set, no end).
+APPLY_FINISH_WAIT_S = 1800.0
 
 
 def _staged_preconfig_rows(payload: Any) -> list[dict[str, Any]]:
@@ -644,30 +650,47 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
     """[Greg 2026-12-11] wait for the staged preconfig to converge, then
     prove every box carries the manifest's identity.
 
-    Why the gate exists — the starvation evidence (live 2026-12-11,
-    ORO1): the orch's autoApply queue drains ONE staged row per
-    ``GET /appliance/discovered`` refresh, so a row only applied when
-    something read the discovered list.  Row 30 applied at 15:46:19 on
-    the next discovered read; row 31 was never attempted until a manual
-    apply.  Every iteration therefore RE-READS ``/appliance/discovered``
-    (the nudge), then the staged rows and the appliance tree.
+    Why the gate exists — the starvation evidence (live 2026-12-12,
+    runs 8563ac09 / b2b029be, ORO1): discovery landed AFTER the gate's
+    first run expired, with the tags in ``applianceInfo.site``; both rows
+    remained ``approved:false`` through 117+ discovered-list nudges over
+    30 minutes.  The proven manual recovery was discovery ids 53/54 ->
+    transient-safe approve -> default-hostname tree nePks 41.NE/42.NE ->
+    apply 200 -> staged ``taskstatus`` 1 then 2.  Every iteration still
+    RE-READS discovery, staged rows, approved rows and the appliance tree
+    before any fallback write.
+
+    Run b2b029be supplied the in-flight exception: at 03:17:58 the gate
+    expired on ``taskstatus=1 completionstatus=False nepk='41.NE'`` even
+    though the apply started at 03:15:01 and still had ``endtime=0``.
+    Such a row keeps polling past the main budget, bounded absolutely by
+    :data:`APPLY_FINISH_WAIT_S`; a finished unhealthy row fails with its
+    endtime/result instead of masquerading as a stuck discovery.
 
     PASS per appliance: its staged row shows ``taskstatus == 2`` AND
     ``completionstatus == true`` AND a non-empty ``nepk``, and that nePk
     is in the approved list.  Then the readbacks are asserted and a miss
     FAILS NAMING THE BOX AND THE FIELD.
 
-    Reads only — the fast path (everything already true on the first
-    iteration) therefore writes nothing (re-run doctrine).  Budget
-    expiry fails with the lagging box and its row taskstatus named.
+    Re-run/idempotency contract: the first-iteration converged fast path
+    writes nothing; a box already in the approved list is never approved
+    again, and a staged row at taskstatus >= 1 is never re-applied.  Only
+    a continuously visible, tagged, unapproved discovery past
+    :data:`APPROVE_NUDGE_BUDGET_S` is explicitly approved, and only its
+    still-unapplied row is explicitly applied.  Budget expiry fails with
+    the lagging box and its row taskstatus named.
     """
     from . import orch_group
 
     deadline = time.monotonic() + PRECONFIG_GATE_BUDGET_S
     attempts = 0
+    unapproved_since: dict[Appliance, float] = {}
+    explicitly_approved: set[Appliance] = set()
+    explicitly_applied_rows: set[str] = set()
     detail: dict[str, Any] = {
         "budget_s": PRECONFIG_GATE_BUDGET_S,
         "interval_s": PRECONFIG_GATE_INTERVAL_S,
+        "apply_finish_wait_s": APPLY_FINISH_WAIT_S,
         "nudge": ("every iteration re-GETs /appliance/discovered — the "
                   "read that drains the orch's autoApply queue (one "
                   "staged row per refresh; ORO1 2026-12-11: row 30 "
@@ -679,7 +702,8 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
     while True:
         attempts += 1
         # 1) the nudge read (documented side effect: drains autoApply)
-        io.call(STAGE, "orch", "GET", "/appliance/discovered")
+        discovered_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         # 2) the staged rows (whole list — id=N does NOT filter)
         staged = _staged_preconfig_rows(
             io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration"))
@@ -696,7 +720,96 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
         tree = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
 
+        # Decide every fallback from the four readbacks above.  Group-tree
+        # lookup is itself a final read gate and occurs only when an approve
+        # has actually starved long enough to need a write.
+        now = time.monotonic()
+        approve_candidates: list[tuple[Appliance, dict[str, Any]]] = []
+        staged_by_appliance: dict[Appliance, dict[str, Any] | None] = {}
+        for appliance in ctx.appliances:
+            hostname = ctx.hostnames[appliance]
+            tag = tags[appliance]
+            approved_row = orch_group._match_discovered(approved_rows, tag)
+            discovered_row = orch_group._match_discovered(discovered_rows, tag)
+            row = _match_staged_row(staged, hostname, tag, "")
+            staged_by_appliance[appliance] = row
+            if approved_row is not None or appliance in explicitly_approved:
+                unapproved_since.pop(appliance, None)
+            elif row is not None and discovered_row is not None:
+                first_seen = unapproved_since.setdefault(appliance, now)
+                if now - first_seen >= APPROVE_NUDGE_BUDGET_S:
+                    approve_candidates.append((appliance, discovered_row))
+            else:
+                unapproved_since.pop(appliance, None)
+
+        if approve_candidates:
+            group_tree = io.call(STAGE, "orch", "GET", "/gms/group")
+            group_node = orch_group._find_group(
+                group_tree, ctx.title, orch_group.GROUP_PARENT_ID)
+            if group_node is None:
+                raise ValueError(
+                    f"preconfig convergence fallback cannot approve: group "
+                    f"{ctx.title!r} is absent from the group tree readback"
+                )
+            group_id = str(group_node.get("id"))
+            site = ctx.manifest.get("site") or {}
+            for appliance, discovered_row in approve_candidates:
+                discovery_id = discovered_row.get("id")
+                if discovery_id is None:
+                    raise ValueError(
+                        f"preconfig convergence fallback cannot approve "
+                        f"{appliance}: tagged discovered row has no id"
+                    )
+                orch_group._approve_with_settle(
+                    io, appliance, tags[appliance], discovery_id, group_id,
+                    site.get("lat"), site.get("lng"))
+                explicitly_approved.add(appliance)
+
+        # Approval may have happened above, but nePk is deliberately never
+        # trusted from its response (live approve replies/list rows can omit
+        # it).  Join the appliance tree by the box's current/default hostname.
+        for appliance in ctx.appliances:
+            row = staged_by_appliance[appliance]
+            if row is None or appliance not in explicitly_approved and \
+                    orch_group._match_discovered(approved_rows,
+                                                 tags[appliance]) is None:
+                continue
+            taskstatus = row.get("taskstatus")
+            try:
+                apply_started = float(taskstatus) >= 1
+            except (TypeError, ValueError):
+                apply_started = False
+            row_id = str(row.get("id"))
+            if apply_started or row_id in explicitly_applied_rows:
+                continue
+            identity_row = (orch_group._match_discovered(
+                approved_rows, tags[appliance]) or
+                orch_group._match_discovered(discovered_rows,
+                                             tags[appliance]))
+            current_hostname = _tree_field(
+                identity_row or {}, "hostName", "hostname")
+            lookup_names = {current_hostname.lower(),
+                            ctx.hostnames[appliance].lower()} - {""}
+            ne_pk = ""
+            for tree_row in tree:
+                if _tree_field(tree_row, "hostName", "hostname").lower() \
+                        in lookup_names:
+                    ne_pk = _tree_field(tree_row, "nePk", "nepk", "ne_pk")
+                    if ne_pk:
+                        break
+            if not ne_pk:
+                continue
+            io.call(
+                STAGE, "orch", "POST",
+                "/gms/appliance/preconfiguration/apply",
+                params={"preconfigId": row.get("id"), "nePk": ne_pk},
+                timeout=300.0,
+            )
+            explicitly_applied_rows.add(row_id)
+
         lagging: list[str] = []
+        in_flight: list[tuple[Appliance, str, dict[str, Any]]] = []
+        finished_unhealthy: list[tuple[Appliance, str, dict[str, Any]]] = []
         converged: dict[Appliance, dict[str, Any]] = {}
         for appliance in ctx.appliances:
             hostname = ctx.hostnames[appliance]
@@ -730,6 +843,14 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
             completion = row.get("completionstatus")
             row_ne = _staged_row_ne_pk(row)
             if taskstatus != 2 or completion is not True or not row_ne:
+                starttime = row.get("starttime")
+                endtime = row.get("endtime")
+                start_is_set = starttime not in (None, 0, "0", "")
+                end_is_set = endtime not in (None, 0, "0", "")
+                if taskstatus == 1 and start_is_set and not end_is_set:
+                    in_flight.append((appliance, hostname, row))
+                elif end_is_set:
+                    finished_unhealthy.append((appliance, hostname, row))
                 lagging.append(
                     f"{appliance} ({hostname}): staged row "
                     f"{row.get('id')!r} taskstatus={taskstatus!r} "
@@ -753,7 +874,32 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
             }
         if not lagging:
             break
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline and in_flight:
+            elapsed = now - deadline
+            if elapsed >= APPLY_FINISH_WAIT_S:
+                stuck = "; ".join(
+                    f"{appliance} ({hostname}): row {row.get('id')!r} "
+                    f"starttime={row.get('starttime')!r} "
+                    f"elapsed={elapsed:.1f}s"
+                    for appliance, hostname, row in in_flight
+                )
+                raise ValueError(
+                    f"preconfig apply still in-flight "
+                    f"{elapsed:.1f}s after the convergence budget "
+                    f"(backstop {APPLY_FINISH_WAIT_S:.0f}s) — {stuck}"
+                )
+        elif now >= deadline and finished_unhealthy:
+            unhealthy = "; ".join(
+                f"{appliance} ({hostname}): row {row.get('id')!r} "
+                f"endtime={row.get('endtime')!r} "
+                f"result={row.get('result')!r}"
+                for appliance, hostname, row in finished_unhealthy
+            )
+            raise ValueError(
+                "preconfig apply finished but is unhealthy — " + unhealthy
+            )
+        elif now >= deadline:
             raise ValueError(
                 f"preconfig convergence gate expired after "
                 f"{PRECONFIG_GATE_BUDGET_S:.0f}s ({attempts} iteration(s)) "
