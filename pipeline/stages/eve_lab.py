@@ -339,17 +339,20 @@ def _reap_orphan_nodes(ctx: Any, exec_fn: Any, scrub: Any) -> dict[str, Any]:
             f"-e {shlex.quote(ctx.name)} | grep -v grep")
     pids_of = f"{stem} | awk '{{print $2}}' | tr '\\n' ' '"
     script = (
-        f"P=({pids_of}); echo \"${{P}}\"; "
-        "[ -n \"${P// /}\" ] && kill -TERM ${P} 2>/dev/null; sleep 6; "
-        "Q=(" + pids_of + "); [ -n \"${Q// /}\" ] && kill -9 ${Q} "
-        "2>/dev/null; sleep 2; "
+        f"P=$({pids_of}); echo \"$P\"; "
+        '[ -n \"$P\" ] && kill -TERM $P 2>/dev/null; sleep 6; '
+        f"Q=$({pids_of}); "
+        '[ -n \"$Q\" ] && kill -9 $Q 2>/dev/null; sleep 2; '
         f"{stem} | wc -l"
     )
     _, out = exec_fn(script, timeout=60)
-    lines = [line for line in (out or "").splitlines() if line.strip()]
-    pids = [int(p) for p in (lines[0].split() if lines else []) if p.isdigit()]
-    remaining = int(lines[-1].strip()) if lines and \
-        lines[-1].strip().isdigit() else -1
+    lines = [line.strip() for line in (out or "").splitlines()]
+    # the LAST line is always the post-reap ``wc -l`` remainder; everything
+    # before it is the pid list (empty when nothing matched — a bare "0"
+    # from wc must never be read as pid 0, which would kill a process group)
+    remainder_line = lines[-1] if lines else ""
+    pids = [int(p) for p in " ".join(lines[:-1]).split() if p.isdigit()]
+    remaining = int(remainder_line) if remainder_line.isdigit() else -1
     detail = {"pids": pids, "count": len(pids), "remaining": remaining}
     if remaining != 0:
         raise ValueError(
