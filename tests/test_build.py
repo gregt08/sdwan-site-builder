@@ -211,12 +211,20 @@ def test_build_refuses_dhcp_wan_on_the_preconfig_lane(
     save(client, payload)
     install_stages(monkeypatch)
 
-    resp = client.post("/api/build", json={"code": "RVB1"})  # default lane
+    # a DRY run always renders (the button must work for a preview)
+    resp = client.post("/api/build", json={"code": "RVB1"})
+    assert resp.status_code == 200, resp.text
+    wait_build(client, resp.json()["build_id"])
+
+    # an EXECUTE run on the zero-touch lane is the refusal
+    resp = client.post("/api/build", json={"code": "RVB1", "execute": True})
     assert resp.status_code == 422, resp.text
     detail = resp.json()["detail"]
     assert "DHCP WAN" in detail and "lane=\"wizard\"" in detail, detail
     assert "Index 1 out of bounds" in detail, detail
 
+    # the wizard lane is not blocked (dry — an execute run would need the
+    # orch credentials, which the refusal above fires before on purpose)
     resp = client.post("/api/build", json={"code": "RVB1", "lane": "wizard"})
     assert resp.status_code == 200, resp.text
     wait_build(client, resp.json()["build_id"])
