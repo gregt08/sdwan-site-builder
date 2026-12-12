@@ -58,14 +58,19 @@ transport).
 
 **Console-read budgets (LIVE fixes, run 4ab5556e, 2026-12-12)** —
 ``show interfaces`` is a ~37 KB dump streaming at ~400 B/s (~90-100 s
-to arrive), so BOTH of its reads carry
-:data:`SHOW_INTERFACES_READ_TIMEOUT_S` (a 180 s safety cap) instead of
+to arrive), so BOTH of its reads run through :func:`_read_show`, a
+loop that spends :data:`SHOW_INTERFACES_READ_TIMEOUT_S` (a 180 s
+safety cap) as the REMAINING budget of each chunk instead of
 ``ecv_register``'s 20 s per-read budget: 20 s truncated the stream
 before the target blocks (16-20 KB in) and every target parsed as
-absent -> Unassigned -> the pool refusal.  And after EACH login the
-flow nudges and reads once (:func:`_drain_prompt`) so a console
+absent -> Unassigned -> the pool refusal.  After EACH login the flow
+also nudges and reads once (:func:`_drain_prompt`) so a console
 already sitting at ``#`` cannot hand the ``show interfaces`` read its
-residual prompt (live repro: a 19-byte, 0.0 s instant return).
+residual prompt (live repro: a 19-byte, 0.0 s instant return) — but
+the drain's own nudge then manufactures a SECOND prompt that survives
+the drain (runs 196a7580 / d390059d: the deterministic refusal again),
+which is why the show read is a LOOP that re-reads a prompt-only
+chunk until a real block header arrives.
 
 Fast path (re-run doctrine): the first ``show interfaces`` shows EVERY
 target already carrying a valid MAC -> zero writes, no ``write
@@ -136,9 +141,11 @@ REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
 #: banner).  Under that 20 s window the parse never saw the targets,
 #: defaulted all four to Unassigned and refused on the pool
 #: (``mac_assign set phase failed ... mgmt0=<no eth0 HW address>``).
-#: 180 s is only a SAFETY CAP: the read still TERMINATES at the final
-#: prompt (``silverpeak-xxxxxx #`` matches READ_PROMPTS' `` #``) the
-#: moment the dump is complete.
+#: 180 s is only a SAFETY CAP: :func:`_read_show` reads in chunks
+#: with ``timeout=remaining`` of this budget and returns the moment a
+#: real ``Interface <name> state`` header appears (that chunk ends at
+#: the output's own final prompt — ``silverpeak-xxxxxx #`` matches
+#: READ_PROMPTS' `` #``), so a complete dump never waits here.
 SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 
 #: [LIVE ground truth — fresh ec02 capture 2026-12-11] ``show
@@ -148,7 +155,11 @@ SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 #: The parser was originally calibrated against an IMAGINED header
 #: (``eth0`` / ``Interface: eth0`` at line start), which parsed ZERO
 #: blocks on the live box.
-_BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$")
+#: ``MULTILINE`` lets :func:`_read_show` ``search()`` the header
+#: ANYWHERE in a whole captured chunk (``match``/line-walking in
+#: :func:`_parse_show_interfaces` is unaffected: it matches one line
+#: at a time, where ``^``/``$`` still mean start/end of that line).
+_BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
 
 #: One indented ``HW address:`` field line inside a block — the value
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
@@ -245,9 +256,11 @@ def _read(session: Any, appliance: Appliance, port: int, phase: str,
     privileged, or an explicit landmark list such as the reboot banner).
 
     ``timeout`` is the CAP, not a wait: a read returns the moment a
-    landmark arrives, and only the ``show interfaces`` reads widen it
-    (:data:`SHOW_INTERFACES_READ_TIMEOUT_S`) — every other reply here
-    is short and keeps the shared 20 s budget.
+    landmark arrives, and only the ``show interfaces`` reads widen it —
+    :func:`_read_show` passes the REMAINING
+    :data:`SHOW_INTERFACES_READ_TIMEOUT_S` budget on each loop
+    iteration.  Every other reply here is short and keeps the shared
+    20 s budget.
     """
     try:
         return session.read_until_any(list(prompts), timeout)
@@ -271,11 +284,69 @@ def _drain_prompt(session: Any, appliance: Appliance, port: int,
     The bare-newline nudge reprints whatever the guest tty is at: on a
     fresh login it reprints the just-consumed prompt (one harmless
     extra roundtrip), on a stale-at-``#`` console it surfaces the
-    leftover prompt so THIS read consumes it and the ``show
-    interfaces`` read that follows starts clean.
+    leftover prompt so THIS read consumes it.
+
+    [LIVE — runs 196a7580 / d390059d] the drain alone is NOT enough:
+    its nudge MANUFACTURES a second prompt P2 while its read only
+    consumes P1 (FIFO), so P2 survives and the ``show interfaces``
+    read matches it instantly — a prompt-only chunk, parse ``{}``,
+    the deterministic pool refusal.  :func:`_read_show`'s loop is
+    what absorbs that survivor; the drain is kept because it still
+    removes the FIRST stale prompt and the scripts read for it.
     """
     _send(session, "", appliance, port, phase)
     _read(session, appliance, port, phase)
+
+
+def _read_show(session: Any, appliance: Appliance, port: int,
+               phase: str) -> str:
+    """ONE ``show interfaces`` read as a LOOP over prompt-bounded chunks.
+
+    [LIVE — runs 196a7580 / d390059d, the drain's off-by-one] the
+    drain is NOT sufficient on its own: on a console whose login left
+    prompt P1 pending, the drain's nudge makes the box print P2 and
+    the drain's read matches P1 (FIFO) — **P2 survives the drain**.
+    The ``show interfaces`` read that follows then matches P2
+    INSTANTLY: a prompt-only chunk, parsed to ``{}`` -> the same
+    deterministic pool refusal ("4 target(s) Unassigned ... but the
+    eth0 eth1 eth2 eth3 HW-address pool is not positionally usable"),
+    run after run.
+
+    So a read of THIS command is a loop, not one call:
+
+    - each iteration reads with ``timeout=remaining`` of the single
+      :data:`SHOW_INTERFACES_READ_TIMEOUT_S` budget (the live stream
+      is ~37 KB at ~400 B/s ≈ 90-100 s), accumulating chunks;
+    - a chunk with NO block header is stale (a prompt) — loop and read
+      again from the same stream, no re-send: the box has already
+      printed the command's output after the stray prompt;
+    - return as soon as :data:`_BLOCK_RE` hits anywhere in the
+      accumulated text: a real block header means this chunk IS the
+      output, and it ends at the output's own final prompt, so it is
+      complete;
+    - budget expiry fails LOUDLY, phase- and box-naming, in the same
+      style as every other failure here.
+    """
+    deadline = time.monotonic() + SHOW_INTERFACES_READ_TIMEOUT_S
+    raw = ""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(
+                f"mac_assign {phase} phase failed for {appliance} "
+                f"(port {port}): `show interfaces` never returned an "
+                f"`Interface <name> state` block within "
+                f"{SHOW_INTERFACES_READ_TIMEOUT_S:.0f}s (only "
+                f"{len(raw)} byte(s) of prompt-only output arrived) — "
+                "the read loop re-reads a stale prompt chunk instead "
+                "of re-sending the command, so a console that only "
+                "ever answers prompts is stuck: check the appliance "
+                "console on the EVE host"
+            )
+        chunk = _read(session, appliance, port, phase, timeout=remaining)
+        raw += chunk
+        if _BLOCK_RE.search(raw):
+            return raw
 
 
 def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
@@ -368,8 +439,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
         # ---- ONE read: the pool AND every target's current state ----
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read(session, appliance, port, phase,
-                    timeout=SHOW_INTERFACES_READ_TIMEOUT_S)
+        raw = _read_show(session, appliance, port, phase)
         state = _parse_show_interfaces(raw, (*POOL_IFS, *targets))
         pool = [str(state.get(eth) or "") for eth in POOL_IFS]
         current = {t: str(state.get(t) or "") for t in targets}
@@ -466,8 +536,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read(session, appliance, port, phase,
-                    timeout=SHOW_INTERFACES_READ_TIMEOUT_S)
+        raw = _read_show(session, appliance, port, phase)
         after = _parse_show_interfaces(raw, targets)
         problems: list[str] = []
         for target in targets:
