@@ -94,7 +94,7 @@ FULL_PS_COMMAND = "ps -eo args | grep qemu_wrapper | grep -v grep || true"
 #: eve_lab.LABS_DIR, the node id from the node map (id 5 = the vEX in
 #: the ORO1 roster; SPR1's map is asserted per-test, never hardcoded).
 def wrapper_stop(node_id: int | str) -> str:
-    return (f"unl_wrapper -a stop -T 2 "
+    return (f"/opt/unetlab/wrappers/unl_wrapper -a stop -T 2 "
             f"-F /opt/unetlab/labs/Lab/SPR1.unl -D {node_id} -m 1")
 
 
@@ -292,7 +292,7 @@ class FakeSsh:
             # derives both the site-wide summary and the per-node
             # liveness verdict from this text client-side
             return 0, self.ps, ""
-        if command.startswith("unl_wrapper -a stop "):
+        if command.startswith("/opt/unetlab/wrappers/unl_wrapper -a stop "):
             return 0, "stopping node (fake)\n", ""   # reset landed
         if "qemu_wrapper" in command:
             for name, port in self.ports.items():
@@ -517,7 +517,7 @@ def test_execute_nodes_already_up_zero_start_calls(
     assert ssh.calls[0] == FULL_PS_COMMAND
     assert len(ssh.calls) == 4   # full-ps + one port grep per node
     # no phantom reset was needed: every node really is running
-    assert not any(c.startswith("unl_wrapper") for c in ssh.calls)
+    assert not any("unl_wrapper" in c for c in ssh.calls)
     detail = execute_detail(tmp_path)
     assert detail["started"] == []
     assert detail["already_running"] == ["ec01", "ec02", "vex"]
@@ -545,7 +545,7 @@ def test_process_line_alone_decides_liveness(
 
     assert result.ok, result.summary
     assert api.starts == []
-    assert not any(c.startswith("unl_wrapper") for c in ssh.calls)
+    assert not any("unl_wrapper" in c for c in ssh.calls)
     assert sleeps == []
     detail = execute_detail(tmp_path)
     assert detail["started"] == []

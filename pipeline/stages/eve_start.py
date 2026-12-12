@@ -148,8 +148,14 @@ def wrapper_stop_command(lab_path: str, node_id: Any) -> str:
     ``-T`` is the EVE tenant owning the lab on this host; the lab path
     comes from :data:`eve_lab.LABS_DIR` and ``node_id`` from the node
     map — node ids are NEVER hardcoded.
+
+    The path is FULL (live 2026-12-12, run f38671ba): a bare
+    ``unl_wrapper`` over the non-interactive ssh seam exits 127
+    ``command not found`` — that PATH lacks ``/opt/unetlab/wrappers`` —
+    while the same command with the canonical wrapper path exits 0 on
+    all three ORO1 nodes.
     """
-    return (f"unl_wrapper -a stop -T {WRAPPER_STOP_TENANT} "
+    return (f"/opt/unetlab/wrappers/unl_wrapper -a stop -T {WRAPPER_STOP_TENANT} "
             f"-F {shlex.quote(str(lab_path))} -D {node_id} "
             f"-m {WRAPPER_STOP_MODE}")
 
