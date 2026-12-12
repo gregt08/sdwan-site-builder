@@ -554,10 +554,9 @@ def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
             zip(HOSTNAMES, TAGS, ne_pks))
     ]
     approved = [
-        {"id": 71 + i, "nePk": ne_pk,
+        {"id": 71 + i, "approved": True,
          "applianceInfo": {"site": tag, "hostname": hostname}}
-        for i, (hostname, tag, ne_pk) in enumerate(
-            zip(HOSTNAMES, TAGS, ne_pks))
+        for i, (hostname, tag) in enumerate(zip(HOSTNAMES, TAGS))
     ]
     tree = [
         {"nePk": ne_pk, "hostName": hostname,
@@ -2401,6 +2400,38 @@ def test_gate_nudges_until_the_starving_row_applies(
                    if c["url"].endswith("/appliance/discovered")]
     assert len(nudge_reads) == 3
     assert sleeps == [ecv_register.PRECONFIG_GATE_INTERVAL_S]
+
+
+def test_gate_enrollment_ne_pk_comes_from_appliance_tree_live_shape(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[live run 2387dce] approved rows carry no identity keys; the
+    appliance tree's top-level nePk proves the applied row is enrolled."""
+    world = gate_world(ne_pks=("41.NE", "42.NE"))
+    assert all(not any(key in row for key in ("nePk", "nepk", "ne_pk",
+                                              "hostName", "site"))
+               for row in world["approved"])
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=gate_outcomes(ne_pks=("41.NE", "42.NE")))
+
+    assert result.ok, result.summary
+
+
+def test_gate_tree_without_applied_ne_pk_stays_lagging(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The membership rule remains strict when no enrolled tree row carries
+    the staged row's applied nePk, preserving the existing lag message."""
+    world = gate_world(ne_pks=("41.NE", "42.NE"))
+    tree = [dict(row) for row in world["tree"]]
+    tree[0].pop("nePk")
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=gate_outcomes(
+            ne_pks=("41.NE", "42.NE"), tree=tree))
+
+    assert result.ok is False
+    assert "staged row applied nePk 41.NE is not in the approved list yet" \
+        in result.summary
 
 
 def test_gate_starvation_explicitly_approves_then_applies_once(

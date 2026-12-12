@@ -710,15 +710,18 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
         # 3) the approved list (the autoApply approves in one motion)
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
-        approved_ne = set()
-        for row in approved_rows:
-            for key in ("nePk", "nepk", "ne_pk"):
-                value = row.get(key)
-                if value is not None and str(value).strip():
-                    approved_ne.add(str(value).strip())
         # 4) the appliance tree (hostname / site / IP / version readbacks)
         tree = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
+        # [live run 2387dce, 2026-12-12 04:23:11Z] approved-list
+        # rows have no nePk/hostName/site fields; enrollment identity lives
+        # on the appliance tree.  The approved list remains authoritative
+        # for the tag-based already-approved gate above/below, while this set
+        # proves the staged row's applied nePk is an enrolled appliance.
+        approved_ne = {
+            ne_pk for tree_row in tree
+            if (ne_pk := _tree_field(tree_row, "nePk", "nepk", "ne_pk"))
+        }
 
         # Decide every fallback from the four readbacks above.  Group-tree
         # lookup is itself a final read gate and occurs only when an approve
