@@ -582,6 +582,9 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "use_default_account": USE_DEFAULT_ACCOUNT,
         "bandwidth_level": _license_bandwidth_level(tier.get("bandwidth")),
         "license_tier_display": str(tier.get("display") or ""),
+        "advanced_security_license": bool(
+            ctx.manifest.get("advanced_security_license")
+        ),
         "boost": BOOST,
     }
 

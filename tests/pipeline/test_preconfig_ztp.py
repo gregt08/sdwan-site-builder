@@ -329,8 +329,14 @@ def test_rendered_yaml_is_valid_and_shaped(
     assert "segmentLocalRoutes" not in doc
     assert "localRoutes" not in doc  # top-level form deliberately unused
     licensing = doc["ecLicensing"]
-    assert licensing == {"useDefaultAccount": True, "bandwidthLevel": "unlimited",
-                         "boost": 0}
+    assert licensing == {
+        "useDefaultAccount": True,
+        "bandwidthLevel": "unlimited",
+        "boost": 0,
+        "ecFeatureLicenses": [
+            {"featureKey": "adv_sec_unlimited", "featureEnable": True},
+        ],
+    }
 
 
 @pytest.mark.parametrize(
@@ -346,6 +352,23 @@ def test_license_bandwidth_uses_closest_documented_value(
                                       "bandwidth": bandwidth})
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
     assert doc["ecLicensing"]["bandwidthLevel"] == expected
+
+
+@pytest.mark.parametrize(
+    "enabled,expected",
+    [
+        (True, [{"featureKey": "adv_sec_unlimited", "featureEnable": True}]),
+        (False, None),
+    ],
+)
+def test_advanced_security_feature_license_render(
+    enabled: bool, expected: list[dict[str, Any]] | None,
+) -> None:
+    ctx = make_ctx(advanced_security_license=enabled)
+    licensing = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01")
+    )["ecLicensing"]
+    assert licensing["ecFeatureLicenses"] == expected
 
 
 # ------------------------------------------- Edge HA haConfig (2026-12-09)
