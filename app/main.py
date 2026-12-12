@@ -603,7 +603,11 @@ def api_start_build(payload: BuildRequest) -> Any:
     # fails with haConfig, and every static variant is green).  Refuse the
     # lane/wrong pair HERE — with the lane that works — instead of letting a
     # cold build burn on the orch's apply.
-    if (lane == "preconfig_ztp"
+    # Only a REAL execute run is refused: a dry run renders artifacts and
+    # never calls the orchestrator, so previewing a DHCP site on the ZT lane
+    # must stay possible (blocking it made the Build button look broken).
+    if (payload.execute
+            and lane == "preconfig_ztp"
             and str(manifest.get("deployment_type") or "") != "standalone"
             and _has_dhcp_wan(manifest)):
         raise HTTPException(
