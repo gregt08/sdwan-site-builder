@@ -1102,13 +1102,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             io.call(STAGE, "orch", "GET", "/appliance"))
         enrolled_pending = []
         for appliance in pending:
-            hostname = ctx.hostnames[appliance].lower()
-            ne_pk = ctx.ne_pk(appliance)
-            if any(
-                _tree_field(row, "hostName", "hostname").lower() == hostname
-                or _tree_field(row, "nePk", "nepk", "ne_pk") == ne_pk
-                for row in tree_rows
-            ):
+            if any(orch_group.tree_row_is_ours(ctx, row, appliance)
+                   for row in tree_rows):
                 enrolled_pending.append(appliance)
         if enrolled_pending:
             names = ", ".join(

@@ -647,19 +647,19 @@ def _tree_field(row: dict[str, Any], *keys: str) -> str:
 
 def _enrolled_appliances(ctx: BuildContext, tree_payload: Any
                          ) -> set[Appliance]:
-    """Boxes present in the appliance tree by hostname or planned nePk."""
+    """Boxes present in the appliance tree as OURS (site-scoped).
+
+    Delegates to ``orch_group.tree_row_is_ours``: hostname is authoritative
+    and a planned nePk only counts for a row that carries no site or our
+    own code — the default guess ``19.NE`` belongs to another site, and
+    matching it once skipped this stage's console work entirely.
+    """
     rows = orch_group._discovered_rows(tree_payload)
-    found: set[Appliance] = set()
-    for appliance in ctx.appliances:
-        hostname = ctx.hostnames[appliance].lower()
-        planned_ne_pk = ctx.ne_pk(appliance)
-        if any(
-            _tree_field(row, "hostName", "hostname").lower() == hostname
-            or _tree_field(row, "nePk", "nepk", "ne_pk") == planned_ne_pk
-            for row in rows
-        ):
-            found.add(appliance)
-    return found
+    return {
+        appliance for appliance in ctx.appliances
+        if any(orch_group.tree_row_is_ours(ctx, row, appliance)
+               for row in rows)
+    }
 
 
 # ------------------------------------------------------------- execute
