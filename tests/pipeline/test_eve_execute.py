@@ -195,7 +195,7 @@ class _FakeSession:
         eve = self._eve
         if command.startswith("ps aux"):
             return 0, f"{eve.running}\n", ""
-        if command.startswith("P=("):
+        if command.startswith("P=$("):
             # orphan reaper: first line = pids killed, last = remainder
             pids = " ".join(str(900000 + i) for i in range(eve.running))
             rest = 0 if eve.reap_ok else eve.running
@@ -742,8 +742,8 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
         "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l")
     assert exec_cmds[1] == f"test -f {REMOTE}"
     reaper = exec_cmds[2]
-    assert reaper.startswith("P=(")
-    assert "kill -TERM ${P}" in reaper and "kill -9 ${Q}" in reaper
+    assert reaper.startswith("P=$(")
+    assert "kill -TERM $P" in reaper and "kill -9 $Q" in reaper
     assert "-e SPR1 -e Spring-Taylor" in reaper
     # upload path unchanged: probe(absent) -> mv -> perms -> sha readback
     assert f"test -f {REMOTE}" in exec_cmds[3:]
