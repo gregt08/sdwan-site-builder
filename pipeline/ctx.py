@@ -242,6 +242,13 @@ class BuildContext:
     )
     mist_base: str = MIST_BASE
 
+    #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this
+    #: run was loaded from (None for CLI/fixture runs).  A stage that
+    #: reconciles an operator-entered value against live truth (mist_site's
+    #: appliance deviceIds) persists the correction here, so the site record
+    #: stops lying and the next run needs no rescue.
+    manifest_path: Path | None = None
+
     # ---------------------------------------------------------- derived
     @property
     def appliances(self) -> list[Appliance]:
@@ -540,6 +547,7 @@ class BuildContext:
         ne_pk_start: int | None = None,
         wan_links: tuple[WanLink, ...] | None = None,
         ha_links: tuple[HaLink, ...] | None = None,
+        manifest_path: str | Path | None = None,
     ) -> "BuildContext":
         """Build the context from a validated (or app-exported) manifest."""
         from .manifest import normalize  # local: avoid import cycle at module load
@@ -576,6 +584,8 @@ class BuildContext:
             kwargs["wan_links"] = _wan_links_from_interfaces(data)
         if ha_links is not None:
             kwargs["ha_links"] = ha_links
+        if manifest_path is not None:
+            kwargs["manifest_path"] = Path(manifest_path)
         return cls(**kwargs)
 
 

@@ -82,7 +82,10 @@ JSON steps.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -690,6 +693,59 @@ def _scrub_apply_error(exc: HttpCallError, code: str, io: StageIO,
     return type(exc)(text.replace(code, "***"))
 
 
+def _persist_device_ids(ctx: BuildContext,
+                        macs: dict[str, str | None]) -> dict[str, Any]:
+    """Persist reconciled Mist ``deviceId``\\ s back into the saved manifest.
+
+    [2026-12-12, zero-touch doctrine] an operator-entered ``appliance_macs``
+    value drifts the moment a box is rebuilt (new vNIC MACs land in the
+    appliance's own Mist report), and every later run then carries a lie
+    that only ``_execute``'s live-deviceId rescue papers over.  When a run
+    reconciles a different deviceId, the SITE RECORD is corrected here —
+    atomically, touching only ``appliance_macs`` entries for the appliances
+    this run actually owns, so a concurrent edit's other fields survive.
+
+    Never fails a build: no path (CLI/fixture run), an unreadable file, or
+    an unwritable directory is recorded as a skip.  The build's own truth
+    (this run's live deviceIds) already drove the stage; this is bookkeeping.
+    """
+    path = ctx.manifest_path
+    if path is None:
+        return {"skipped": "no saved manifest path for this run"}
+    stored_macs = ctx.manifest.get(_APPLIANCE_MACS_KEY) or {}
+    updates: dict[str, str] = {}
+    for app, mac in macs.items():
+        live = _mac12(mac)
+        if live and _mac12(stored_macs.get(app)) != live:
+            updates[app] = live
+    detail: dict[str, Any] = {"path": str(path), "updated": updates}
+    if not updates:
+        detail["skipped"] = "saved manifest already carries every live deviceId"
+        return detail
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(stored, dict):
+            raise ValueError("manifest is not a JSON object")
+    except (OSError, ValueError) as exc:
+        detail["skipped"] = f"manifest unreadable: {type(exc).__name__}"
+        return detail
+    merged = dict(stored.get(_APPLIANCE_MACS_KEY) or {})
+    merged.update(updates)
+    stored[_APPLIANCE_MACS_KEY] = merged
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                   prefix=f".{path.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(stored, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        detail["skipped"] = f"manifest not writable: {type(exc).__name__}"
+        return detail
+    detail["verified"] = True
+    return detail
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 7); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -966,6 +1022,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "guesses a MAC (skill rule 8)"
         )
 
+    # ---- persist the reconciled deviceIds into the saved manifest ------
+    # [2026-12-12] the site RECORD is corrected, not just the run: a box
+    # rebuilt in EVE gets new vNIC MACs, so an operator-entered
+    # ``appliance_macs`` entry drifts and every later run would open on a
+    # stale value the live-deviceId rescue has to paper over.  Never fails
+    # the build (bookkeeping only) — see _persist_device_ids.
+    writeback_detail = _persist_device_ids(ctx, macs)
+
     # ---- inventory assign gate (bounded phone-home settle-poll) -------
     deadline = time.monotonic() + MIST_PHONE_HOME_BUDGET_S
     inv_rows: list[dict[str, Any]] = []
@@ -1043,6 +1107,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "ecv_enable": ecv_detail,
         "registration": registration_detail,
         "mist_device_ids": mac_detail,
+        "manifest_writeback": writeback_detail,
         "inventory": inventory_detail,
         "vex": {
             "outbound_fetch": {
@@ -1086,6 +1151,11 @@ def _execute_summary(detail: dict[str, Any]) -> str:
             f"assigned (no PUT)"
         )
     parts.append("vEX adoption stays runbook-only")
+    writeback = detail.get("manifest_writeback") or {}
+    if writeback.get("updated"):
+        parts.append(
+            "manifest: saved reconciled deviceId(s) for "
+            + ", ".join(sorted(writeback["updated"])))
     return "; ".join(parts)
 
 
