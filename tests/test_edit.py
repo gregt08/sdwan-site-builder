@@ -268,11 +268,8 @@ def test_edit_interface_mode_keeps_own_lan(client: TestClient):
         {"name": "lan0", "role": "lan", "vlan": 40,
          "cidr": "192.168.40.0/24", "dhcp": False, "gateway": None,
          "label": "", "vrrp": True, "vip": ""},
-        # [2026-12-12] a DHCP WAN is legal ONLY standalone (the orch's
-        # edge-HA apply cannot index an address-less interface) — this
-        # round-trip site is edge_ha, so the WAN carries a real subnet.
         {"name": "wan0", "role": "wan", "vlan": 92,
-         "cidr": "192.168.92.0/24", "dhcp": False, "gateway": None,
+         "cidr": "", "dhcp": True, "gateway": None,
          "label": "LOCAL_INET", "vrrp": False, "vip": ""},
     ]
     base.pop("vrrp", None)

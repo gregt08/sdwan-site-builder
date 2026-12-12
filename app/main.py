@@ -469,6 +469,22 @@ def _execute_env_check() -> None:
         ) from None
 
 
+def _has_dhcp_wan(manifest: dict[str, Any]) -> bool:
+    """True when any WAN interface row in the manifest asks for DHCP.
+
+    Used to keep a DHCP WAN off the zero-touch preconfig lane: the
+    orchestrator's preconfig HA apply indexes ADDRESSED interfaces and dies
+    with "Index 1 out of bounds for length 1" on an address-less WAN.  The
+    wizard lane carries the live-calibrated dhcpv4 shape and is fine.
+    """
+    for row in manifest.get("interfaces") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("role") or "") == "wan" and row.get("dhcp"):
+            return True
+    return False
+
+
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
     """Pre-flight the chunk-3 tag contract (issue #33 app follow-up).
 
@@ -576,6 +592,33 @@ def api_start_build(payload: BuildRequest) -> Any:
     # same lane": the zero-touch lane is the default everywhere; the
     # ALP1 run silently built wizard-lane and staged no preconfig).
     lane = payload.lane or str(manifest.get("deployment_lane") or "preconfig_ztp")
+    # [Greg 2026-12-12, "the other sites are set to DHCP"] A DHCP WAN is
+    # the normal shape for the hand-built lab sites, and it works through
+    # the WIZARD lane (orch_deploy carries a live-calibrated dhcpv4 WAN
+    # shape).  It does NOT work through the zero-touch preconfig lane: the
+    # orchestrator's preconfig apply dies with
+    #   "Failed to apply deployment : Index 1 out of bounds for length 1"
+    # because its HA engine indexes ADDRESSED interfaces and a DHCP WAN has
+    # none (proved live on ALP1-EC01: identical row applies green standalone,
+    # fails with haConfig, and every static variant is green).  Refuse the
+    # lane/wrong pair HERE — with the lane that works — instead of letting a
+    # cold build burn on the orch's apply.
+    if (lane == "preconfig_ztp"
+            and str(manifest.get("deployment_type") or "") != "standalone"
+            and _has_dhcp_wan(manifest)):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "a DHCP WAN cannot be provisioned by the preconfig_ztp "
+                "(zero-touch) lane on an edge-HA/traditional-HA site: the "
+                "orchestrator's preconfig apply fails with \"Failed to "
+                "apply deployment : Index 1 out of bounds for length 1\" "
+                "because its HA engine indexes addressed interfaces. "
+                "Build this site with lane=\"wizard\" (the lane the "
+                "hand-built sites use), or give the WAN a cidr with "
+                "per-appliance IPs and a next-hop"
+            ),
+        )
     # Execute pre-flight: AFTER the site resolves (a bad code is a 404
     # whatever the mode) and BEFORE a thread is spawned, so a missing
     # credential or a missing appliance tag never reaches run_build (env

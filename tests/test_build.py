@@ -193,6 +193,35 @@ def test_build_runs_real_pipeline_dry_run(client: TestClient,
     assert (tmp_path / "builds" / f"{started['build_id']}.json").is_file()
 
 
+def test_build_refuses_dhcp_wan_on_the_preconfig_lane(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Greg 2026-12-12] DHCP WANs are the normal hand-built shape and work
+    through the WIZARD lane, but the zero-touch preconfig lane's orch apply
+    dies on them ("Index 1 out of bounds for length 1").  The build request
+    must say so instead of burning a cold build — and must accept the same
+    site on the wizard lane."""
+    payload = site()
+    payload["deployment_type"] = "edge_ha"
+    payload["interfaces"] = [
+        {"role": "lan", "vlan": 40, "cidr": "192.168.40.0/24", "dhcp": False,
+         "vrrp": True, "vip": "192.168.40.1", "label": "", "name": "lan0"},
+        {"role": "wan", "vlan": 92, "cidr": "", "dhcp": True,
+         "label": "LOCAL_INET", "vrrp": False, "vip": "", "name": "wan0"},
+    ]
+    save(client, payload)
+    install_stages(monkeypatch)
+
+    resp = client.post("/api/build", json={"code": "RVB1"})  # default lane
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "DHCP WAN" in detail and "lane=\"wizard\"" in detail, detail
+    assert "Index 1 out of bounds" in detail, detail
+
+    resp = client.post("/api/build", json={"code": "RVB1", "lane": "wizard"})
+    assert resp.status_code == 200, resp.text
+    wait_build(client, resp.json()["build_id"])
+
+
 def test_build_by_index_and_lane_override(client: TestClient,
                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """{index} resolves like GET /api/sites; lane selects the stage set."""
