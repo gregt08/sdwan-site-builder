@@ -25,7 +25,12 @@ Covers the chunk-11 acceptance criteria:
 4. console_plan execute keeps ``calls: []`` (no calls key) and its
    summary says "runbook only";
 5. dry-run parity — checklist artifact + summary byte-identical to the
-   pre-execute era, zero calls, no verify-execute.json.
+   pre-execute era, zero calls, no verify-execute.json;
+6. the overlay-association SETTLE (live 2026-12-12, ORO1 db8f1479):
+   an incomplete first read followed by a complete one passes after N
+   polls (interval neutralized by an autouse fixture), and a read that
+   never completes fails only on BUDGET EXPIRY, naming the overlay ids
+   and nePks still missing.
 
 No env VALUE is ever printed; fake tokens are obvious placeholders.
 """
@@ -80,6 +85,38 @@ MAC01, MAC02 = "5c5c45dd0001", "5c5c45dd0002"
 
 
 # ------------------------------------------------------------- fixtures
+@pytest.fixture(autouse=True)
+def _no_real_overlay_settle_sleep(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neutralize verify's overlay-settle cadence for THIS module.
+
+    ``OVERLAY_SETTLE_INTERVAL_S`` is the 25 s re-read gap the live lane
+    uses between association polls; every test here scripts the replies,
+    so no test ever needs to wait real seconds for a poll.  Tests that
+    care about the cadence restore the real constant themselves (against
+    a fake clock) before reading it back.
+    """
+    monkeypatch.setattr(verify, "OVERLAY_SETTLE_INTERVAL_S", 0.0)
+
+
+class FakeSettleClock:
+    """Stand-in for the ``time`` module inside verify's overlay settle.
+
+    ``monotonic()`` only advances when the loop sleeps, so a 600 s
+    budget at a 25 s cadence costs ZERO real seconds — the budget
+    arithmetic and the poll count stay exactly what the live lane runs.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
 def spring_manifest(**overrides: Any) -> dict[str, Any]:
     """Spring-Taylor shaped manifest (the chunk-4/6/7 spec) + the
     execute-only mappings verify's Mist checks consume."""
@@ -513,6 +550,97 @@ def test_execute_unmatched_region_pk_is_a_fail(tmp_path: Path) -> None:
     failed = next(c for c in detail["checks"]
                   if c["id"] == "orch-group-region")
     assert failed["observed"]["regions"]["19.NE"] is None
+
+
+# -------------------------------------------------- overlay settle gates
+def test_execute_overlay_settle_polls_until_associated(
+        tmp_path: Path) -> None:
+    """[Live 2026-12-12, ORO1 build db8f1479] the FIRST association read
+    is incomplete (the orch is still building the ``<CODE>_gtwan``
+    location and its IPsec tunnels asynchronously) and the next read is
+    complete: the check PASSES after N polls — same assertion, one extra
+    GET — and the detail records the poll count and elapsed seconds."""
+    ctx = make_ctx()
+    assert ctx.is_edge_ha
+    base = verify_outcomes(ctx)
+    # overlay '5' still missing BOTH site nePks on the first read
+    partial = ok({oid: (list(ctx.ne_pks) + ["10.NE"] if oid != "5"
+                        else ["10.NE"])
+                  for oid in orch_extras.OVERLAY_IDS})
+    # the overlay outcome sits at index 5 (4 reconcile/group/region
+    # reads + the cluster read) — splice the partial read in FRONT of it
+    outcomes = base[:5] + [partial, base[5]] + base[6:]
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    expected = edge_ha_dispatch(ctx)
+    expected = expected[:5] + [OVERLAY_URL, OVERLAY_URL] + expected[6:]
+    assert [(call["method"], call["url"]) for call in fake.seen] == \
+        [("GET", url) for url in expected]
+    assert [call["url"] for call in fake.seen].count(OVERLAY_URL) == 2
+
+    tunnels = next(c for c in verify_detail(tmp_path)["checks"]
+                   if c["id"] == "orch-tunnels")
+    assert tunnels["status"] == "pass"
+    observed = tunnels["observed"]
+    assert observed["settle_polls"] == 2
+    assert observed["missing_overlays"] == {}          # settled, not loosened
+    assert observed["site_pks_associated_per_overlay"] == \
+        {oid: 2 for oid in ("1", "2", "3", "4", "5")}
+    # the autouse fixture neutralized the cadence: no real seconds spent
+    assert observed["settle_budget_s"] == verify.OVERLAY_SETTLE_BUDGET_S
+    assert 0.0 <= observed["settle_elapsed_s"] < 1.0
+
+
+def test_execute_overlay_settle_budget_expiry_names_missing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read that NEVER completes fails only when the settle budget
+    expires — the assertion is untouched (still every site nePk in every
+    overlay id) and the failure names the overlay ids and the nePks
+    still missing from each of them."""
+    ctx = make_ctx()
+    assert ctx.is_edge_ha
+    base = verify_outcomes(ctx)
+    never = ok({oid: ["10.NE"] for oid in orch_extras.OVERLAY_IDS})
+    # the real cadence (the autouse fixture neutralized it to 0) against
+    # a fake clock: the budget decides the poll count, zero real seconds
+    monkeypatch.setattr(verify, "OVERLAY_SETTLE_INTERVAL_S", 25.0)
+    monkeypatch.setattr(verify, "time", FakeSettleClock())
+    polls = int(verify.OVERLAY_SETTLE_BUDGET_S
+                // verify.OVERLAY_SETTLE_INTERVAL_S) + 1
+    outcomes = base[:5] + [never] * polls + base[6:]
+    fake = FakeTransport().add(*outcomes)
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok is False
+    assert fake.outcomes == []
+    # one GET per poll, then the remaining checks still ran
+    assert [call["url"] for call in fake.seen].count(OVERLAY_URL) == polls
+    assert len(fake.seen) == len(edge_ha_dispatch(ctx)) + polls - 1
+
+    checks = {c["id"]: c for c in verify_detail(tmp_path)["checks"]}
+    tunnels = checks["orch-tunnels"]
+    assert tunnels["status"] == "fail"
+    observed = tunnels["observed"]
+    assert observed["settle_polls"] == polls
+    assert observed["settle_budget_s"] == 600.0
+    assert observed["settle_elapsed_s"] == 600.0        # fake-clock elapsed
+    # the failure names EVERY still-missing overlay id and its nePks
+    assert observed["missing_overlays"] == {
+        oid: ["19.NE", "20.NE"] for oid in ("1", "2", "3", "4", "5")}
+    assert observed["site_pks_associated_per_overlay"] == \
+        {oid: 0 for oid in ("1", "2", "3", "4", "5")}
+    # the stage kept collecting: every other check still reported
+    assert result.summary == (
+        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "FAILED: orch-tunnels")
+    assert checks["orch-ids-state"]["status"] == "pass"
+    assert checks["mist-site-readback"]["status"] == "pass"
+    assert verify_detail(tmp_path)["get_only"] is True
 
 
 # -------------------------------------------------- loud refusal pattern
