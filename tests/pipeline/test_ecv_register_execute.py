@@ -1478,6 +1478,122 @@ def test_login_rejection_stops_after_two_attempts(
     no_secrets_anywhere(result.summary, json.dumps(io.calls))
 
 
+# ------------------------------------- transient console-state retry
+class BuildTextSession:
+    """[LIVE run 7ec22e73, 2026-12-13 00:46:02] the post-reboot
+    transition console: the first read still answers ``login:``, then
+    the box prints BUILD TEXT instead of ``Password:`` — no prompt, no
+    output, the whole 20 s gone (the live tail)."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.closed = False
+        self.reads = 0
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        return self.read_until_any([pattern], timeout)
+
+    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        self.reads += 1
+        if "login:" in patterns:
+            return "Spring-Taylor-ecv01 login:"
+        raise TimeoutError(
+            f"console never showed {patterns!r} within 20s "
+            "(last output: \"1-dev 2026-09-27 12:22:16 x86_64\\r\\n"
+            "sptest@ecos-build-2:unknown'\\r\\n\\n\")")
+
+    def send_line(self, text: str) -> None:
+        self.sent.append(text)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TransientThenReadyConsole(FakeConsole):
+    """First open of a transient port -> the build-text session; every
+    LATER open -> that port's scripted session on a FRESH console."""
+
+    def __init__(self, scripts: dict[int, list[str]],
+                 transient_ports: tuple[int, ...] = ()) -> None:
+        super().__init__(scripts)
+        self.transient_ports = tuple(transient_ports)
+
+    def __call__(self, host: str, port: int, *,
+                 connect_timeout: float = 10.0) -> Any:
+        port = int(port)
+        self.opens.append((host, port))
+        if port in self.transient_ports and sum(
+                1 for _h, p in self.opens if p == port) == 1:
+            session: Any = BuildTextSession()
+        else:
+            session = FakeSession(list(self.scripts[port]))
+        self.sessions.append(session)
+        return session
+
+
+def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[LIVE — run 7ec22e73, 00:46:02] attempt 1 meets the box's
+    post-reboot transition (``login:`` visible, then BUILD TEXT where
+    ``Password:`` should be) — a transient console STATE, so the login
+    re-opens the console FRESH and attempt 2 completes the ladder and
+    the registration proceeds.  A CREDENTIAL rejection is never retried
+    by that budget: the ladder keeps its own stop-after-two doctrine
+    and the transient counter adds ZERO opens."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+
+    # ---- attempt 1 transient (build text), attempt 2 fresh + ready --
+    fake = FakeTransport().add(*happy_outcomes())
+    console = TransientThenReadyConsole(
+        {NODE_PORTS["Spring-Taylor-ecv01"]:
+         fresh_console_script("ecv01", "SPR1-EC01"),
+         NODE_PORTS["Spring-Taylor-ecv02"]:
+         fresh_console_script("ecv02", "SPR1-EC02")},
+        transient_ports=(NODE_PORTS["Spring-Taylor-ecv01"],))
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    # the retry happened: ecv01 was opened TWICE (fresh open per
+    # attempt), ecv02 once
+    assert sum(1 for _h, p in console.opens
+               if p == NODE_PORTS["Spring-Taylor-ecv01"]) == 2
+    assert sum(1 for _h, p in console.opens
+               if p == NODE_PORTS["Spring-Taylor-ecv02"]) == 1
+    # the failed session was closed BEFORE the fresh one was opened
+    assert console.sessions[0].closed is True
+    # exactly one LOGIN_RETRY_INTERVAL_S between the two attempts
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    assert "registered on console" in result.summary
+    detail = execute_detail(tmp_path)
+    assert all(entry["registered"] is True
+               for entry in detail["appliances"])
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+    # ---- a CREDENTIAL rejection is NEVER retried by that budget -----
+    sleeps.clear()
+    rejecting = FakeConsole(reject=True)
+    install_seams(monkeypatch, console=rejecting)
+    fake2 = FakeTransport().add(ok(portal_config()), ok([]))
+    io2 = make_io(tmp_path, fake2)
+    result2 = ecv_register.run(make_ctx(), io2)
+
+    assert result2.ok is False
+    assert result2.summary.startswith("ValueError:")
+    assert "failed after 2 attempts" in result2.summary
+    assert "admin/admin" in result2.summary
+    assert "NO other credential" in result2.summary
+    # the ladder's OWN two attempts (the unchanged stop-after-two
+    # doctrine): the transient budget (LOGIN_ATTEMPTS) adds ZERO
+    # opens — a wrong password never reaches a third attempt, and the
+    # 5 s transient interval is never spent on it.
+    assert len(rejecting.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 0
+    no_secrets_anywhere(result2.summary, json.dumps(io2.calls))
+
+
 def test_console_rejects_registration_line_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An 'Unrecognized command' reply to the registration line is a
