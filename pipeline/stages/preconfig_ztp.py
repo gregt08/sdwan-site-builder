@@ -296,12 +296,17 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     # [live 2026-12-08, Greg directive] the lab WAN bridge is SHARED
     # across site labs — the WAN side must DHCP, never pin a static.
     if getattr(primary, "dhcp", False):
+        # [Greg 2026-12-12, vendor doc + live validate probe] DHCP is the
+        # orchestrator DEFAULT for a WAN entry with no static address —
+        # rendering an explicit `addressingMode: dhcpv4` is what its HA
+        # apply index chokes on ("Index 1 out of bounds for length 1"), and
+        # the validator forbids ipAddressMask/nextHop beside it anyway.
+        # Omit the field: shape validates 200 and lets the HA block through.
         interfaces.append(_wan_interface(
             name=f"wan0.{primary.vlan}",
             ip_address_mask="",
             label=labels[0] if labels else "",
             next_hop="",
-            addressing_mode="dhcpv4",
             comment=f"WAN {labels[0]}" if labels else "WAN",
         ))
     else:
@@ -318,10 +323,11 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
         for position, label in enumerate(labels[1:], start=1):
             link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
             if getattr(link, "dhcp", False):
+                # same rule as the primary WAN: DHCP is the orchestrator
+                # default, so the explicit mode is omitted
                 interfaces.append(_wan_interface(
                     name=f"wan0.{link.vlan}",
                     ip_address_mask="", label=label, next_hop="",
-                    addressing_mode="dhcpv4",
                     comment=f"WAN {label}",
                 ))
             else:
