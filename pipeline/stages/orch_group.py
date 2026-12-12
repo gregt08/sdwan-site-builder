@@ -198,6 +198,42 @@ def _discovered_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def tree_row_is_ours(ctx: Any, row: Mapping[str, Any],
+                     appliance: str) -> bool:
+    """True when this ``/appliance`` row is OUR box (site-scoped identity).
+
+    Hostname is authoritative — it is rendered from the site name at
+    preconfig/registration.  A planned nePk is only a GUESS
+    (``BuildContext.ne_pk_start`` defaults to 19), so a nePk match counts
+    only when the row carries no site or our own site code.
+
+    [2026-12-12 live ALP1: the guesses ``19.NE``/``20.NE`` matched
+    Spring-Taylor's boxes, so ``mac_assign`` took its 'enrolled' fast path
+    for a lab that was not in the tree at all (no console MACs written) and
+    ``ecv_register`` then died on a registration inconsistency that never
+    existed.]
+    """
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, Mapping) else {}
+
+    def field(*keys: str) -> str:
+        for key in keys:
+            for source in (row, info):
+                value = source.get(key)
+                if value is not None and str(value).strip():
+                    return str(value).strip()
+        return ""
+
+    site = field("site").upper()
+    code = str(getattr(ctx, "code", "") or "").strip().upper()
+    if site and code and site != code:
+        return False
+    if field("hostName", "hostname").lower() == \
+            ctx.hostnames[appliance].lower():
+        return True
+    return field("nePk", "nepk", "ne_pk") == ctx.ne_pk(appliance)
+
+
 def _tag_of(row: Mapping[str, Any]) -> str:
     """Row tag under any of the known keys, normalized for matching.
 
