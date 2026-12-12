@@ -242,6 +242,15 @@ class BuildContext:
     )
     mist_base: str = MIST_BASE
 
+    #: [2026-12-12, Greg's ordering rule] tags whose ECOS MACs THIS RUN wrote
+    #: on the console and then rebooted.  A factory box phones home on its
+    #: first boot BEFORE the MAC write, so it registers under its pre-assignment
+    #: serial (tag already set); the write + reboot re-registers it under a NEW
+    #: serial.  The old discovery row can never be approved — the orch answers
+    #: ``Unable to Connect to the appliance null`` / 500 because that serial is
+    #: gone.  ``ecv_register`` reads this set and retires those stale rows.
+    mac_assigned_tags: set[str] = field(default_factory=set)
+
     #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this
     #: run was loaded from (None for CLI/fixture runs).  A stage that
     #: reconciles an operator-entered value against live truth (mist_site's

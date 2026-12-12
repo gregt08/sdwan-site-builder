@@ -1035,6 +1035,40 @@ def _execute(ctx: BuildContext, io: StageIO,
     # ---- R1: Cloud Portal account config (in-process only) -----------
     key, account, group = _portal_config(io)
 
+    # ---- R9a: retire PRE-ASSIGNMENT discovery rows (Greg 2026-12-12) ----
+    # A factory box phones home on its FIRST boot — before mac_assign wrote
+    # the ECOS MACs — carrying the site tag and the OLD serial.  The MAC
+    # write + reboot re-registers it under a NEW serial, so the old row can
+    # never be approved: the orch answers 500 / "Unable to Connect to the
+    # appliance null: null: null" and every poll burns its budget on a
+    # serial that no longer exists.  Retire exactly those rows: tag in this
+    # stage's set AND discovered BEFORE this stage began.  A warm box's row
+    # (mac_assign fast-pathed it, so its tag is not in the set) is never
+    # touched, and rows from other sites never match the tag.
+    retired_rows: dict[str, Any] = {}
+    fresh_after = time.time()
+    stale_tags = {tags[appliance] for appliance in ctx.appliances
+                  if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
+    if stale_tags:
+        for row in orch_group._discovered_rows(
+                io.call(STAGE, "orch", "GET", "/appliance/discovered")):
+            tag = _row_site(row)
+            if tag not in stale_tags:
+                continue
+            discovered_at = row.get("discoveredTime") or 0
+            try:
+                discovered_at = float(discovered_at)
+            except (TypeError, ValueError):
+                discovered_at = 0.0
+            if discovered_at >= fresh_after:
+                continue  # registered after the reboot: this is the live box
+            row_id = row.get("id")
+            if row_id is None:
+                continue
+            io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
+                    params={"id": row_id})
+            retired_rows[tag] = {"id": row_id, "serial": _row_serial(row)}
+
     # ---- R9 pre-check: discovery rows that already carry the tag ----
     # One GET up front (it triggers a server-side refresh — documented):
     # an appliance already discovered with its tag needs ZERO console
@@ -1259,6 +1293,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         },
         "appliances": [entries[appliance] for appliance in ctx.appliances],
         "denied_cleared": denied_cleared,
+        "stale_rows_retired": retired_rows,
         "discovery": {
             "precheck_rows": len(rows),
             "polls": attempts,
@@ -1806,6 +1841,13 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
                      "counted)")
     else:
         parts.append("every tag already in discovery (zero polls)")
+    retired = detail.get("stale_rows_retired") or {}
+    if retired:
+        parts.append(
+            "retired pre-assignment discovery row(s) (box had already "
+            "registered before its MAC write): " + ", ".join(
+                f"{tag} id {meta.get('id')} serial {meta.get('serial')}"
+                for tag, meta in sorted(retired.items())))
     cleared = detail.get("denied_cleared") or {}
     if cleared:
         parts.append("cleared denied row(s) blocking rediscovery: "

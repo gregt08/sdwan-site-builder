@@ -722,8 +722,15 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "state, zero console reads, zero writes)"),
             })
         else:
-            details.append(_assign_on_console(
-                ctx, appliance, host, ports[appliance], ledger, _adopt))
+            detail = _assign_on_console(
+                ctx, appliance, host, ports[appliance], ledger, _adopt)
+            if detail.get("rebooted") and detail.get("verified"):
+                # The box is now booting with its FINAL MACs and will register
+                # under a new serial: remember it so ecv_register retires the
+                # pre-assignment discovery row instead of approving a serial
+                # the box no longer has (Greg 2026-12-12).
+                ctx.mac_assigned_tags.add(ctx.expected_tags[appliance])
+            details.append(detail)
     return {
         "stage": STAGE,
         "site": ctx.code,
