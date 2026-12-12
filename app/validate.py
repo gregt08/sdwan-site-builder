@@ -382,6 +382,21 @@ def _validate_interfaces(
         # Issue #10/#17 rules, gated on the LIVE list exactly like the
         # wan_labels pair above (offline Orchestrator -> format check only).
         if iface.role == "wan":
+            # [Live 2026-12-12, ALP1] a DHCP WAN validates fine and applies
+            # green on a STANDALONE site, but edge-HA cannot take it: the
+            # deployment apply dies with "Index 1 out of bounds for length
+            # 1" (the HA engine indexes ADDRESSED interfaces, and a DHCP WAN
+            # has none).  Refuse it at save/validate instead of at a cold
+            # build's apply — the fix is a real cidr or a standalone site.
+            if iface.dhcp and not standalone:
+                msgs.append(
+                    f"{where}: a DHCP WAN cannot be used with an edge-HA "
+                    "deployment — the orchestrator's HA apply fails "
+                    "(\"Index 1 out of bounds for length 1\") because the HA "
+                    "engine indexes addressed interfaces. Give this WAN a "
+                    "cidr with per-appliance IPs and a next-hop, or make "
+                    "the site standalone"
+                )
             label = str(iface.label or "").strip()
             if not label:
                 msgs.append(f"{where}: WAN label is required")
