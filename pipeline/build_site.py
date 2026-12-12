@@ -226,7 +226,8 @@ def run_build(
         raise ValueError(f"deployment_lane: must be one of: {', '.join(LANES)}")
     manifest["deployment_lane"] = effective_lane
 
-    ctx = BuildContext.from_manifest(manifest, source_lab=source_lab)
+    ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
+                                     manifest_path=manifest_path)
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,
     # up front, from env — stages never read env themselves.  Missing
