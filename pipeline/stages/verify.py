@@ -45,6 +45,7 @@ Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping
 
 from ..ctx import BuildContext
@@ -91,6 +92,21 @@ STAGE = "verify"
 
 #: The org-wide HPE SSE association read (the ``orch-swg`` check).
 ASSOCIATION_PATH = "/thirdPartyServices/axis/applianceAssociation"
+
+#: [Live 2026-12-12, ORO1 build db8f1479] the ``orch-tunnels`` read of
+#: ``GET /gms/overlays/association`` came back EMPTY for overlay '5'
+#: immediately after the SSE stage, and the same overlay read 13 nePks
+#: seconds later — the orchestrator builds the ``<CODE>_gtwan`` location
+#: and its IPsec tunnels ASYNCHRONOUSLY (the ``swg_enable`` stage's own
+#: docstring), so a freshly-built site legitimately reads incomplete for
+#: minutes.  Verify therefore SETTLES on this one read: it re-reads until
+#: every site nePk shows in every overlay id, bounded by the budget
+#: below.  The assertion itself is unchanged (the same "every site pk in
+#: every overlay" gate) — only a single-shot read can no longer fail an
+#: otherwise-successful build.  Both knobs are module constants so tests
+#: can neutralize the cadence.
+OVERLAY_SETTLE_INTERVAL_S = 25.0   #: seconds between association re-reads
+OVERLAY_SETTLE_BUDGET_S = 600.0    #: ~10 minutes, then a legible fail
 
 
 def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
@@ -462,20 +478,51 @@ def _execute(ctx: BuildContext, io: StageIO,
     # section numbers are left as they were.
 
     # ---- 5. overlay association (tunnels gate) -------------------------
-    overlay_raw = _readable(_call(io, aggregate, "GET",
-                                  "/gms/overlays/association"),
-                            "/gms/overlays/association")
-    overlay_map = _overlay_map(overlay_raw)
+    # [Live 2026-12-12, ORO1 build db8f1479] the FIRST read came back
+    # empty for overlay '5' while the same overlay carried 13 nePks
+    # seconds later: the orch builds the <CODE>_gtwan location and its
+    # IPsec tunnels asynchronously (documented in swg_enable), so a
+    # freshly-built site legitimately reads incomplete for minutes.
+    # This is a SETTLE, not a loosening — the gate is still "every site
+    # nePk in EVERY overlay id", it just re-reads (GETs only) until the
+    # budget expires instead of failing a good build on one read.
+    settle_started = time.monotonic()
+    settle_polls = 0
+    missing_overlays: dict[str, list[str]] = {}
+    while True:
+        overlay_raw = _readable(_call(io, aggregate, "GET",
+                                      "/gms/overlays/association"),
+                                "/gms/overlays/association")
+        overlay_map = _overlay_map(overlay_raw)
+        missing_overlays = {
+            oid: [pk for pk in site_pks
+                  if pk not in overlay_map.get(oid, [])]
+            for oid in OVERLAY_IDS
+        }
+        missing_overlays = {oid: pks for oid, pks in missing_overlays.items()
+                            if pks}
+        settle_polls += 1
+        if not missing_overlays or (
+                time.monotonic() - settle_started
+                >= OVERLAY_SETTLE_BUDGET_S):
+            break
+        time.sleep(OVERLAY_SETTLE_INTERVAL_S)
+    settle_elapsed_s = time.monotonic() - settle_started
     overlay_observed = {
         oid: sum(1 for pk in site_pks if pk in overlay_map.get(oid, []))
         for oid in OVERLAY_IDS
     }
-    overlays_ok = all(count == len(site_pks)
-                      for count in overlay_observed.values())
+    overlays_ok = not missing_overlays
     record(
         "orch-tunnels", "pass" if overlays_ok else "fail",
         {"site_pks_associated_per_overlay": overlay_observed,
-         "site_pks": len(site_pks)},
+         "site_pks": len(site_pks),
+         "settle_polls": settle_polls,
+         "settle_elapsed_s": round(settle_elapsed_s, 1),
+         "settle_budget_s": OVERLAY_SETTLE_BUDGET_S,
+         # empty when settled; on expiry it names the overlay ids and
+         # the nePks still missing from each of them
+         "missing_overlays": missing_overlays},
     )
 
     # ---- 6. ids state (bucket + union gate) ----------------------------
