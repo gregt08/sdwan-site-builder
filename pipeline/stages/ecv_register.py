@@ -164,7 +164,24 @@ REGISTRATION_SETTLE_INTERVAL_S = 15.0
 #: naming the credential problem — never guess.
 CONSOLE_USER = "admin"
 CONSOLE_PASSWORD = "admin"
-LOGIN_ATTEMPTS = 2
+#: The factory-credential ladder's own bound (AC7, UNCHANGED): a
+#: rejection is retried ONCE, then the stage stops loudly.  A wrong
+#: password is NEVER retried by :data:`LOGIN_ATTEMPTS` below — no
+#: third attempt, no guessing, no other credential.
+FACTORY_ATTEMPTS = 2
+
+#: [LIVE — run 7ec22e73, 2026-12-13 00:46:02] bounded retry for the
+#: TRANSIENT no-prompt class only.  mac_assign PASSED end to end (both
+#: boxes: 4 writes, rebooted, verified) and ecv_register opened the
+#: SAME port 22 s later — right inside the box's post-reboot console
+#: transition (getty re-init / a second config-boot), where the console
+#: printed build/version text instead of a prompt and every prompt read
+#: timed out.  The box was probed stable at ``login:`` minutes later,
+#: so this is a transient console STATE, never a payload bug and never
+#: a credential verdict: each attempt re-opens the console FRESH and
+#: waits this long between attempts so a booting box can progress.
+LOGIN_ATTEMPTS = 4
+LOGIN_RETRY_INTERVAL_S = 5.0
 
 #: A fresh EC-V reports serial 000000000000 until the Cloud Portal
 #: assigns one at registration — such a row is SEEN but never usable
@@ -1218,11 +1235,8 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
-    session = None
+    session: Any = None
     try:
-        session, login_evidence, shell_prompt = _console_login(
-            host, port, appliance)
-
         def _pace() -> None:
             time.sleep(CONSOLE_PACE_S)
 
@@ -1256,11 +1270,52 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 raise _console_failure(exc, appliance, port,
                                        account=account) from exc
 
-        # ---- pre-check (idempotency flavor 2): is the tag already set?
-        _pace()
-        _send("show system registration")
-        pre_registered, pre_matches, pre_observed = \
-            _registration_state(_read(), tag)
+        # ---- login + the first read, with a bounded transient retry
+        # [LIVE — run 7ec22e73, 00:46:02] mac_assign's verify read
+        # REAL post-reboot MACs at ~00:45:40 and this stage opened the
+        # SAME port 22 s later, inside the box's post-reboot console
+        # transition: the pre-check `show system registration` read
+        # timed out after 20 s with BUILD TEXT instead of a reply
+        # (`1-dev 2026-09-27 12:22:16 x86_64` /
+        # `sptest@ecos-build-2:unknown'`).  A transient console STATE —
+        # the box was probed stable at `login:` minutes later — so
+        # re-login FRESH and re-read, up to LOGIN_ATTEMPTS times,
+        # LOGIN_RETRY_INTERVAL_S apart.  Everything else (the
+        # credential refusal, an Unrecognized-command refusal, the
+        # settle verdict) fails on the spot, exactly as before.
+        attempt = 0
+        retry_started = time.monotonic()
+        while True:
+            attempt += 1
+            try:
+                session, login_evidence, shell_prompt = _console_login(
+                    host, port, appliance)
+                # ---- pre-check (idempotency flavor 2): is the tag set?
+                _pace()
+                _send("show system registration")
+                pre_registered, pre_matches, pre_observed = \
+                    _registration_state(_read(), tag)
+                break
+            except Exception as exc:
+                transient = (
+                    isinstance(exc, ValueError)
+                    and str(exc).startswith(
+                        f"console interaction with {appliance} "
+                        f"(port {port}) failed:"))
+                if not transient:
+                    raise
+                if attempt >= LOGIN_ATTEMPTS:
+                    raise ValueError(
+                        f"{exc} — after {attempt} attempts over "
+                        f"{time.monotonic() - retry_started:.0f}s"
+                    ) from exc
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:  # pragma: no cover - best-effort
+                        pass
+                    session = None
+                time.sleep(LOGIN_RETRY_INTERVAL_S)
         entry: dict[str, Any] = {
             "appliance": appliance,
             "hostname": ctx.hostnames[appliance],
@@ -1384,32 +1439,82 @@ def scrub_local(exc: BaseException) -> str:
 #: right after eve_start started the node is mid-boot/first-boot settle,
 #: NOT a credential problem: hours later the same port nudge-adopts at
 #: its prompt on poll 1.  Silence therefore gets its own budget (a
-#: nudge every CONSOLE_SETTLE_INTERVAL_S); the strict LOGIN_ATTEMPTS
+#: nudge every CONSOLE_SETTLE_INTERVAL_S); the strict FACTORY_ATTEMPTS
 #: limit applies ONLY once a prompt is actually visible.
 CONSOLE_SETTLE_BUDGET_S = 600.0
 CONSOLE_SETTLE_INTERVAL_S = 15.0
 
 
-def _console_login(host: str, port: int, appliance: Appliance):
-    """R4 — console session at a shell prompt, admin/admin, at most
-    :data:`LOGIN_ATTEMPTS` attempts.
+def _is_transient_no_prompt(exc: BaseException) -> bool:
+    """True for the TRANSIENT no-output/no-prompt class, false for a
+    credential verdict.
 
-    Two failure KINDS, two budgets (2026-12-09):
+    Transient (retried by :data:`LOGIN_ATTEMPTS`): a read timeout or
+    transport error whose console tail shows NO login prompt — the box
+    printed build/version text (or nothing) instead of a prompt.
+
+    NOT transient (never retried): the tail went back to ``login:``
+    (the factory login looping) or answered ``Login incorrect`` — that
+    is a credential verdict, and the ladder's own
+    :data:`FACTORY_ATTEMPTS` doctrine decides it.  Any other exception
+    type (a fake's assert, a scripted-script miss) keeps the
+    pre-existing rejection handling untouched.
+    """
+    if not isinstance(exc, (TimeoutError, OSError)):
+        return False
+    text = str(exc)
+    if LOGIN_PROMPT in text:
+        return False
+    if re.search(r"login incorrect", text, re.IGNORECASE):
+        return False
+    return True
+
+
+def _console_login(host: str, port: int, appliance: Appliance):
+    """R4 — console session at a shell prompt, admin/admin.
+
+    Three failure KINDS, three budgets:
 
     - **silence** (no prompt after the nudge, connect refused, reset) —
       the node was likely started moments ago by ``eve_start``; retried
       with a nudge every :data:`CONSOLE_SETTLE_INTERVAL_S` for up to
       :data:`CONSOLE_SETTLE_BUDGET_S`.  Silence is never a credential
       verdict, so it never burns a login attempt.
+    - **transient no-prompt** (a prompt WAS visible, then a later
+      prompt read timed out with build/version text instead of a
+      prompt) — retried up to :data:`LOGIN_ATTEMPTS` times,
+      :data:`LOGIN_RETRY_INTERVAL_S` apart, EACH attempt with a FRESH
+      console open (the failed session is closed first), so a booting
+      box has wall-clock time to progress.
+
+      [LIVE — run 7ec22e73, 2026-12-13 00:46:02] mac_assign PASSED
+      end to end on both boxes (4 writes, ``rebooted: true``,
+      ``verified: true``, real post-reboot MACs read back ~00:45:40)
+      and ecv_register opened the SAME port 22 s later — inside the
+      box's post-reboot console transition (getty re-init / a second
+      config-boot), where the console printed build text instead of a
+      prompt::
+
+          console never showed any of ['> ', '(config)#', ' #'] within 20s
+          (last output: "1-dev 2026-09-27 12:22:16 x86_64\\r\\n
+          sptest@ecos-build-2:unknown'\\r\\n\\n")
+
+      The box was probed STABLE at ``login:`` minutes later, so this
+      is a transient console STATE in the handoff window — never a
+      payload bug and never a credential verdict.
     - **rejection** (a prompt IS visible but the factory login loops
-      back to ``login:``) — retried ONCE, then the stage STOPS with a
-      loud refusal naming the credential problem.  Factory credentials
+      back to ``login:``) — retried ONCE (:data:`FACTORY_ATTEMPTS`),
+      then the stage STOPS with a loud refusal naming the credential
+      problem.  NEVER retried by the transient budget above: a wrong
+      password fails loudly on its own terms.  Factory credentials
       only: an enrolled box needs its stored appliance credential,
       which this stage will never guess (pitfalls #21).
     """
     deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
     rejections = 0
+    transient = 0
+    transient_started: float | None = None
     while True:
         session = None
         try:
@@ -1486,13 +1591,37 @@ def _console_login(host: str, port: int, appliance: Appliance):
                     session.close()
                 except Exception:  # pragma: no cover - best-effort
                     pass
+            if _is_transient_no_prompt(exc):
+                # [LIVE — run 7ec22e73] a prompt WAS visible and a later
+                # prompt read still timed out with build/version text:
+                # a TRANSIENT console state (getty re-init / a second
+                # config-boot), never a credential verdict.  Re-open the
+                # console FRESH and give the box wall-clock time.
+                transient += 1
+                if transient_started is None:
+                    transient_started = time.monotonic()
+                if transient < LOGIN_ATTEMPTS:
+                    time.sleep(LOGIN_RETRY_INTERVAL_S)
+                    continue
+                raise ValueError(
+                    f"console for {appliance} (port {port}) never showed a "
+                    f"prompt ({last}) after {LOGIN_ATTEMPTS} attempts over "
+                    f"{time.monotonic() - transient_started:.0f}s — a "
+                    "TRANSIENT console state (getty re-init / a second "
+                    "config-boot in the handoff window right after "
+                    "mac_assign's reboot, run 7ec22e73): every attempt "
+                    "re-opened the console FRESH and waited "
+                    f"{LOGIN_RETRY_INTERVAL_S:.0f}s between attempts. "
+                    "NOT a credential verdict — the factory credential "
+                    "is never retried here (pitfalls #21)"
+                ) from exc
             rejections += 1
-            if rejections < LOGIN_ATTEMPTS:
+            if rejections < FACTORY_ATTEMPTS:
                 time.sleep(CONSOLE_PACE_S)
                 continue
             raise ValueError(
                 f"console login for {appliance} (port {port}) failed after "
-                f"{LOGIN_ATTEMPTS} attempts with the FACTORY credential "
+                f"{FACTORY_ATTEMPTS} attempts with the FACTORY credential "
                 f"admin/admin ({last}) — the box may already be enrolled and "
                 "needs its stored appliance credential. NO other credential "
                 "will be tried: fix the credential source and re-run "
