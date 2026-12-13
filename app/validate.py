@@ -1000,6 +1000,12 @@ def validate_submission(
         elif site.ids_mode != "off" and not site.advanced_security_license:
             warns["ids_mode"] = ["IPS/IDS modes require the Advanced Security license"]
 
+        # ----------------------------------------------------------- address
+        # A site must carry a complete postal address: the orchestrator
+        # geocodes it, and an incomplete one leaves the appliance at 0,0.
+        for problem in address_problems(site):
+            errs.setdefault("address", []).append(problem)
+
         if errs:
             errors[str(i)] = errs
         if warns:
@@ -1013,3 +1019,42 @@ def _pairs(mapping: dict[str, str]):
     for a in range(len(items)):
         for b in range(a + 1, len(items)):
             yield items[a], items[b]
+
+
+# ---------------------------------------------------------------- address
+#: A SITE MUST HAVE A REAL, COMPLETE ADDRESS.  The orchestrator geocodes it
+#: into the appliance location; an incomplete address ("Elmer, NJ") geocodes
+#: to nothing and the appliance lands at 0,0 — which is what TST1 did on
+#: 2026-12-13 and what an operator then has to repair by hand.
+def address_problems(site: Any) -> list[str]:
+    """Reasons this site's address cannot be geocoded into a location.
+
+    The orchestrator geocodes the address itself, so what it needs is a
+    REAL street address — one line with a number — not a city name.  TST1
+    (2026-12-13) carried "Elmer, NJ", geocoded to nothing and the
+    appliance landed at 0,0, which an operator then had to repair.  City /
+    state / zip stay optional and are used when supplied.
+    """
+    street = str(getattr(site, "address", "") or "").strip()
+    if not street:
+        return ["address is required — the orchestrator geocodes it into "
+                "the appliance location"]
+    country = str(getattr(site, "country_code", "") or "US").upper()
+    if country == "US" and not any(ch.isdigit() for ch in street):
+        return [f"address must start with a street number so it geocodes "
+                f"uniquely (got '{street}')"]
+    return []
+
+
+def address_query(site: Any) -> str:
+    """The geocoder query for a site: street, city, state zip, country."""
+    parts = [
+        str(getattr(site, "address", "") or "").strip(),
+        str(getattr(site, "city", "") or "").strip(),
+        " ".join(part for part in (
+            str(getattr(site, "state", "") or "").strip(),
+            str(getattr(site, "zip", "") or "").strip(),
+        ) if part),
+        str(getattr(site, "country_code", "") or "").strip(),
+    ]
+    return ", ".join(part for part in parts if part)

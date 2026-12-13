@@ -273,6 +273,27 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
     }
 
 
+
+def require_site_location(ctx: BuildContext) -> None:
+    """Fail the build if the site has no resolved location.
+
+    [Greg 2026-12-13] the orchestrator geocodes the site's address into the
+    appliance location; a site without one lands at 0,0 and needs a manual
+    repair.  The save path geocodes, so a missing location here means the
+    site was stored before that gate existed (or hand-edited) — say so
+    once, at the top of the build, instead of approving an appliance on
+    the wrong continent.
+    """
+    site = ctx.manifest.get("site") or {}
+    lat, lng = site.get("lat"), site.get("lng")
+    if lat in (None, "") or lng in (None, ""):
+        raise ValueError(
+            f"site '{ctx.code}' has no resolved location (lat/lng empty) — "
+            f"re-save the site with a full street address so the "
+            f"orchestrator can geocode it; refusing to build an appliance "
+            f"at 0,0"
+        )
+
 def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, Any]]:
     """The preconfig interfaces for one appliance.
 
@@ -814,6 +835,7 @@ def _license_tier_warning(ctx: BuildContext) -> str:
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Write per-appliance YAML + validate/create form-data artifacts."""
+    require_site_location(ctx)
     artifacts: list[str] = []
     rendered: dict[Appliance, str] = {}
     try:

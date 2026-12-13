@@ -153,12 +153,32 @@ def test_valid_save_and_manifest_shape(client: TestClient, tmp_path: Path):
     assert listing[0]["lan"] == "192.168.40.0/24"
 
 
-def test_blank_lat_lng_sets_geocode_needed(client: TestClient):
+def test_blank_lat_lng_is_geocoded_at_save(client: TestClient):
+    """[Greg 2026-12-13] a site's location must RESOLVE before it is saved.
+
+    The orchestrator geocodes the address into the appliance location; a
+    site saved without coordinates used to reach the appliance as 0,0 and
+    needed a manual repair.  Save now geocodes and stores the result.
+    """
     resp = save(client, site(lat=None, lng=None))
     assert resp.status_code == 200, resp.text
     m = client.get("/api/sites/RVB1/manifest").json()
-    assert m["site"]["lat"] is None and m["site"]["lng"] is None
-    assert m["site"]["geocode_needed"] is True
+    assert m["site"]["lat"] == 39.5934 and m["site"]["lng"] == -75.1749
+    assert m["site"]["geocode_needed"] is False
+
+
+def test_an_address_that_does_not_geocode_is_rejected(client: TestClient):
+    """'Elmer, NJ' (the TST1 address) is not a site address."""
+    resp = save(client, site(address="Elmer, NJ", lat=None, lng=None))
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert "address" in body["errors"]["0"]
+
+
+def test_a_city_only_site_never_reaches_the_build(client: TestClient):
+    """The rejection is at SAVE, so no 0,0 manifest can exist."""
+    save(client, site(address="Elmer, NJ", lat=None, lng=None))
+    assert client.get("/api/sites/RVB1/manifest").status_code == 404
 
 
 # ------------------------------------------------------- ECOS version pin
@@ -767,6 +787,7 @@ def test_geocode_endpoint_errors_never_leak_stack_traces(
     assert "geocoding failed" in resp.json()["detail"]
 
 
+@pytest.mark.real_geocoder
 def test_geocode_cache_hit_skips_http(client: TestClient,
                                       monkeypatch: pytest.MonkeyPatch):
     """Second lookup of the same normalized address is served from
@@ -798,6 +819,7 @@ def test_geocode_cache_hit_skips_http(client: TestClient,
     assert "1701 e mossy oaks rd, spring, tx" in cached
 
 
+@pytest.mark.real_geocoder
 def test_geocode_corrupt_cache_is_tolerated(client: TestClient,
                                             monkeypatch: pytest.MonkeyPatch):
     """A corrupt geocache.json must neither break the read nor the write."""
@@ -848,6 +870,7 @@ def test_geocode_address_over_300_is_422(client: TestClient):
     assert resp.status_code == 422
 
 
+@pytest.mark.real_geocoder
 def test_geocache_type_corrupt_entry_refetches(client: TestClient, tmp_path: Path,
                                                monkeypatch: pytest.MonkeyPatch):
     """Review finding 2: a type-corrupt cache entry (lat not a number) is

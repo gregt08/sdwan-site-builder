@@ -51,3 +51,25 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", _refuse)
     monkeypatch.setattr(socket, "getaddrinfo", _refuse)
     monkeypatch.setattr(socket, "gethostbyname", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def _offline_geocoder(monkeypatch: pytest.MonkeyPatch,
+                      request: pytest.FixtureRequest) -> None:
+    """Deterministic geocoder for the suite — mirrors the real contract.
+
+    A numbered street address geocodes; anything else does not.  The save
+    path now geocodes (a site's location must resolve before it can be
+    built), and the suite must never reach Nominatim.
+    """
+    if request.node.get_closest_marker("real_geocoder"):
+        return                      # the geocoder's own tests exercise it
+    from app import geocode as geocode_mod
+
+    def fake(address: str) -> dict[str, Any] | None:
+        if not any(ch.isdigit() for ch in str(address)):
+            return None
+        return {"lat": 39.5934, "lng": -75.1749, "display_name": address,
+                "provenance": "test-cache"}
+
+    monkeypatch.setattr(geocode_mod, "geocode", fake)

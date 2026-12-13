@@ -170,7 +170,15 @@ class SiteInput(BaseModel):
 
     name: str = ""
     code: str = ""
+    #: Street line(s).  A SITE MUST HAVE A REAL ADDRESS: the orchestrator
+    #: geocodes it into the appliance location, and a city-only string
+    #: ("Elmer, NJ") geocodes to nothing — TST1 2026-12-13 was approved at
+    #: 0,0 because of exactly that.  city/state/zip make the address
+    #: unambiguous for both geocoders.
     address: str = ""
+    city: str = ""
+    state: str = ""
+    zip: str = ""
     country_code: str = "US"
     timezone: str = "America/New_York"
     lat: float | None = None
@@ -538,6 +546,11 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
             "name": site.name,
             "code": site.code,
             "address": site.address,
+            # city/state/zip are emitted only when supplied so a legacy
+            # manifest stays byte-identical (the interface-mode oracle)
+            **({"city": site.city} if site.city else {}),
+            **({"state": site.state} if site.state else {}),
+            **({"zip": site.zip} if site.zip else {}),
             "country_code": site.country_code,
             "timezone": site.timezone,
             "lat": site.lat,
@@ -714,6 +727,11 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
             "name": site.name,
             "code": site.code,
             "address": site.address,
+            # city/state/zip are emitted only when supplied so a legacy
+            # manifest stays byte-identical (the interface-mode oracle)
+            **({"city": site.city} if site.city else {}),
+            **({"state": site.state} if site.state else {}),
+            **({"zip": site.zip} if site.zip else {}),
             "country_code": site.country_code,
             "timezone": site.timezone,
             "lat": site.lat,

@@ -980,3 +980,25 @@ def test_overlays_can_still_be_overridden_by_the_manifest() -> None:
     names = [str(o.get("name")) if isinstance(o, dict) else str(o)
              for o in (doc.get("businessIntentOverlays") or {}).get("overlays") or []]
     assert names == ["OnlyThis"]
+
+
+def test_a_site_without_a_resolved_location_never_renders() -> None:
+    """TST1 2026-12-13: an ungeocoded site must fail, not build at 0,0.
+
+    The orchestrator geocodes the address; with no coordinates the
+    appliance is approved on the wrong continent.  The save path now
+    geocodes, so this guard covers sites stored before that gate (or
+    hand-edited manifests).
+    """
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["site"] = dict(ctx.manifest.get("site") or {},
+                                lat=None, lng=None)
+    with pytest.raises(ValueError, match="no resolved location"):
+        preconfig_ztp.require_site_location(ctx)
+
+
+def test_a_site_with_coordinates_passes_the_location_guard() -> None:
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["site"] = dict(ctx.manifest.get("site") or {},
+                                lat=39.59, lng=-75.17)
+    preconfig_ztp.require_site_location(ctx)      # does not raise
