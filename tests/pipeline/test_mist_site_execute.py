@@ -1764,3 +1764,44 @@ def test_ecos_gate_unreadable_versions_falls_through(
 
     assert result.ok, result.summary
     assert fake.outcomes == []
+
+
+def test_mist_status_read_survives_a_transport_timeout() -> None:
+    """FRM1 2026-12-13: one proxy timeout killed the whole stage.
+
+    Right after a bank switch the orchestrator's proxied read to a
+    rebooting appliance times out.  The deviceId poll has a budget; a
+    transport error must consume that budget, not end the build.
+    """
+    from pipeline.http import TransportError
+    from pipeline.stages import mist_site
+
+    class _TimingOutIO:
+        def call(self, *args, **kwargs):
+            raise TransportError("GET", "https://orch/x", "timed out")
+
+    assert mist_site._read_mist_status(_TimingOutIO(), "60.NE") is None
+
+
+def test_mist_status_read_passes_the_payload_through() -> None:
+    from pipeline.stages import mist_site
+
+    class _OkIO:
+        def call(self, *args, **kwargs):
+            return {"registration": {"deviceId": "abc-123"}}
+
+    assert mist_site._read_mist_status(_OkIO(), "60.NE") == {
+        "registration": {"deviceId": "abc-123"} }
+
+
+def test_a_real_orch_error_still_propagates() -> None:
+    from pipeline.http import HttpCallError
+    from pipeline.stages import mist_site
+
+    class _ErrIO:
+        def call(self, *args, **kwargs):
+            raise HttpCallError("GET", "https://orch/x", "401 unauthorized")
+
+    import pytest
+    with pytest.raises(HttpCallError):
+        mist_site._read_mist_status(_ErrIO(), "60.NE")
