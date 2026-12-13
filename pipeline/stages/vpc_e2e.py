@@ -1,0 +1,375 @@
+"""Stage — ``vpc_e2e``: prove the site LAN end to end from a real client.
+
+Greg's audit (2026-12-13): "Additionally you should boot VPC to confirm end
+to end communication."  Every prior green run proved the *orchestrator's
+view* — config applied, association rows present — and nothing about
+whether a client on the LAN actually receives a lease and can reach the
+internet.  The lab already carries that client: the source lab's ``VPC``
+node (``template == "vpcs"``) hangs off the vEX's access port, which
+``console_plan.vex_base_commands`` puts in the site VLAN.
+
+Why this is the right place and the right shape:
+
+* **AFTER ``vex_console_apply``** — the vEX access port must carry the
+  site VLAN before a VPC can lease, or the test measures the harness.
+* **BEFORE ``verify``** — a broken LAN must fail with the lease/ping text,
+  not a generic checklist row.
+* **It asserts a client's experience, not a config**: a lease inside
+  ``ctx.lan_net`` whose gateway is the site's LAN VIP, then ICMP to that
+  VIP and to ``1.1.1.1`` (which only answers if the box forwarded and NATed
+  out the WAN).
+
+Live calibration (2026-12-13, site FRM1, cold build, manual run):
+
+    ip dhcp    -> "DDORA IP 192.168.79.100/24 GW 192.168.79.1"
+    show ip    -> DHCP SERVER 192.168.79.3    (the dhcpHA peer, not EC01)
+    ping .1    -> 5/5      (the VRRP VIP, owned by the dhcpHA master)
+    ping .2    -> 5/5      (EC01's LAN address)
+    ping 1.1.1.1 -> 5/5 ttl=51             (NATed, out the WAN)
+
+Seams (module-level, monkeypatched by the suite; the conftest socket fence
+stays untouched): :func:`eve_nodes` (the EVE node map — the only reliable
+way to bind a console port to a lab, since ``ps`` shows every site's VPC
+on one host) and :func:`open_console` (the in-repo telnet session).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import time
+from typing import Any
+
+from ..ctx import BuildContext
+from . import StageIO, StageResult
+from .preconfig_ztp import lan_vip
+
+STAGE = "vpc_e2e"
+
+#: vJunos/EVE template names for the lab's client node.
+VPC_TEMPLATES = ("vpcs",)
+
+#: The LAN DHCP server only answers once the EC-V's lan0.<vlan> is up and
+#: the vEX access port is in that VLAN, so the lease is retried, not assumed.
+DHCP_BUDGET_S = 180.0
+DHCP_INTERVAL_S = 10.0
+DHCP_READ_TIMEOUT_S = 30.0
+
+#: 4 of 5 — one dropped echo is not a broken LAN; zero is.
+PING_COUNT = 5
+PING_MIN_REPLIES = 4
+PING_READ_TIMEOUT_S = 45.0
+
+#: Where the "did traffic actually leave the box" probe points.  A public
+#: address only answers if the EC-V forwarded and NATed it out the WAN.
+INTERNET_PROBE = "1.1.1.1"
+
+VPC_PROMPT = "VPCS>"
+
+
+# --------------------------------------------------------------------------
+# seams
+# --------------------------------------------------------------------------
+def eve_nodes(ctx: BuildContext) -> dict[str, Any]:
+    """The EVE node map for this site's lab, keyed by node id.
+
+    Console ports are assigned per boot and every site's VPC shares one
+    EVE host, so ``ps`` cannot tell two labs' VPCs apart — the node map
+    can.  Delegates to ``eve_start``'s authenticated API helper.
+    """
+    from . import eve_start
+
+    host, user, password = eve_start._api_env()
+    status, _body, _names, jar = eve_start.api_call(
+        "POST", "/api/auth/login",
+        {"username": user, "password": password, "html5": "-1"}, host=host)
+    if not 200 <= status < 300:
+        raise ValueError(f"EVE login answered HTTP {status}")
+    st, payload, _n, _j = eve_start.api_call(
+        "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", host=host, cookies=jar)
+    if not 200 <= st < 300 or not isinstance(payload, dict):
+        raise ValueError(f"EVE node map answered HTTP {st}")
+    data = payload.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def start_node(ctx: BuildContext, node_id: Any) -> None:
+    """Start a node in this site's lab (the VPC may still be powered off).
+
+    ``eve_start`` deliberately leaves endpoint nodes down (its docstring:
+    they belong to the console path), so the client is started HERE, right
+    before it is used — one start, no cross-stage coupling.
+    """
+    from . import eve_start
+
+    host, user, password = eve_start._api_env()
+    status, _b, _n, jar = eve_start.api_call(
+        "POST", "/api/auth/login",
+        {"username": user, "password": password, "html5": "-1"}, host=host)
+    if not 200 <= status < 300:
+        raise ValueError(f"EVE login answered HTTP {status}")
+    st, _p, _n, _j = eve_start.api_call(
+        "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
+        host=host, cookies=jar)
+    if not 200 <= st < 300:
+        raise ValueError(f"starting the VPC node answered HTTP {st}")
+
+
+def open_console(host: str, port: int, *,
+                 connect_timeout: float = 10.0) -> Any:
+    """The telnet session (in-repo IAC-aware console)."""
+    from ..telnet_console import TelnetConsole
+
+    return TelnetConsole(host, port, connect_timeout=connect_timeout)
+
+
+# --------------------------------------------------------------------------
+# pure parsing / verdicts
+# --------------------------------------------------------------------------
+def parse_console_url(url: str) -> tuple[str, int] | None:
+    """``telnet://host:port`` -> ``(host, port)``; anything else -> None."""
+    text = str(url or "").strip()
+    if not text.startswith("telnet://"):
+        return None
+    hostport = text[len("telnet://"):].strip("/")
+    if ":" not in hostport:
+        return None
+    host, _, port = hostport.rpartition(":")
+    if not host or not port.isdigit():
+        return None
+    return host, int(port)
+
+
+def vpc_node(nodes: dict[str, Any]) -> dict[str, Any] | None:
+    """The lab's VPC node, or None when the lab carries no client."""
+    for node in (nodes or {}).values():
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("template") or "").lower() in VPC_TEMPLATES:
+            return node
+    return None
+
+
+def parse_dhcp(text: str) -> tuple[str, str] | None:
+    """``DDORA IP <addr>/<len> GW <gw>`` -> ``(addr, gw)``.
+
+    VPCS prints the DORA line on a successful lease and nothing parseable
+    on a failure (``DORA`` alone means it got no answer at all).
+    """
+    for line in str(text or "").splitlines():
+        if "DDORA IP" not in line and "DORA IP" not in line:
+            continue
+        body = line.split("IP", 1)[1]
+        addr = body.split()[0].strip() if body.split() else ""
+        gw = ""
+        if "GW" in body:
+            gw = body.split("GW", 1)[1].split()[0].strip() if \
+                body.split("GW", 1)[1].split() else ""
+        if addr:
+            return addr, gw
+    return None
+
+
+def parse_ping(text: str) -> tuple[int, int]:
+    """``(replies, sent)`` from a VPCS ping: replies are ``bytes from``."""
+    replies = sum(1 for line in str(text or "").splitlines()
+                  if "bytes from" in line)
+    return replies, replies  # VPCS prints one line per reply, no totals
+
+
+def lease_problems(lease: str, gateway: str, net: ipaddress.IPv4Network,
+                   expected_gateway: str) -> list[str]:
+    """What is wrong with a lease, as operator-facing sentences."""
+    problems: list[str] = []
+    try:
+        addr = ipaddress.ip_interface(str(lease))
+    except ValueError:
+        return [f"the VPC reported an unparseable lease {lease!r}"]
+    if addr.ip not in net:
+        problems.append(
+            f"lease {addr.ip} is outside the site LAN {net}")
+    if expected_gateway:
+        if not gateway:
+            problems.append(
+                f"lease carried no gateway; expected the LAN VIP "
+                f"{expected_gateway}")
+        elif str(gateway) != str(expected_gateway):
+            problems.append(
+                f"lease gateway {gateway} is not the LAN VIP "
+                f"{expected_gateway}")
+    return problems
+
+
+def lan_gateway(ctx: BuildContext) -> str:
+    """The gateway a site client must receive: the LAN VIP, else lan.gateway."""
+    return lan_vip(ctx) or str(ctx.gateway or "")
+
+
+# --------------------------------------------------------------------------
+# console driving
+# --------------------------------------------------------------------------
+def _read_until_prompt(session: Any, timeout: float) -> str:
+    try:
+        return session.read_until(VPC_PROMPT, timeout=timeout)
+    except Exception:  # noqa: BLE001 - a slow console returns what it has
+        return ""
+
+
+def _lease_once(session: Any) -> tuple[str, str] | None:
+    session.send_line("ip dhcp")
+    return parse_dhcp(_read_until_prompt(session, DHCP_READ_TIMEOUT_S))
+
+
+def _await_lease(session: Any, *, sleep: Any = time.sleep
+                 ) -> tuple[tuple[str, str] | None, float, int]:
+    """Retry ``ip dhcp`` until a lease appears or the budget is spent."""
+    start = time.monotonic()
+    attempts = 0
+    while True:
+        attempts += 1
+        lease = _lease_once(session)
+        if lease is not None:
+            return lease, time.monotonic() - start, attempts
+        if time.monotonic() - start >= DHCP_BUDGET_S:
+            return None, time.monotonic() - start, attempts
+        sleep(DHCP_INTERVAL_S)
+
+
+def _ping(session: Any, target: str) -> tuple[int, int]:
+    session.send_line(f"ping {target}")
+    return parse_ping(_read_until_prompt(session, PING_READ_TIMEOUT_S))
+
+
+# --------------------------------------------------------------------------
+# plan / execute
+# --------------------------------------------------------------------------
+def _plan(ctx: BuildContext) -> dict[str, Any]:
+    return {
+        "target": "VPC (lab client on the site LAN via the vEX access port)",
+        "expectations": {
+            "lease_inside": str(ctx.lan_net),
+            "gateway": lan_gateway(ctx) or "<no LAN VIP or gateway>",
+            "ping": [lan_gateway(ctx) or "<gateway>", INTERNET_PROBE],
+            "min_replies": f"{PING_MIN_REPLIES}/{PING_COUNT}",
+        },
+        "budgets": {"dhcp_s": DHCP_BUDGET_S, "dhcp_interval_s": DHCP_INTERVAL_S,
+                    "ping_read_s": PING_READ_TIMEOUT_S},
+    }
+
+
+def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    nodes = eve_nodes(ctx)
+    node = vpc_node(nodes)
+    if node is None:
+        return {"present": False,
+                "skipped_reason": (
+                    "the lab carries no VPCS node, so there is no client to "
+                    "prove the LAN with (the source lab's VPC node is the "
+                    "only one)")}
+    # a stopped node has no console url — start it and re-read the map.
+    # (An absent status means "the map did not say", which is not evidence
+    # of a stopped node: only an explicit non-running status or a missing
+    # url triggers a start.)
+    status_value = node.get("status")
+    needs_start = bool(not node.get("url")) or (
+        status_value is not None and str(status_value) not in ("2", "2.0"))
+    if needs_start:
+        start_node(ctx, node.get("id"))
+        nodes = eve_nodes(ctx)
+        node = vpc_node(nodes) or node
+
+    console = parse_console_url(str(node.get("url") or ""))
+    if console is None:
+        raise ValueError(
+            f"the VPC node is present but EVE reported no telnet console "
+            f"for it (url={node.get('url')!r}) — start it with eve_start "
+            f"first")
+    host, port = console
+    detail: dict[str, Any] = {"present": True, "node": node.get("name"),
+                              "node_id": node.get("id"),
+                              "console_port": port}
+
+    session = open_console(host, port)
+    try:
+        _read_until_prompt(session, 20.0)
+        lease, elapsed, attempts = _await_lease(session)
+        detail["dhcp"] = {"elapsed_s": round(elapsed, 1),
+                          "attempts": attempts}
+        if lease is None:
+            raise ValueError(
+                f"the VPC received no DHCP lease from the site LAN within "
+                f"{DHCP_BUDGET_S:.0f}s ({attempts} attempt(s)) — the LAN "
+                f"DHCP server is not answering on VLAN {ctx.lan_vlan}. "
+                f"Check the EC-V lan0.{ctx.lan_vlan} DHCP block and the vEX "
+                f"access port's VLAN membership.")
+        address, gateway = lease
+        detail["lease"] = {"address": address, "gateway": gateway,
+                           "in_lan": _in_net(address, ctx.lan_net)}
+        problems = lease_problems(address, gateway, ctx.lan_net,
+                                  lan_gateway(ctx))
+        if problems:
+            raise ValueError(
+                "the VPC's lease is wrong: " + "; ".join(problems))
+
+        pings: dict[str, Any] = {}
+        failures: list[str] = []
+        for target in (lan_gateway(ctx), INTERNET_PROBE):
+            if not target:
+                continue
+            replies, sent = _ping(session, target)
+            pings[target] = {"replies": replies, "sent": sent}
+            if replies < PING_MIN_REPLIES:
+                failures.append(
+                    f"ping {target}: {replies}/{sent} replies "
+                    f"(need {PING_MIN_REPLIES})")
+        detail["pings"] = pings
+        if failures:
+            raise ValueError("the VPC cannot reach the LAN/internet: "
+                             + "; ".join(failures))
+    finally:
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001 - closing is best effort
+            pass
+    return detail
+
+
+def _in_net(address: str, net: ipaddress.IPv4Network) -> bool:
+    try:
+        return ipaddress.ip_interface(address).ip in net
+    except ValueError:
+        return False
+
+
+def _summary(detail: dict[str, Any]) -> str:
+    if not detail.get("present"):
+        return f"VPC end-to-end SKIPPED — {detail.get('skipped_reason')}"
+    lease = detail.get("lease") or {}
+    pings = detail.get("pings") or {}
+    ping_text = ", ".join(f"{t} {v['replies']}/{v['sent']}"
+                          for t, v in pings.items())
+    return (f"VPC end-to-end: leased {lease.get('address')} "
+            f"(gateway {lease.get('gateway')}) on port "
+            f"{detail.get('console_port')}; ping {ping_text}")
+
+
+def run(ctx: BuildContext, io: StageIO) -> StageResult:
+    """Lease + ping from the lab's VPC — the client's-eye view of the site."""
+    artifacts = [io.write_json("vpc-e2e-plan.json", _plan(ctx))]
+    if io.dry_run:
+        return StageResult(
+            STAGE, True, artifacts,
+            "VPC end-to-end plan: ip dhcp inside the site LAN with the LAN "
+            "VIP as gateway, then ping VIP + internet")
+
+    try:
+        detail = _execute(ctx, io)
+    except (ValueError, OSError) as exc:
+        # evidence first: the failure is only diagnosable with the detail
+        io.write_json("vpc-e2e-execute.json",
+                      {"present": True, "error": str(exc)})
+        return StageResult(STAGE, False, artifacts,
+                           f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("vpc-e2e-execute.json", detail))
+    if not detail.get("present"):
+        return StageResult(STAGE, True, artifacts, _summary(detail))
+    return StageResult(STAGE, True, artifacts, _summary(detail))

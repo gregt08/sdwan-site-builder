@@ -569,9 +569,10 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
     assert [c["id"] for c in checks] == [
         "orch-appliance-state", "orch-group-region", "orch-cluster",
         "orch-tunnels", "orch-ids-state", "orch-license",
-        "orch-swg", "mist-site-readback", "mist-ecv-connected",
+        "orch-sse", "mist-site-readback", "mist-ecv-connected",
         "mist-vex-connected",
-        "preconfig-sections", "appexpress-association", "mist-switch-trunk",
+        "preconfig-sections", "orch-idsips", "orch-appexpress",
+        "mist-switch-trunk",
         "lab-identity",
     ]
     assert all(c["status"] == "pass" for c in checks[:-1])
@@ -610,7 +611,7 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
 
     assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
     assert result.summary == (
-        "14 check(s): 13 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "15 check(s): 14 pass, 0 fail, 1 skipped (read-only GETs only)")
     # no secret VALUE anywhere in the artifacts
     for path in (tmp_path / "out").glob("*.json"):
         text = path.read_text(encoding="utf-8")
@@ -676,7 +677,7 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
     assert len(fake.seen) == 14         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
-        "14 check(s): 12 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "15 check(s): 13 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-group-region")
 
     detail = verify_detail(tmp_path)
@@ -791,7 +792,7 @@ def test_execute_overlay_settle_budget_expiry_names_missing(
         {oid: 0 for oid in ("1", "2", "3", "4", "5")}
     # the stage kept collecting: every other check still reported
     assert result.summary == (
-        "14 check(s): 12 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "15 check(s): 13 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-tunnels")
     assert checks["orch-ids-state"]["status"] == "pass"
     assert checks["mist-site-readback"]["status"] == "pass"
@@ -921,7 +922,7 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert "mist-ecv-connected" not in ids
     assert "mist-vex-connected" not in ids
     assert result.summary == (
-        "10 check(s): 9 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
@@ -946,7 +947,7 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     assert "orch-vrrp" not in statuses
     assert statuses["mist-ecv-connected"] == "pass"
     assert result.summary == (
-        "13 check(s): 12 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "14 check(s): 13 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
@@ -1033,14 +1034,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert result.artifacts == ["verify-checklist.json"]
     assert result.summary == (
-        "14 verification item(s) across "
+        "15 verification item(s) across "
         "orchestrator/cluster/regions/tunnels/mist")
     assert io.calls == []
     assert not (tmp_path / "out" / "verify-execute.json").exists()
     checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
                            .read_text(encoding="utf-8"))
     assert checklist["live_probes"] == "out of scope — dry-run artifact only"
-    assert len(checklist["checks"]) == 14
+    assert len(checklist["checks"]) == 15   # + orch-idsips (2026-12-13)
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
@@ -1259,7 +1260,7 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
         "eve_lab", "eve_start", "mac_assign", "orch_group",
         "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
-        "vex_console_apply", "verify",
+        "vex_console_apply", "vpc_e2e", "verify",
     ]
 
 
@@ -1302,7 +1303,7 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
         "eve_lab", "eve_start", "mac_assign", "orch_group",
         "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
-        "vex_console_apply", "verify",
+        "vex_console_apply", "vpc_e2e", "verify",
     ]
     by_name = {stage["name"]: stage for stage in report["stages"]}
     assert by_name["preconfig_ztp"]["ok"] is False
@@ -1370,3 +1371,69 @@ def test_drifted_manifest_mac_rescues_via_live_device_id(
         in str(ecv["observed"]["ec01"])
     assert "live deviceId (manifest mac drifted)" \
         in str(ecv["observed"]["ec02"])
+
+
+# ---- orch-idsips + renderer-derived expectations (Greg audit 2026-12-13) ---
+def _staged_rows_with(ctx, *, ids_mode: str | None, groups=None) -> list:
+    """Rows built by the RENDERER, so the check is tested on real output."""
+    import base64
+    import json as _json
+
+    from pipeline.stages import preconfig_ztp as pc
+
+    rows = []
+    for appliance in ctx.appliances:
+        rendered = pc.render_preconfig(ctx, appliance)
+        rows.append({"tag": ctx.expected_tags[appliance],
+                     "configData": base64.b64encode(
+                         rendered.encode()).decode()})
+    return rows
+
+
+def test_ids_ips_verdict_passes_when_the_staged_mode_is_the_manifest_mode(
+        ) -> None:
+    from pipeline.stages import verify
+
+    ctx = make_ctx(ids_mode="ips_lookaside")
+    status, obs = verify.ids_ips_verdict(ctx, _staged_rows_with(ctx,
+                                                               ids_mode=None))
+    assert status == "pass", obs
+    assert obs["expected"] == "IPS-Performant"
+
+
+def test_ids_ips_verdict_fails_and_names_both_modes() -> None:
+    """A site that asks for IPS but stages Off must not pass silently."""
+    from pipeline.stages import verify
+
+    ctx = make_ctx(ids_mode="ips_lookaside")
+    rows = _staged_rows_with(ctx, ids_mode=None)
+    # rewrite one row to Off, as a drifted render would
+    import base64
+    import yaml as _yaml
+    doc = _yaml.safe_load(base64.b64decode(rows[0]["configData"]).decode())
+    doc["idsIpsConfig"] = {"mode": "Off", "profile": "Default"}
+    rows[0]["configData"] = base64.b64encode(
+        _yaml.safe_dump(doc).encode()).decode()
+    status, obs = verify.ids_ips_verdict(ctx, rows)
+    assert status == "fail"
+    assert "IPS-Performant" in json.dumps(obs)
+    assert "Off" in json.dumps(obs)
+
+
+def test_ids_ips_verdict_skips_when_the_manifest_asks_for_off() -> None:
+    from pipeline.stages import verify
+
+    ctx = make_ctx(ids_mode="off")
+    status, reason = verify.ids_ips_verdict(ctx, [])
+    assert status == "skipped"
+    assert "off" in str(reason)
+
+
+def test_app_express_groups_resolver_prefers_the_manifest() -> None:
+    from pipeline.stages.preconfig_ztp import APPEXPRESS_GROUPS, app_express_groups
+
+    ctx = make_ctx(app_express_groups=["custom-one", "custom-two"])
+    assert app_express_groups(ctx) == ["custom-one", "custom-two"]
+    bare = make_ctx()
+    bare.manifest.pop("app_express_groups", None)
+    assert app_express_groups(bare) == list(APPEXPRESS_GROUPS)
