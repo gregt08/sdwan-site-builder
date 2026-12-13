@@ -350,8 +350,7 @@ def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
                 "end": str(block.get("end") or ""),
                 "gateway": str(block.get("gateway") or ""),
             }
-    overlays = [str(name) for name in
-                (ctx.manifest.get("business_intent_overlays") or [])]
+    overlays = _pc.business_intent_overlays(ctx)
     groups = [str(name) for name in
               (ctx.manifest.get("app_express_groups") or [])]
     vip = ""
