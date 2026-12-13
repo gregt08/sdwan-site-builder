@@ -496,8 +496,14 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
           "ha_failover": true              # Edge HA pair -> dhcpHA
         }
     """
+    # [Greg 2026-12-13] the LAN hands out addresses as part of the site
+    # standard: an absent ``lan_dhcp`` block means ENABLED with defaults,
+    # not disabled.  Requiring an explicit opt-in meant every site built
+    # from the Site Builder (TST1, ORO1 — neither carries the key) shipped
+    # with no LAN DHCP at all, which is what the operator then had to fix
+    # by hand.  Only an explicit ``enabled: false`` turns it off.
     cfg = ctx.manifest.get("lan_dhcp") or {}
-    if not cfg or not cfg.get("enabled", True):
+    if cfg.get("enabled", True) is False:
         return None
     net = ctx.lan_net
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")

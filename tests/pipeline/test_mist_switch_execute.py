@@ -284,29 +284,13 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     )
 
 
-def _section_blob(ctx: BuildContext) -> str:
-    """BASE64 preconfig YAML carrying every section verify asserts."""
+def _section_blob(ctx: BuildContext, appliance: str = "ec01") -> str:
+    """BASE64 preconfig YAML rendered by preconfig_ztp — never hand-written."""
     import base64 as _b64
 
-    lan = (ctx.manifest.get("lan") or {})
-    vlan = lan.get("vlan") or 0
-    vip = str(lan.get("gateway") or "")
-    if not vip:
-        for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
-            if isinstance(inst, dict) and inst.get("vip"):
-                vip = str(inst["vip"])
-                break
-    body = {
-        "deploymentInfo": {"haConfig": {}},
-        "dhcpInfo": {"dhcpType": "server",
-                     "dhcpInterfaceName": f"lan0.{vlan}"},
-        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
-        "appExpressGroups": ["common", "criticalapps",
-                             "videoconferencing", "email"],
-        "vrrp": {"vrrpEntries": [{"groupId": vlan or 1,
-                                  "virtualIpAddress": vip}]},
-    }
-    return _b64.b64encode(json.dumps(body).encode()).decode()
+    from pipeline.stages import preconfig_ztp
+    return _b64.b64encode(
+        preconfig_ztp.render_preconfig(ctx, appliance).encode()).decode()
 
 
 def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
