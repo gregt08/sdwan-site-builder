@@ -540,6 +540,50 @@ def test_manifest_overlays_render_when_present() -> None:
         "RealTime", "CriticalApps", "BulkApps", "DefaultOverlay"]
 
 
+def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
+    """[Live 2026-12-13, rows 56/57 applied GREEN on both peers]
+
+    ``manifest.lan_dhcp`` renders ``deploymentInfo.dhcpInfo`` — a SIBLING of
+    ``haConfig``, not a child of an interface entry — and an Edge HA pair
+    carries ``dhcpHA`` with mirrored roles and the SAME foRelationshipName.
+    """
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp", lan_dhcp={
+        "enabled": True,
+        "interface": "lan0.228",
+        "network": "192.168.228.0/24",
+        "start": "192.168.228.100",
+        "end": "192.168.228.200",
+        "dns": ["1.1.1.1", "8.8.8.8"],
+        "default_lease": 3600,
+        "maximum_lease": 7200,
+        "ha_failover": True,
+    })
+    ec01 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    ec02 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    d1 = ec01["deploymentInfo"]
+    d2 = ec02["deploymentInfo"]
+    assert "dhcpInfo" in d1, "dhcpInfo must be a sibling of deploymentInterfaces/haConfig"
+    entry1, entry2 = d1["dhcpInfo"][0], d2["dhcpInfo"][0]
+    assert entry1["dhcpInterfaceName"] == "lan0.228"
+    assert entry1["dhcpType"] == "server"
+    assert entry1["startIpAddress"] == "192.168.228.100"
+    assert entry1["endIpAddress"] == "192.168.228.200"
+    assert entry1["dnsServers"] == ["1.1.1.1", "8.8.8.8"]
+    assert entry1["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert entry2["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    # mirrored peer addresses + one shared relationship name
+    assert entry1["dhcpHA"]["peerIpAddress"] == entry2["gatewayIpAddress"]
+    assert entry2["dhcpHA"]["peerIpAddress"] == entry1["gatewayIpAddress"]
+    assert entry1["dhcpHA"]["foRelationshipName"] == entry2["dhcpHA"]["foRelationshipName"]
+
+
+def test_no_lan_dhcp_manifest_key_renders_no_dhcpinfo() -> None:
+    """A manifest without ``lan_dhcp`` keeps the section out (no behaviour change)."""
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    assert "dhcpInfo" not in doc["deploymentInfo"]
+
+
 # -------------------------------------------------- form data / base64 round-trip
 @pytest.mark.parametrize(
     "deployment_type,appliance",

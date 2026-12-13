@@ -162,6 +162,42 @@ deploymentInfo:
         segment: {{ info.segment | quote }}
 {% endfor %}
 {% endif %}
+{% if lan_dhcp %}
+# [Live 2026-12-13, EC01 row 56 + EC02 row 57 applied GREEN] LAN-side DHCP
+# server.  dhcpInfo is a SIBLING of haConfig under deploymentInfo (per the
+# orch's own preconfiguration/default), and an Edge HA pair carries the
+# failover block under dhcpHA with the SAME foRelationshipName on both
+# peers (primary tells, secondary listens).
+  dhcpInfo:
+    - dhcpInterfaceName: {{ lan_dhcp.interface | quote }}
+      dhcpType: server
+      dhcpAddressMask: {{ lan_dhcp.network | quote }}
+      startIpAddress: {{ lan_dhcp.start | quote }}
+      endIpAddress: {{ lan_dhcp.end | quote }}
+      gatewayIpAddress: {{ lan_dhcp.gateway | quote }}
+{% if lan_dhcp.dns %}
+      dnsServers:
+{% for server in lan_dhcp.dns %}
+        - {{ server | quote }}
+{% endfor %}
+{% endif %}
+      maximumLease: {{ lan_dhcp.maximum_lease }}
+      defaultLease: {{ lan_dhcp.default_lease }}
+{% if lan_dhcp.role %}
+      dhcpHA:
+        dhcpFailoverRole: {{ lan_dhcp.role }}
+        ipAddress: {{ lan_dhcp.gateway | quote }}
+        ipAddressPort: 647
+        peerIpAddress: {{ lan_dhcp.peer_ip | quote }}
+        peerIpAddressPort: 647
+        mclt: 3600
+        split: 128
+        maxResponseDelay: 10
+        maxUnackedUpdates: 10
+        loadBalanceMaxSeconds: 5
+        foRelationshipName: {{ lan_dhcp.relationship | quote }}
+{% endif %}
+{% endif %}
 
 # [Live 2026-12-10, ORO1 rows 11/12] NO segmentLocalRoutes section at
 # all: this orch's preconfig apply path cannot express a local route
@@ -173,11 +209,12 @@ deploymentInfo:
 # Spring reference carries zero configured local routes, so the
 # connected lab LAN needs no summary route.
 
-# [Live 2026-12-08, run 3395986f] the VSG doc lists dhcpInfo (server
-# + dhcpHA), but this orch's preconfig validator REJECTS it verbatim:
-# 400 "YAML invalid, Unrecognized field: dhcpInfo" — the LAN DHCP
-# server + failover ride the deployment POST (orch_deploy's proven
-# dhcpd-server shape) instead.
+# [Corrected 2026-12-13: dhcpInfo IS accepted] an earlier note here claimed
+# the preconfig validator 400s "Unrecognized field: dhcpInfo".  That probe had
+# nested the block under a deploymentInterfaces ENTRY; placed as a SIBLING of
+# haConfig under deploymentInfo (exactly as the orch's own
+# preconfiguration/default shows) it validates 200 and applies green on both
+# Edge HA peers — see the dhcpInfo section above.
 #
 # [Greg 2026-12-11] NO vrrp: and NO ipSlaRule: sections either — "the
 # preconfig doesn't need a VRRP ipsla".  They validated fine, but the

@@ -488,6 +488,56 @@ def _license_bandwidth_level(value: Any) -> int | str:
                key=lambda level: abs(level[0] - bandwidth))[1]
 
 
+def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
+    """``deploymentInfo.dhcpInfo`` for the lab LAN, from ``manifest.lan_dhcp``.
+
+    [Live 2026-12-13, EC01 row 56 + EC02 row 57 applied GREEN] the LAN-side
+    DHCP server IS expressible in the preconfiguration — it is a sibling of
+    ``haConfig`` under ``deploymentInfo`` (the orch's own
+    ``GET /gms/appliance/preconfiguration/default`` documents it, with the
+    Edge HA failover block under ``dhcpHA``).  An earlier note in this
+    module claimed the validator rejected ``dhcpInfo``; that 400 was a
+    PLACEMENT error (the block was nested under an interface entry).
+
+    Manifest shape (all optional except ``enabled``)::
+
+        "lan_dhcp": {
+          "enabled": true,
+          "interface": "lan0.228",         # default lan0.<lan_vlan>
+          "network": "192.168.228.0/24",   # default the site LAN
+          "start": "192.168.228.100",      # default network+100
+          "end": "192.168.228.200",        # default network+200
+          "dns": ["1.1.1.1", "8.8.8.8"],
+          "default_lease": 3600,
+          "maximum_lease": 7200,
+          "ha_failover": true              # Edge HA pair -> dhcpHA
+        }
+    """
+    cfg = ctx.manifest.get("lan_dhcp") or {}
+    if not cfg or not cfg.get("enabled", True):
+        return None
+    net = ctx.lan_net
+    own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
+    peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
+    role: str | None = None
+    if cfg.get("ha_failover") and ctx.is_edge_ha:
+        role = "primary" if appliance == "ec01" else "secondary"
+    return {
+        "interface": str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}"),
+        "network": str(cfg.get("network") or net),
+        "start": str(cfg.get("start") or (net.network_address + 100)),
+        "end": str(cfg.get("end") or (net.network_address + 200)),
+        "gateway": own_ip,
+        "dns": [str(addr) for addr in (cfg.get("dns") or [])],
+        "default_lease": int(cfg.get("default_lease") or 3600),
+        "maximum_lease": int(cfg.get("maximum_lease") or 7200),
+        "role": role,
+        "peer_ip": peer_ip or "",
+        "relationship": str(cfg.get("relationship")
+                            or f"dhcp-failover-lan0-{ctx.lan_vlan}"),
+    }
+
+
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
     """Template variables for one appliance (pure, manifest-derived)."""
     site = ctx.manifest.get("site") or {}
@@ -548,6 +598,8 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             (ctx.manifest.get("business_intent_overlays") or [])
         ],
         "deployment_mode": DEPLOYMENT_MODE,
+        # LAN-side DHCP server (preconfig dhcpInfo; Edge HA -> dhcpHA)
+        "lan_dhcp": _lan_dhcp(ctx, appliance),
         # [VSG 085 pre-configuration + orch field reference, live
         # 2026-12-11] the three sections Greg's UI review found missing:
         #   ipsecUdpPort      — UNIQUE per Edge HA peer (VSG: "The UDP
