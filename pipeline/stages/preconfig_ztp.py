@@ -402,24 +402,42 @@ def _ha_config(ctx: BuildContext, appliance: Appliance
     # "haInterfaceOrder:LOCAL_INET is invalid, Interface Label of HA
     # Peer must be specified".  Each HA end needs its OWN label; the
     # peer-info label is the SAME pick, never the peer's raw first.
-    order: list[str] = []
-    picks: dict[str, str] = {}
-    for app in ("ec01", "ec02"):
-        own = ctx.wan_labels(app)
-        pick = next((label for label in own if label not in order), None)
-        if pick is not None:
-            order.append(pick)
-            picks[app] = pick
+    own_labels = ctx.wan_labels(appliance)
     peer_own = ctx.wan_labels(peer)
-    peer_label = picks.get(peer) or (peer_own[0] if peer_own else None)
-    if len(order) < 2 or peer_label is None:
+    # [Live 2026-12-12, clean cold run: rows 53/54 -> 51.NE/52.NE] the HA
+    # engine indexes haInterfaceOrder against THIS appliance's
+    # deploymentInterfaces WAN list, so its length must never exceed the
+    # number of WAN interfaces the box actually emits.  A single-WAN site
+    # (one `wan0.<vlan>` row) carrying the pair-canonical
+    # "LOCAL_INET,LOCAL_INET2" died with `Failed to apply deployment :
+    # Index 1 out of bounds for length 1` — index 1 into a length-1 list.
+    # One WAN  -> that WAN's own label (the peer contributes only
+    #             haPeerInterfaceInfo).
+    # Two or more -> the pair-canonical order, byte-identical to the
+    #             proven two-WAN shape.
+    if len(own_labels) <= 1:
+        order: list[str] = list(own_labels)
+        peer_label = next((label for label in peer_own
+                           if label not in own_labels), None)
+    else:
+        order = []
+        picks: dict[str, str] = {}
+        for app in ("ec01", "ec02"):
+            own = ctx.wan_labels(app)
+            pick = next((label for label in own if label not in order), None)
+            if pick is not None:
+                order.append(pick)
+                picks[app] = pick
+        peer_label = picks.get(peer) or (peer_own[0] if peer_own else None)
+    if not own_labels or peer_label is None:
         # a degenerate order renders and the orch 400s opaquely; refuse
         # LOCALLY with the fix in the message instead.
         raise ValueError(
-            "edge_ha needs two DISTINCT WAN labels across the pair "
+            "edge_ha needs DISTINCT WAN labels across the pair "
             f"(ec01={ctx.wan_labels('ec01')!r}, "
             f"ec02={ctx.wan_labels('ec02')!r}) — the orchestrator "
-            "refuses a haInterfaceOrder without the peer's own label"
+            "refuses a haInterfaceOrder that cannot name the peer's "
+            "own interface"
         )
     return {
         "ha_peer_hostname": ctx.hostnames[peer],

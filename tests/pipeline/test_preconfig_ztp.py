@@ -490,6 +490,33 @@ def test_edge_ha_single_shared_label_refuses_loudly() -> None:
     assert "DISTINCT WAN labels" in str(excinfo.value)
 
 
+def test_edge_ha_single_wan_order_names_only_that_wan() -> None:
+    """One WAN interface per box -> haInterfaceOrder holds exactly one label.
+
+    [Live 2026-12-12, clean cold run rows 53/54 -> 51.NE/52.NE] the HA engine
+    indexes haInterfaceOrder against THIS appliance's deploymentInterfaces
+    WAN list: the pair-canonical "LOCAL_INET,LOCAL_INET2" on a single-WAN box
+    died with `Failed to apply deployment : Index 1 out of bounds for
+    length 1`.  The order must never be longer than the box's own WAN list.
+    """
+    manifest = fixture_manifest()
+    manifest["wan_labels"]["ec01"] = ["LOCAL_INET"]
+    manifest["wan_labels"]["ec02"] = ["LOCAL_INET2"]
+    ctx = make_ctx(**{})
+    for key, value in manifest.items():
+        ctx.manifest[key] = value
+    from pipeline.stages import preconfig_ztp as stage
+
+    ec01 = stage._ha_config(ctx, "ec01")
+    ec02 = stage._ha_config(ctx, "ec02")
+    assert ec01 is not None and ec02 is not None
+    assert ec01["ha_interface_order"] == "LOCAL_INET"
+    assert ec02["ha_interface_order"] == "LOCAL_INET2"
+    # the peer still rides haPeerInterfaceInfo, one entry, the OTHER box's label
+    assert [i["interface_label"] for i in ec01["ha_peer_interface_info"]] == ["LOCAL_INET2"]
+    assert [i["interface_label"] for i in ec02["ha_peer_interface_info"]] == ["LOCAL_INET"]
+
+
 @pytest.mark.parametrize("deployment_type", ["traditional_ha", "standalone"])
 def test_non_edge_ha_has_no_ha_config(deployment_type: str) -> None:
     """haConfig is the Edge HA section — traditional_ha and standalone
