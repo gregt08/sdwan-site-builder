@@ -259,15 +259,10 @@ idsIpsConfig:
   profile: {{ ids_ips_profile | quote }}
 
 # [GET /gms/appliance/preconfiguration/default, live 2026-12-11]
-# appExpressGroups — flat list of AppExpress group names, "must be
-# already defined in Orchestrator", post-approval behavior: merge.
-# [Greg 2026-12-11, UI finding #4] AppExpress was NOT enabled because
-# the render never sent these; the four names are orch_extras'
-# APPEXPRESS_GROUPS (single source).
-appExpressGroups:
-{% for group_name in appexpress_groups %}
-  - {{ group_name | quote }}
-{% endfor %}
+# [Review 2026-12-13, P0-2] appExpressGroups is emitted EXACTLY ONCE (above,
+# from the manifest-resolved app_express_groups).  A second emission from a
+# constant made the duplicate YAML key win silently, so a site's custom
+# groups were replaced by the canonical four with no trace.
 {% if vrrp_entries %}
 # [Greg 2026-12-13: "the edge connects are missing vrrp config"] top-level
 # vrrp.vrrpEntries — a shared virtual IP per HA pair (the orch's

@@ -156,11 +156,13 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "id": "preconfig-sections",
             "area": "orchestrator",
             "check": "every preconfig carries the sections a working site "
-                     "needs (LAN DHCP, overlays, AppExpress, VRRP)",
+                     "needs (overlays, AppExpress, VRRP, deployment)",
             "how": "GET /gms/appliance/preconfiguration; decode configData",
-            "expected": "dhcpInfo + businessIntentOverlays + "
-                        "appExpressGroups + vrrp.vrrpEntries on each "
-                        f"{ctx.code}-EC row",
+            "expected": "businessIntentOverlays + appExpressGroups + "
+                        "deploymentInfo + vrrp.vrrpEntries on each "
+                        f"{ctx.code}-EC row.  NOT dhcpInfo: the preconfig "
+                        "validator rejects it (live 400 'Unrecognized "
+                        "field') — the DHCP server is applied by orch_deploy",
         },
         {
             "id": "appexpress-association",
@@ -309,6 +311,142 @@ def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
     finally:
         for record in io.calls[before:]:
             record["nePk_source"] = ne_pk_source
+
+
+def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
+    """What the renderer MUST have written, per peer, derived once.
+
+    Reuses the renderer's own resolver (``_lan_dhcp``) so the verifier
+    cannot drift from the template: the review's P0-1 was a verifier
+    looking for top-level ``dhcpInfo`` while the template nests it under
+    ``deploymentInfo.dhcpInfo`` — a false negative that failed a green
+    build.
+    """
+    from pipeline.stages import preconfig_ztp as _pc
+
+    dhcp: dict[str, Any] = {}
+    for appliance in ctx.appliances:
+        block = _pc._lan_dhcp(ctx, appliance)
+        if block:
+            dhcp[appliance] = {
+                "path": "deploymentInfo.dhcpInfo",
+                "interface": str(block.get("interface") or ""),
+                "start": str(block.get("start") or ""),
+                "end": str(block.get("end") or ""),
+                "gateway": str(block.get("gateway") or ""),
+            }
+    overlays = [str(name) for name in
+                (ctx.manifest.get("business_intent_overlays") or [])]
+    groups = [str(name) for name in
+              (ctx.manifest.get("app_express_groups") or [])]
+    vip = ""
+    for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
+        if isinstance(inst, dict) and \
+                str(inst.get("side") or "lan").lower() == "lan":
+            vip = str(inst.get("vip") or "")
+            break
+    return {"dhcp": dhcp, "overlays": overlays, "groups": groups, "vip": vip}
+
+
+def preconfig_sections_verdict(ctx: BuildContext,
+                               rows: list[dict[str, Any]]
+                               ) -> tuple[str, Any]:
+    """PASS / FAIL / UNKNOWN with a sanitized per-peer, per-field report.
+
+    Contract rules (review P0-1): exact tag per appliance, structured
+    values (never substring search), sections required only when the
+    manifest asks for them, and unreadable evidence reported as unknown
+    rather than as a pass or a device fault.
+    """
+    import yaml as _yaml
+
+    contract = expected_preconfig_contract(ctx)
+    tags = ctx.expected_tags
+    by_tag = {str(row.get("tag") or "").strip(): row for row in rows}
+    obs: dict[str, Any] = {}
+    failures: list[str] = []
+    unknown = False
+
+    for appliance in ctx.appliances:
+        tag = str(tags.get(appliance) or "")
+        row = by_tag.get(tag)
+        if row is None:
+            obs[tag or appliance] = ("peer missing: no preconfig row "
+                                    "carries this tag")
+            failures.append(f"{tag or appliance}: peer missing")
+            continue
+        try:
+            text = base64.b64decode(row.get("configData") or "").decode(
+                "utf-8", "replace")
+            parsed = _yaml.safe_load(text)
+        except Exception as exc:  # noqa: BLE001 - unreadable evidence
+            obs[tag] = f"unreadable: {type(exc).__name__}"
+            unknown = True
+            continue
+        if not isinstance(parsed, dict):
+            obs[tag] = "unreadable: not a YAML mapping"
+            unknown = True
+            continue
+
+        problems: list[str] = []
+        want_dhcp = contract["dhcp"].get(appliance)
+        if want_dhcp:
+            entries = ((parsed.get("deploymentInfo") or {})
+                       .get("dhcpInfo") or [])
+            if not isinstance(entries, list):
+                entries = [entries] if entries else []
+            match = next((e for e in entries if isinstance(e, dict)
+                          and str(e.get("dhcpInterfaceName") or "")
+                          == want_dhcp["interface"]), None)
+            if match is None:
+                problems.append(
+                    f"{want_dhcp['path']}[{want_dhcp['interface']}]: "
+                    f"expected a server entry, observed "
+                    f"{len(entries)} entr(y/ies)")
+            else:
+                for field, want in (("startIpAddress", want_dhcp["start"]),
+                                    ("endIpAddress", want_dhcp["end"]),
+                                    ("gatewayIpAddress",
+                                     want_dhcp["gateway"])):
+                    got = str(match.get(field) or "")
+                    if want and got != want:
+                        problems.append(
+                            f"{want_dhcp['path']}[{field}]: expected "
+                            f"{want!r}, observed {got!r}")
+
+        got_overlays = {
+            str(o.get("name") or "") if isinstance(o, dict) else str(o)
+            for o in ((parsed.get("businessIntentOverlays") or {})
+                      .get("overlays") or [])
+        }
+        missing_overlays = [n for n in contract["overlays"]
+                            if n not in got_overlays]
+        if missing_overlays:
+            problems.append("businessIntentOverlays.overlays: missing "
+                            + ", ".join(missing_overlays))
+
+        got_groups = {str(g) for g in (parsed.get("appExpressGroups") or [])}
+        missing_groups = [g for g in contract["groups"] if g not in got_groups]
+        if missing_groups:
+            problems.append("appExpressGroups: missing "
+                            + ", ".join(missing_groups))
+
+        if contract["vip"]:
+            entries = ((parsed.get("vrrp") or {}).get("vrrpEntries") or [])
+            vips = {str(e.get("virtualIpAddress") or "")
+                    for e in entries if isinstance(e, dict)}
+            if contract["vip"] not in vips:
+                problems.append(
+                    f"vrrp.vrrpEntries.virtualIpAddress: expected "
+                    f"{contract['vip']!r}, observed "
+                    f"{sorted(vips) or '<none>'}")
+
+        obs[tag] = "complete" if not problems else "; ".join(problems)
+        failures.extend(f"{tag}: {p}" for p in problems)
+
+    if unknown and not failures:
+        return "unknown", obs
+    return ("fail" if failures else "pass"), obs
 
 
 def _readable(payload: Any, route: str) -> Any:
@@ -747,62 +885,12 @@ def _execute(ctx: BuildContext, io: StageIO,
                  )) or "<empty>")),
             )
 
-    # ---- preconfig sections (DHCP / overlays / AppExpress / VRRP) ------
+    # ---- preconfig sections (rendered contract, per peer) --------------
     if "preconfig-sections" in items:
         rows = _readable(
             _call(io, aggregate, "GET", "/gms/appliance/preconfiguration"),
             "/gms/appliance/preconfiguration")
-        ours = [row for row in rows
-                if str(row.get("tag") or "").startswith(f"{ctx.code}-EC")]
-        want_groups = [str(g) for g in
-                       (ctx.manifest.get("app_express_groups") or [])]
-        want_vip = ""
-        for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
-            if isinstance(inst, dict) and \
-                    str(inst.get("side") or "lan").lower() == "lan":
-                want_vip = str(inst.get("vip") or "")
-                break
-        section_obs: dict[str, Any] = {}
-        sections_ok = bool(ours)
-        for row in ours:
-            try:
-                text = base64.b64decode(row.get("configData") or "")
-                text = text.decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001 - unreadable blob is a FAIL
-                section_obs[str(row.get("tag"))] = "configData not decodable"
-                sections_ok = False
-                continue
-            parsed: Any = None
-            try:
-                import yaml as _yaml
-
-                parsed = _yaml.safe_load(text)
-            except Exception:  # noqa: BLE001 - fall back to markers
-                parsed = None
-            if isinstance(parsed, dict):
-                missing = [name for name, key in (
-                    ("dhcpInfo", "dhcpInfo"),
-                    ("businessIntentOverlays", "businessIntentOverlays"),
-                    ("appExpressGroups", "appExpressGroups"),
-                    ("vrrp.vrrpEntries", "vrrp"),
-                ) if not parsed.get(key)]
-            else:
-                missing = [name for name, marker in (
-                    ("dhcpInfo", "dhcpInfo:"),
-                    ("businessIntentOverlays", "businessIntentOverlays:"),
-                    ("appExpressGroups", "appExpressGroups:"),
-                    ("vrrp", "vrrpEntries:"),
-                ) if marker not in text]
-            if want_vip and want_vip not in text:
-                missing.append(f"vrrp vip {want_vip}")
-            for group in want_groups:
-                if group not in text:
-                    missing.append(f"appExpress group {group}")
-            section_obs[str(row.get("tag"))] = (
-                "complete" if not missing else f"missing: {', '.join(missing)}")
-            sections_ok = sections_ok and not missing
-        record("preconfig-sections", "pass" if sections_ok else "fail",
-               section_obs or f"no rows tagged {ctx.code}-EC*")
+        record("preconfig-sections", *preconfig_sections_verdict(ctx, rows))
 
     # ---- AppExpress group association ----------------------------------
     if "appexpress-association" in items:
