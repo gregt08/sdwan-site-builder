@@ -693,6 +693,40 @@ def _staged_preconfig_rows(payload: Any) -> list[dict[str, Any]]:
 _NE_PK_RE = re.compile(r"^\d+\.[A-Z]{2}$")
 
 
+#: Version reconciliation verdicts.
+VERSION_CONVERGED = "converged"            # running the pin
+VERSION_ACTIVE_PARTITION = "active-partition"  # already bank-switched
+VERSION_STANDBY = "standby"                # installed, needs a switch
+VERSION_MISSING = "missing"                # not installed anywhere
+
+
+def version_verdict(observed: str, pin: str,
+                    banks: list[dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+    """Reconcile the tree's reported build with the manifest pin.
+
+    [FRM1 cold build 2026-12-13] a box can be on the pin while the
+    appliance tree still reports the old build: the partition carrying the
+    pin is ACTIVE.  Treating that as "not installed" failed a correct
+    build and printed a partition table contradicting its own message.  The
+    partition readback is the authoritative evidence; the tree is
+    bookkeeping.
+
+    Returns ``(verdict, partition_row)`` — the row is the partition the
+    verdict is about, or ``None``.
+    """
+    if observed and observed == pin:
+        return VERSION_CONVERGED, None
+    for row in banks:
+        if str(row.get("build_version") or "") != pin:
+            continue
+        if row.get("active"):
+            return VERSION_ACTIVE_PARTITION, row
+    for row in banks:
+        if str(row.get("build_version") or "") == pin and not row.get("active"):
+            return VERSION_STANDBY, row
+    return VERSION_MISSING, None
+
+
 def _staged_row_ne_pk(row: dict[str, Any]) -> str:
     """The staged row's nePk (empty until the apply lands).
 
@@ -1093,16 +1127,27 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                 # the bank switch once and re-read the authoritative
                 # release; only then is a mismatch a real failure.
                 banks = _banks(io, ne_pk)
-                standby = next(
-                    (row for row in banks
-                     if str(row.get("build_version") or "") == ecos_pin
-                     and not row.get("active")), None)
                 detail.setdefault("partitions", {})[appliance] = banks
-                if standby is None:
+                verdict, row = version_verdict(observed_version, ecos_pin,
+                                               banks)
+                if verdict == VERSION_ACTIVE_PARTITION:
+                    # the box already switched banks; the tree lags
+                    reread = _tree_field(tree_row, "softwareVersion",
+                                         "version")
+                    detail.setdefault("warnings", []).append(
+                        f"{appliance} ({hostname}) [{ne_pk}]: tree reported "
+                        f"{observed_version!r} but partition "
+                        f"p{row.get('partition')} carries {ecos_pin!r} and is "
+                        f"ACTIVE — the box is on the pin and the tree "
+                        f"readback lags (re-read: {reread!r})"
+                    )
+                    detail.setdefault("software_versions", {})[appliance] = (
+                        reread or ecos_pin)
+                elif verdict == VERSION_MISSING:
                     installed = ", ".join(
-                        f"p{row.get('partition')}={row.get('build_version')}"
-                        f"{' (active)' if row.get('active') else ''}"
-                        for row in banks) or "<no partition readback>"
+                        f"p{r.get('partition')}={r.get('build_version')}"
+                        f"{' (active)' if r.get('active') else ''}"
+                        for r in banks) or "<no partition readback>"
                     raise ValueError(
                         f"preconfig convergence readback for {appliance} "
                         f"({hostname}) [{ne_pk}]: the box runs "
@@ -1112,25 +1157,28 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                         f"installed it. Check the ECOS image/portal access; "
                         f"appliance_upgrade (OPT_IN) is the manual recovery."
                     )
-                release, landed = _activate_installed_image(
-                    io, appliance, ne_pk, ecos_pin)
-                detail.setdefault("activation", {})[appliance] = {
-                    "target": ecos_pin,
-                    "installed_on_partition": standby.get("partition"),
-                    "observed": release,
-                    "bank_switch": "landed" if landed else "did not land",
-                }
-                if not landed:
-                    raise ValueError(
-                        f"preconfig convergence readback for {appliance} "
-                        f"({hostname}) [{ne_pk}]: {ecos_pin!r} is installed "
-                        f"on partition {standby.get('partition')} but the "
-                        f"bank switch did not land — the box still reports "
-                        f"{release or '<unknown>'}. Re-post the box reboot "
-                        f"with next_partition=true, or re-run "
-                        f"appliance_upgrade (OPT_IN)."
-                    )
-                observed_version = release
+                else:
+                    standby = row
+                    release, landed = _activate_installed_image(
+                        io, appliance, ne_pk, ecos_pin)
+                    detail.setdefault("activation", {})[appliance] = {
+                        "target": ecos_pin,
+                        "installed_on_partition": standby.get("partition"),
+                        "observed": release,
+                        "bank_switch": "landed" if landed else "did not land",
+                    }
+                    if not landed:
+                        raise ValueError(
+                            f"preconfig convergence readback for {appliance} "
+                            f"({hostname}) [{ne_pk}]: {ecos_pin!r} is "
+                            f"installed on partition "
+                            f"{standby.get('partition')} but the bank switch "
+                            f"did not land — the box still reports "
+                            f"{release or '<unknown>'}. Re-post the box "
+                            f"reboot with next_partition=true, or re-run "
+                            f"appliance_upgrade (OPT_IN)."
+                        )
+                    observed_version = release
         if expected_region:
             region_entry = region_map.get(ne_pk)
             observed_region = ""
