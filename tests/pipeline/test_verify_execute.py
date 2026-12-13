@@ -1096,18 +1096,14 @@ def test_lane_stage_sets() -> None:
         < PRECONFIG_STAGES.index("ecv_register")
     assert PRECONFIG_STAGES.index("orch_group") \
         == PRECONFIG_STAGES.index("ecv_register") - 1
-    # [2026-12-13] appliance_upgrade sits between them: registration mints
-    # the nePks, the upgrade stage consumes them, then the rest of the lane
-    assert PRECONFIG_STAGES.index("appliance_upgrade") \
-        == PRECONFIG_STAGES.index("ecv_register") + 1
     assert PRECONFIG_STAGES.index("swg_enable") \
-        == PRECONFIG_STAGES.index("ecv_register") + 2
+        == PRECONFIG_STAGES.index("ecv_register") + 1
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
-    # out-of-lane stages are unscheduled, never silently dropped
-    # (appliance_upgrade rejoined the lane 2026-12-13: preconfig autoApply
-    # provably does not upgrade a factory-fresh EC-V)
-    for name in ("orch_deploy", "orch_extras"):
+    # out-of-lane stages are unscheduled, never silently dropped.  The
+    # upgrade stays OPT_IN: the preconfig YAML installs the release and
+    # ecv_register's error handling only flips the boot bank.
+    for name in ("orch_deploy", "orch_extras", "appliance_upgrade"):
         assert name not in PRECONFIG_STAGES
 
 
@@ -1175,7 +1171,7 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
         "eve_lab", "eve_start", "mac_assign", "orch_group",
-        "ecv_register", "appliance_upgrade", "swg_enable",
+        "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
@@ -1218,7 +1214,7 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
         "eve_lab", "eve_start", "mac_assign", "orch_group",
-        "ecv_register", "appliance_upgrade", "swg_enable",
+        "ecv_register", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]

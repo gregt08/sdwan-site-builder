@@ -208,13 +208,13 @@ ZTP_LANE_STAGES: tuple[str, ...] = (
     "mac_assign",
     "orch_group",
     "ecv_register",
-    # [Live 2026-12-13, ORO1 cold ZTP] the 2026-12-09 assumption that
-    # applianceInfo.softwareVersion in the staged preconfig upgrades a
-    # factory-fresh box at autoApply is FALSE: ORO1's EC-Vs applied the
-    # whole config (hostnames, site, DHCP) and stayed on 9.6.4.1_107377
-    # for a 30-minute gate while every other site runs 9.7.2.1_110353.
-    # The upgrade stage is back in the lane, right where nePks exist.
-    "appliance_upgrade",
+    # [Greg 2026-12-13: "the preconfig yaml should be doing all the work
+    # if you push it correctly"] the upgrade stays OUT of the lane: the
+    # staged YAML carries applianceInfo.softwareVersion and the orch's
+    # apply pipeline runs its own "Appliance Upgrade" + reboot tasks
+    # (verified live on ORO1 rows 62/63).  appliance_upgrade remains an
+    # OPT_IN recovery tool; ecv_register owns the error handling when the
+    # box does not come back on the pinned release.
     "swg_enable",
     "mist_site",
     "mist_switch_template",

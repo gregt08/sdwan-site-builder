@@ -2564,22 +2564,88 @@ def test_gate_readbacks_name_the_box_and_the_field(
         no_secrets_anywhere(result.summary)
 
 
-def test_gate_version_lag_is_a_warning_naming_the_upgrade_stage(
+def test_gate_bank_switch_lands_the_pinned_release(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Version lag must NOT fail the gate — it names appliance_upgrade."""
+    """The staged YAML upgrades the box; the gate only fixes the bank.
+
+    Live ORO1 rows 62/63 logged "Upgraded Appliance" yet both boxes
+    rebooted with next_partition=false and stayed on the old release.
+    The error-handling path posts the bank switch and re-reads
+    /systemInfo — a landed switch is a PASS, not a warning.
+    """
+    monkeypatch.setattr(ecv_register, "ACTIVATION_WAIT_S", 60.0)
+    monkeypatch.setattr(ecv_register, "ACTIVATION_POLL_S", 30.0)
+    world = gate_world()
+    tree = [dict(row) for row in world["tree"]]
+    tree[0] = dict(tree[0], softwareVersion="10.3.0.0")
+    result, fake, _io, _sleeps = _gate_run(
+        tmp_path / "land", monkeypatch,
+        gate_tail=gate_outcomes(tree=tree) + (
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True},
+                {"partition": 2, "build_version": "10.4.2.1",
+                 "active": False, "next_boot": False}]),  # banks
+            ok(None),                                  # POST /appliance/rest
+            ok({"releaseWithoutPrefix": "10.4.2.1"}),  # /systemInfo lands
+            # ec02 lags too — same three answers
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True},
+                {"partition": 2, "build_version": "10.4.2.1",
+                 "active": False, "next_boot": False}]),
+            ok(None),
+            ok({"releaseWithoutPrefix": "10.4.2.1"}),
+        ), ecos_version="10.4.2.1")
+    assert result.ok is True, result.summary
+    detail = execute_detail(tmp_path / "land")
+    activation = detail["preconfig_convergence"]["activation"]["ec01"]
+    assert activation["bank_switch"] == "landed"
+    assert activation["observed"] == "10.4.2.1"
+    assert activation["installed_on_partition"] == 2
+    assert any("appliance/rest" in str(call.get("path") or "")
+               for call in _io.calls), [c.get("path") for c in _io.calls]
+    no_secrets_anywhere(result.summary)
+
+
+def test_gate_fails_loudly_when_the_bank_switch_does_not_land(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No silent pass: an image that never activates names the cause."""
+    monkeypatch.setattr(ecv_register, "ACTIVATION_WAIT_S", 30.0)
+    monkeypatch.setattr(ecv_register, "ACTIVATION_POLL_S", 30.0)
     world = gate_world()
     tree = [dict(row) for row in world["tree"]]
     tree[0] = dict(tree[0], softwareVersion="10.3.0.0")
     result, _fake, _io, _sleeps = _gate_run(
-        tmp_path / "warn", monkeypatch,
-        gate_tail=gate_outcomes(tree=tree), ecos_version="10.4.2.1")
-    assert result.ok is True, result.summary
-    detail = execute_detail(tmp_path / "warn")
-    warnings = detail["preconfig_convergence"]["warnings"]
-    assert any("appliance_upgrade" in w and "10.3.0.0" in w for w in warnings), \
-        warnings
-    assert detail["preconfig_convergence"]["software_versions"]["ec01"] \
-        == "10.3.0.0"
+        tmp_path / "stuck", monkeypatch,
+        gate_tail=gate_outcomes(tree=tree) + (
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True},
+                {"partition": 2, "build_version": "10.4.2.1",
+                 "active": False, "next_boot": False}]),   # banks
+            ok(None),                                  # POST /appliance/rest
+            ok({"releaseWithoutPrefix": "10.3.0.0"}),  # still the old bank
+        ), ecos_version="10.4.2.1")
+    assert result.ok is False, result.summary
+    assert "installed on partition 2" in result.summary
+    assert "still reports 10.3.0.0" in result.summary
+    assert "appliance_upgrade" in result.summary
+    no_secrets_anywhere(result.summary)
+
+
+def test_gate_fails_naming_the_missing_build_when_no_partition_has_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The YAML never installed the pin -> say so, don't guess a reboot."""
+    world = gate_world()
+    tree = [dict(row) for row in world["tree"]]
+    tree[0] = dict(tree[0], softwareVersion="10.3.0.0")
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path / "missing", monkeypatch,
+        gate_tail=gate_outcomes(tree=tree) + (
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True}]),   # banks: no 10.4.2.1
+        ), ecos_version="10.4.2.1")
+    assert result.ok is False, result.summary
+    assert "NO partition carries that build" in result.summary
+    assert "p1=10.3.0.0" in result.summary
     no_secrets_anywhere(result.summary)
 
 
