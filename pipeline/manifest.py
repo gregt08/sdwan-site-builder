@@ -355,6 +355,12 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
         deployment = "edge_ha" if out.get("edge_ha") else "standalone"
         out["deployment_type"] = deployment
     out["edge_ha"] = deployment == "edge_ha"
+    # [2026-12-13, Greg: "still no appexpress"] the wizard lane applied these
+    # org-level groups through orch_extras; the preconfig lane can only render
+    # them, so every site gets the canonical four unless it overrides them.
+    if not out.get("app_express_groups"):
+        out["app_express_groups"] = [
+            "common", "criticalapps", "videoconferencing", "email"]
     if deployment == "standalone":
         out["vrrp"] = None
         lan = out.setdefault("lan", {})
@@ -365,6 +371,19 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
             vrrp = {"instances": [], "ec01_priority": 200, "ec02_priority": 128}
         vrrp.setdefault("ec01_priority", 200)
         vrrp.setdefault("ec02_priority", 128)
+        # [2026-12-13, Greg: "the edge connects are missing vrrp config"] an
+        # edge_ha site ALWAYS needs a shared VIP; derive it from the lan block
+        # instead of rendering an empty vrrpEntries and shipping a pair with
+        # no common gateway.
+        if not vrrp.get("instances"):
+            lan_block = out.get("lan") or {}
+            if lan_block.get("vlan") and lan_block.get("gateway"):
+                vrrp["instances"] = [{
+                    "side": "lan",
+                    "vlan": int(lan_block["vlan"]),
+                    "vip": str(lan_block["gateway"]),
+                    "group": int(lan_block["vlan"]),
+                }]
         for inst in vrrp.get("instances") or []:
             if isinstance(inst, dict) and inst.get("group") is None:
                 inst["group"] = inst.get("vlan")
