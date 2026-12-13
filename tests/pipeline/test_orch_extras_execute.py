@@ -1118,3 +1118,23 @@ def test_reconciled_rows_only_touches_build_time_guesses() -> None:
     out = orch_extras._reconciled_rows(rows, {"19.NE": "31.NE"})
     assert out == [{"nePk": "31.NE"}, {"nePk": "14.NE"}]
     assert rows == [{"nePk": "19.NE"}, {"nePk": "14.NE"}]  # not mutated
+
+
+def test_required_overlay_ids_excludes_the_sse_overlay_when_disabled():
+    """TST1 2026-12-13: the tunnel gate demanded overlay 5 with SSE off.
+
+    Overlay 5 is the SSE/<CODE>_gtwan overlay; with ``hpe_sse`` false the
+    association map is legitimately empty for it, so requiring it failed a
+    build whose other four overlays had all associated.
+    """
+    from pipeline.stages.orch_extras import required_overlay_ids
+
+    class _Ctx:
+        manifest: dict = {}
+
+    off = _Ctx(); off.manifest = {"hpe_sse": False}
+    assert required_overlay_ids(off) == ("1", "2", "3", "4")
+    absent = _Ctx(); absent.manifest = {}
+    assert required_overlay_ids(absent) == ("1", "2", "3", "4")
+    on = _Ctx(); on.manifest = {"hpe_sse": True}
+    assert required_overlay_ids(on) == ("1", "2", "3", "4", "5")

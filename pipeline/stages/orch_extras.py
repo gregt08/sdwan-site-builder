@@ -102,6 +102,21 @@ from .orch_deploy import (
 STAGE = "orch_extras"
 
 OVERLAY_IDS: tuple[str, ...] = ("1", "2", "3", "4", "5")
+
+#: The SSE/``<CODE>_gtwan`` overlay.  It only exists for a site that
+#: enables HPE SSE (``hpe_sse: true``); with SSE off the association map
+#: is legitimately empty for it.  TST1 (2026-12-13) failed its tunnel
+#: gate on exactly this overlay after every other overlay had associated
+#: — the gate demanded a section the site never asked for.
+SSE_OVERLAY_ID = "5"
+
+
+def required_overlay_ids(ctx: BuildContext) -> tuple[str, ...]:
+    """Overlays this site must appear in — SSE overlay only when enabled."""
+    wanted = tuple(oid for oid in OVERLAY_IDS if oid != SSE_OVERLAY_ID)
+    if bool(ctx.manifest.get("hpe_sse")):
+        return wanted + (SSE_OVERLAY_ID,)
+    return wanted
 APPEXPRESS_GROUPS: tuple[str, ...] = (
     "common", "criticalapps", "videoconferencing", "email",
 )
