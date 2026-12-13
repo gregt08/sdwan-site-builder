@@ -65,6 +65,18 @@ businessIntentOverlays:
 # businessIntentOverlays: omitted (no business_intent_overlays in the
 # manifest) — overlay association stays a post-approval orch_extras call.
 {% endif %}
+{% if app_express_groups %}
+# [Greg 2026-12-13: "still no appexpress"] AppExpress is a SEPARATE preconfig
+# section from businessIntentOverlays: a flat list of group NAMES that must
+# already exist on the Orchestrator.  The wizard lane associated these via
+# orch_extras (POST /applicationDefinition/appExpressGroup/association); the
+# preconfig lane had no such stage, so they were never applied.
+appExpressGroups:
+{% for group in app_express_groups %}
+  - {{ group | quote }}
+{% endfor %}
+{% endif %}
+
 
 templateGroups:
   groups:
@@ -186,7 +198,7 @@ deploymentInfo:
 {% if lan_dhcp.role %}
       dhcpHA:
         dhcpFailoverRole: {{ lan_dhcp.role }}
-        ipAddress: {{ lan_dhcp.gateway | quote }}
+        ipAddress: {{ lan_dhcp.own_ip | quote }}
         ipAddressPort: 647
         peerIpAddress: {{ lan_dhcp.peer_ip | quote }}
         peerIpAddressPort: 647
@@ -256,3 +268,25 @@ appExpressGroups:
 {% for group_name in appexpress_groups %}
   - {{ group_name | quote }}
 {% endfor %}
+{% if vrrp_entries %}
+# [Greg 2026-12-13: "the edge connects are missing vrrp config"] top-level
+# vrrp.vrrpEntries — a shared virtual IP per HA pair (the orch's
+# preconfiguration/default documents the block; an empty/absent section
+# leaves the pair with no common LAN gateway).
+vrrp:
+  vrrpEntries:
+{% for entry in vrrp_entries %}
+    - groupId: {{ entry.group_id }}
+      interfaceName: {{ entry.interface_name | quote }}
+      admin: Up
+      virtualIpAddress: {{ entry.virtual_ip | quote }}
+      advertisementTimer: {{ entry.advertisement_timer }}
+      priority: {{ entry.priority }}
+      tracker: false
+      version: 2
+      preemption: {{ entry.preemption | lower }}
+      description: {{ entry.description | quote }}
+      packetTrace: false
+      holddownTimer: 60
+{% endfor %}
+{% endif %}

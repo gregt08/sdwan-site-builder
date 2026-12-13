@@ -522,12 +522,22 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     role: str | None = None
     if cfg.get("ha_failover") and ctx.is_edge_ha:
         role = "primary" if appliance == "ec01" else "secondary"
+    # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
+    # IP — clients must be handed the VIP, not one member's own address,
+    # otherwise a failover takes the default gateway with it.
+    gateway = own_ip
+    for inst in (ctx.manifest.get("vrrp") or {}).get("instances") or []:
+        if isinstance(inst, dict) and str(inst.get("side") or "lan").lower() == "lan":
+            if inst.get("vip"):
+                gateway = str(inst["vip"])
+                break
     return {
         "interface": str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}"),
         "network": str(cfg.get("network") or net),
         "start": str(cfg.get("start") or (net.network_address + 100)),
         "end": str(cfg.get("end") or (net.network_address + 200)),
-        "gateway": own_ip,
+        "gateway": gateway,
+        "own_ip": own_ip,
         "dns": [str(addr) for addr in (cfg.get("dns") or [])],
         "default_lease": int(cfg.get("default_lease") or 3600),
         "maximum_lease": int(cfg.get("maximum_lease") or 7200),
@@ -536,6 +546,42 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
         "relationship": str(cfg.get("relationship")
                             or f"dhcp-failover-lan0-{ctx.lan_vlan}"),
     }
+
+
+def _vrrp_entries(ctx: BuildContext, appliance: Appliance) -> list[dict[str, Any]]:
+    """``vrrp.vrrpEntries`` from the manifest's ``vrrp`` block.
+
+    [Greg 2026-12-13: "the edge connects are missing vrrp config"] the
+    preconfig accepts a top-level ``vrrp`` section (the orch's own
+    preconfiguration/default documents ``vrrpEntries``); dropping it left the
+    pair with no shared LAN gateway.  Manifest::
+
+        "vrrp": {"instances": [{"side": "lan"|"wan", "vlan": 228,
+                                "vip": "192.168.228.1", "group": 228}],
+                 "ec01_priority": 200, "ec02_priority": 128}
+    """
+    cfg = ctx.manifest.get("vrrp") or {}
+    instances = cfg.get("instances") or []
+    priority = int(cfg.get("ec01_priority" if appliance == "ec01" else "ec02_priority")
+                   or (200 if appliance == "ec01" else 128))
+    entries: list[dict[str, Any]] = []
+    for inst in instances:
+        if not isinstance(inst, dict):
+            continue
+        side = str(inst.get("side") or "lan").lower()
+        vlan = inst.get("vlan")
+        name = f"{side}0.{vlan}" if vlan else f"{side}0"
+        entries.append({
+            "group_id": int(inst.get("group") or vlan or 1),
+            "interface_name": str(inst.get("interface") or name),
+            "virtual_ip": str(inst.get("vip") or ""),
+            "priority": priority,
+            "advertisement_timer": int(inst.get("advertisement_timer") or 1),
+            "preemption": bool(inst.get("preemption", True)),
+            "description": str(inst.get("description")
+                               or f"vrrp ipv4 {ctx.code} {side}{vlan or ''}"),
+        })
+    return entries
 
 
 def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
@@ -600,6 +646,10 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "deployment_mode": DEPLOYMENT_MODE,
         # LAN-side DHCP server (preconfig dhcpInfo; Edge HA -> dhcpHA)
         "lan_dhcp": _lan_dhcp(ctx, appliance),
+        # shared-VIP VRRP (manifest.vrrp) and AppExpress group association
+        "vrrp_entries": _vrrp_entries(ctx, appliance),
+        "app_express_groups": [str(name) for name in
+                               (ctx.manifest.get("app_express_groups") or [])],
         # [VSG 085 pre-configuration + orch field reference, live
         # 2026-12-11] the three sections Greg's UI review found missing:
         #   ipsecUdpPort      — UNIQUE per Edge HA peer (VSG: "The UDP
