@@ -862,10 +862,13 @@ def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
         _run("cli", 3.0)                     # no-op when already in the CLI
         _run("set cli screen-length 0", 2.0)  # kill the pager
         current = _run("show configuration system root-authentication | display set", 3.0)
-        if root_hash in current:
-            return {"root_ssh": "already set"}
+        have_hash = root_hash in current
+        # `ssh root-login` is a SEPARATE knob: a box can carry the right hash
+        # and still refuse root over SSH (the factory default is deny on
+        # recent Junos).  Always ensure it, even when the hash is present.
         _run("configure", 2.0)
-        _run(f'set system root-authentication encrypted-password "{root_hash}"', 4.0)
+        if not have_hash:
+            _run(f'set system root-authentication encrypted-password "{root_hash}"', 4.0)
         _run("set system services ssh root-login allow", 2.0)
         gate = _run("commit check", 4.0)
         if _REJECT_RE.search(_gate_reply(gate)):
@@ -876,7 +879,7 @@ def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
         verify = _run("show configuration system root-authentication | display set", 3.0)
         if root_hash not in verify:
             raise ValueError("root-authentication did not stick after commit")
-        return {"root_ssh": "set"}
+        return {"root_ssh": "already set (root-login allowed)" if have_hash else "set"}
     finally:
         try:
             _run("exit", 1.5)
