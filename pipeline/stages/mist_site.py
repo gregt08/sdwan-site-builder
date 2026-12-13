@@ -333,6 +333,24 @@ def _mac12(value: Any) -> str | None:
     return compact.lower() if len(compact) == 12 else None
 
 
+def _read_mist_status(io: "StageIO", ne_pk: str) -> Any:
+    """``GET /appliance/rest?url=mist/status`` with transport tolerance.
+
+    [FRM1 cold build 2026-12-13] right after the ECOS bank switch the
+    orchestrator's proxy read to a rebooting appliance timed out and the
+    whole stage died on the FIRST attempt — no budget, no retry.  The
+    deviceId poll already has a budget; a transport error inside it must
+    consume that budget, not end the build.  Returns ``None`` when the
+    read could not be completed; a real orch error still propagates.
+    """
+    from ..http import TransportError
+    try:
+        return io.call(STAGE, "orch", "GET", "/appliance/rest",
+                       params={"nePk": ne_pk, "url": "mist/status"})
+    except TransportError:
+        return None
+
+
 def _mist_device_id(payload: Any) -> str | None:
     """The Mist deviceId the APPLIANCE itself reports — the
     ``registration`` stage's ``context.deviceId`` from the
@@ -995,10 +1013,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             if macs[appliance]:
                 continue          # manifest value or an earlier round won
             entered = macs[appliance]
-            status_payload = io.call(
-                STAGE, "orch", "GET", "/appliance/rest",
-                params={"nePk": ne_pks[appliance],
-                        "url": "mist/status"})
+            status_payload = _read_mist_status(io, ne_pks[appliance])
             device_id = _mist_device_id(status_payload)
             if device_id:
                 macs[appliance] = device_id
@@ -1021,10 +1036,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         if appliance in covered:
             continue                  # the poll above already recorded it
         entered = macs[appliance]
-        status_payload = io.call(
-            STAGE, "orch", "GET", "/appliance/rest",
-            params={"nePk": ne_pks[appliance],
-                    "url": "mist/status"})
+        status_payload = _read_mist_status(io, ne_pks[appliance])
         device_id = _mist_device_id(status_payload)
         if device_id and device_id != entered:
             macs[appliance] = device_id
