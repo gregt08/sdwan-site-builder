@@ -947,11 +947,18 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
         observed_ip = _tree_field(tree_row, "ip", "mgmtIp", "managementIp",
                                   "ipAddress")
         if not observed_ip:
-            raise ValueError(
-                f"preconfig convergence readback for {appliance} "
-                f"({hostname}) [{ne_pk}]: IP is empty (the box never reported an "
-                f"address)"
-            )
+            # [Live 2026-12-13 cold run c501ba59] the preconfig row can be
+            # complete while the TREE row still shows ip == '': the
+            # orchestrator fills `ip` only after the box finishes the
+            # post-upgrade reboot.  Both boxes were already on 9.7.2.1 with
+            # DHCP leases (.43/.67) minutes after this check declared
+            # "IP is empty".  A missing address is therefore a WARNING here —
+            # reachability is asserted by the verify stage, which runs later
+            # and fails loudly for a box that never comes back.
+            detail.setdefault("warnings", []).append(
+                f"{appliance} ({hostname}) [{ne_pk}]: tree ip still empty at "
+                f"readback — orchestrator bookkeeping lags the post-upgrade "
+                f"reboot; verify stage owns reachability")
         if ecos_pin:
             observed_version = _tree_field(tree_row, "softwareVersion",
                                            "version")

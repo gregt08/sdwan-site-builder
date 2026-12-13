@@ -2537,7 +2537,10 @@ def test_gate_readbacks_name_the_box_and_the_field(
          "hostName == 'Someone-Else-EC01'"),
         ({"tree": tree_with(applianceInfo={"site": "SPR9"})}, {},
          "site == 'SPR9'"),
-        ({"tree": tree_with(ip="")}, {}, "IP is empty"),
+        # [2026-12-13] an empty tree `ip` is now a WARNING, not a failure: the
+        # orchestrator fills it after the post-upgrade reboot (both cold-run
+        # boxes had leases + 9.7.2.1 minutes after this check ran).  Reachability
+        # is asserted by the verify stage.
         ({"tree": tree_with(softwareVersion="10.3.0.0")},
          {"ecos_version": "10.4.2.1"},
          "softwareVersion == '10.3.0.0'"),
