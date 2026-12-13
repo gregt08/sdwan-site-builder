@@ -557,6 +557,10 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
         "default_lease": 3600,
         "maximum_lease": 7200,
         "ha_failover": True,
+    }, vrrp={
+        "instances": [{"side": "lan", "vlan": 228,
+                       "vip": "192.168.228.1", "group": 228}],
+        "ec01_priority": 200, "ec02_priority": 128,
     })
     ec01 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
     ec02 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
@@ -572,8 +576,12 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
     assert entry1["dhcpHA"]["dhcpFailoverRole"] == "primary"
     assert entry2["dhcpHA"]["dhcpFailoverRole"] == "secondary"
     # mirrored peer addresses + one shared relationship name
-    assert entry1["dhcpHA"]["peerIpAddress"] == entry2["gatewayIpAddress"]
-    assert entry2["dhcpHA"]["peerIpAddress"] == entry1["gatewayIpAddress"]
+    # with VRRP in the manifest the DHCP gateway is the SHARED VIP on both
+    # peers, so the failover peer addresses are the members' own IPs
+    assert entry1["gatewayIpAddress"] == entry2["gatewayIpAddress"] == "192.168.228.1"
+    assert entry1["dhcpHA"]["ipAddress"] != entry2["dhcpHA"]["ipAddress"]
+    assert entry1["dhcpHA"]["peerIpAddress"] == entry2["dhcpHA"]["ipAddress"]
+    assert entry2["dhcpHA"]["peerIpAddress"] == entry1["dhcpHA"]["ipAddress"]
     assert entry1["dhcpHA"]["foRelationshipName"] == entry2["dhcpHA"]["foRelationshipName"]
 
 
@@ -651,7 +659,18 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
     # (checked on the PARSED doc: the comments explain the removal).
     assert "dhcpInfo:" not in text
     doc = yaml.safe_load(text)
-    assert "vrrp" not in doc and "ipSlaRule" not in doc
+    # [Greg 2026-12-13: "the edge connects are missing vrrp config"] VRRP is a
+    # supported top-level section again and renders whenever the manifest
+    # carries instances; ipSlaRule stays out (the preconfig needs no ipsla).
+    manifest = fixture_manifest()
+    vrrp_cfg = manifest.get("vrrp") or {}
+    if vrrp_cfg.get("instances"):
+        entries = doc["vrrp"]["vrrpEntries"]
+        assert entries and entries[0]["groupId"]
+        assert entries[0]["interfaceName"].startswith(("lan0", "wan0"))
+    else:
+        assert "vrrp" not in doc
+    assert "ipSlaRule" not in doc
     artifact = json.loads(
         (io.out_dir / "preconfig-create-ec01.json").read_text(encoding="utf-8")
     )
