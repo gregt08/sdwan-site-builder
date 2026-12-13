@@ -825,57 +825,63 @@ def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
 
     [Greg 2026-12-13: "sounds like you didn't set the password in the
     template or something"] he was right.  ``_drive_console`` sets
-    ``root-authentication`` only on the COLD path; a box that Mist has
-    already adopted never passes through it, so root has no password and
-    SSH answers ``AuthenticationException`` — which also keeps it out of
-    the Junos MCP (key auth needs a login that works first).
+    ``root-authentication`` only on the COLD path; a box Mist has already
+    adopted never passes through it, so root has no password and SSH
+    answers ``AuthenticationException`` — which also keeps the box out of
+    the Junos MCP.
 
-    Idempotent: reads ``show configuration system root-authentication``
-    first and only edits when the hash is absent.
+    Uses a prompt-agnostic read (``>`` operational or ``#`` config) instead
+    of ``_expect``, which only matches the config prompt and times out on
+    every operational command.  Idempotent: skips when the fleet hash is
+    already the configured root authentication.
     """
-    from ..http import ConfigMissingError
+    import re as _re
 
     root_hash = _root_auth_hash()
     session = open_console(host, port)
+
+    def _drain(wait: float = 2.5, timeout: float = 25.0) -> str:
+        time.sleep(wait)
+        buf, deadline = "", time.time() + timeout
+        while time.time() < deadline:
+            try:
+                buf += session._recv_some()
+            except Exception:  # noqa: BLE001 - transport closed
+                break
+            if _re.search(r"[>#]\s*$", buf) and len(buf) > 10:
+                break
+            time.sleep(0.3)
+        return buf
+
+    def _run(command: str, wait: float = 2.5) -> str:
+        session.send_line(command)
+        return _drain(wait)
+
     try:
-        # tolerate a console that is ALREADY authenticated (the common case
-        # for an adopted box): _login raises instead of re-logging in, and
-        # the shell may be at the FreeBSD prompt rather than the CLI.
-        try:
-            _login(session, host=host, port=port)
-        except Exception:  # noqa: BLE001 - already logged in is normal
-            pass
-        _send(session, "cli", long_line=False)
-        try:
-            _expect(session, host=host, port=port, step="cli")
-        except Exception:  # noqa: BLE001 - already in the CLI is normal
-            pass
-        _send(session, "set cli screen-length 0")
-        _expect(session, host=host, port=port, step="screen-length")
-        _send(session,
-              "show configuration system root-authentication | display set")
-        current = _expect(session, host=host, port=port, step="root-auth readback")
+        _drain(1.0, 5.0)  # settle whatever the port already holds
+        _run("cli", 3.0)                     # no-op when already in the CLI
+        _run("set cli screen-length 0", 2.0)  # kill the pager
+        current = _run("show configuration system root-authentication | display set", 3.0)
         if root_hash in current:
             return {"root_ssh": "already set"}
-        _send(session, "configure")
-        _expect(session, host=host, port=port, step="configure")
-        _send(session,
-              f'set system root-authentication encrypted-password "{root_hash}"',
-              long_line=True)
-        _expect(session, host=host, port=port,
-                step="root-authentication (value redacted)")
-        _send(session, "set system services ssh root-login allow")
-        _expect(session, host=host, port=port, step="ssh root-login")
-        _send(session, "commit check")
-        reply = _expect(session, host=host, port=port, step="commit check")
-        if _REJECT_RE.search(_gate_reply(reply)):
+        _run("configure", 2.0)
+        _run(f'set system root-authentication encrypted-password "{root_hash}"', 4.0)
+        _run("set system services ssh root-login allow", 2.0)
+        gate = _run("commit check", 4.0)
+        if _REJECT_RE.search(_gate_reply(gate)):
             raise ValueError(
                 f"commit check FAILED while setting root-authentication: "
-                f"{_redact(reply)[:300]}")
-        _send(session, "commit")
-        _expect(session, host=host, port=port, step="commit")
+                f"{_redact(gate)[:300]}")
+        _run("commit", 8.0)
+        verify = _run("show configuration system root-authentication | display set", 3.0)
+        if root_hash not in verify:
+            raise ValueError("root-authentication did not stick after commit")
         return {"root_ssh": "set"}
     finally:
+        try:
+            _run("exit", 1.5)
+        except Exception:  # pragma: no cover - best-effort
+            pass
         try:
             session.close()
         except Exception:  # pragma: no cover - best-effort
