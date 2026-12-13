@@ -86,6 +86,7 @@ from .orch_extras import (
     _sse_enabled,
     build_license_desired_fx,
     build_license_grant,
+    required_overlay_ids,
 )
 from .orch_group import GROUP_PARENT_ID, _find_group, _region_map
 
@@ -133,7 +134,12 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "area": "tunnels",
             "check": "overlays associated and tunnels established",
             "how": "GET /gms/overlays/association + tunnel status per appliance",
-            "expected": "overlays 1-5 associated; all tunnels up",
+            "expected": ("overlays "
+                         + ", ".join(required_overlay_ids(ctx))
+                         + " associated"
+                         + ("" if ctx.manifest.get("hpe_sse")
+                            else " (SSE overlay excluded: hpe_sse off)")
+                         + "; all tunnels up"),
         },
         {
             "id": "orch-ids-state",
@@ -675,7 +681,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         missing_overlays = {
             oid: [pk for pk in site_pks
                   if pk not in overlay_map.get(oid, [])]
-            for oid in OVERLAY_IDS
+            for oid in required_overlay_ids(ctx)
         }
         missing_overlays = {oid: pks for oid, pks in missing_overlays.items()
                             if pks}
