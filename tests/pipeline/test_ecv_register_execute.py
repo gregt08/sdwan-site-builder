@@ -2704,3 +2704,30 @@ def test_gate_is_skipped_in_the_wizard_lane(
     assert not any(c["url"].endswith("/appliance/preconfiguration")
                    for c in fake.seen)
     assert "preconfig_convergence" not in execute_detail(tmp_path)
+
+
+def test_staged_row_ne_pk_reads_the_apply_result_when_top_level_is_null():
+    """TST1 2026-12-13: a FINISHED row carried nePk=None at the top level.
+
+    Its result[] entries each named the appliance (57.NE).  Reading only
+    the top-level field made the convergence gate treat a converged,
+    upgraded, grouped appliance as lagging and burn the whole 30-minute
+    budget, failing a build that had actually succeeded.
+    """
+    row = {
+        "id": 66, "tag": "TST1-EC01", "taskstatus": 2,
+        "completionstatus": True, "nePk": None,
+        "result": [{"name": "Add Appliance", "nePk": "57.NE"},
+                   {"name": "Appliance Upgrade", "nePk": "57.NE",
+                    "data": "9.7.2.1_110353"}],
+    }
+    assert ecv_register._staged_row_ne_pk(row) == "57.NE"
+
+
+def test_staged_row_ne_pk_stays_empty_without_evidence():
+    assert ecv_register._staged_row_ne_pk(
+        {"id": 67, "taskstatus": 1, "completionstatus": False,
+         "result": []}) == ""
+    # a non-nePk string in result must never be mistaken for an appliance key
+    assert ecv_register._staged_row_ne_pk(
+        {"result": [{"nePk": "garbage"}]}) == ""
