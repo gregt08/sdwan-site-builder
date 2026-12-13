@@ -249,8 +249,17 @@ def bound_site_row(ctx: BuildContext) -> dict[str, Any]:
     return row
 
 
-def template_row() -> dict[str, Any]:
-    return {"id": TEMPLATE_ID, "name": TEMPLATE_NAME}
+def template_row(ctx: BuildContext | None = None) -> dict[str, Any]:
+    """The live template row: carries what this build RENDERS, so an
+    idempotent re-run sees no drift (a bare {id, name} would now trigger the
+    update PUT added 2026-12-13 for Greg's "make sure all the templates are
+    fixed")."""
+    row: dict[str, Any] = {"id": TEMPLATE_ID, "name": TEMPLATE_NAME}
+    if ctx is not None:
+        body = mist_switch_template.build_switch_template(ctx)["body"]
+        row["networks"] = body["networks"]
+        row["port_usages"] = body["port_usages"]
+    return row
 
 
 def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
@@ -269,7 +278,7 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     """Idempotent re-run world: template exists, vars already merged
     (fresh GET body == the merged body) -> no POST, no PUT."""
     return (
-        ok([template_row()]),                    # 1 templates gate — hit
+        ok([template_row(ctx)]),                 # 1 templates gate — hit
         ok([YODER_ROW, site_row(ctx)]),           # 2 sites lookup GET
         ok(bound_site_row(ctx)),                  # 3 fresh: bound + merged
     )
