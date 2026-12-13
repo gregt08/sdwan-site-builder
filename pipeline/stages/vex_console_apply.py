@@ -995,11 +995,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             # so an adopted box never gets it and SSH (and therefore the
             # Junos MCP) cannot log in.  Ensure it here, best-effort.
             try:
+                from . import eve_lab  # lazy: same host the cold path uses
+
+                host, _user, _key = eve_lab._ssh_env()
                 port = _discover_port(ctx)
-                ip = str(row.get("ip") or "")
-                if not ip:
-                    raise RuntimeError("vEX row carries no management IP")
-                ensured = _ensure_root_ssh(io, ctx, ip, port)
+                ensured = _ensure_root_ssh(io, ctx, host, port)
                 skip["root_ssh"] = ensured.get("root_ssh")
             except Exception as exc:  # never fail the build on this
                 skip["root_ssh"] = f"skipped ({type(exc).__name__})"
@@ -1020,11 +1020,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         # [2026-12-13] same root-auth gap as the fast path: a converged box
         # never visits _drive_console, so SSH/MCP login needs this ensure.
         try:
-            ip = str(ready.get("ip") or "")
-            if not ip:
-                raise RuntimeError("vEX row carries no management IP")
+            from . import eve_lab  # lazy: same host the cold path uses
+
+            host, _user, _key = eve_lab._ssh_env()
             detail["root_ssh"] = _ensure_root_ssh(
-                io, ctx, ip, _discover_port(ctx)).get("root_ssh")
+                io, ctx, host, _discover_port(ctx)).get("root_ssh")
         except Exception as exc:  # never fail the build on this
             detail["root_ssh"] = f"skipped ({type(exc).__name__})"
         return detail
