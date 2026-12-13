@@ -819,6 +819,58 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
 
 
 # ------------------------------------------------------------- mutations
+def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
+                     port: int) -> dict[str, Any]:
+    """Make the vEX answer SSH as ``root`` with the fleet password.
+
+    [Greg 2026-12-13: "sounds like you didn't set the password in the
+    template or something"] he was right.  ``_drive_console`` sets
+    ``root-authentication`` only on the COLD path; a box that Mist has
+    already adopted never passes through it, so root has no password and
+    SSH answers ``AuthenticationException`` — which also keeps it out of
+    the Junos MCP (key auth needs a login that works first).
+
+    Idempotent: reads ``show configuration system root-authentication``
+    first and only edits when the hash is absent.
+    """
+    from ..http import ConfigMissingError
+
+    root_hash = _root_auth_hash()
+    session = open_console(host, port)
+    try:
+        _login(session, host=host, port=port)
+        _send(session, "set cli screen-length 0")
+        _expect(session, host=host, port=port, step="screen-length")
+        _send(session,
+              "show configuration system root-authentication | display set")
+        current = _expect(session, host=host, port=port, step="root-auth readback")
+        if root_hash in current:
+            return {"root_ssh": "already set"}
+        _send(session, "configure")
+        _expect(session, host=host, port=port, step="configure")
+        _send(session,
+              f'set system root-authentication encrypted-password "{root_hash}"',
+              long_line=True)
+        _expect(session, host=host, port=port,
+                step="root-authentication (value redacted)")
+        _send(session, "set system services ssh root-login allow")
+        _expect(session, host=host, port=port, step="ssh root-login")
+        _send(session, "commit check")
+        reply = _expect(session, host=host, port=port, step="commit check")
+        if _REJECT_RE.search(_gate_reply(reply)):
+            raise ValueError(
+                f"commit check FAILED while setting root-authentication: "
+                f"{_redact(reply)[:300]}")
+        _send(session, "commit")
+        _expect(session, host=host, port=port, step="commit")
+        return {"root_ssh": "set"}
+    finally:
+        try:
+            session.close()
+        except Exception:  # pragma: no cover - best-effort
+            pass
+
+
 def _assign(io: StageIO, ctx: BuildContext, site_id: str, mac: str) -> None:
     io.call(STAGE, "mist", "PUT", _org_path(ctx, "/inventory"),
             json={"op": "assign", "site_id": site_id, "macs": [mac],
@@ -931,7 +983,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                              "— the managed flag flipped (config push "
                              "begins)"),
                 }
-            return {
+            skip = {
                 **base, "mode": "fast-path", "mac": mac,
                 "vex": {"name": _row_name(row), "connected": True,
                         "site_id": str(row.get("site_id") or "")},
@@ -939,6 +991,19 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "vEX already assigned, named, connected AND managed "
                     "— zero writes (the normal re-run)"),
             }
+            # [2026-12-13] root-authentication is set on the COLD path only,
+            # so an adopted box never gets it and SSH (and therefore the
+            # Junos MCP) cannot log in.  Ensure it here, best-effort.
+            try:
+                port = _discover_port(ctx)
+                ip = str(row.get("ip") or "")
+                if not ip:
+                    raise RuntimeError("vEX row carries no management IP")
+                ensured = _ensure_root_ssh(io, ctx, ip, port)
+                skip["root_ssh"] = ensured.get("root_ssh")
+            except Exception as exc:  # never fail the build on this
+                skip["root_ssh"] = f"skipped ({type(exc).__name__})"
+            return skip
         # Converge: assign is already done for this row; rename and/or poll.
         detail = {**base, "mode": "converge", "mac": mac}
         if not _named_for(row, ctx):
@@ -952,6 +1017,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             detail["writes"].append("managed")
         detail["vex"] = {"name": _row_name(ready), "connected": True,
                          "site_id": str(ready.get("site_id") or "")}
+        # [2026-12-13] same root-auth gap as the fast path: a converged box
+        # never visits _drive_console, so SSH/MCP login needs this ensure.
+        try:
+            ip = str(ready.get("ip") or "")
+            if not ip:
+                raise RuntimeError("vEX row carries no management IP")
+            detail["root_ssh"] = _ensure_root_ssh(
+                io, ctx, ip, _discover_port(ctx)).get("root_ssh")
+        except Exception as exc:  # never fail the build on this
+            detail["root_ssh"] = f"skipped ({type(exc).__name__})"
         return detail
 
     # [Live 2026-12-10, run 9a98d59d] the refusal must catch the STEAL
