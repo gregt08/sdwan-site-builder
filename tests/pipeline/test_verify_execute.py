@@ -80,6 +80,11 @@ SSE_URL = ORCH_BASE + "/thirdPartyServices/axis/applianceAssociation"
 SITES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/sites"
 INVENTORY_URL = MIST_BASE + f"/orgs/{MIST_ORG}/inventory"
 
+
+PRECONFIG_URL = ORCH_BASE + "/gms/appliance/preconfiguration"
+APPEXPRESS_URL = ORCH_BASE + "/applicationDefinition/appExpressGroup/association"
+NETWORKTEMPLATES_URL = MIST_BASE + f"/orgs/{MIST_ORG}/networktemplates"
+
 SITE_ID = "f21a1c72-0000-4000-8000-00000000c701"
 MAC01, MAC02 = "5c5c45dd0001", "5c5c45dd0002"
 
@@ -97,6 +102,47 @@ def _no_real_overlay_settle_sleep(
     a fake clock) before reading it back.
     """
     monkeypatch.setattr(verify, "OVERLAY_SETTLE_INTERVAL_S", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _section_readback_routes() -> None:
+    """Serve the section readbacks verify added on 2026-12-13.
+
+    They run on every live build; the fake answers them from canned SPR1
+    data (this module's only site code) so scripted tests don't need three
+    more outcomes each.
+    """
+    import base64 as _b64
+
+    body = {
+        "deploymentInfo": {"haConfig": {}},
+        "dhcpInfo": {"dhcpType": "server", "dhcpInterfaceName": "lan0.248"},
+        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
+        "appExpressGroups": ["common", "criticalapps",
+                             "videoconferencing", "email"],
+        "vrrp": {"vrrpEntries": [{"groupId": 248,
+                                  "virtualIpAddress": "192.168.248.1"}]},
+    }
+    blob = _b64.b64encode(json.dumps(body).encode()).decode()
+    groups = ("common", "criticalapps", "videoconferencing", "email")
+    FakeTransport.FALLBACKS = {
+        "/gms/appliance/preconfiguration": [
+            {"id": 60, "tag": "SPR1-EC01", "configData": blob},
+            {"id": 61, "tag": "SPR1-EC02", "configData": blob},
+        ],
+        "/applicationDefinition/appExpressGroup/association": [
+            {"nePk": pk, "appExpressGroupName": group}
+            for pk in ("19.NE", "20.NE") for group in groups
+        ],
+        "/networktemplates": [
+            {"id": "tmpl-1", "name": "SPR1-vEX-Baseline",
+             "port_usages": {"trunk": {"mode": "trunk",
+                                       "networks": ["LAB-CORE", "SPR1"],
+                                       "stp_edge": False}}},
+        ],
+    }
+    yield
+    FakeTransport.FALLBACKS = {}
 
 
 class FakeSettleClock:
@@ -195,6 +241,19 @@ class FakeTransport:
         self.outcomes.extend(outcomes)
         return self
 
+    #: URL-substring -> canned payload; consulted BEFORE the scripted
+    #: outcomes so the always-on section readbacks never consume them.
+    FALLBACKS: dict[str, Any] = {}
+
+    def _fallback(self, method: str, url: str) -> Any | None:
+        path = url.split("?", 1)[0]
+        if method.upper() != "GET":
+            return None
+        for needle, payload in self.FALLBACKS.items():
+            if path.endswith(needle):
+                return (200, json.dumps(payload).encode("utf-8"))
+        return None
+
     def __call__(self, request: Any, timeout: float) -> Any:
         headers = {key.lower(): value for key, value in request.header_items()}
         self.seen.append({
@@ -204,6 +263,10 @@ class FakeTransport:
             "body": request.data,
             "timeout": timeout,
         })
+        url = str(getattr(request, "full_url", "") or "")
+        fallback = self._fallback(request.get_method(), url)
+        if fallback is not None:
+            return fallback
         if not self.outcomes:
             return 200, b"{}"
         outcome = self.outcomes.pop(0)
@@ -373,6 +436,9 @@ def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
         SSE_URL,
         SITES_URL,
         INVENTORY_URL,
+        PRECONFIG_URL,
+        APPEXPRESS_URL,
+        NETWORKTEMPLATES_URL,
     ]
 
 
@@ -392,16 +458,19 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         ("GET", url) for url in edge_ha_dispatch(ctx)
     ]
 
-    # ---- ledger: 11 GETs, reconcile reads unstamped, rest stamped
+    # ---- ledger: 14 GETs, reconcile reads unstamped, rest stamped
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 12))
+    assert [call["seq"] for call in calls] == list(range(1, 15))
     assert all(call["ok"] for call in calls)
     assert all(call["method"] == "GET" for call in calls)
     assert "nePk_source" not in calls[0]          # the reconciliation reads
     assert "nePk_source" not in calls[1]           # (approved list + tree)
     # orch records carry the stamp: aggregate for site-level checks;
     # the Mist calls carry no nePk.
-    assert all(call["nePk_source"] == "allocated" for call in calls[2:9])
+    # orch records carry the stamp (the mist reads do not), and the two
+    # section readbacks reuse the aggregate nePk
+    stamped = [c for c in calls if c.get("nePk_source") == "allocated"]
+    assert len(stamped) == 9
     assert "nePk_source" not in calls[9]            # mist sites
     assert "nePk_source" not in calls[10]           # mist inventory
 
@@ -417,7 +486,9 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         "orch-appliance-state", "orch-group-region", "orch-cluster",
         "orch-tunnels", "orch-ids-state", "orch-license",
         "orch-swg", "mist-site-readback", "mist-ecv-connected",
-        "mist-vex-connected", "lab-identity",
+        "mist-vex-connected",
+        "preconfig-sections", "appexpress-association", "mist-switch-trunk",
+        "lab-identity",
     ]
     assert all(c["status"] == "pass" for c in checks[:-1])
     assert checks[-1]["status"] == "skipped"
@@ -455,7 +526,7 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
 
     assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
     assert result.summary == (
-        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "14 check(s): 13 pass, 0 fail, 1 skipped (read-only GETs only)")
     # no secret VALUE anywhere in the artifacts
     for path in (tmp_path / "out").glob("*.json"):
         text = path.read_text(encoding="utf-8")
@@ -518,10 +589,10 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert fake.outcomes == []          # EVERY check still ran
-    assert len(fake.seen) == 11         # no early exit after the failure
+    assert len(fake.seen) == 14         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
-        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "14 check(s): 12 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-group-region")
 
     detail = verify_detail(tmp_path)
@@ -636,7 +707,7 @@ def test_execute_overlay_settle_budget_expiry_names_missing(
         {oid: 0 for oid in ("1", "2", "3", "4", "5")}
     # the stage kept collecting: every other check still reported
     assert result.summary == (
-        "11 check(s): 9 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "14 check(s): 12 pass, 1 fail, 1 skipped (read-only GETs only); "
         "FAILED: orch-tunnels")
     assert checks["orch-ids-state"]["status"] == "pass"
     assert checks["mist-site-readback"]["status"] == "pass"
@@ -759,14 +830,14 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert result.ok, result.summary
     urls = [call["url"] for call in fake.seen]
     assert SITES_URL not in urls and INVENTORY_URL not in urls
-    assert len(fake.seen) == 9
+    assert len(fake.seen) == 11
     detail = verify_detail(tmp_path)
     ids = [c["id"] for c in detail["checks"]]
     assert "mist-site-readback" not in ids
     assert "mist-ecv-connected" not in ids
     assert "mist-vex-connected" not in ids
     assert result.summary == (
-        "8 check(s): 7 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "10 check(s): 9 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
@@ -782,14 +853,14 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     urls = [call["url"] for call in fake.seen]
     assert CLUSTER_URL not in urls
     assert all("url=vrrp" not in url for url in urls)
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 13
     detail = verify_detail(tmp_path)
     statuses = {c["id"]: c["status"] for c in detail["checks"]}
     assert "orch-cluster" not in statuses
     assert "orch-vrrp" not in statuses
     assert statuses["mist-ecv-connected"] == "pass"
     assert result.summary == (
-        "10 check(s): 9 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "13 check(s): 12 pass, 0 fail, 1 skipped (read-only GETs only)")
 
 
 def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
@@ -876,14 +947,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert result.artifacts == ["verify-checklist.json"]
     assert result.summary == (
-        "11 verification item(s) across "
+        "14 verification item(s) across "
         "orchestrator/cluster/regions/tunnels/mist")
     assert io.calls == []
     assert not (tmp_path / "out" / "verify-execute.json").exists()
     checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
                            .read_text(encoding="utf-8"))
     assert checklist["live_probes"] == "out of scope — dry-run artifact only"
-    assert len(checklist["checks"]) == 11
+    assert len(checklist["checks"]) == 14
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
@@ -1025,12 +1096,18 @@ def test_lane_stage_sets() -> None:
         < PRECONFIG_STAGES.index("ecv_register")
     assert PRECONFIG_STAGES.index("orch_group") \
         == PRECONFIG_STAGES.index("ecv_register") - 1
-    assert PRECONFIG_STAGES.index("swg_enable") \
+    # [2026-12-13] appliance_upgrade sits between them: registration mints
+    # the nePks, the upgrade stage consumes them, then the rest of the lane
+    assert PRECONFIG_STAGES.index("appliance_upgrade") \
         == PRECONFIG_STAGES.index("ecv_register") + 1
+    assert PRECONFIG_STAGES.index("swg_enable") \
+        == PRECONFIG_STAGES.index("ecv_register") + 2
     assert PRECONFIG_STAGES.index("mist_switch_template") \
         == PRECONFIG_STAGES.index("console_plan") - 1
     # out-of-lane stages are unscheduled, never silently dropped
-    for name in ("orch_deploy", "orch_extras", "appliance_upgrade"):
+    # (appliance_upgrade rejoined the lane 2026-12-13: preconfig autoApply
+    # provably does not upgrade a factory-fresh EC-V)
+    for name in ("orch_deploy", "orch_extras"):
         assert name not in PRECONFIG_STAGES
 
 
@@ -1098,7 +1175,7 @@ def test_dry_run_stop_on_failure_preconfig_lane_skips(
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
         "eve_lab", "eve_start", "mac_assign", "orch_group",
-        "ecv_register", "swg_enable",
+        "ecv_register", "appliance_upgrade", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]
@@ -1111,6 +1188,9 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     validate POST, and the skipped list is exactly the canonical
     remainder of the full lane set — nothing after it ever runs, so no
     eve/console seam is exercised at all."""
+    # the stage's own list/validate answers are scripted here, so the
+    # section readbacks must not shadow them
+    monkeypatch.setattr(FakeTransport, "FALLBACKS", {})
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
     set_eve_env(monkeypatch, tmp_path)
@@ -1138,7 +1218,7 @@ def test_execute_preconfig_lane_failure_skips_canonical_remainder(
     assert report["stages_run"] == ["preconfig_ztp"]
     assert report["stages_skipped"] == [
         "eve_lab", "eve_start", "mac_assign", "orch_group",
-        "ecv_register", "swg_enable",
+        "ecv_register", "appliance_upgrade", "swg_enable",
         "mist_site", "mist_switch_template", "console_plan",
         "vex_console_apply", "verify",
     ]

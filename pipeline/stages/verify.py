@@ -45,6 +45,7 @@ Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 """
 from __future__ import annotations
 
+import base64
 import time
 from typing import Any, Mapping
 
@@ -152,6 +153,23 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
                         "adv_sec reqValue 1 when enabled",
         },
         {
+            "id": "preconfig-sections",
+            "area": "orchestrator",
+            "check": "every preconfig carries the sections a working site "
+                     "needs (LAN DHCP, overlays, AppExpress, VRRP)",
+            "how": "GET /gms/appliance/preconfiguration; decode configData",
+            "expected": "dhcpInfo + businessIntentOverlays + "
+                        "appExpressGroups + vrrp.vrrpEntries on each "
+                        f"{ctx.code}-EC row",
+        },
+        {
+            "id": "appexpress-association",
+            "area": "orchestrator",
+            "check": "AppExpress groups associated with every appliance",
+            "how": "GET /applicationDefinition/appExpressGroup/association",
+            "expected": "each configured group lists every site nePk",
+        },
+        {
             "id": "orch-swg",
             "area": "orchestrator",
             "check": "appliances associated with HPE SSE (SWG tunnels)",
@@ -197,6 +215,14 @@ def _mist_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "check": "EC gateways registered and assigned to the site",
             "how": "GET /orgs/{org}/inventory",
             "expected": "EC01/EC02 rows: site_id == <SITE_ID>, adopted true",
+        },
+        {
+            "id": "mist-switch-trunk",
+            "area": "mist",
+            "check": "switch template trunks carry the site VLAN explicitly",
+            "how": "GET /orgs/{org}/networktemplates",
+            "expected": f"'{ctx.code}-vEX-Baseline' port_usage trunk = mode "
+                        f"trunk + networks containing LAB-CORE and {ctx.code}",
         },
         {
             "id": "mist-vex-connected",
@@ -720,6 +746,107 @@ def _execute(ctx: BuildContext, io: StageIO,
                      {str(r.get("name") or "<no name>") for r in inv_rows}
                  )) or "<empty>")),
             )
+
+    # ---- preconfig sections (DHCP / overlays / AppExpress / VRRP) ------
+    if "preconfig-sections" in items:
+        rows = _readable(
+            _call(io, aggregate, "GET", "/gms/appliance/preconfiguration"),
+            "/gms/appliance/preconfiguration")
+        ours = [row for row in rows
+                if str(row.get("tag") or "").startswith(f"{ctx.code}-EC")]
+        want_groups = [str(g) for g in
+                       (ctx.manifest.get("app_express_groups") or [])]
+        want_vip = ""
+        for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
+            if isinstance(inst, dict) and \
+                    str(inst.get("side") or "lan").lower() == "lan":
+                want_vip = str(inst.get("vip") or "")
+                break
+        section_obs: dict[str, Any] = {}
+        sections_ok = bool(ours)
+        for row in ours:
+            try:
+                text = base64.b64decode(row.get("configData") or "")
+                text = text.decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 - unreadable blob is a FAIL
+                section_obs[str(row.get("tag"))] = "configData not decodable"
+                sections_ok = False
+                continue
+            parsed: Any = None
+            try:
+                import yaml as _yaml
+
+                parsed = _yaml.safe_load(text)
+            except Exception:  # noqa: BLE001 - fall back to markers
+                parsed = None
+            if isinstance(parsed, dict):
+                missing = [name for name, key in (
+                    ("dhcpInfo", "dhcpInfo"),
+                    ("businessIntentOverlays", "businessIntentOverlays"),
+                    ("appExpressGroups", "appExpressGroups"),
+                    ("vrrp.vrrpEntries", "vrrp"),
+                ) if not parsed.get(key)]
+            else:
+                missing = [name for name, marker in (
+                    ("dhcpInfo", "dhcpInfo:"),
+                    ("businessIntentOverlays", "businessIntentOverlays:"),
+                    ("appExpressGroups", "appExpressGroups:"),
+                    ("vrrp", "vrrpEntries:"),
+                ) if marker not in text]
+            if want_vip and want_vip not in text:
+                missing.append(f"vrrp vip {want_vip}")
+            for group in want_groups:
+                if group not in text:
+                    missing.append(f"appExpress group {group}")
+            section_obs[str(row.get("tag"))] = (
+                "complete" if not missing else f"missing: {', '.join(missing)}")
+            sections_ok = sections_ok and not missing
+        record("preconfig-sections", "pass" if sections_ok else "fail",
+               section_obs or f"no rows tagged {ctx.code}-EC*")
+
+    # ---- AppExpress group association ----------------------------------
+    if "appexpress-association" in items:
+        want_groups = [str(g) for g in
+                       (ctx.manifest.get("app_express_groups") or [])]
+        assoc = _readable(
+            _call(io, aggregate, "GET",
+                  "/applicationDefinition/appExpressGroup/association"),
+            "/applicationDefinition/appExpressGroup/association")
+        pairs = {(str(row.get("nePk") or ""),
+                  str(row.get("appExpressGroupName") or "")) for row in assoc}
+        missing_pairs = [f"{group}->{pk}" for group in want_groups
+                         for pk in site_pks if (pk, group) not in pairs]
+        record(
+            "appexpress-association",
+            "pass" if want_groups and not missing_pairs else
+            ("skipped" if not want_groups else "fail"),
+            (f"{len(want_groups)} group(s) associated with "
+             f"{', '.join(site_pks)}" if not missing_pairs else
+             f"missing associations: {', '.join(missing_pairs[:8])}"),
+        )
+
+    # ---- switch template trunk (the LAN-carrying invariant) ------------
+    if "mist-switch-trunk" in items:
+        try:
+            templates = _readable(
+                io.call(STAGE, "mist", "GET",
+                        _org_path(ctx, "/networktemplates")),
+                "/orgs/{org}/networktemplates")
+            name = f"{ctx.code}-vEX-Baseline"
+            row = next((t for t in templates
+                        if str(t.get("name") or "") == name), None)
+            trunk = dict(((row or {}).get("port_usages") or {})
+                         .get("trunk") or {})
+            networks = [str(n) for n in (trunk.get("networks") or [])]
+            ok = (row is not None
+                  and str(trunk.get("mode") or "") == "trunk"
+                  and "LAB-CORE" in networks and ctx.code in networks)
+            record("mist-switch-trunk", "pass" if ok else "fail",
+                   {"template": name, "trunk": trunk} if row is not None
+                   else f"no networktemplate named {name}")
+        except Exception as exc:  # noqa: BLE001 - readback shapes vary
+            record("mist-switch-trunk", "fail",
+                   f"readback failed: {type(exc).__name__}")
 
     # ---- lab identity: file inspection, not a GET ----------------------
     if "lab-identity" in items:

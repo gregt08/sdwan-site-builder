@@ -2541,13 +2541,17 @@ def test_gate_readbacks_name_the_box_and_the_field(
         # orchestrator fills it after the post-upgrade reboot (both cold-run
         # boxes had leases + 9.7.2.1 minutes after this check ran).  Reachability
         # is asserted by the verify stage.
-        ({"tree": tree_with(softwareVersion="10.3.0.0")},
-         {"ecos_version": "10.4.2.1"},
-         "softwareVersion == '10.3.0.0'"),
+        # [2026-12-13, ORO1 cold ZTP] a preconfig autoApply does NOT
+        # upgrade a factory-fresh EC-V, so this pin can no longer fail the
+        # gate: appliance_upgrade (next in the lane) owns the upgrade and
+        # its post-verify enforces the same pin.  Proven by ORO1's box
+        # applying its whole config and sitting on 9.6.4.1 for the full
+        # 30-minute gate while every other site runs 9.7.2.1.
         ({"regions": {"19.NE": {"regionId": 2, "regionName": "EMEA"},
                       "20.NE": {"regionId": 2, "regionName": "EMEA"}}}, {},
          "regionName == 'EMEA'"),
     ]
+    # the version pin is a WARNING, exercised separately below
     for index, (gate_kwargs, manifest_kwargs, fragment) in enumerate(cases):
         out = tmp_path / f"case-{index}"
         result, _fake, _io, _sleeps = _gate_run(
@@ -2558,6 +2562,25 @@ def test_gate_readbacks_name_the_box_and_the_field(
         # the box is named alongside the field
         assert "ec01 (Spring-Taylor-EC01)" in result.summary
         no_secrets_anywhere(result.summary)
+
+
+def test_gate_version_lag_is_a_warning_naming_the_upgrade_stage(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Version lag must NOT fail the gate — it names appliance_upgrade."""
+    world = gate_world()
+    tree = [dict(row) for row in world["tree"]]
+    tree[0] = dict(tree[0], softwareVersion="10.3.0.0")
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path / "warn", monkeypatch,
+        gate_tail=gate_outcomes(tree=tree), ecos_version="10.4.2.1")
+    assert result.ok is True, result.summary
+    detail = execute_detail(tmp_path / "warn")
+    warnings = detail["preconfig_convergence"]["warnings"]
+    assert any("appliance_upgrade" in w and "10.3.0.0" in w for w in warnings), \
+        warnings
+    assert detail["preconfig_convergence"]["software_versions"]["ec01"] \
+        == "10.3.0.0"
+    no_secrets_anywhere(result.summary)
 
 
 def test_gate_is_skipped_in_the_wizard_lane(

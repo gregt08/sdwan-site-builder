@@ -962,12 +962,21 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
         if ecos_pin:
             observed_version = _tree_field(tree_row, "softwareVersion",
                                            "version")
+            detail.setdefault("software_versions", {})[appliance] = \
+                observed_version
             if observed_version != ecos_pin:
-                raise ValueError(
-                    f"preconfig convergence readback for {appliance} "
-                    f"({hostname}) [{ne_pk}]: softwareVersion == {observed_version!r}, "
-                    f"manifest ecos_version pin is {ecos_pin!r}"
-                )
+                # [Live 2026-12-13, ORO1 edb430.. cold ZTP] an
+                # autoApply'd preconfig does NOT upgrade a factory-fresh
+                # EC-V: ORO1 applied its entire config and sat on
+                # 9.6.4.1_107377 past the whole 30-minute gate.  The
+                # upgrade stage is back in ZTP_LANE_STAGES immediately
+                # after this one, and ITS post-verify owns enforcement —
+                # failing here only ever blocked the very stage that
+                # performs the upgrade.
+                detail.setdefault("warnings", []).append(
+                    f"{appliance} ({hostname}) [{ne_pk}]: softwareVersion "
+                    f"{observed_version!r} != manifest pin {ecos_pin!r} — "
+                    f"appliance_upgrade (next in lane) owns the upgrade")
         if expected_region:
             region_entry = region_map.get(ne_pk)
             observed_region = ""

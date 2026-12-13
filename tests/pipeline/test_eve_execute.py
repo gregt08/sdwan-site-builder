@@ -65,6 +65,22 @@ LABS_DIR = "/opt/unetlab/labs/Lab"
 REMOTE = f"{LABS_DIR}/SPR1.unl"
 
 #: wizard-order stages after this one: skipped when the stage fails.
+def _blob() -> str:
+    """BASE64 preconfig YAML carrying every section verify asserts."""
+    import base64 as _b64
+
+    body = {
+        "deploymentInfo": {"haConfig": {}},
+        "dhcpInfo": {"dhcpType": "server", "dhcpInterfaceName": "lan0.248"},
+        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
+        "appExpressGroups": ["common", "criticalapps",
+                             "videoconferencing", "email"],
+        "vrrp": {"vrrpEntries": [{"groupId": 248,
+                                  "virtualIpAddress": "192.168.248.1"}]},
+    }
+    return _b64.b64encode(json.dumps(body).encode()).decode()
+
+
 STAGES_AFTER_EVE = ["console_plan", "verify"]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -596,6 +612,18 @@ def test_execute_build_happy_path_report(
         ok([{"id": "site-yoder", "name": "Yoder-Taylor"}, site_match]),  # sites
         ok([{"name": ctx.vex_hostname, "site_id": "site-spr1",
              "mac": "02:00:04:aa:bb:cc"}]),                    # inventory
+        # verify's 2026-12-13 section readbacks: preconfig sections,
+        # AppExpress association, switch-template trunk
+        ok([{"id": 60, "tag": f"{ctx.code}-EC01", "configData": _blob()},
+            {"id": 61, "tag": f"{ctx.code}-EC02", "configData": _blob()}]),
+        ok([{"nePk": pk, "appExpressGroupName": group}
+            for pk in ctx.ne_pks
+            for group in ("common", "criticalapps",
+                          "videoconferencing", "email")]),
+        ok([{"id": "tmpl-1", "name": f"{ctx.code}-vEX-Baseline",
+             "port_usages": {"trunk": {"mode": "trunk",
+                                       "networks": ["LAB-CORE", ctx.code],
+                                       "stp_edge": False}}}]),
     ]
 
     def fake_transport(request: Any, timeout: float) -> Any:
@@ -621,10 +649,10 @@ def test_execute_build_happy_path_report(
     # 8 eve ssh interactions + the read-only verify GETs (the ecv
     # check skips: the chunk-9 manifest carries no appliance_macs;
     # -2: the VRRP reads verify no longer makes)
-    assert report["landed_calls"] == 19
+    assert report["landed_calls"] == 22
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 8 + ["verify"] * 11   # +SSE: verify orch-swg read
+        ["eve_lab"] * 8 + ["verify"] * 14   # incl. the section readbacks
     assert all(call["method"] == "GET" for call in report["calls"][8:])
     stage = report["stages"][0]
     assert stage["ok"] is True
@@ -634,7 +662,7 @@ def test_execute_build_happy_path_report(
     assert "eve-lab-execute.json" in report["artifacts"]
     verify_stage = report["stages"][2]
     assert verify_stage["ok"] is True
-    assert "11 check(s): 9 pass, 0 fail, 2 skipped" in verify_stage["summary"]
+    assert "14 check(s): 12 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
     assert len(fake.execs) == 7 and len(fake.puts) == 1

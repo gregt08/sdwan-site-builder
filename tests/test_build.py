@@ -51,7 +51,7 @@ WIZARD_STAGES = [
 #: (group create only), orch_deploy / orch_extras OUT.
 ZTP_STAGES = [
     "preconfig_ztp", "eve_lab", "eve_start", "mac_assign", "orch_group",
-    "ecv_register", "swg_enable", "mist_site", "mist_switch_template",
+    "ecv_register", "appliance_upgrade", "swg_enable", "mist_site", "mist_switch_template",
     "console_plan", "vex_console_apply", "verify",
 ]
 
@@ -314,7 +314,7 @@ def test_failed_stage_stops_run(client: TestClient,
     assert report["stages_run"] == ["preconfig_ztp", "eve_lab", "eve_start",
                                     "mac_assign", "orch_group"]
     assert report["stages_skipped"] == [
-        "ecv_register", "swg_enable", "mist_site",
+        "ecv_register", "appliance_upgrade", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
         "verify"]
 
@@ -720,7 +720,7 @@ def test_execute_stop_on_failure_skips_later_stages(
     assert report["dry_run"] is False
     assert report["ok"] is False
     assert report["stages_skipped"] == [
-        "ecv_register", "swg_enable", "mist_site",
+        "ecv_register", "appliance_upgrade", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
         "verify"]
     assert report["failed_calls"] == 0
