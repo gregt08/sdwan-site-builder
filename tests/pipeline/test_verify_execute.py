@@ -115,8 +115,16 @@ def _section_readback_routes() -> None:
     import base64 as _b64
 
     body = {
-        "deploymentInfo": {"haConfig": {}},
-        "dhcpInfo": {"dhcpType": "server", "dhcpInterfaceName": "lan0.248"},
+        # dhcpInfo is a SIBLING of haConfig under deploymentInfo — exactly
+        # what the template renders (review P0-1).
+        "deploymentInfo": {
+            "haConfig": {},
+            "dhcpInfo": [{"dhcpInterfaceName": "lan0.248",
+                          "dhcpType": "server",
+                          "startIpAddress": "192.168.248.100",
+                          "endIpAddress": "192.168.248.200",
+                          "gatewayIpAddress": "192.168.248.1"}],
+        },
         "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
         "appExpressGroups": ["common", "criticalapps",
                              "videoconferencing", "email"],
@@ -143,6 +151,104 @@ def _section_readback_routes() -> None:
     }
     yield
     FakeTransport.FALLBACKS = {}
+
+
+def _rows_with(body: dict, *, tag_a: str = "SPR1-EC01",
+               tag_b: str | None = "SPR1-EC02") -> list[dict]:
+    import base64 as _b64
+
+    blob = _b64.b64encode(json.dumps(body).encode()).decode()
+    rows = [{"id": 60, "tag": tag_a, "configData": blob}]
+    if tag_b is not None:
+        rows.append({"id": 61, "tag": tag_b,
+                     "configData": blob})
+    return rows
+
+
+def _shipped_body(**overrides) -> dict:
+    body = {
+        "deploymentInfo": {
+            "haConfig": {},
+            "dhcpInfo": [{"dhcpInterfaceName": "lan0.248",
+                          "dhcpType": "server",
+                          "startIpAddress": "192.168.248.100",
+                          "endIpAddress": "192.168.248.200",
+                          "gatewayIpAddress": "192.168.248.1"}],
+        },
+        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
+        "appExpressGroups": ["common", "criticalapps",
+                             "videoconferencing", "email"],
+        "vrrp": {"vrrpEntries": [{"groupId": 248,
+                                  "virtualIpAddress": "192.168.248.1"}]},
+    }
+    body.update(overrides)
+    return body
+
+
+def test_preconfig_sections_passes_on_the_rendered_contract() -> None:
+    """HA pair, both rows exactly as the template renders them."""
+    ctx = make_ctx()
+    status, obs = verify.preconfig_sections_verdict(
+        ctx, _rows_with(_shipped_body()))
+    assert status == "pass", obs
+
+
+def test_preconfig_sections_names_the_missing_peer() -> None:
+    """A lone EC01 row must not pass: the tag match is exact per appliance."""
+    ctx = make_ctx()
+    rows = _rows_with(_shipped_body())
+    rows = [r for r in rows if r["tag"] == "SPR1-EC01"]
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "fail"
+    assert "SPR1-EC02" in json.dumps(obs)
+    assert "peer missing" in json.dumps(obs)
+
+
+def test_preconfig_sections_reports_field_path_and_values() -> None:
+    """A changed DHCP gateway is reported with path + expected + observed."""
+    ctx = make_ctx()
+    ctx.manifest["lan_dhcp"] = {"enabled": True, "interface": "lan0.248"}
+    body = _shipped_body()
+    body["deploymentInfo"]["dhcpInfo"][0]["gatewayIpAddress"] = "10.0.0.1"
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    assert status == "fail"
+    detail = json.dumps(obs)
+    assert "deploymentInfo.dhcpInfo" in detail
+    assert "expected" in detail and "observed" in detail
+
+
+def test_preconfig_sections_passes_standalone_without_vrrp() -> None:
+    """No vrrp in the manifest -> the section is not required at all."""
+    ctx = make_ctx()
+    ctx.manifest["vrrp"] = None
+    ctx.manifest.pop("lan_dhcp", None)
+    body = _shipped_body()
+    body.pop("vrrp", None)
+    body["deploymentInfo"].pop("dhcpInfo", None)
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    assert status == "pass", obs
+
+
+def test_preconfig_sections_reports_a_wrong_vip_and_custom_groups() -> None:
+    ctx = make_ctx()
+    body = _shipped_body(
+        appExpressGroups=["custom-one", "custom-two"],
+        vrrp={"vrrpEntries": [{"groupId": 248,
+                               "virtualIpAddress": "192.168.248.99"}]})
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    detail = json.dumps(obs)
+    assert status == "fail"
+    assert "vrrp.vrrpEntries.virtualIpAddress" in detail
+    assert "custom-one" in detail or "appExpressGroups" in detail
+
+
+def test_preconfig_sections_calls_unreadable_evidence_unknown() -> None:
+    """Undecodable evidence is unknown, never a pass and never a device fault."""
+    ctx = make_ctx()
+    rows = [{"id": 60, "tag": "SPR1-EC01", "configData": "!!notbase64!!"},
+            {"id": 61, "tag": "SPR1-EC02", "configData": "!!notbase64!!"}]
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "unknown", obs
 
 
 class FakeSettleClock:

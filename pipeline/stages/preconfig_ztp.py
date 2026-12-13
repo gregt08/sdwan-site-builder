@@ -648,8 +648,12 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "lan_dhcp": _lan_dhcp(ctx, appliance),
         # shared-VIP VRRP (manifest.vrrp) and AppExpress group association
         "vrrp_entries": _vrrp_entries(ctx, appliance),
+        # [Review 2026-12-13, P0-2] ONE source, explicit precedence: the
+        # manifest's list (manifest.py defaults it to the canonical four
+        # when absent) and never a second template variable.
         "app_express_groups": [str(name) for name in
-                               (ctx.manifest.get("app_express_groups") or [])],
+                               (ctx.manifest.get("app_express_groups")
+                                or list(APPEXPRESS_GROUPS))],
         # [VSG 085 pre-configuration + orch field reference, live
         # 2026-12-11] the three sections Greg's UI review found missing:
         #   ipsecUdpPort      — UNIQUE per Edge HA peer (VSG: "The UDP
@@ -668,9 +672,6 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
             IDS_MODE_LABELS["off"],
         ),
         "ids_ips_profile": IDS_PROFILE,
-        # [Greg finding #4] AppExpress groups — the SAME four names
-        # orch_extras associates (single source: APPEXPRESS_GROUPS).
-        "appexpress_groups": [str(name) for name in APPEXPRESS_GROUPS],
         # [Greg 2026-12-11 — "the preconfig doesn't need a VRRP
         # ipsla"] NO vrrp: / ipSlaRule: sections in the YAML: the
         # preconfig carries the cluster/HA shape (haConfig) and nothing
