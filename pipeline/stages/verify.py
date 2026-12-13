@@ -313,6 +313,21 @@ def _call(io: StageIO, ne_pk_source: str, method: str, path: str,
             record["nePk_source"] = ne_pk_source
 
 
+def site_location_warning(ctx: BuildContext) -> str:
+    """A buildable site with no coordinates sits at 0,0 — say so once.
+
+    Never fatal: an unattended build must not depend on geocoding having
+    run, but the operator should see that the site is plotted at the Gulf
+    of Guinea rather than the address they typed.
+    """
+    site = ctx.manifest.get("site") or {}
+    if site.get("lat") in (None, "") or site.get("lng") in (None, ""):
+        return ("site coordinates absent (geocode_needed) — the appliance "
+                "was approved at 0,0; geocode the address for a correct map "
+                "location")
+    return ""
+
+
 def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
     """What the renderer MUST have written, per peer, derived once.
 

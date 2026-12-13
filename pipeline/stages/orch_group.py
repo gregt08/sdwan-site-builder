@@ -356,6 +356,20 @@ def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
     """
     from ..http import HttpCallError
 
+    # [Live 2026-12-13, TST1 fresh build] a site saved without coordinates
+    # (geocode_needed, lat/lng null) sent `"latitude": null, "longitude":
+    # null` and the orch answered 400 "Request is invalid - supply correct
+    # input" on the FIRST cold approval this project has attempted — every
+    # earlier approve had real coordinates, so the null path was never
+    # exercised.  pyedgeconnect's own recipe defaults both to 0; do the
+    # same so a coordinate-less site still builds unattended (it locates at
+    # 0,0 and verify warns, rather than failing the run).
+    def _coord(value: Any) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
     deadline = time.monotonic() + APPROVE_RETRY_BUDGET_S
     attempt = 0
     while True:
@@ -364,8 +378,8 @@ def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
             return io.call(
                 STAGE, "orch", "POST", "/appliance/discovered/approve",
                 params={"id": discovery_id},
-                json={"id": group_id, "latitude": latitude,
-                      "longitude": longitude, "networkRole": 0},
+                json={"id": group_id, "latitude": _coord(latitude),
+                      "longitude": _coord(longitude), "networkRole": 0},
                 id_field="nePk",
             )
         except HttpCallError as exc:
