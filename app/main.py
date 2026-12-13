@@ -19,12 +19,19 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import builds, geocode
+from . import builds, geocode, geocode
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
     DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
 )
-from .validate import CODE_RE, conflict_message, load_seed, parse_lan, validate_submission
+from . import validate as validate_mod
+from .validate import (
+    CODE_RE,
+    conflict_message,
+    load_seed,
+    parse_lan,
+    validate_submission,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -283,6 +290,37 @@ def api_geocode(payload: GeocodeRequest) -> Any:
     return result
 
 
+def _resolve_site_locations(
+    sites: list[Any], errors: dict[str, dict[str, list[str]]]
+) -> None:
+    """Geocode every site that arrived without coordinates.
+
+    [Greg 2026-12-13] a site is only buildable with a RESOLVED location —
+    the orchestrator places the appliance from it.  An address that does
+    not geocode is a save-time error, never a 0,0 appliance discovered
+    during a build (TST1).  Both the create and the edit path run this.
+    """
+    for index, site in enumerate(sites):
+        if site.lat is not None and site.lng is not None:
+            continue
+        query = validate_mod.address_query(site)
+        try:
+            resolved = geocode.geocode(query)
+        except Exception:  # noqa: BLE001 - surfaced as a save error below
+            resolved = None
+        if resolved is None:
+            errors[str(index)] = {
+                "address": [
+                    f"'{query}' does not geocode — supply a full street "
+                    f"address (the orchestrator places the appliance from "
+                    f"it)"
+                ]
+            }
+        else:
+            site.lat = float(resolved["lat"])
+            site.lng = float(resolved["lng"])
+
+
 @app.post("/api/sites")
 def api_save(submission: SiteSubmission) -> Any:
     """Validate the batch, then persist each site to $DATA_DIR/sites/<code>.json.
@@ -296,6 +334,12 @@ def api_save(submission: SiteSubmission) -> Any:
         submission.sites, data_dir(),
         options=_live_options(), occupied=_occupied(),
     )
+    if errors:
+        return JSONResponse(
+            status_code=400,
+            content={"valid": False, "errors": errors, "warnings": warnings},
+        )
+    _resolve_site_locations(submission.sites, errors)
     if errors:
         return JSONResponse(
             status_code=400,
@@ -350,6 +394,8 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
         options=_live_options(), occupied=_occupied(),
         exclude_codes={code},
     )
+    if not errors:
+        _resolve_site_locations([site], errors)
     if errors:
         return JSONResponse(
             status_code=400,
