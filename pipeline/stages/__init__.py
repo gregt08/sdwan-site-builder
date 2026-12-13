@@ -93,6 +93,13 @@ STAGE_ORDER: tuple[str, ...] = (
     "mist_switch_template",
     "console_plan",
     "vex_console_apply",
+    # [2026-12-13, VPC end-to-end] the lab's VPCS node is the only
+    # client on the site LAN, so it is the only place a build can prove
+    # the LAN end to end (DHCP lease inside ctx.lan_net with the LAN VIP
+    # as gateway, then ping VIP + 1.1.1.1).  ZTP-lane only, AFTER
+    # vex_console_apply (the vEX access port must carry the site VLAN
+    # first) and BEFORE verify, so a broken LAN fails at the evidence.
+    "vpc_e2e",
     "verify",
 )
 
@@ -220,6 +227,15 @@ ZTP_LANE_STAGES: tuple[str, ...] = (
     "mist_switch_template",
     "console_plan",
     "vex_console_apply",
+    # [2026-12-13, VPC end-to-end] the lab's VPC node is the only client
+    # on the site LAN, so it is the only place a build can prove the LAN
+    # end to end: `ip dhcp` -> the lease must sit inside ctx.lan_net with
+    # the LAN VIP as its gateway, then `ping <vip>` and `ping 1.1.1.1`
+    # (NATed through the EC-V) must answer.  AFTER vex_console_apply so
+    # the vEX access port already carries the site VLAN, BEFORE verify so
+    # the failure names the lease/ping, not a generic checklist row.  A
+    # lab with no VPC node skips with a reason (never a failure).
+    "vpc_e2e",
     "verify",
 )
 

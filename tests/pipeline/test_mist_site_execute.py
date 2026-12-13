@@ -1458,7 +1458,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "14 check(s): 13 pass, 0 fail, 1 skipped" \
+    assert "15 check(s): 14 pass, 0 fail, 1 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []

@@ -52,7 +52,7 @@ WIZARD_STAGES = [
 ZTP_STAGES = [
     "preconfig_ztp", "eve_lab", "eve_start", "mac_assign", "orch_group",
     "ecv_register", "swg_enable", "mist_site", "mist_switch_template",
-    "console_plan", "vex_console_apply", "verify",
+    "console_plan", "vex_console_apply", "vpc_e2e", "verify",
 ]
 
 
@@ -316,6 +316,7 @@ def test_failed_stage_stops_run(client: TestClient,
     assert report["stages_skipped"] == [
         "ecv_register", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
+        "vpc_e2e",
         "verify"]
 
 
@@ -722,6 +723,7 @@ def test_execute_stop_on_failure_skips_later_stages(
     assert report["stages_skipped"] == [
         "ecv_register", "swg_enable", "mist_site",
         "mist_switch_template", "console_plan", "vex_console_apply",
+        "vpc_e2e",
         "verify"]
     assert report["failed_calls"] == 0
 

@@ -785,7 +785,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert "site vars merged into 'Spring-Taylor'" in stage["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "14 check(s): 12 pass, 0 fail, 2 skipped" \
+    assert "15 check(s): 13 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own

@@ -660,7 +660,7 @@ def test_execute_build_happy_path_report(
     assert "eve-lab-execute.json" in report["artifacts"]
     verify_stage = report["stages"][2]
     assert verify_stage["ok"] is True
-    assert "14 check(s): 12 pass, 0 fail, 2 skipped" in verify_stage["summary"]
+    assert "15 check(s): 13 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
     assert len(fake.execs) == 7 and len(fake.puts) == 1

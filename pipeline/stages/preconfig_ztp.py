@@ -217,6 +217,56 @@ def business_intent_overlays(ctx: BuildContext) -> list[str]:
              or list(BUSINESS_INTENT_OVERLAYS))]
 
 
+def app_express_groups(ctx: BuildContext) -> list[str]:
+    """The site's AppExpress group set — THE resolver for this render.
+
+    [Greg doctrine 2026-12-13] a verifier expectation is derived from the
+    renderer's own function, never restated: ``render_context`` feeds this
+    list to the template and ``verify``'s ``orch-appexpress`` check reads
+    the same function, so the two can never drift.  Precedence is the
+    review's P0-2 rule — the manifest's list (``manifest.py`` defaults it
+    to the canonical four when absent) with :data:`APPEXPRESS_GROUPS` as
+    the fallback for a hand-built context.
+    """
+    return [str(name) for name in
+            (ctx.manifest.get("app_express_groups")
+             or list(APPEXPRESS_GROUPS))]
+
+
+def ids_ips_mode(ctx: BuildContext) -> str:
+    """The orch ``idsIpsConfig.mode`` label THIS render emits.
+
+    The one place the manifest bucket (``ids_mode``) becomes the orch's
+    own enum (``IDS_MODE_LABELS``); ``verify``'s ``orch-idsips`` check
+    compares the staged preconfig against exactly this value, so an
+    unknown bucket degrades to ``Off`` in BOTH places instead of the
+    verifier raising a KeyError the renderer never would.
+    """
+    return IDS_MODE_LABELS.get(
+        str(ctx.manifest.get("ids_mode") or "off").strip().lower(),
+        IDS_MODE_LABELS["off"],
+    )
+
+
+def lan_vip(ctx: BuildContext) -> str:
+    """The site's LAN virtual IP — the FIRST lan-side VRRP instance's
+    ``vip`` (empty when the manifest carries none).
+
+    Single source for every "what gateway did the LAN hand out" read:
+    ``verify.expected_preconfig_contract`` asserts the staged VRRP entry
+    against it and ``vpc_e2e`` gates the DHCP lease's gateway on it.  The
+    caller owns its fallback (the lan gateway) — this function never
+    guesses one, because a manifest with no lan instance must read as
+    "no VIP configured", not as some other address.
+    """
+    instances = (ctx.manifest.get("vrrp") or {}).get("instances") or []
+    for inst in instances:
+        if (isinstance(inst, dict)
+                and str(inst.get("side") or "lan").lower() == "lan"):
+            return str(inst.get("vip") or "")
+    return ""
+
+
 class PreconfigRenderError(RuntimeError):
     """Raised when the Jinja template cannot render for a manifest."""
 
@@ -675,10 +725,10 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         "vrrp_entries": _vrrp_entries(ctx, appliance),
         # [Review 2026-12-13, P0-2] ONE source, explicit precedence: the
         # manifest's list (manifest.py defaults it to the canonical four
-        # when absent) and never a second template variable.
-        "app_express_groups": [str(name) for name in
-                               (ctx.manifest.get("app_express_groups")
-                                or list(APPEXPRESS_GROUPS))],
+        # when absent) and never a second template variable.  The
+        # resolver itself is :func:`app_express_groups` — the same
+        # function verify's ``orch-appexpress`` check derives from.
+        "app_express_groups": app_express_groups(ctx),
         # [VSG 085 pre-configuration + orch field reference, live
         # 2026-12-11] the three sections Greg's UI review found missing:
         #   ipsecUdpPort      — UNIQUE per Edge HA peer (VSG: "The UDP
@@ -692,10 +742,9 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         #   idsIpsConfig      — the orch's own enum, carrying the
         #                       manifest's ids_mode
         "ipsec_udp_port": IPSEC_UDP_PORTS[appliance],
-        "ids_ips_mode": IDS_MODE_LABELS.get(
-            str(ctx.manifest.get("ids_mode") or "off").strip().lower(),
-            IDS_MODE_LABELS["off"],
-        ),
+        # the ONE bucket->enum conversion (:func:`ids_ips_mode`), the
+        # same function verify's ``orch-idsips`` check derives from
+        "ids_ips_mode": ids_ips_mode(ctx),
         "ids_ips_profile": IDS_PROFILE,
         # [Greg 2026-12-11 — "the preconfig doesn't need a VRRP
         # ipsla"] NO vrrp: / ipSlaRule: sections in the YAML: the

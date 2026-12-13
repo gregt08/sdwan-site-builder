@@ -171,14 +171,27 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
                         "field') — the DHCP server is applied by orch_deploy",
         },
         {
-            "id": "appexpress-association",
+            "id": "orch-appexpress",
             "area": "orchestrator",
             "check": "AppExpress groups associated with every appliance",
             "how": "GET /applicationDefinition/appExpressGroup/association",
-            "expected": "each configured group lists every site nePk",
+            "expected": "every group the RENDERER emits "
+                        "(preconfig_ztp.app_express_groups) lists every "
+                        "site nePk — the expectation is derived from the "
+                        "renderer, never restated here",
         },
         {
-            "id": "orch-swg",
+            "id": "orch-idsips",
+            "area": "orchestrator",
+            "check": "the applied IDS/IPS mode is the one the manifest asks "
+                     "for",
+            "how": "the staged preconfig's idsIpsConfig.mode (the same "
+                   "preconfiguration read as preconfig-sections)",
+            "expected": "preconfig_ztp.ids_ips_mode(ctx) on every site row; "
+                        "skipped when the manifest's ids_mode is off",
+        },
+        {
+            "id": "orch-sse",
             "area": "orchestrator",
             "check": "appliances associated with HPE SSE (SWG tunnels)",
             "how": "GET /thirdPartyServices/axis/applianceAssociation "
@@ -332,6 +345,58 @@ def site_location_warning(ctx: BuildContext) -> str:
                 "was approved at 0,0; geocode the address for a correct map "
                 "location")
     return ""
+
+
+def ids_ips_verdict(ctx: BuildContext,
+                    rows: list[dict[str, Any]]) -> tuple[str, Any]:
+    """Is the staged IDS/IPS mode the one the manifest asked for?
+
+    [Greg audit 2026-12-13] IDS/IPS was never applied because every site had
+    it off — a mode nobody asserted.  The expectation is the renderer's own
+    conversion (:func:`preconfig_ztp.ids_ips_mode`), so an enum drift cannot
+    pass silently.  Evidence is the STAGED preconfig (the appliance has no
+    read-only ids resource through the orch proxy — probed live: 404),
+    which is what the orchestrator applies verbatim.
+    """
+    import base64
+
+    import yaml as _yaml
+
+    from .preconfig_ztp import IDS_MODE_LABELS, ids_ips_mode
+
+    want = ids_ips_mode(ctx)
+    if want == IDS_MODE_LABELS["off"]:
+        return "skipped", "ids_mode is off in the manifest — nothing to assert"
+
+    tags = ctx.expected_tags
+    by_tag = {str(row.get("tag") or "").strip(): row for row in rows}
+    obs: dict[str, Any] = {}
+    failures: list[str] = []
+    for appliance in ctx.appliances:
+        tag = str(tags.get(appliance) or "")
+        row = by_tag.get(tag)
+        if row is None:
+            obs[tag or appliance] = "no preconfig row with this tag"
+            failures.append(f"{tag or appliance}: peer missing")
+            continue
+        try:
+            text = base64.b64decode(row.get("configData") or "").decode(
+                "utf-8", "replace")
+            parsed = _yaml.safe_load(text)
+        except Exception as exc:  # noqa: BLE001 - unreadable evidence
+            obs[tag] = f"unreadable: {type(exc).__name__}"
+            continue
+        mode = str(((parsed or {}).get("idsIpsConfig") or {}).get("mode")
+                   or "")
+        obs[tag] = mode or "<no idsIpsConfig>"
+        if mode != want:
+            failures.append(
+                f"{tag}: expected idsIpsConfig.mode {want!r}, observed "
+                f"{mode or '<none>'!r}")
+    if failures:
+        return "fail", {"expected": want, "observed": obs,
+                        "failures": failures}
+    return "pass", {"expected": want, "observed": obs}
 
 
 def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
@@ -759,7 +824,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     record("orch-license", "pass" if license_ok else "fail",
            license_observed)
 
-    # ---- 8. HPE SSE association (orch-swg, flag-gated) ------------------
+    # ---- 8. HPE SSE association (orch-sse, flag-gated) ------------------
     # [Greg directive 2026-12-09] swg_enable writes the association; the
     # verify leg only READS it back — both site nePks in the org-wide
     # '.enabled' list.  Flag off (or absent) -> the check is SKIPPED with
@@ -771,14 +836,14 @@ def _execute(ctx: BuildContext, io: StageIO,
                  if isinstance(row, dict)}
         missing = [pk for pk in site_pks if pk not in known]
         record(
-            "orch-swg", "pass" if not missing else "fail",
+            "orch-sse", "pass" if not missing else "fail",
             {"site_pks_associated": {pk: pk in known for pk in site_pks},
              "enabled_rows": len(enabled_rows),
              "missing": missing},
         )
     else:
         record(
-            "orch-swg", "skipped", None,
+            "orch-sse", "skipped", None,
             reason="hpe_sse not enabled in the manifest (flag off)",
         )
 
@@ -911,11 +976,17 @@ def _execute(ctx: BuildContext, io: StageIO,
             _call(io, aggregate, "GET", "/gms/appliance/preconfiguration"),
             "/gms/appliance/preconfiguration")
         record("preconfig-sections", *preconfig_sections_verdict(ctx, rows))
+        record("orch-idsips", *ids_ips_verdict(ctx, rows))
 
     # ---- AppExpress group association ----------------------------------
-    if "appexpress-association" in items:
-        want_groups = [str(g) for g in
-                       (ctx.manifest.get("app_express_groups") or [])]
+    if "orch-appexpress" in items:
+        # [Greg doctrine 2026-12-13] the expected group list comes from the
+        # RENDERER (preconfig_ztp.app_express_groups) — the earlier check
+        # restated it from the manifest, which is the drift class that cost
+        # us the preconfig verifier.
+        from .preconfig_ztp import app_express_groups as _render_groups
+
+        want_groups = _render_groups(ctx)
         assoc = _readable(
             _call(io, aggregate, "GET",
                   "/applicationDefinition/appExpressGroup/association"),
@@ -925,7 +996,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         missing_pairs = [f"{group}->{pk}" for group in want_groups
                          for pk in site_pks if (pk, group) not in pairs]
         record(
-            "appexpress-association",
+            "orch-appexpress",
             "pass" if want_groups and not missing_pairs else
             ("skipped" if not want_groups else "fail"),
             (f"{len(want_groups)} group(s) associated with "
