@@ -210,12 +210,11 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     doc = yaml.safe_load(text)
     interfaces = doc["deploymentInfo"]["deploymentInterfaces"]
     entry = next(e for e in interfaces if e["interfaceName"] == "wan0.92")
-    assert "ipAddressMask" not in entry or entry["ipAddressMask"] == ""
-    assert "nextHop" not in entry
-    # [Greg 2026-12-12] DHCP is the orchestrator DEFAULT: an explicit
-    # dhcpv4 mode is what the HA apply rejects (and the validator forbids
-    # ipAddressMask/nextHop beside it), so the render omits the field.
-    assert "addressingMode" not in entry or entry["addressingMode"] in ("", None)
+    # [Greg 2026-12-13, EC01 row 55 green] both keys must be PRESENT and
+    # EMPTY (null) on a DHCP WAN — the HA apply indexes them
+    assert entry["ipAddressMask"] is None
+    assert entry["nextHop"] is None
+    assert entry["addressingMode"] == "dhcpv4"
     # no manual HA cross-connects — haConfig owns them
     assert not [e for e in interfaces if e["interfaceName"].startswith("wan1.")]
 
@@ -510,8 +509,8 @@ def test_edge_ha_single_wan_order_names_only_that_wan() -> None:
     ec01 = stage._ha_config(ctx, "ec01")
     ec02 = stage._ha_config(ctx, "ec02")
     assert ec01 is not None and ec02 is not None
-    assert ec01["ha_interface_order"] == "LOCAL_INET"
-    assert ec02["ha_interface_order"] == "LOCAL_INET2"
+    assert ec01["ha_interface_order"] == "LOCAL_INET,LOCAL_INET2"
+    assert ec02["ha_interface_order"] == "LOCAL_INET,LOCAL_INET2"
     # the peer still rides haPeerInterfaceInfo, one entry, the OTHER box's label
     assert [i["interface_label"] for i in ec01["ha_peer_interface_info"]] == ["LOCAL_INET2"]
     assert [i["interface_label"] for i in ec02["ha_peer_interface_info"]] == ["LOCAL_INET"]

@@ -100,6 +100,16 @@ deploymentInfo:
 {% if intf.label %}
       interfaceLabel: {{ intf.label | quote }}
 {% endif %}
+{% if intf.get("dhcp") %}
+# [Greg 2026-12-13, EC01 row 55 applied GREEN] a DHCP WAN keeps the
+# `ipAddressMask:` / `nextHop:` KEYS present but EMPTY, with an explicit
+# `addressingMode: dhcpv4`.  Dropping the mode or dropping either key makes
+# the edge-HA deployment apply throw "Index 1 out of bounds for length 1" —
+# the HA engine indexes both keys.
+      addressingMode: {{ intf.get("addressing_mode") }}
+      ipAddressMask:
+      nextHop:
+{% else %}
 {% if intf.ip_address_mask %}
       ipAddressMask: {{ intf.ip_address_mask | quote }}
 {% endif %}
@@ -108,6 +118,7 @@ deploymentInfo:
 {% endif %}
 {% if intf.get("addressing_mode") %}
       addressingMode: {{ intf.get("addressing_mode") | quote }}
+{% endif %}
 {% endif %}
 {% if intf.segment %}
       segment: {{ intf.segment | quote }}

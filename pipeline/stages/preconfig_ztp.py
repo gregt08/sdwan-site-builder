@@ -225,6 +225,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
                    behind_nat: str = "none",
                    bandwidth: bool = True, in_totals: bool = True,
                    addressing_mode: str = "",
+                   dhcp: bool = False,
                    comment: str = "") -> dict[str, Any]:
     """One WAN entry of ``deploymentInfo.deploymentInterfaces``.
 
@@ -243,6 +244,7 @@ def _wan_interface(*, name: str, ip_address_mask: str, label: str = "",
         "ip_address_mask": ip_address_mask,
         "next_hop": next_hop,
         "addressing_mode": addressing_mode,
+        "dhcp": dhcp,
         "segment": "",
         "zone": zone,
         "firewall_mode": firewall_mode,
@@ -296,17 +298,19 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     # [live 2026-12-08, Greg directive] the lab WAN bridge is SHARED
     # across site labs — the WAN side must DHCP, never pin a static.
     if getattr(primary, "dhcp", False):
-        # [Greg 2026-12-12, vendor doc + live validate probe] DHCP is the
-        # orchestrator DEFAULT for a WAN entry with no static address —
-        # rendering an explicit `addressingMode: dhcpv4` is what its HA
-        # apply index chokes on ("Index 1 out of bounds for length 1"), and
-        # the validator forbids ipAddressMask/nextHop beside it anyway.
-        # Omit the field: shape validates 200 and lets the HA block through.
+        # [Greg 2026-12-13, EC01 row 55 applied GREEN — the canon] a DHCP
+        # WAN renders `addressingMode: dhcpv4` AND the `ipAddressMask:` /
+        # `nextHop:` KEYS, present but EMPTY.  Omitting the mode (PR #180)
+        # or omitting those two keys makes the orch's edge-HA deployment
+        # apply die with "Index 1 out of bounds for length 1" — the HA
+        # engine indexes both keys, so present-and-empty is mandatory.
         interfaces.append(_wan_interface(
             name=f"wan0.{primary.vlan}",
             ip_address_mask="",
             label=labels[0] if labels else "",
             next_hop="",
+            addressing_mode="dhcpv4",
+            dhcp=True,
             comment=f"WAN {labels[0]}" if labels else "WAN",
         ))
     else:
@@ -323,11 +327,12 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
         for position, label in enumerate(labels[1:], start=1):
             link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
             if getattr(link, "dhcp", False):
-                # same rule as the primary WAN: DHCP is the orchestrator
-                # default, so the explicit mode is omitted
+                # same rule as the primary WAN: explicit dhcpv4 plus the
+                # empty ipAddressMask/nextHop keys
                 interfaces.append(_wan_interface(
                     name=f"wan0.{link.vlan}",
                     ip_address_mask="", label=label, next_hop="",
+                    addressing_mode="dhcpv4", dhcp=True,
                     comment=f"WAN {label}",
                 ))
             else:
@@ -402,43 +407,29 @@ def _ha_config(ctx: BuildContext, appliance: Appliance
     # "haInterfaceOrder:LOCAL_INET is invalid, Interface Label of HA
     # Peer must be specified".  Each HA end needs its OWN label; the
     # peer-info label is the SAME pick, never the peer's raw first.
-    own_labels = ctx.wan_labels(appliance)
+    order: list[str] = []
+    picks: dict[str, str] = {}
+    for app in ("ec01", "ec02"):
+        own = ctx.wan_labels(app)
+        pick = next((label for label in own if label not in order), None)
+        if pick is not None:
+            order.append(pick)
+            picks[app] = pick
     peer_own = ctx.wan_labels(peer)
-    # [Live 2026-12-12, clean cold run: rows 53/54 -> 51.NE/52.NE] the HA
-    # engine indexes haInterfaceOrder against THIS appliance's
-    # deploymentInterfaces WAN list, so its length must never exceed the
-    # number of WAN interfaces the box actually emits.  A single-WAN site
-    # (one `wan0.<vlan>` row) carrying the pair-canonical
-    # "LOCAL_INET,LOCAL_INET2" died with `Failed to apply deployment :
-    # Index 1 out of bounds for length 1` — index 1 into a length-1 list.
-    # One WAN  -> that WAN's own label (the peer contributes only
-    #             haPeerInterfaceInfo).
-    # Two or more -> the pair-canonical order, byte-identical to the
-    #             proven two-WAN shape.
-    if len(own_labels) <= 1:
-        order: list[str] = list(own_labels)
-        peer_label = next((label for label in peer_own
-                           if label not in own_labels), None)
-    else:
-        order = []
-        picks: dict[str, str] = {}
-        for app in ("ec01", "ec02"):
-            own = ctx.wan_labels(app)
-            pick = next((label for label in own if label not in order), None)
-            if pick is not None:
-                order.append(pick)
-                picks[app] = pick
-        peer_label = picks.get(peer) or (peer_own[0] if peer_own else None)
-    if not own_labels or peer_label is None:
-        # a degenerate order renders and the orch 400s opaquely; refuse
-        # LOCALLY with the fix in the message instead.
+    peer_label = picks.get(peer) or (peer_own[0] if peer_own else None)
+    if len(order) < 2 or peer_label is None:
+        # [Live 2026-12-13, Greg's EC01 row 55 green] the pair-canonical
+        # order reads IDENTICALLY on both peers and is REQUIRED even when a
+        # box carries a single WAN interface — shortening it to the box's own
+        # label count was wrong (it was the empty ipAddressMask/nextHop keys,
+        # not the order, that made the HA apply index throw).
         raise ValueError(
-            "edge_ha needs DISTINCT WAN labels across the pair "
+            "edge_ha needs two DISTINCT WAN labels across the pair "
             f"(ec01={ctx.wan_labels('ec01')!r}, "
             f"ec02={ctx.wan_labels('ec02')!r}) — the orchestrator "
-            "refuses a haInterfaceOrder that cannot name the peer's "
-            "own interface"
+            "refuses a haInterfaceOrder without the peer's own label"
         )
+
     return {
         "ha_peer_hostname": ctx.hostnames[peer],
         "ha_ip_pool": str(pool),
