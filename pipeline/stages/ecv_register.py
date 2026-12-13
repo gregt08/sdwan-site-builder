@@ -689,12 +689,33 @@ def _staged_preconfig_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+#: ``"<n>.NE"`` — the orchestrator's appliance key shape.
+_NE_PK_RE = re.compile(r"^\d+\.[A-Z]{2}$")
+
+
 def _staged_row_ne_pk(row: dict[str, Any]) -> str:
-    """The staged row's nePk (empty until the apply lands)."""
+    """The staged row's nePk (empty until the apply lands).
+
+    [Live 2026-12-13, TST1 fresh build] a FINISHED row
+    (``taskstatus=2, completionstatus=True``) carried ``nePk: None`` at
+    the top level while every ``result[]`` entry named the appliance
+    (``"nePk": "57.NE"``) — so the convergence gate read an empty nePk,
+    declared the row unconverged and burned its whole 30-minute budget
+    on an appliance that had already upgraded, joined the group and taken
+    its VRRP address.  Read the apply's own per-task evidence as a
+    fallback, last entry first.
+    """
     for key in ("nepk", "nePk", "ne_pk"):
         value = row.get(key)
         if value is not None and str(value).strip():
             return str(value).strip()
+    for entry in reversed(row.get("result") or []):
+        if not isinstance(entry, dict):
+            continue
+        for key in ("nePk", "nepk", "ne_pk"):
+            value = entry.get(key)
+            if value is not None and _NE_PK_RE.match(str(value).strip()):
+                return str(value).strip()
     return ""
 
 
