@@ -838,7 +838,18 @@ def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
     root_hash = _root_auth_hash()
     session = open_console(host, port)
     try:
-        _login(session, host=host, port=port)
+        # tolerate a console that is ALREADY authenticated (the common case
+        # for an adopted box): _login raises instead of re-logging in, and
+        # the shell may be at the FreeBSD prompt rather than the CLI.
+        try:
+            _login(session, host=host, port=port)
+        except Exception:  # noqa: BLE001 - already logged in is normal
+            pass
+        _send(session, "cli", long_line=False)
+        try:
+            _expect(session, host=host, port=port, step="cli")
+        except Exception:  # noqa: BLE001 - already in the CLI is normal
+            pass
         _send(session, "set cli screen-length 0")
         _expect(session, host=host, port=port, step="screen-length")
         _send(session,
@@ -1002,7 +1013,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ensured = _ensure_root_ssh(io, ctx, host, port)
                 skip["root_ssh"] = ensured.get("root_ssh")
             except Exception as exc:  # never fail the build on this
-                skip["root_ssh"] = f"skipped ({type(exc).__name__})"
+                skip["root_ssh"] = (
+                    f"skipped ({type(exc).__name__}: {_redact(str(exc))[:160]})")
             return skip
         # Converge: assign is already done for this row; rename and/or poll.
         detail = {**base, "mode": "converge", "mac": mac}
@@ -1026,7 +1038,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             detail["root_ssh"] = _ensure_root_ssh(
                 io, ctx, host, _discover_port(ctx)).get("root_ssh")
         except Exception as exc:  # never fail the build on this
-            detail["root_ssh"] = f"skipped ({type(exc).__name__})"
+            detail["root_ssh"] = (
+                f"skipped ({type(exc).__name__}: {_redact(str(exc))[:160]})")
         return detail
 
     # [Live 2026-12-10, run 9a98d59d] the refusal must catch the STEAL
