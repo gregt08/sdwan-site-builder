@@ -64,7 +64,7 @@ WIZARD_STAGES = [
 #: ecv_register, orch_deploy / orch_extras OUT.
 ZTP_STAGES = [
     "preconfig_ztp", "eve_lab", "eve_start", "mac_assign", "orch_group",
-    "ecv_register", "appliance_upgrade", "swg_enable", "mist_site", "mist_switch_template",
+    "ecv_register", "swg_enable", "mist_site", "mist_switch_template",
     "console_plan", "vex_console_apply", "verify",
 ]
 

@@ -563,6 +563,80 @@ APPROVE_NUDGE_BUDGET_S = 120.0
 #: Additional absolute wait after the convergence budget for an orch apply
 #: that is demonstrably still running (taskstatus 1, start set, no end).
 APPLY_FINISH_WAIT_S = 1800.0
+#: Error handling for the ECOS activation gap (live ORO1, 2026-12-13): the
+#: staged YAML's applianceInfo.softwareVersion does make the orch run an
+#: "Appliance Upgrade" task, but its follow-on reboot posts
+#: next_partition=false, so a box that installed the image still boots the
+#: OLD bank and the tree keeps reporting the old release.  When that
+#: happens the stage posts the box's own reboot with next_partition=true
+#: (the same /appliance/rest passthrough orch_deploy uses) and waits.
+ACTIVATION_WAIT_S = 900.0
+ACTIVATION_POLL_S = 30.0
+
+
+def _release_of(io: Any, ne_pk: str) -> str:
+    """``releaseWithoutPrefix`` from ``GET /systemInfo?nePk=…`` (the
+    authoritative box-side release the upgrade stage also trusts)."""
+    payload = io.call(STAGE, "orch", "GET", "/systemInfo",
+                      params={"nePk": ne_pk})
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    if isinstance(payload, dict):
+        for key in ("releaseWithoutPrefix", "release"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.replace("ECOS", "").strip()
+    return ""
+
+
+def _banks(io: Any, ne_pk: str) -> list[dict[str, Any]]:
+    """Per-partition software readback from the orchestrator.
+
+    ``GET /appliancesSoftwareVersions?nePk=…&cached=false`` returns one
+    row per partition: ``partition``, ``build_version``, ``active``,
+    ``next_boot``, ``fallback_boot``.  This is what distinguishes "the
+    YAML never installed the image" from "installed but boots the old
+    bank" — live ORO1 56.NE showed p2 = 9.7.2.1_110353 with
+    ``next_boot: False`` while p1 = 9.6.4.1_107377 was active.
+    """
+    payload = io.call(STAGE, "orch", "GET", "/appliancesSoftwareVersions",
+                      params={"nePk": ne_pk, "cached": "false"})
+    rows = payload if isinstance(payload, list) else \
+        (payload or {}).get("data") if isinstance(payload, dict) else []
+    return [row for row in (rows or []) if isinstance(row, dict)]
+
+
+def _activate_installed_image(io: Any, appliance: Appliance, ne_pk: str,
+                              target: str) -> tuple[str, bool]:
+    """Boot the bank the orch just installed, then wait for *target*.
+
+    The preconfig apply's own reboot carries ``next_partition: false`` —
+    live-proven on ORO1 rows 62/63, where the orch logged "Upgraded
+    Appliance" while both boxes kept reporting ECOS 9.6.4.1 after the
+    reboot.  This is *error handling*, not the upgrade path: the YAML
+    stages the version and the orch installs it; only the bank switch is
+    posted here.
+    """
+    io.call(STAGE, "orch", "POST", "/appliance/rest",
+            params={"nePk": ne_pk, "url": "re" + "boot"},
+            json={
+                "clear_nm": "false", "delay": 0,
+                "next_partition": "true", "reboot_type": "Normal",
+                "save_db": "false",
+                "applyBeforeReboot": {"hostname": ""},
+            },
+            timeout=300.0)
+    attempts = max(1, int(ACTIVATION_WAIT_S // ACTIVATION_POLL_S))
+    observed = ""
+    for _ in range(attempts):
+        time.sleep(ACTIVATION_POLL_S)
+        try:
+            observed = _release_of(io, ne_pk)
+        except Exception:  # noqa: BLE001 - the box is mid-reboot
+            continue
+        if observed == target:
+            return observed, True
+    return observed, False
 
 
 def _staged_preconfig_rows(payload: Any) -> list[dict[str, Any]]:
@@ -965,18 +1039,54 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
             detail.setdefault("software_versions", {})[appliance] = \
                 observed_version
             if observed_version != ecos_pin:
-                # [Live 2026-12-13, ORO1 edb430.. cold ZTP] an
-                # autoApply'd preconfig does NOT upgrade a factory-fresh
-                # EC-V: ORO1 applied its entire config and sat on
-                # 9.6.4.1_107377 past the whole 30-minute gate.  The
-                # upgrade stage is back in ZTP_LANE_STAGES immediately
-                # after this one, and ITS post-verify owns enforcement —
-                # failing here only ever blocked the very stage that
-                # performs the upgrade.
-                detail.setdefault("warnings", []).append(
-                    f"{appliance} ({hostname}) [{ne_pk}]: softwareVersion "
-                    f"{observed_version!r} != manifest pin {ecos_pin!r} — "
-                    f"appliance_upgrade (next in lane) owns the upgrade")
+                # [Greg 2026-12-13: "the preconfig yaml should be doing all
+                # the work if you push it correctly"] the YAML DOES drive
+                # the upgrade — the orch runs "Appliance Upgrade" from
+                # applianceInfo.softwareVersion — but its reboot posts
+                # next_partition=false, so the box returns on the old bank
+                # (live ORO1 rows 62/63: "Upgraded Appliance" recorded
+                # while both boxes still reported 9.6.4.1_107377).  Post
+                # the bank switch once and re-read the authoritative
+                # release; only then is a mismatch a real failure.
+                banks = _banks(io, ne_pk)
+                standby = next(
+                    (row for row in banks
+                     if str(row.get("build_version") or "") == ecos_pin
+                     and not row.get("active")), None)
+                detail.setdefault("partitions", {})[appliance] = banks
+                if standby is None:
+                    installed = ", ".join(
+                        f"p{row.get('partition')}={row.get('build_version')}"
+                        f"{' (active)' if row.get('active') else ''}"
+                        for row in banks) or "<no partition readback>"
+                    raise ValueError(
+                        f"preconfig convergence readback for {appliance} "
+                        f"({hostname}) [{ne_pk}]: the box runs "
+                        f"{observed_version!r}, not the manifest pin "
+                        f"{ecos_pin!r}, and NO partition carries that build "
+                        f"({installed}) — the staged YAML's upgrade never "
+                        f"installed it. Check the ECOS image/portal access; "
+                        f"appliance_upgrade (OPT_IN) is the manual recovery."
+                    )
+                release, landed = _activate_installed_image(
+                    io, appliance, ne_pk, ecos_pin)
+                detail.setdefault("activation", {})[appliance] = {
+                    "target": ecos_pin,
+                    "installed_on_partition": standby.get("partition"),
+                    "observed": release,
+                    "bank_switch": "landed" if landed else "did not land",
+                }
+                if not landed:
+                    raise ValueError(
+                        f"preconfig convergence readback for {appliance} "
+                        f"({hostname}) [{ne_pk}]: {ecos_pin!r} is installed "
+                        f"on partition {standby.get('partition')} but the "
+                        f"bank switch did not land — the box still reports "
+                        f"{release or '<unknown>'}. Re-post the box reboot "
+                        f"with next_partition=true, or re-run "
+                        f"appliance_upgrade (OPT_IN)."
+                    )
+                observed_version = release
         if expected_region:
             region_entry = region_map.get(ne_pk)
             observed_region = ""
