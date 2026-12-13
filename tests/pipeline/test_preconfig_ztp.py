@@ -847,3 +847,36 @@ def test_stages_filter_selects_declarative_stages_in_wizard_lane(
     assert report["stages_run"] == ["preconfig_ztp", "mist_switch_template"]
     assert {"preconfig-ec01.yaml", "mist-switch-template.json"} <= produced
     assert "SPR1.unl" not in produced  # not the default set
+
+
+def test_manifest_defaults_give_every_site_vrrp_and_appexpress() -> None:
+    """[2026-12-13] a NEW site must not need hand-edited JSON to get the two
+    sections Greg called out ("missing vrrp config", "still no appexpress"):
+    an edge_ha manifest with no vrrp block derives the LAN VIP from
+    lan.gateway, and every site gets the canonical AppExpress groups."""
+    from pipeline.manifest import normalize
+
+    raw = {
+        "schema_version": 2,
+        "site": {"name": "Test-Taylor", "code": "TST1"},
+        "lan": {"cidr": "192.168.249.0/24", "vlan": 249,
+                "gateway": "192.168.249.1",
+                "ec01_ip": "192.168.249.2", "ec02_ip": "192.168.249.3"},
+        "deployment_type": "edge_ha",
+        "appliance_tags": {"ec01": "TST1-EC01", "ec02": "TST1-EC02"},
+    }
+    out = normalize(raw)
+    instances = out["vrrp"]["instances"]
+    assert instances == [{"side": "lan", "vlan": 249,
+                          "vip": "192.168.249.1", "group": 249}]
+    assert out["vrrp"]["ec01_priority"] == 200
+    assert out["vrrp"]["ec02_priority"] == 128
+    assert out["app_express_groups"] == [
+        "common", "criticalapps", "videoconferencing", "email"]
+
+    # an explicit block always wins over the derived default
+    explicit = normalize({**raw, "vrrp": {"instances": [
+        {"side": "wan", "vlan": 100, "vip": "10.0.0.1", "group": 4}]},
+        "app_express_groups": ["common"]})
+    assert explicit["vrrp"]["instances"][0]["vip"] == "10.0.0.1"
+    assert explicit["app_express_groups"] == ["common"]
