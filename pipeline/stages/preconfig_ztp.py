@@ -294,55 +294,38 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
         "outbound_bandwidth": None,
     }]
 
+    # [Greg directive, re-confirmed 2026-12-13] the lab WAN bridge is
+    # SHARED across site labs and preconfig is the only source of truth
+    # for it: this renderer ALWAYS emits DHCP on the WAN side, whatever a
+    # manifest or site record might carry.  TST1 was born with a static
+    # 192.168.92.30/24 because the choice was delegated to a per-link
+    # flag with a static default — so the flag no longer decides; the
+    # lane does.  A DHCP WAN renders `addressingMode: dhcpv4` AND the
+    # `ipAddressMask:` / `nextHop:` KEYS present but EMPTY (omitting the
+    # mode, or the keys, makes the edge-HA apply die with "Index 1 out of
+    # bounds for length 1" — the HA engine indexes both).
     primary = ctx.wan_links[0]
-    # [live 2026-12-08, Greg directive] the lab WAN bridge is SHARED
-    # across site labs — the WAN side must DHCP, never pin a static.
-    if getattr(primary, "dhcp", False):
-        # [Greg 2026-12-13, EC01 row 55 applied GREEN — the canon] a DHCP
-        # WAN renders `addressingMode: dhcpv4` AND the `ipAddressMask:` /
-        # `nextHop:` KEYS, present but EMPTY.  Omitting the mode (PR #180)
-        # or omitting those two keys makes the orch's edge-HA deployment
-        # apply die with "Index 1 out of bounds for length 1" — the HA
-        # engine indexes both keys, so present-and-empty is mandatory.
-        interfaces.append(_wan_interface(
-            name=f"wan0.{primary.vlan}",
-            ip_address_mask="",
-            label=labels[0] if labels else "",
-            next_hop="",
-            addressing_mode="dhcpv4",
-            dhcp=True,
-            comment=f"WAN {labels[0]}" if labels else "WAN",
-        ))
-    else:
-        interfaces.append(_wan_interface(
-            name=f"wan0.{primary.vlan}",
-            ip_address_mask=f"{primary.ip(appliance)}/{primary.network.prefixlen}",
-            label=labels[0] if labels else "",
-            next_hop=primary.nexthop,
-            comment=f"WAN {labels[0]}" if labels else "WAN",
-        ))
+    interfaces.append(_wan_interface(
+        name=f"wan0.{primary.vlan}",
+        ip_address_mask="",
+        label=labels[0] if labels else "",
+        next_hop="",
+        addressing_mode="dhcpv4",
+        dhcp=True,
+        comment=f"WAN {labels[0]}" if labels else "WAN",
+    ))
 
     if ctx.is_traditional_ha:
         # Each box has its OWN WAN: one address per WAN label (PITT1 pattern).
         for position, label in enumerate(labels[1:], start=1):
             link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
-            if getattr(link, "dhcp", False):
-                # same rule as the primary WAN: explicit dhcpv4 plus the
-                # empty ipAddressMask/nextHop keys
-                interfaces.append(_wan_interface(
-                    name=f"wan0.{link.vlan}",
-                    ip_address_mask="", label=label, next_hop="",
-                    addressing_mode="dhcpv4", dhcp=True,
-                    comment=f"WAN {label}",
-                ))
-            else:
-                interfaces.append(_wan_interface(
-                    name=f"wan0.{link.vlan}",
-                    ip_address_mask=f"{link.ip(appliance)}/{link.network.prefixlen}",
-                    label=label,
-                    next_hop=link.nexthop,
-                    comment=f"WAN {label}",
-                ))
+            # same rule as the primary WAN: the lane DHCPs, always
+            interfaces.append(_wan_interface(
+                name=f"wan0.{link.vlan}",
+                ip_address_mask="", label=label, next_hop="",
+                addressing_mode="dhcpv4", dhcp=True,
+                comment=f"WAN {label}",
+            ))
     return interfaces
 
 

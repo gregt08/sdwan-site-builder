@@ -220,17 +220,46 @@ def test_rendered_wan_dhcp_shape(tmp_path) -> None:
     assert not [e for e in interfaces if e["interfaceName"].startswith("wan1.")]
 
 
-def test_rendered_static_wan_shape_is_unchanged() -> None:
+def test_wan_is_always_dhcp_even_when_the_manifest_says_static() -> None:
+    """TST1 2026-12-13: preconfig rendered a STATIC WAN on a shared bridge.
+
+    A manifest (or site record) declaring static WAN addressing must not
+    be able to produce one: the lab bridge is shared, so this lane always
+    DHCPs.  The regression is expressed at the renderer, where the
+    decision actually belongs.
+    """
+    from pipeline.ctx import WanLink
     ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.wan_links = (WanLink(name="LOCAL_INET", vlan=92,
+                             subnet="192.168.92.0/24",
+                             ec01_ip="192.168.92.30",
+                             ec02_ip="192.168.92.31",
+                             nexthop="192.168.92.1", dhcp=False),)
     entry = next(
         intf for intf in yaml.safe_load(
             preconfig_ztp.render_preconfig(ctx, "ec01")
         )["deploymentInfo"]["deploymentInterfaces"]
         if intf["interfaceName"] == "wan0.92"
     )
-    assert entry["ipAddressMask"] == "192.168.92.30/24"
-    assert entry["nextHop"] == "192.168.92.1"
-    assert "addressingMode" not in entry
+    assert entry["addressingMode"] == "dhcpv4", entry
+    assert entry["ipAddressMask"] is None
+    assert entry["nextHop"] is None
+
+
+def test_manifest_without_interface_rows_renders_a_dhcp_wan() -> None:
+    """The UI submits no ``interfaces`` rows — the lane still DHCPs."""
+    from pipeline.ctx import DEFAULT_WAN_LINKS
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("interfaces", None)
+    ctx.wan_links = DEFAULT_WAN_LINKS
+    entry = next(
+        intf for intf in yaml.safe_load(
+            preconfig_ztp.render_preconfig(ctx, "ec01")
+        )["deploymentInfo"]["deploymentInterfaces"]
+        if intf["interfaceName"] == "wan0.92"
+    )
+    assert entry["addressingMode"] == "dhcpv4", entry
+    assert entry["ipAddressMask"] is None
 
 
 @pytest.mark.parametrize(
@@ -288,7 +317,12 @@ def test_rendered_yaml_is_valid_and_shaped(
     for intf in interfaces:
         assert set(intf) <= _INTERFACE_KEYS, set(intf) - _INTERFACE_KEYS
         assert intf["behindNat"] == "none"
-        assert intf["ipAddressMask"]
+        # a DHCP WAN carries the mask KEY empty (present, None) by design —
+        # it must never carry a static address on the shared bridge
+        if intf.get("addressingMode") == "dhcpv4":
+            assert intf["ipAddressMask"] is None
+        else:
+            assert intf["ipAddressMask"]
         if intf["interfaceType"] == "lan":
             assert intf["zone"] == "Trusted"
             assert intf["segment"] == "Default"

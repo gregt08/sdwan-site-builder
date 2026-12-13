@@ -197,11 +197,20 @@ def _wan_links_from_interfaces(data: dict[str, Any]
 
 #: Proven WAN plan: link 1 is the lab INET segment used by every edge payload;
 #: link 2 serves a second label for traditional_ha (each box its own WAN).
+#: [Greg directive, re-confirmed 2026-12-13] the lab WAN bridge is SHARED
+#: across site labs, so WAN addresses DHCP and NEVER pins a static.  These
+#: defaults apply to every manifest that carries no ``interfaces`` rows —
+#: a site created through the Site Builder UI has none — so the DHCP flag
+#: is the default, not an opt-in: TST1 (2026-12-13) was born with static
+#: WANs precisely because this tuple did not say so.  The derived
+#: addresses remain for shape completeness (unused under DHCP).
 DEFAULT_WAN_LINKS: tuple[WanLink, ...] = (
     WanLink(name="LOCAL_INET", vlan=92, subnet="192.168.92.0/24",
-            ec01_ip="192.168.92.30", ec02_ip="192.168.92.31", nexthop="192.168.92.1"),
+            ec01_ip="192.168.92.30", ec02_ip="192.168.92.31",
+            nexthop="192.168.92.1", dhcp=True),
     WanLink(name="LOCAL_INET2", vlan=93, subnet="192.168.93.0/24",
-            ec01_ip="192.168.93.30", ec02_ip="192.168.93.31", nexthop="192.168.93.1"),
+            ec01_ip="192.168.93.30", ec02_ip="192.168.93.31",
+            nexthop="192.168.93.1", dhcp=True),
 )
 
 #: BuildContext defaults that tests and the CLI may override.
