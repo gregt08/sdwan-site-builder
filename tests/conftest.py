@@ -67,9 +67,15 @@ def _offline_geocoder(monkeypatch: pytest.MonkeyPatch,
     from app import geocode as geocode_mod
 
     def fake(address: str) -> dict[str, Any] | None:
-        if not any(ch.isdigit() for ch in str(address)):
-            return None
+        text = str(address)
+        street_part = text.split(",")[0]
+        if not any(ch.isdigit() for ch in street_part):
+            # a city-only query: geocodes, but only to a centroid
+            return {"lat": 39.59, "lng": -75.17, "display_name": text,
+                    "provenance": "test-cache", "precision": "city",
+                    "addresstype": "city"}
         return {"lat": 39.5934, "lng": -75.1749, "display_name": address,
-                "provenance": "test-cache"}
+                "provenance": "test-cache", "precision": "street",
+                "addresstype": "house_number"}
 
     monkeypatch.setattr(geocode_mod, "geocode", fake)

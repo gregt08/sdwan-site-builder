@@ -316,9 +316,21 @@ def _resolve_site_locations(
                     f"it)"
                 ]
             }
-        else:
-            site.lat = float(resolved["lat"])
-            site.lng = float(resolved["lng"])
+            continue
+        precision = str(resolved.get("precision") or "")
+        if precision in ("city", "region", "country", "postcode"):
+            # "Elmer, NJ" geocodes to the middle of town — a valid query,
+            # not a valid SITE address.
+            errors[str(index)] = {
+                "address": [
+                    f"'{query}' resolves only to a {precision} centroid — "
+                    f"supply a street address with a number so the "
+                    f"appliance is placed correctly"
+                ]
+            }
+            continue
+        site.lat = float(resolved["lat"])
+        site.lng = float(resolved["lng"])
 
 
 @app.post("/api/sites")
