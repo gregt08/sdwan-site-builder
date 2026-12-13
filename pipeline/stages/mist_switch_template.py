@@ -73,8 +73,9 @@ PORT_BINDINGS: tuple[dict[str, Any], ...] = (
     {
         "usage": "trunk",
         "ports": ["ge-0/0/0", "ge-0/0/1"],
-        "console": "ge-0/0/0 interface-mode trunk + members all; "
-                   "ge-0/0/1 members all",
+        "console": "ge-0/0/0 + ge-0/0/1 interface-mode trunk + members all "
+                   "(both EC-facing ports; a trunk with no members carries "
+                   "nothing and an access port pins the EC into VLAN 1)",
     },
     {
         "usage": "access",
@@ -115,13 +116,27 @@ def build_switch_template(ctx: BuildContext) -> dict[str, Any]:
                 # so a per-site literal is exact.
                 ctx.code: {"vlan_id": int(ctx.lan_vlan)},
             },
+            # [Live 2026-12-13, ALP1] the EC-facing ports must render as
+            # TRUNK carrying the site VLAN explicitly.  `all_networks: True`
+            # alone pushed an interface-range whose trunk carried no member
+            # VLANs — the EC-Vs' tagged lan0.<vlan> frames were dropped, the
+            # site VLAN learned zero MACs and the LAN-side DHCP server was
+            # unreachable.  Explicit `mode: trunk` + `networks` makes Mist
+            # render the members.
             "port_usages": {
-                "trunk": {"all_networks": True},
+                "trunk": {
+                    "mode": "trunk",
+                    "networks": [LAB_CORE, ctx.code],
+                    "stp_edge": False,
+                },
                 "trunk-native-labcore": {
-                    "all_networks": True,
+                    "mode": "trunk",
+                    "networks": ["all"],
                     "port_network": LAB_CORE,
+                    "stp_edge": False,
                 },
                 f"access-{ctx.code.lower()}": {
+                    "mode": "access",
                     "port_network": ctx.code,
                     "stp_edge": True,
                 },
@@ -179,7 +194,7 @@ def build_assign_note(ctx: BuildContext) -> dict[str, Any]:
             for binding in PORT_BINDINGS
         ],
         "fallback": (
-            "the 19-command console base config in console-runbook.json "
+            "the 21-command console base config in console-runbook.json "
             "(session vex-base) stays available as the fallback path"
         ),
     }
@@ -290,11 +305,30 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 f"template {name!r} matched by name carries no id — "
                 "cannot record the template id for the assign step"
             )
+        # [Live 2026-12-13, Greg: "make sure all the templates are fixed"]
+        # a guarded CREATE alone leaves every EXISTING template on the old
+        # shape forever — the trunk defect survived exactly this way.  Diff
+        # the live row against what this build renders and PUT when they
+        # disagree, so a code change actually reaches Mist.
+        desired = build_switch_template(ctx)["body"]
+        drifted: list[str] = []
+        for key in ("networks", "port_usages"):
+            if (existing.get(key) or {}) != (desired.get(key) or {}):
+                drifted.append(key)
         template_detail: dict[str, Any] = {
             "name": name, "template_id": template_id,
             "created": False,
             "skip_reason": "same-name template exists (guarded create)",
         }
+        if drifted:
+            io.call(STAGE, "mist", "PUT",
+                    _org_path(ctx, f"/networktemplates/{template_id}"),
+                    json={"name": name, **desired})
+            template_detail.update({
+                "updated": True,
+                "updated_keys": drifted,
+                "skip_reason": None,
+            })
     else:
         payload = io.call(STAGE, "mist", "POST",
                            _org_path(ctx, "/networktemplates"),

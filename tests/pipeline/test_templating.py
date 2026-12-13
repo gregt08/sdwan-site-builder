@@ -343,7 +343,7 @@ def test_vex_adoption_artifacts(tmp_path: Path) -> None:
 
 
 def test_console_runbook_long_lines_separate_sessions(tmp_path: Path) -> None:
-    """19-command vEX base + long key lines staged last, each own session."""
+    """21-command vEX base + long key lines staged last, each own session."""
     ctx = make_ctx(spring_manifest())
     io = StageIO(dry_run=True, out_dir=tmp_path / "out")
     result = console_plan.run(ctx, io)
@@ -351,7 +351,7 @@ def test_console_runbook_long_lines_separate_sessions(tmp_path: Path) -> None:
     runbook = json.loads((io.out_dir / "console-runbook.json").read_text())
 
     base = next(s for s in runbook["sessions"] if s["session"] == "vex-base")
-    assert base["command_count"] == 19
+    assert base["command_count"] == 21
     assert base["commands"][0]["command"] == "configure"
     assert base["commands"][-1]["command"] == "commit"
     joined = " ".join(c["command"] for c in base["commands"])

@@ -106,10 +106,19 @@ def test_networktemplates_payload_shape() -> None:
 
     usages = template["port_usages"]
     assert set(usages) == {"trunk", "trunk-native-labcore", "access-spr1"}
-    assert usages["trunk"] == {"all_networks": True}
-    assert usages["trunk-native-labcore"] == {"all_networks": True,
-                                              "port_network": "LAB-CORE"}
-    assert usages["access-spr1"] == {"port_network": "SPR1", "stp_edge": True}
+    # [Live 2026-12-13, ALP1] the EC-facing ports must be an EXPLICIT trunk
+    # carrying the site VLAN: `all_networks` alone pushed a trunk with no
+    # member VLANs and the EC-Vs' tagged frames were dropped at the switch.
+    assert usages["trunk"] == {"mode": "trunk",
+                              "networks": ["LAB-CORE", "SPR1"],
+                              "stp_edge": False}
+    assert usages["trunk-native-labcore"] == {"mode": "trunk",
+                                              "networks": ["all"],
+                                              "port_network": "LAB-CORE",
+                                              "stp_edge": False}
+    assert usages["access-spr1"] == {"mode": "access",
+                                     "port_network": "SPR1",
+                                     "stp_edge": True}
 
     # survives the JSON round trip into an artifact byte-for-byte
     assert json.loads(json.dumps(payload))["body"][
@@ -143,7 +152,7 @@ def test_assign_note_steps_and_bindings() -> None:
     assert "mist-site-vars.json" in steps[1]
     assert "site_vlan=248" in steps[1]
     assert "assign the template" in steps[2]
-    assert note["fallback"].startswith("the 19-command console")
+    assert note["fallback"].startswith("the 21-command console")
     assert "console-runbook.json" in note["fallback"]
     assert [b["usage"] for b in note["port_bindings"]] == [
         "trunk", "access-spr1", "trunk-native-labcore",
@@ -179,7 +188,7 @@ def test_run_skips_when_mist_onboarding_false(tmp_path: Path) -> None:
 
 
 def test_console_vex_base_is_labelled_fallback(tmp_path: Path) -> None:
-    """console_plan keeps the 19-command vex-base session as the fallback
+    """console_plan keeps the 21-command vex-base session as the fallback
     (labelled only in the preconfig_ztp lane, where the Mist switch
     template is the primary path — the wizard lane stays unannotated)."""
     ctx = make_ctx(deployment_lane="preconfig_ztp")
@@ -189,7 +198,7 @@ def test_console_vex_base_is_labelled_fallback(tmp_path: Path) -> None:
     runbook = json.loads((io.out_dir / "console-runbook.json").read_text(
         encoding="utf-8"))
     base = next(s for s in runbook["sessions"] if s["session"] == "vex-base")
-    assert base["command_count"] == 19  # untouched by issue #20
-    assert len(base["commands"]) == 19
+    assert base["command_count"] == 21  # both EC ports trunk + members all
+    assert len(base["commands"]) == 21
     assert base["label"] == "fallback"
     assert base["fallback_for"] == "mist_switch_template"

@@ -70,7 +70,20 @@ def vex_base_commands(ctx: BuildContext) -> list[str]:
         "set system commit synchronize",
         "set vlans LAB-CORE vlan-id 254",
         f"set vlans {code} vlan-id {vlan}",
+        # [Live 2026-12-13, ALP1] BOTH EC-facing ports must be TRUNK with
+        # members.  ge-0/0/0 previously got interface-mode trunk with NO
+        # members (Junos ELS: a trunk with no members carries NOTHING) and
+        # ge-0/0/1 got members-all with no mode (stayed an access port in
+        # VLAN 1).  Result: the EC-Vs' tagged lan0.<vlan> frames died at the
+        # switch, the ALP1 VLAN learned zero MACs, and the LAN-side DHCP
+        # server looked "not configured" — it was unreachable.  With both
+        # ports trunked + members all, a VPC on the access ports leased
+        # 192.168.228.100 from the dhcpHA pair.
         "set interfaces ge-0/0/0 unit 0 family ethernet-switching "
+        "interface-mode trunk",
+        "set interfaces ge-0/0/0 unit 0 family ethernet-switching "
+        "vlan members all",
+        "set interfaces ge-0/0/1 unit 0 family ethernet-switching "
         "interface-mode trunk",
         "set interfaces ge-0/0/1 unit 0 family ethernet-switching "
         "vlan members all",
