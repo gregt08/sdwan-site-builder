@@ -777,3 +777,23 @@ def test_ztp_lane_skips_tag_and_coord_gates(tmp_path: Path) -> None:
     # wizard lane's first refusal here is the coordinates gate
     assert "site.lat/site.lng" in wizard.summary
     assert wizard_io.calls == []            # refused before any call
+
+
+def test_approve_sends_numeric_coordinates_when_the_site_has_none(
+        tmp_path: Path) -> None:
+    """TST1 2026-12-13: null lat/lng -> orch 400 on the first cold approve.
+
+    A site saved without geocoding must still approve: the body carries
+    numeric 0.0, never JSON null (pyedgeconnect's own recipe default).
+    """
+    fake = FakeTransport().add(ok({"nePk": "41.NE"}))
+    io = make_io(tmp_path, fake)
+    orch_group._approve_with_settle(
+        io, "ec01", "TST1-EC01", 74, "32.Network", None, None)
+
+    approve = [c for c in fake.seen
+               if "discovered/approve" in str(c.get("url"))][-1]
+    body = json.loads(approve["body"])          # the fake records raw bytes
+    assert body["id"] == "32.Network"
+    assert body["latitude"] == 0.0 and body["longitude"] == 0.0
+    assert body["networkRole"] == 0
