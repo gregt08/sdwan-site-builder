@@ -2731,3 +2731,56 @@ def test_staged_row_ne_pk_stays_empty_without_evidence():
     # a non-nePk string in result must never be mistaken for an appliance key
     assert ecv_register._staged_row_ne_pk(
         {"result": [{"nePk": "garbage"}]}) == ""
+
+
+def test_version_verdict_accepts_a_pin_on_the_active_partition() -> None:
+    """FRM1 2026-12-13: p2 carried the pin and was ACTIVE, tree said old.
+
+    The old readback searched only for a STANDBY partition holding the pin,
+    so a box that had already bank-switched read as "NO partition carries
+    that build" — while printing the table that disproved it — and the
+    build died.  The partition table is authoritative; the tree lags.
+    """
+    from pipeline.stages.ecv_register import (VERSION_ACTIVE_PARTITION,
+                                              VERSION_MISSING,
+                                              VERSION_STANDBY,
+                                              version_verdict)
+
+    banks = [
+        {"partition": 1, "build_version": "9.6.4.1_107377", "active": False},
+        {"partition": 2, "build_version": "9.7.2.1_110353", "active": True},
+    ]
+    verdict, row = version_verdict("9.6.4.1_107377", "9.7.2.1_110353", banks)
+    assert verdict == VERSION_ACTIVE_PARTITION
+    assert row["partition"] == 2
+
+
+def test_version_verdict_still_asks_for_a_switch_when_the_pin_is_standby() -> None:
+    from pipeline.stages.ecv_register import (VERSION_STANDBY,
+                                              version_verdict)
+
+    banks = [
+        {"partition": 1, "build_version": "9.6.4.1_107377", "active": True},
+        {"partition": 2, "build_version": "9.7.2.1_110353", "active": False},
+    ]
+    verdict, row = version_verdict("9.6.4.1_107377", "9.7.2.1_110353", banks)
+    assert verdict == VERSION_STANDBY
+    assert row["partition"] == 2
+
+
+def test_version_verdict_reports_missing_only_when_no_partition_has_the_pin() -> None:
+    from pipeline.stages.ecv_register import VERSION_MISSING, version_verdict
+
+    banks = [
+        {"partition": 1, "build_version": "9.6.4.1_107377", "active": True},
+        {"partition": 2, "build_version": "9.6.4.1_107377", "active": False},
+    ]
+    verdict, row = version_verdict("9.6.4.1_107377", "9.7.2.1_110353", banks)
+    assert verdict == VERSION_MISSING and row is None
+
+
+def test_version_verdict_short_circuits_when_the_tree_is_current() -> None:
+    from pipeline.stages.ecv_register import VERSION_CONVERGED, version_verdict
+
+    verdict, row = version_verdict("9.7.2.1_110353", "9.7.2.1_110353", [])
+    assert verdict == VERSION_CONVERGED and row is None
