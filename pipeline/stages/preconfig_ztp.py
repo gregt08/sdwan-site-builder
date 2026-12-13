@@ -199,6 +199,24 @@ FORM_FIELDS: tuple[str, ...] = (
 )
 
 
+#: [VSG, verbatim] "If the overlays are missing from the template, the
+#: gateway does NOT build tunnels to its peers.  The gateway does not
+#: default to either of these settings."  So absence cannot mean "none":
+#: TST1 (2026-12-13) rendered without overlays, formed zero tunnels and
+#: failed verify honestly.  Same shape as the AppExpress list — one
+#: resolver, manifest override, canonical four otherwise.
+BUSINESS_INTENT_OVERLAYS: tuple[str, ...] = (
+    "RealTime", "CriticalApps", "BulkApps", "DefaultOverlay",
+)
+
+
+def business_intent_overlays(ctx: BuildContext) -> list[str]:
+    """The site's overlay set: manifest override, else the standard four."""
+    return [str(name) for name in
+            (ctx.manifest.get("business_intent_overlays")
+             or list(BUSINESS_INTENT_OVERLAYS))]
+
+
 class PreconfigRenderError(RuntimeError):
     """Raised when the Jinja template cannot render for a manifest."""
 
@@ -628,10 +646,7 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         # Optional manifest key; the VSG's standard four are the lab
         # default.  Empty -> the section is omitted (post-approval
         # orch_extras association still covers it).
-        "business_intent_overlays": [
-            str(name) for name in
-            (ctx.manifest.get("business_intent_overlays") or [])
-        ],
+        "business_intent_overlays": business_intent_overlays(ctx),
         "deployment_mode": DEPLOYMENT_MODE,
         # LAN-side DHCP server (preconfig dhcpInfo; Edge HA -> dhcpHA)
         "lan_dhcp": _lan_dhcp(ctx, appliance),

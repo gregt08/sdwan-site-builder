@@ -278,7 +278,8 @@ def test_rendered_yaml_is_valid_and_shaped(
     text = preconfig_ztp.render_preconfig(ctx, appliance)
     doc = yaml.safe_load(text)  # must parse as YAML
     assert isinstance(doc, dict)
-    assert "businessIntentOverlays" not in doc  # post-approval by design
+    # overlays ARE part of the template (VSG: no overlays -> no tunnels)
+    assert (doc.get("businessIntentOverlays") or {}).get("overlays")
 
     # ------------------------------------------------------ applianceInfo
     info = doc["applianceInfo"]
@@ -953,3 +954,29 @@ def test_lan_dhcp_can_still_be_turned_off_explicitly() -> None:
     ctx.manifest["lan_dhcp"] = {"enabled": False}
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
     assert not ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])
+
+
+def test_overlays_are_present_without_a_manifest_key() -> None:
+    """TST1 2026-12-13: no overlays in the template -> NO tunnels at all.
+
+    The VSG is explicit: "If the overlays are missing from the template,
+    the gateway does NOT build tunnels to its peers."  A site built from
+    the Site Builder carries no overlay list, so absence must mean the
+    standard four, never an empty section.
+    """
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("business_intent_overlays", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    names = [str(o.get("name")) if isinstance(o, dict) else str(o)
+             for o in (doc.get("businessIntentOverlays") or {}).get("overlays") or []]
+    assert names == ["RealTime", "CriticalApps", "BulkApps",
+                     "DefaultOverlay"]
+
+
+def test_overlays_can_still_be_overridden_by_the_manifest() -> None:
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["business_intent_overlays"] = ["OnlyThis"]
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    names = [str(o.get("name")) if isinstance(o, dict) else str(o)
+             for o in (doc.get("businessIntentOverlays") or {}).get("overlays") or []]
+    assert names == ["OnlyThis"]
