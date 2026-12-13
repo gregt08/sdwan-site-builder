@@ -868,15 +868,22 @@ def _ensure_root_ssh(io: StageIO, ctx: BuildContext, host: str,
         # recent Junos).  Always ensure it, even when the hash is present.
         _run("configure", 2.0)
         if not have_hash:
-            _run(f'set system root-authentication encrypted-password "{root_hash}"', 4.0)
+            # the hash line is SECRET-SHAPED (long, $6$...): it must go
+            # through the stage's long-line sender or the vJunos parser
+            # corrupts it and the commit silently drops the statement
+            _send(session,
+                  f'set system root-authentication encrypted-password "{root_hash}"',
+                  long_line=True)
+            _drain(5.0, 30.0)
         _run("set system services ssh root-login allow", 2.0)
-        gate = _run("commit check", 4.0)
+        gate = _run("commit check", 5.0)
         if _REJECT_RE.search(_gate_reply(gate)):
             raise ValueError(
                 f"commit check FAILED while setting root-authentication: "
                 f"{_redact(gate)[:300]}")
-        _run("commit", 8.0)
-        verify = _run("show configuration system root-authentication | display set", 3.0)
+        _run("commit", 12.0)
+        time.sleep(2.0)
+        verify = _run("show configuration system root-authentication | display set", 4.0)
         if root_hash not in verify:
             raise ValueError("root-authentication did not stick after commit")
         return {"root_ssh": "already set (root-login allowed)" if have_hash else "set"}
