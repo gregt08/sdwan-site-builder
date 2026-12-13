@@ -93,22 +93,28 @@ deploymentInfo:
   deploymentInterfaces:
 {% for intf in interfaces %}
     - interfaceName: {{ intf.name | quote }}
-      interfaceType: {{ intf.type | quote }}
-{% if intf.comment %}
-      interfaceComment: {{ intf.comment | quote }}
-{% endif %}
 {% if intf.label %}
       interfaceLabel: {{ intf.label | quote }}
 {% endif %}
+      interfaceType: {{ intf.type | quote }}
+{% if not intf.get("dhcp") %}
+{% if intf.comment %}
+      interfaceComment: {{ intf.comment | quote }}
+{% endif %}
+{% endif %}
 {% if intf.get("dhcp") %}
-# [Greg 2026-12-13, EC01 row 55 applied GREEN] a DHCP WAN keeps the
-# `ipAddressMask:` / `nextHop:` KEYS present but EMPTY, with an explicit
-# `addressingMode: dhcpv4`.  Dropping the mode or dropping either key makes
-# the edge-HA deployment apply throw "Index 1 out of bounds for length 1" —
-# the HA engine indexes both keys.
+# [Greg 2026-12-13, EC01 row 55 + EC02 row 54 applied GREEN] a DHCP WAN
+# keeps `ipAddressMask:` / `nextHop:` PRESENT but EMPTY beside an explicit
+# `addressingMode: dhcpv4`.  Dropping the mode (PR #180) or dropping either
+# key makes the edge-HA deployment apply throw "Index 1 out of bounds for
+# length 1" / "maxBW is required for WAN side interfaces (wan1.<vlan>)" —
+# the HA engine indexes both keys and sizes the HA link from them.
       addressingMode: {{ intf.get("addressing_mode") }}
       ipAddressMask:
       nextHop:
+{% if intf.comment %}
+      interfaceComment: {{ intf.comment | quote }}
+{% endif %}
 {% else %}
 {% if intf.ip_address_mask %}
       ipAddressMask: {{ intf.ip_address_mask | quote }}
@@ -117,7 +123,7 @@ deploymentInfo:
       nextHop: {{ intf.next_hop | quote }}
 {% endif %}
 {% if intf.get("addressing_mode") %}
-      addressingMode: {{ intf.get("addressing_mode") | quote }}
+      addressingMode: {{ intf.get("addressing_mode") }}
 {% endif %}
 {% endif %}
 {% if intf.segment %}
