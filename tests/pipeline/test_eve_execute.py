@@ -65,20 +65,18 @@ LABS_DIR = "/opt/unetlab/labs/Lab"
 REMOTE = f"{LABS_DIR}/SPR1.unl"
 
 #: wizard-order stages after this one: skipped when the stage fails.
-def _blob() -> str:
-    """BASE64 preconfig YAML carrying every section verify asserts."""
+def _blob(ctx: BuildContext, appliance: str = "ec01") -> str:
+    """BASE64 preconfig YAML, RENDERED by the stage that writes it.
+
+    Hand-written fixture bodies are how the verifier drifted from the
+    template in the first place (top-level ``dhcpInfo``); rendering the
+    real thing makes that impossible.
+    """
     import base64 as _b64
 
-    body = {
-        "deploymentInfo": {"haConfig": {}},
-        "dhcpInfo": {"dhcpType": "server", "dhcpInterfaceName": "lan0.248"},
-        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
-        "appExpressGroups": ["common", "criticalapps",
-                             "videoconferencing", "email"],
-        "vrrp": {"vrrpEntries": [{"groupId": 248,
-                                  "virtualIpAddress": "192.168.248.1"}]},
-    }
-    return _b64.b64encode(json.dumps(body).encode()).decode()
+    from pipeline.stages import preconfig_ztp
+    return _b64.b64encode(
+        preconfig_ztp.render_preconfig(ctx, appliance).encode()).decode()
 
 
 STAGES_AFTER_EVE = ["console_plan", "verify"]
@@ -614,8 +612,8 @@ def test_execute_build_happy_path_report(
              "mac": "02:00:04:aa:bb:cc"}]),                    # inventory
         # verify's 2026-12-13 section readbacks: preconfig sections,
         # AppExpress association, switch-template trunk
-        ok([{"id": 60, "tag": f"{ctx.code}-EC01", "configData": _blob()},
-            {"id": 61, "tag": f"{ctx.code}-EC02", "configData": _blob()}]),
+        ok([{"id": 60, "tag": f"{ctx.code}-EC01", "configData": _blob(ctx, "ec01")},
+            {"id": 61, "tag": f"{ctx.code}-EC02", "configData": _blob(ctx, "ec02")}]),
         ok([{"nePk": pk, "appExpressGroupName": group}
             for pk in ctx.ne_pks
             for group in ("common", "criticalapps",

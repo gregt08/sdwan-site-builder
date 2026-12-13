@@ -620,11 +620,16 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
     assert entry1["dhcpHA"]["foRelationshipName"] == entry2["dhcpHA"]["foRelationshipName"]
 
 
-def test_no_lan_dhcp_manifest_key_renders_no_dhcpinfo() -> None:
-    """A manifest without ``lan_dhcp`` keeps the section out (no behaviour change)."""
+def test_no_lan_dhcp_manifest_key_still_renders_dhcpinfo() -> None:
+    """INVERTED 2026-12-13 (TST1/ORO1): absence used to mean "no LAN DHCP".
+
+    Every site built from the Site Builder carries no ``lan_dhcp`` key, so
+    the old behaviour shipped sites whose LAN handed out nothing.  Absence
+    now means enabled-with-defaults; only ``enabled: false`` opts out.
+    """
     ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
-    assert "dhcpInfo" not in doc["deploymentInfo"]
+    assert doc["deploymentInfo"]["dhcpInfo"]
 
 
 # -------------------------------------------------- form data / base64 round-trip
@@ -692,7 +697,7 @@ def test_preconfig_stage_writes_yaml_and_form_artifacts(tmp_path: Path) -> None:
     # and [Greg 2026-12-11 — "the preconfig doesn't need a VRRP ipsla"]
     # the vrrp: / ipSlaRule: sections are OUT of the YAML entirely
     # (checked on the PARSED doc: the comments explain the removal).
-    assert "dhcpInfo:" not in text
+    assert "dhcpInfo:" in text
     doc = yaml.safe_load(text)
     # [Greg 2026-12-13: "the edge connects are missing vrrp config"] VRRP is a
     # supported top-level section again and renders whenever the manifest
@@ -915,3 +920,36 @@ def test_manifest_defaults_give_every_site_vrrp_and_appexpress() -> None:
         "app_express_groups": ["common"]})
     assert explicit["vrrp"]["instances"][0]["vip"] == "10.0.0.1"
     assert explicit["app_express_groups"] == ["common"]
+
+
+def test_lan_dhcp_is_present_without_a_manifest_block() -> None:
+    """TST1/ORO1 2026-12-13: no `lan_dhcp` key meant NO LAN DHCP at all.
+
+    A site's LAN hands out addresses as part of the standard; absence of
+    the block must mean "use the defaults", never "off".
+    """
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entries = (doc.get("deploymentInfo") or {}).get("dhcpInfo") or []
+    assert entries, doc.get("deploymentInfo")
+    entry = entries[0]
+    assert entry["dhcpInterfaceName"] == f"lan0.{ctx.lan_vlan}"
+    assert entry["startIpAddress"].endswith(".100")
+    assert entry["endIpAddress"].endswith(".200")
+    assert entry["dhcpType"] == "server"
+
+
+def test_lan_dhcp_hands_clients_the_vrrp_vip_as_gateway() -> None:
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+    assert entry["gatewayIpAddress"] == "192.168.248.1"   # the LAN VIP
+
+
+def test_lan_dhcp_can_still_be_turned_off_explicitly() -> None:
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["lan_dhcp"] = {"enabled": False}
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    assert not ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])

@@ -36,6 +36,10 @@ No env VALUE is ever printed; fake tokens are obvious placeholders.
 """
 from __future__ import annotations
 
+import base64
+
+import yaml
+
 import ast
 import email.message
 import io as _io
@@ -112,32 +116,15 @@ def _section_readback_routes() -> None:
     data (this module's only site code) so scripted tests don't need three
     more outcomes each.
     """
-    import base64 as _b64
-
-    body = {
-        # dhcpInfo is a SIBLING of haConfig under deploymentInfo — exactly
-        # what the template renders (review P0-1).
-        "deploymentInfo": {
-            "haConfig": {},
-            "dhcpInfo": [{"dhcpInterfaceName": "lan0.248",
-                          "dhcpType": "server",
-                          "startIpAddress": "192.168.248.100",
-                          "endIpAddress": "192.168.248.200",
-                          "gatewayIpAddress": "192.168.248.1"}],
-        },
-        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
-        "appExpressGroups": ["common", "criticalapps",
-                             "videoconferencing", "email"],
-        "vrrp": {"vrrpEntries": [{"groupId": 248,
-                                  "virtualIpAddress": "192.168.248.1"}]},
-    }
-    blob = _b64.b64encode(json.dumps(body).encode()).decode()
     groups = ("common", "criticalapps", "videoconferencing", "email")
+    # rendered per peer by the template that writes them (P0-1 regression:
+    # a fixture that inventories the YAML by hand tests only itself)
+    try:
+        rows = _rows_for(make_ctx())
+    except Exception:                      # pragma: no cover - defensive
+        rows = []
     FakeTransport.FALLBACKS = {
-        "/gms/appliance/preconfiguration": [
-            {"id": 60, "tag": "SPR1-EC01", "configData": blob},
-            {"id": 61, "tag": "SPR1-EC02", "configData": blob},
-        ],
+        "/gms/appliance/preconfiguration": rows,
         "/applicationDefinition/appExpressGroup/association": [
             {"nePk": pk, "appExpressGroupName": group}
             for pk in ("19.NE", "20.NE") for group in groups
@@ -153,50 +140,42 @@ def _section_readback_routes() -> None:
     FakeTransport.FALLBACKS = {}
 
 
-def _rows_with(body: dict, *, tag_a: str = "SPR1-EC01",
-               tag_b: str | None = "SPR1-EC02") -> list[dict]:
+def _rows_for(ctx, overrides: dict | None = None,
+              tags: dict | None = None) -> list[dict]:
+    """Preconfig rows RENDERED per appliance, as the orch would hold them.
+
+    The contract is per peer (with no VRRP each box hands out its own
+    address), so one blob can never serve both rows -- the same mistake
+    the verifier itself made.
+    """
     import base64 as _b64
 
-    blob = _b64.b64encode(json.dumps(body).encode()).decode()
-    rows = [{"id": 60, "tag": tag_a, "configData": blob}]
-    if tag_b is not None:
-        rows.append({"id": 61, "tag": tag_b,
-                     "configData": blob})
-    return rows
+    from pipeline.stages import preconfig_ztp
 
-
-def _shipped_body(**overrides) -> dict:
-    body = {
-        "deploymentInfo": {
-            "haConfig": {},
-            "dhcpInfo": [{"dhcpInterfaceName": "lan0.248",
-                          "dhcpType": "server",
-                          "startIpAddress": "192.168.248.100",
-                          "endIpAddress": "192.168.248.200",
-                          "gatewayIpAddress": "192.168.248.1"}],
-        },
-        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
-        "appExpressGroups": ["common", "criticalapps",
-                             "videoconferencing", "email"],
-        "vrrp": {"vrrpEntries": [{"groupId": 248,
-                                  "virtualIpAddress": "192.168.248.1"}]},
-    }
-    body.update(overrides)
-    return body
+    out = []
+    for index, appliance in enumerate(ctx.appliances):
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        if overrides:
+            doc.update(overrides)
+        tag = (tags or {}).get(appliance, ctx.expected_tags[appliance])
+        out.append({"id": 60 + index, "tag": tag,
+                    "configData": _b64.b64encode(
+                        yaml.safe_dump(doc).encode()).decode()})
+    return out
 
 
 def test_preconfig_sections_passes_on_the_rendered_contract() -> None:
     """HA pair, both rows exactly as the template renders them."""
     ctx = make_ctx()
     status, obs = verify.preconfig_sections_verdict(
-        ctx, _rows_with(_shipped_body()))
+        ctx, _rows_for(ctx))
     assert status == "pass", obs
 
 
 def test_preconfig_sections_names_the_missing_peer() -> None:
     """A lone EC01 row must not pass: the tag match is exact per appliance."""
     ctx = make_ctx()
-    rows = _rows_with(_shipped_body())
+    rows = _rows_for(ctx)
     rows = [r for r in rows if r["tag"] == "SPR1-EC01"]
     status, obs = verify.preconfig_sections_verdict(ctx, rows)
     assert status == "fail"
@@ -207,10 +186,11 @@ def test_preconfig_sections_names_the_missing_peer() -> None:
 def test_preconfig_sections_reports_field_path_and_values() -> None:
     """A changed DHCP gateway is reported with path + expected + observed."""
     ctx = make_ctx()
-    ctx.manifest["lan_dhcp"] = {"enabled": True, "interface": "lan0.248"}
-    body = _shipped_body()
-    body["deploymentInfo"]["dhcpInfo"][0]["gatewayIpAddress"] = "10.0.0.1"
-    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    rows = _rows_for(ctx)
+    doc = yaml.safe_load(base64.b64decode(rows[0]["configData"]))
+    doc["deploymentInfo"]["dhcpInfo"][0]["gatewayIpAddress"] = "10.0.0.1"
+    rows[0]["configData"] = base64.b64encode(yaml.safe_dump(doc).encode()).decode()
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
     assert status == "fail"
     detail = json.dumps(obs)
     assert "deploymentInfo.dhcpInfo" in detail
@@ -222,20 +202,18 @@ def test_preconfig_sections_passes_standalone_without_vrrp() -> None:
     ctx = make_ctx()
     ctx.manifest["vrrp"] = None
     ctx.manifest.pop("lan_dhcp", None)
-    body = _shipped_body()
-    body.pop("vrrp", None)
-    body["deploymentInfo"].pop("dhcpInfo", None)
-    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    status, obs = verify.preconfig_sections_verdict(
+        ctx, _rows_for(ctx))
     assert status == "pass", obs
 
 
 def test_preconfig_sections_reports_a_wrong_vip_and_custom_groups() -> None:
     ctx = make_ctx()
-    body = _shipped_body(
-        appExpressGroups=["custom-one", "custom-two"],
-        vrrp={"vrrpEntries": [{"groupId": 248,
-                               "virtualIpAddress": "192.168.248.99"}]})
-    status, obs = verify.preconfig_sections_verdict(ctx, _rows_with(body))
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_for(
+        ctx, overrides={"appExpressGroups": ["custom-one", "custom-two"],
+                        "vrrp": {"vrrpEntries": [
+                            {"groupId": 248,
+                             "virtualIpAddress": "192.168.248.99"}]}}))
     detail = json.dumps(obs)
     assert status == "fail"
     assert "vrrp.vrrpEntries.virtualIpAddress" in detail
@@ -951,6 +929,8 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     check at all (removed with the preconfig-only lane), one appliance."""
     ctx = make_ctx(edge_ha=False, deployment_type="standalone",
                    vrrp={"instances": [], "ec01_priority": 200})
+    # the scripted preconfig rows must match THIS manifest's contract
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
     fake = FakeTransport().add(*verify_outcomes(ctx))
     io = make_io(tmp_path, fake)
     result = verify.run(ctx, io)
