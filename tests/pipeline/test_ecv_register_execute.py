@@ -2649,6 +2649,39 @@ def test_gate_fails_naming_the_missing_build_when_no_partition_has_it(
     no_secrets_anywhere(result.summary)
 
 
+def test_gate_settles_an_unreadable_partition_readback(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rebooting box answers non-JSON — settle it, don't call it absent."""
+    monkeypatch.setattr(ecv_register, "BANKS_READ_ATTEMPTS", 2)
+    monkeypatch.setattr(ecv_register, "BANKS_READ_INTERVAL_S", 0.0)
+    world = gate_world()
+    tree = [dict(row) for row in world["tree"]]
+    tree[0] = dict(tree[0], softwareVersion="10.3.0.0")
+    fake_body = b"<html>gateway timeout</html>"
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path / "unreadable", monkeypatch,
+        gate_tail=gate_outcomes(tree=tree) + (
+            (200, fake_body),                       # unreadable readback
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True},
+                {"partition": 2, "build_version": "10.4.2.1",
+                 "active": False, "next_boot": False}]),   # settles
+            ok(None),                                  # POST /appliance/rest
+            ok({"releaseWithoutPrefix": "10.4.2.1"}),
+            # ec02 lags too
+            ok([{"partition": 1, "build_version": "10.3.0.0",
+                 "active": True, "next_boot": True},
+                {"partition": 2, "build_version": "10.4.2.1",
+                 "active": False, "next_boot": False}]),
+            ok(None),
+            ok({"releaseWithoutPrefix": "10.4.2.1"}),
+        ), ecos_version="10.4.2.1")
+    assert result.ok is True, result.summary
+    detail = execute_detail(tmp_path / "unreadable")
+    assert detail["preconfig_convergence"]["activation"]["ec01"]["bank_switch"] \
+        == "landed"
+
+
 def test_gate_is_skipped_in_the_wizard_lane(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The wizard lane has no staged preconfig rows: the gate is

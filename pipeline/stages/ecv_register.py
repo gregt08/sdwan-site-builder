@@ -572,6 +572,12 @@ APPLY_FINISH_WAIT_S = 1800.0
 #: (the same /appliance/rest passthrough orch_deploy uses) and waits.
 ACTIVATION_WAIT_S = 900.0
 ACTIVATION_POLL_S = 30.0
+#: The per-partition readback 500s / returns non-JSON while a box is
+#: rebooting (live 55.NE mid-switch, orch state 4) — settle it instead of
+#: reporting "no partition carries the build", which sends the diagnosis
+#: at the wrong bug.
+BANKS_READ_ATTEMPTS = 6
+BANKS_READ_INTERVAL_S = 20.0
 
 
 def _release_of(io: Any, ne_pk: str) -> str:
@@ -599,11 +605,28 @@ def _banks(io: Any, ne_pk: str) -> list[dict[str, Any]]:
     bank" — live ORO1 56.NE showed p2 = 9.7.2.1_110353 with
     ``next_boot: False`` while p1 = 9.6.4.1_107377 was active.
     """
-    payload = io.call(STAGE, "orch", "GET", "/appliancesSoftwareVersions",
-                      params={"nePk": ne_pk, "cached": "false"})
-    rows = payload if isinstance(payload, list) else \
-        (payload or {}).get("data") if isinstance(payload, dict) else []
-    return [row for row in (rows or []) if isinstance(row, dict)]
+    last = ""
+    for attempt in range(BANKS_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(BANKS_READ_INTERVAL_S)
+        try:
+            payload = io.call(STAGE, "orch", "GET",
+                              "/appliancesSoftwareVersions",
+                              params={"nePk": ne_pk, "cached": "false"})
+        except Exception as exc:  # noqa: BLE001 - a rebooting box answers crap
+            last = f"{type(exc).__name__}: {exc}"[:120]
+            continue
+        rows = payload if isinstance(payload, list) else \
+            (payload or {}).get("data") if isinstance(payload, dict) else []
+        rows = [row for row in (rows or []) if isinstance(row, dict)]
+        if rows:
+            return rows
+        last = "empty partition readback"
+    raise ValueError(
+        f"partition readback for {ne_pk} was unreadable after "
+        f"{BANKS_READ_ATTEMPTS} attempts ({last}) — the box is probably "
+        f"mid-reboot; re-run once it settles"
+    )
 
 
 def _activate_installed_image(io: Any, appliance: Appliance, ne_pk: str,
