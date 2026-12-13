@@ -167,6 +167,18 @@ def test_blank_lat_lng_is_geocoded_at_save(client: TestClient):
     assert m["site"]["geocode_needed"] is False
 
 
+def test_a_city_centroid_is_not_a_valid_site_address(client: TestClient):
+    """A city+zip geocodes — to the middle of town, not to a site.
+
+    ("Elmer, NJ 08318" clears the street-number rule, so this exercises
+    the precision gate rather than the shape gate.)
+    """
+    resp = save(client, site(address="Elmer, NJ 08318", lat=None, lng=None))
+    assert resp.status_code == 400, resp.text
+    detail = resp.json()["errors"]["0"]["address"][0]
+    assert "centroid" in detail and "street address" in detail
+
+
 def test_an_address_that_does_not_geocode_is_rejected(client: TestClient):
     """'Elmer, NJ' (the TST1 address) is not a site address."""
     resp = save(client, site(address="Elmer, NJ", lat=None, lng=None))

@@ -21,6 +21,21 @@ USER_AGENT = "sdwan-site-builder/1.1 (lab tool)"
 TIMEOUT_S = 5
 PROVENANCE = "Nominatim street-level centroid - confirm if precision matters"
 
+#: How precise the match is, judged from Nominatim's own ``addresstype``.
+#: A site address must be STREET level or better: a city/town centroid
+#: ("Elmer, NJ") geocodes happily but places the appliance at the middle
+#: of the town, which is exactly what TST1 was approved with on
+#: 2026-12-13.  ``exact`` fields win over the type when Nominatim
+#: supplies them.
+_ADDRESS_PRECISION: dict[str, str] = {
+    "house_number": "street", "building": "street", "road": "street",
+    "residential": "street", "neighbourhood": "suburb",
+    "suburb": "suburb", "quarter": "suburb",
+    "city": "city", "town": "city", "village": "city",
+    "hamlet": "city", "municipality": "city", "county": "region",
+    "state": "region", "country": "country", "postcode": "postcode",
+}
+
 #: Monotonic timestamp of the last outbound fetch (see _fetch: <= 1 req/s).
 _LAST_FETCH_MONO = 0.0
 
@@ -89,11 +104,18 @@ def _fetch(address: str) -> dict[str, Any] | None:
         lng = float(first["lon"])
     except (KeyError, TypeError, ValueError):
         return None
+    address_type = str(first.get("addresstype")
+                       or first.get("type") or "").strip().lower()
+    precision = _ADDRESS_PRECISION.get(address_type, "unknown")
+    if str(first.get("class") or "") == "building":
+        precision = "street"
     return {
         "lat": lat,
         "lng": lng,
         "display_name": str(first.get("display_name") or ""),
         "provenance": PROVENANCE,
+        "precision": precision,
+        "addresstype": address_type,
     }
 
 
@@ -116,6 +138,8 @@ def geocode(address: str) -> dict[str, Any] | None:
                 "lng": float(cached["lng"]),
                 "display_name": str(cached.get("display_name") or ""),
                 "provenance": str(cached.get("provenance") or PROVENANCE),
+                "precision": str(cached.get("precision") or "unknown"),
+                "addresstype": str(cached.get("addresstype") or ""),
             }
         except (TypeError, ValueError, OverflowError):
             # Type-corrupt entry ("lat": "not-a-number") — treat as a miss,
