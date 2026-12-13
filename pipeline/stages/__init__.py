@@ -208,6 +208,13 @@ ZTP_LANE_STAGES: tuple[str, ...] = (
     "mac_assign",
     "orch_group",
     "ecv_register",
+    # [Live 2026-12-13, ORO1 cold ZTP] the 2026-12-09 assumption that
+    # applianceInfo.softwareVersion in the staged preconfig upgrades a
+    # factory-fresh box at autoApply is FALSE: ORO1's EC-Vs applied the
+    # whole config (hostnames, site, DHCP) and stayed on 9.6.4.1_107377
+    # for a 30-minute gate while every other site runs 9.7.2.1_110353.
+    # The upgrade stage is back in the lane, right where nePks exist.
+    "appliance_upgrade",
     "swg_enable",
     "mist_site",
     "mist_switch_template",

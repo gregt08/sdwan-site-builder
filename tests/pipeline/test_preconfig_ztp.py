@@ -142,7 +142,8 @@ def test_stages_for_lane_contract() -> None:
     assert ztp[0] == "preconfig_ztp"
     assert ztp.index("preconfig_ztp") < ztp.index("eve_lab")
     assert ztp.index("preconfig_ztp") < ztp.index("orch_group")
-    assert "appliance_upgrade" not in ztp
+    assert "appliance_upgrade" in ztp  # live 2026-12-13: preconfig
+    # autoApply does NOT upgrade a factory-fresh EC-V (ORO1 sat on 9.6.4.1)
     assert "appliance_upgrade" not in stages_for_lane("wizard")
     # unknown/absent lane -> wizard set (historical manifests keep building)
     assert list(stages_for_lane(None)) == WIZARD_STAGES

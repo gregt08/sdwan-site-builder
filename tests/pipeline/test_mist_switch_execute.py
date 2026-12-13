@@ -284,6 +284,31 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
     )
 
 
+def _section_blob(ctx: BuildContext) -> str:
+    """BASE64 preconfig YAML carrying every section verify asserts."""
+    import base64 as _b64
+
+    lan = (ctx.manifest.get("lan") or {})
+    vlan = lan.get("vlan") or 0
+    vip = str(lan.get("gateway") or "")
+    if not vip:
+        for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
+            if isinstance(inst, dict) and inst.get("vip"):
+                vip = str(inst["vip"])
+                break
+    body = {
+        "deploymentInfo": {"haConfig": {}},
+        "dhcpInfo": {"dhcpType": "server",
+                     "dhcpInterfaceName": f"lan0.{vlan}"},
+        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
+        "appExpressGroups": ["common", "criticalapps",
+                             "videoconferencing", "email"],
+        "vrrp": {"vrrpEntries": [{"groupId": vlan or 1,
+                                  "virtualIpAddress": vip}]},
+    }
+    return _b64.b64encode(json.dumps(body).encode()).decode()
+
+
 def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     """Chunk-11 verify: the post-build read-only world (every check
     passes; the ecv check skips — this manifest carries no
@@ -321,6 +346,22 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
         ok([YODER_ROW, current_site_row(ctx)]),             # sites
         ok([{"name": ctx.vex_hostname, "site_id": SITE_ID,
              "mac": "02:00:04:aa:bb:cc"}]),                 # inventory (vEX)
+
+        # ---- verify's 2026-12-13 section readbacks (preconfig sections,
+        # AppExpress association, switch template trunk) ----------------
+        ok([{ "id": 60, "tag": f"{ctx.code}-EC01",
+             "configData": _section_blob(ctx)},
+            { "id": 61, "tag": f"{ctx.code}-EC02",
+             "configData": _section_blob(ctx)}]),               # preconfig
+        ok([{"nePk": pk, "appExpressGroupName": group}
+            for pk in ctx.ne_pks
+            for group in ("common", "criticalapps",
+                          "videoconferencing", "email")]),   # appExpress
+        ok([{"id": "tmpl-1", "name": f"{ctx.code}-vEX-Baseline",
+             "port_usages": {"trunk": {
+                 "mode": "trunk",
+                 "networks": ["LAB-CORE", ctx.code],
+                 "stp_edge": False}}}]),                     # switch trunk
     ]
 
 
@@ -751,7 +792,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     # (the ecv check skips: the chunk-8 manifest carries no
     # appliance_macs — the vEX row check still runs; -2: verify no
     # longer reads vrrp)
-    assert report["landed_calls"] == 16
+    assert report["landed_calls"] == 19
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
@@ -760,11 +801,11 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert "site vars merged into 'Spring-Taylor'" in stage["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "11 check(s): 9 pass, 0 fail, 2 skipped" \
+    assert "14 check(s): 12 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.seen) == 16   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 19   # +1: verify orch-swg SSE read
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

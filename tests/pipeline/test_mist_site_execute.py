@@ -1349,6 +1349,31 @@ def _orch_chain_outcomes(ctx: BuildContext) -> list[Any]:
     ]
 
 
+def _section_blob(ctx: BuildContext) -> str:
+    """BASE64 preconfig YAML carrying every section verify asserts."""
+    import base64 as _b64
+
+    lan = (ctx.manifest.get("lan") or {})
+    vlan = lan.get("vlan") or 0
+    vip = str(lan.get("gateway") or "")
+    if not vip:
+        for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or []):
+            if isinstance(inst, dict) and inst.get("vip"):
+                vip = str(inst["vip"])
+                break
+    body = {
+        "deploymentInfo": {"haConfig": {}},
+        "dhcpInfo": {"dhcpType": "server",
+                     "dhcpInterfaceName": f"lan0.{vlan}"},
+        "businessIntentOverlays": {"overlays": [{"name": "RealTime"}]},
+        "appExpressGroups": ["common", "criticalapps",
+                             "videoconferencing", "email"],
+        "vrrp": {"vrrpEntries": [{"groupId": vlan or 1,
+                                  "virtualIpAddress": vip}]},
+    }
+    return _b64.b64encode(json.dumps(body).encode()).decode()
+
+
 def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     """Chunk-11 verify: the post-build read-only world (every check
     passes; the mist_stage outcomes above are the state verify re-reads
@@ -1386,6 +1411,22 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
             {"mac": MAC02, "site_id": SITE_ID, "model": "ECV"},
             {"name": ctx.vex_hostname, "site_id": SITE_ID,
              "mac": "02:00:04:aa:bb:cc"}]),                 # inventory
+
+        # ---- verify's 2026-12-13 section readbacks (preconfig sections,
+        # AppExpress association, switch template trunk) ----------------
+        ok([{ "id": 60, "tag": f"{ctx.code}-EC01",
+             "configData": _section_blob(ctx)},
+            { "id": 61, "tag": f"{ctx.code}-EC02",
+             "configData": _section_blob(ctx)}]),               # preconfig
+        ok([{"nePk": pk, "appExpressGroupName": group}
+            for pk in ctx.ne_pks
+            for group in ("common", "criticalapps",
+                          "videoconferencing", "email")]),   # appExpress
+        ok([{"id": "tmpl-1", "name": f"{ctx.code}-vEX-Baseline",
+             "port_usages": {"trunk": {
+                 "mode": "trunk",
+                 "networks": ["LAB-CORE", ctx.code],
+                 "stp_edge": False}}}]),                     # switch trunk
     ]
 
 
@@ -1424,7 +1465,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
     # +2: mist_site live deviceId reads x2 (2026-12-10)
     # -2: verify's VRRP reads (removed with the VRRP check)
-    assert report["landed_calls"] == 74
+    assert report["landed_calls"] == 77
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1433,11 +1474,11 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "11 check(s): 10 pass, 0 fail, 1 skipped" \
+    assert "14 check(s): 13 pass, 0 fail, 1 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 74   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 77   # +3: verify section readbacks
                                    # +1: orch_deploy activation gate read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
