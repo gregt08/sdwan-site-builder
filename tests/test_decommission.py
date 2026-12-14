@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.decommission import Adapters, DecommissionService, HttpOrchAdapter, SshEveAdapter
+from app.decommission import (ABSENT_VERIFIED, Adapters, DecommissionService,
+                              HttpOrchAdapter, SshEveAdapter)
 from app import main
 from pipeline.http import HttpError, NotFound
 
@@ -85,6 +86,7 @@ class Orch:
         self.apps = [{"name": "Test-EC01", "nePk": "22.NE",
                       "portalObjectId": "portal-1", "groupId": "22.Network"}]
         self.group_rows = [{"id": "22.Network", "name": "Test"}]
+        self.preconfig_rows = []
         self.queued = set()
 
     def appliances(self):
@@ -97,6 +99,9 @@ class Orch:
         return list(self.apps)
 
     def groups(self): self.log.append("orch.read-groups"); return list(self.group_rows)
+    def preconfigs(self):
+        self.log.append("orch.read-preconfigs")
+        return list(self.preconfig_rows)
 
     def delete_appliance(self, portal):
         self.log.append("orch.delete-appliance")
@@ -106,6 +111,12 @@ class Orch:
     def delete_group(self, group):
         self.log.append("orch.delete-group")
         self.group_rows = [r for r in self.group_rows if r["id"] != group]
+        return {"ok": True}
+
+    def delete_preconfig(self, preconfig_id):
+        self.log.append(f"orch.delete-preconfig:{preconfig_id}")
+        self.preconfig_rows = [r for r in self.preconfig_rows
+                               if str(r.get("id")) != str(preconfig_id)]
         return {"ok": True}
 
 
@@ -156,6 +167,22 @@ def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
                                   now=now, sleep=lambda _: None,
                                   orch_poll_interval=0, orch_poll_budget=10)
     return service, log, eve, mist, orch, app
+
+
+def partial_build_artifacts(tmp_path: Path, *, group_block="created") -> Path:
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    build.mkdir(parents=True)
+    detail = {"appliances": [
+        {"appliance": "ec01", "name": "TST1-EC01", "tag": "TST1-EC01",
+         "action": "created", "preconfig_id": 96},
+        {"appliance": "ec02", "name": "TST1-EC02", "tag": "TST1-EC02",
+         "action": "created", "preconfig_id": 97},
+    ]}
+    if group_block != "absent":
+        detail["group"] = {"name": "Test-Taylor", "parent": "6.Network",
+                           "existed": group_block == "existing"}
+    (build / "preconfig-execute.json").write_text(json.dumps(detail))
+    return build
 
 
 def run_confirmed(service):
@@ -712,3 +739,134 @@ def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
     assert "cwd=${cwd% (deleted)}" in command
+
+
+def _partial_service(tmp_path, *, group_block="created"):
+    partial_build_artifacts(tmp_path, group_block=group_block)
+    service, log, eve, mist, orch, app = make(tmp_path)
+    eve.lab = None
+    eve.runtime = False
+    mist.site_rows = []
+    mist.inv = []
+    orch.apps = []
+    orch.group_rows = []
+    orch.preconfig_rows = [{"id": "96", "name": "TST1-EC01"},
+                           {"id": "97", "name": "TST1-EC02"}]
+    return service, log, eve, mist, orch, app
+
+
+def test_partial_build_preview_lists_preconfigs_and_verifies_absent_planes(tmp_path):
+    service, log, _, _, orch, _ = _partial_service(tmp_path)
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["mist"]["absence"] == ABSENT_VERIFIED
+    target = preview["planes"]["orchestrator"]
+    assert target["group_absence"] == ABSENT_VERIFIED
+    assert target["appliances_absence"] == ABSENT_VERIFIED
+    assert target["preconfigs"] == [
+        {"id": "96", "name": "TST1-EC01", "live_id": "96", "present": True},
+        {"id": "97", "name": "TST1-EC02", "live_id": "97", "present": True},
+    ]
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert orch.preconfig_rows == []
+    assert "orch.delete-preconfig:96" in log
+    assert "orch.delete-preconfig:97" in log
+    assert not {"mist.unassign", "mist.delete-site", "orch.delete-appliance"}.intersection(log)
+
+
+def test_partial_build_refuses_when_same_named_mist_site_exists_live(tmp_path):
+    service, _, _, mist, *_ = _partial_service(tmp_path)
+    mist.site_rows = [{"id": "unexpected", "name": "Test-Taylor"}]
+    assert any("live Mist site 'Test-Taylor' exists" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_partial_build_refuses_when_group_exists_live(tmp_path):
+    service, _, _, _, orch, _ = _partial_service(tmp_path, group_block="absent")
+    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+                       "parentId": "6.Network"}]
+    assert any("exists without build evidence" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_partial_build_refuses_when_site_tagged_appliance_exists_live(tmp_path):
+    service, _, _, _, orch, _ = _partial_service(tmp_path)
+    orch.apps = [{"name": "box", "applianceInfo": {"site": "TST1-EC01"}}]
+    assert any("live orchestrator appliance 'TST1-EC01'" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_partial_build_refuses_when_unrecorded_tagged_preconfig_exists_live(tmp_path):
+    service, _, _, _, orch, _ = _partial_service(tmp_path)
+    orch.preconfig_rows.append({"id": "98", "name": "TST1-EC03"})
+    assert any("live preconfig 'TST1-EC03'" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_preconfig_stage_created_group_is_owned_and_deleted(tmp_path):
+    service, log, _, _, orch, _ = _partial_service(tmp_path)
+    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+                       "parentId": "6.Network"}]
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert log.count("orch.delete-group") == 1
+    assert orch.group_rows == []
+
+
+def test_preconfig_stage_group_that_predates_the_build_refuses(tmp_path):
+    service, _, _, _, orch, _ = _partial_service(tmp_path, group_block="existing")
+    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+                       "parentId": "6.Network"}]
+    assert any("predates the build record" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_preconfig_remains_after_delete_is_a_plane_failure(tmp_path):
+    service, _, _, _, orch, _ = _partial_service(tmp_path)
+    orch.delete_preconfig = lambda preconfig_id: {"ignored": True}
+    job = run_confirmed(service)
+    assert job["planes"]["orchestrator"]["state"] == "failed"
+    assert "preconfig 96 remained after delete" in job["planes"]["orchestrator"]["error"]
+
+
+def test_absent_plane_appearing_after_preview_fails_closed(tmp_path):
+    service, log, _, mist, *_ = _partial_service(tmp_path)
+    assert service.preview("TST1")["refusals"] == []
+    mist.site_rows.append({"id": "late", "name": "Test-Taylor"})
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+    assert final["planes"]["mist"]["state"] == "failed"
+    assert not any(call.startswith("mist.") and "read" not in call for call in log)
+
+
+def test_orchestrator_adapter_uses_exact_preconfig_paths():
+    http = RecordingHttp()
+    adapter = HttpOrchAdapter(http)
+    adapter.preconfigs()
+    adapter.delete_preconfig("96")
+    assert http.calls == [
+        ("GET", "/gms/appliance/preconfiguration"),
+        ("DELETE", "/gms/appliance/preconfiguration?preconfigId=96"),
+    ]
+
+
+def test_partial_build_without_eve_evidence_verifies_lab_absent(tmp_path):
+    service, log, *_ = _partial_service(tmp_path)
+    preview = service.preview("TST1")
+    assert preview["planes"]["eve"]["absence"] == ABSENT_VERIFIED
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert "eve.remove" not in log
+    assert "eve.remove-runtime" not in log
+
+
+def test_stem_only_survivor_sweep_omits_runtime_cwd_match():
+    adapter = object.__new__(SshEveAdapter)
+    commands = []
+    adapter._exec = lambda command: commands.append(command) or ""
+    assert adapter.process_survivors("TST1", "") == []
+    assert "readlink" not in commands[0]
