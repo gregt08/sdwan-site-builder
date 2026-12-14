@@ -18,6 +18,40 @@ name. Orchestrator ownership is the group id and every appliance's recorded
 `portalObjectId` plus `nePk`; approval/discovery ids and live-only attributes
 are not substitutes. Every recorded identity must agree with live state.
 
+Preconfigurations staged by `preconfig_ztp` are site-owned resources: they are
+recorded in `preconfig-execute.json` (one row per appliance, name = the
+appliance hostname), listed in the preview, deleted with
+`DELETE /gms/appliance/preconfiguration?preconfigId=<id>`, and confirmed absent.
+A live preconfiguration that carries this site's tag but is absent from the
+build record is a refusal, never a delete.
+
+## Partial builds — proving absence
+
+A build that fails mid-pipeline never reaches `orch_group` or `ecv_register`, so
+`group-execute.json` and `ecv-register-execute.json` do not exist and the record
+holds no group id, no appliance identity and no Mist evidence. Decommissioning
+must still be possible, so for a plane whose record carries **no evidence at
+all** the preview first *proves live absence* and records the readback:
+
+- **EVE:** no lab file for the code and a stem-only survivor sweep
+  (`qemu_wrapper -t <code>-`) that finds no process. No recorded lab UUID means
+  the runtime directory is not addressable; the readback says so.
+- **Mist:** no live site whose name equals the site's name (and the existing
+  shared-template rules still apply).
+- **Orchestrator group:** no live group named after the site — `ctx.title` (the
+  site name up to its first dash), which is what the build creates — under the
+  build's parent. When `preconfig-execute.json` records that the preconfig stage
+  itself created the group (`existed: false`), that name is build-attested
+  ownership: the live node is resolved by name and deleted. A group that
+  `existed: true` before the build is not ours and refuses.
+- **Orchestrator appliances:** no live appliance tagged with the site code
+  (`applianceInfo.site`, dash-delimited so `TST1-` never matches `TST10-…`).
+
+An absent plane is re-verified live before any write and again at final
+verification; if anything appears in between, the plane fails closed and nothing
+is deleted. A same-named live resource is ambiguous ownership and refuses — this
+path only ever converts "nothing exists" into "nothing to remove".
+
 ## Strict procedure
 
 Planes run EVE, Orchestrator, Mist, then the builder record. Any failure stops
@@ -28,11 +62,11 @@ the job before the next plane.
    stop each exact node name with TERM, wait, KILL, and require a zero-count
    resweep. Remove `/opt/unetlab/tmp/<pod>/<lab_uuid>`, confirm it is absent,
    and reconfirm the lab is absent from `GET /folders/Lab`.
-2. **Orchestrator:** the build flow denies obsolete discovery entries, deletes
-   its denied entries, and removes its staged preconfigurations. Decommission
-   deletes the recorded appliances, waits for the deletion queue to drain,
-   then deletes the recorded group. Appliance and group readbacks must be
-   empty before continuing.
+2. **Orchestrator:** decommission deletes the recorded appliances, waits for
+   the deletion queue to drain, deletes every recorded site-owned
+   preconfiguration and confirms each id is gone, then deletes the group.
+   Appliance, preconfiguration and group readbacks must be empty before
+   continuing.
 3. **Mist:** refuse a target MAC bound to another site. Unassign the recorded
    MACs with inventory `PUT`; require `GET .../inventory?site_id=<site-id>` to
    be empty. Delete those MACs with a second inventory `PUT`; require the
@@ -52,7 +86,8 @@ readback, and the Orchestrator appliance/group readbacks.
 `7.Network`, `13.Network`, and `14.Network` are protected.
 `Client-Site-Switch-Baseline` is always preserved.
 
-The operation fails closed for missing evidence, recorded/live disagreement,
+The operation fails closed for missing evidence that live state cannot prove
+absent, recorded/live disagreement,
 unreadable verification data, foreign appliances in the group, a MAC assigned
 elsewhere, a template matching only by pattern, a template bound to another
 live site, surviving EVE processes or runtime, or any failed absence readback.
@@ -65,6 +100,7 @@ current state and skip already-absent resources. A destructive response is
 not proof; these readbacks define clean:
 
 - EVE: no matching process, runtime directory, or lab.
-- Orchestrator: no recorded appliance portal id or recorded group id.
+- Orchestrator: no recorded appliance portal id, no recorded preconfiguration
+  id or name, or no recorded group id.
 - Mist: no recorded MAC, site id, or site-owned template id.
 - Builder: no saved site record.

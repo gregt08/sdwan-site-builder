@@ -550,6 +550,21 @@ class DecommissionService:
                    for prefix in prefixes))
 
     @staticmethod
+    def _group_candidates(name: str) -> tuple[str, ...]:
+        """Every group name this site's build could legitimately have created.
+
+        ``orch_group`` and ``preconfig_ztp`` both name the group from
+        ``BuildContext.title`` — the site name up to its first dash — so a
+        site named ``Test-Taylor`` owns (or would create) the group ``Test``.
+        The full name stays in the set so an older record shape is still
+        checked rather than silently treated as absent.
+        """
+        text = str(name or "").strip()
+        if not text:
+            return ()
+        return tuple(dict.fromkeys([text.split("-")[0], text]))
+
+    @staticmethod
     def _live_group_by_name(groups: list[dict[str, Any]], name: str,
                             parent: Any) -> dict[str, Any] | None:
         """Find the named group only beneath the build-recorded numeric parent."""
@@ -728,14 +743,25 @@ class DecommissionService:
                     group_identified_by = "build-attested name"
                 elif live_group:
                     refuse("orchestrator", group_name,
-                           f"unproven ownership: live group '{group_name}' predates the build record")
+                           f"unproven ownership: live group '{group_name}' is not attested "
+                           f"as created by this build")
                 else:
                     group_absence = ABSENT_VERIFIED
             else:
-                live_group = self._live_group_by_name(groups, name, "6.Network")
+                # No recorded group evidence at all: the only group this site's
+                # build could have created is the one ``orch_group`` /
+                # ``preconfig_ztp`` name from ``ctx.title`` (the site name up to
+                # its first dash).  A live node under that name (or under the
+                # full site name, for an older record shape) is ambiguous
+                # ownership, never "nothing to remove".
+                live_group = next(
+                    (row for candidate in self._group_candidates(name)
+                     for row in [self._live_group_by_name(groups, candidate, "6.Network")]
+                     if row), None)
                 if live_group:
-                    refuse("orchestrator", name,
-                           f"unproven ownership: live orchestrator group '{name}' exists without build evidence")
+                    found = str(live_group.get("name") or name)
+                    refuse("orchestrator", found,
+                           f"unproven ownership: live orchestrator group '{found}' exists without build evidence")
                 else:
                     group_name, group_parent = name, "6.Network"
                     group_absence = ABSENT_VERIFIED

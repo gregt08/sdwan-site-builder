@@ -169,9 +169,23 @@ def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
     return service, log, eve, mist, orch, app
 
 
-def partial_build_artifacts(tmp_path: Path, *, group_block="created") -> Path:
+def partial_build_artifacts(tmp_path: Path, *, group_block="created",
+                            eve=True) -> Path:
+    """A build that died after ``preconfig_ztp`` (card t_28f33cac, site ACC1).
+
+    Only ``preconfig-execute.json`` (and, when *eve*, ``identity-map.json``)
+    exist: ``orch_group`` / ``ecv_register`` never ran, so there is no group
+    id, no appliance identity and no Mist evidence at all.  The group block
+    the preconfig stage writes names the group from ``BuildContext.title``.
+    """
     build = tmp_path / "builds" / "TST1-20260101T000000Z"
     build.mkdir(parents=True)
+    if eve:
+        (build / "identity-map.json").write_text(json.dumps({
+            "code": "TST1", "lab_uuid": "lab-u",
+            "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
+                         "new_name": "Test-EC01", "new_uuid": "node-u"}],
+        }))
     detail = {"appliances": [
         {"appliance": "ec01", "name": "TST1-EC01", "tag": "TST1-EC01",
          "action": "created", "preconfig_id": 96},
@@ -179,7 +193,7 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created") -> Path:
          "action": "created", "preconfig_id": 97},
     ]}
     if group_block != "absent":
-        detail["group"] = {"name": "Test-Taylor", "parent": "6.Network",
+        detail["group"] = {"name": "Test", "parent": "6.Network",
                            "existed": group_block == "existing"}
     (build / "preconfig-execute.json").write_text(json.dumps(detail))
     return build
@@ -741,11 +755,12 @@ def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     assert "cwd=${cwd% (deleted)}" in command
 
 
-def _partial_service(tmp_path, *, group_block="created"):
-    partial_build_artifacts(tmp_path, group_block=group_block)
+def _partial_service(tmp_path, *, group_block="created", eve_evidence=True):
+    partial_build_artifacts(tmp_path, group_block=group_block, eve=eve_evidence)
     service, log, eve, mist, orch, app = make(tmp_path)
-    eve.lab = None
-    eve.runtime = False
+    if not eve_evidence:
+        eve.lab = None
+        eve.runtime = False
     mist.site_rows = []
     mist.inv = []
     orch.apps = []
@@ -756,10 +771,19 @@ def _partial_service(tmp_path, *, group_block="created"):
 
 
 def test_partial_build_preview_lists_preconfigs_and_verifies_absent_planes(tmp_path):
+    """AC1: preconfig+eve evidence only — the absent planes are PROVEN empty.
+
+    Mist and the orchestrator group/appliance strands were never reached by the
+    build, so the record carries no evidence for them.  Live state confirms
+    nothing exists, so they are "nothing to remove" instead of refusals, and
+    the two leaked preconfig rows are part of the teardown footprint.
+    """
     service, log, _, _, orch, _ = _partial_service(tmp_path)
     preview = service.preview("TST1")
     assert preview["refusals"] == []
     assert preview["planes"]["mist"]["absence"] == ABSENT_VERIFIED
+    assert preview["planes"]["mist"]["absence_readback"]["matching_site_ids"] == []
+    assert preview["planes"]["eve"]["absence"] is None      # eve evidence exists
     target = preview["planes"]["orchestrator"]
     assert target["group_absence"] == ABSENT_VERIFIED
     assert target["appliances_absence"] == ABSENT_VERIFIED
@@ -773,7 +797,9 @@ def test_partial_build_preview_lists_preconfigs_and_verifies_absent_planes(tmp_p
     assert orch.preconfig_rows == []
     assert "orch.delete-preconfig:96" in log
     assert "orch.delete-preconfig:97" in log
-    assert not {"mist.unassign", "mist.delete-site", "orch.delete-appliance"}.intersection(log)
+    assert "eve.remove" in log                              # recorded lab removed
+    assert not {"mist.unassign", "mist.delete-site", "orch.delete-appliance",
+                "orch.delete-group"}.intersection(log)
 
 
 def test_partial_build_refuses_when_same_named_mist_site_exists_live(tmp_path):
@@ -784,11 +810,13 @@ def test_partial_build_refuses_when_same_named_mist_site_exists_live(tmp_path):
 
 
 def test_partial_build_refuses_when_group_exists_live(tmp_path):
+    # No group evidence at all, but the group this site's build would have
+    # created (`ctx.title` = "Test") is live: ambiguous, never "nothing to remove".
     service, _, _, _, orch, _ = _partial_service(tmp_path, group_block="absent")
-    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+    orch.group_rows = [{"id": "44.Network", "name": "Test",
                        "parentId": "6.Network"}]
-    assert any("exists without build evidence" in row["reason"]
-               for row in service.preview("TST1")["refusals"])
+    assert any("live orchestrator group 'Test' exists without build evidence"
+               in row["reason"] for row in service.preview("TST1")["refusals"])
 
 
 def test_partial_build_refuses_when_site_tagged_appliance_exists_live(tmp_path):
@@ -806,8 +834,11 @@ def test_partial_build_refuses_when_unrecorded_tagged_preconfig_exists_live(tmp_
 
 
 def test_preconfig_stage_created_group_is_owned_and_deleted(tmp_path):
+    # preconfig_ztp ENSURES the group before its first validate POST and records
+    # `existed: false`, so the live group is build-attested even without an id
+    # (orch_group, which records the id, never ran).
     service, log, _, _, orch, _ = _partial_service(tmp_path)
-    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+    orch.group_rows = [{"id": "44.Network", "name": "Test",
                        "parentId": "6.Network"}]
     job = run_confirmed(service)
     assert job["status"] == "done"
@@ -816,10 +847,11 @@ def test_preconfig_stage_created_group_is_owned_and_deleted(tmp_path):
 
 
 def test_preconfig_stage_group_that_predates_the_build_refuses(tmp_path):
+    # `existed: true` means the group was there before this build: not ours.
     service, _, _, _, orch, _ = _partial_service(tmp_path, group_block="existing")
-    orch.group_rows = [{"id": "44.Network", "name": "Test-Taylor",
+    orch.group_rows = [{"id": "44.Network", "name": "Test",
                        "parentId": "6.Network"}]
-    assert any("predates the build record" in row["reason"]
+    assert any("is not attested as created by this build" in row["reason"]
                for row in service.preview("TST1")["refusals"])
 
 
@@ -854,7 +886,7 @@ def test_orchestrator_adapter_uses_exact_preconfig_paths():
 
 
 def test_partial_build_without_eve_evidence_verifies_lab_absent(tmp_path):
-    service, log, *_ = _partial_service(tmp_path)
+    service, log, *_ = _partial_service(tmp_path, eve_evidence=False)
     preview = service.preview("TST1")
     assert preview["planes"]["eve"]["absence"] == ABSENT_VERIFIED
     job = service.start("TST1", "TST1", actor="tester", background=False)
