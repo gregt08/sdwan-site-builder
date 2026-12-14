@@ -110,7 +110,7 @@ class FakeSession:
             dev.mode = "operational"
 
     def _show(self, line: str) -> str:
-        if "outbound-ssh" not in line:
+        if "outbound" not in line:
             return ""
         hits = [c for c in self.device.committed if "outbound-ssh" in c]
         return "".join(c[len("set "):] + "\r\n" for c in hits)
@@ -249,10 +249,14 @@ def test_each_long_secret_line_rides_its_own_session(monkeypatch) -> None:
     device = FakeDevice(mode="operational")
     opened = wire(monkeypatch, device)
     vca._drive_console(None, "h", 1, list(BLOB))
-    # purge + short-blob + one per long/secret line + the read-back session
+    # purge + one session for all SHORT lines (if any) + one per long line
+    # + the read-back session — the burst threshold decides the split, so it
+    # is read from the stage rather than restated here.
     long_lines = [line for line in BLOB
                   if vca._is_long_line(line) or vca._SECRET_LINE_RE.search(line)]
-    assert len(opened) == 2 + len(long_lines) + 1
+    short_lines = [line for line in BLOB if line not in long_lines]
+    expected = 1 + (1 if short_lines else 0) + len(long_lines) + 1
+    assert len(opened) == expected
     assert all(session.closed for session in opened)
 
 

@@ -212,9 +212,15 @@ LOGIN_ATTEMPTS = 2
 #: outbound-ssh secret lines are LONG — 12 chars per 0.5 s, then a settle
 #: before anything else is sent (the vJunos parser corrupts the command
 #: that immediately follows a long key).
+#:
+#: [Live 2026-12-13, TST3] the ceiling was 80 and a 74-char READ-BACK line
+#: came back mangled ("| display set" echoed as "| displayset" with
+#: backspaces, then "syntax error"), so the parser's real limit is lower
+#: than the old constant assumed.  56 keeps every pragma-carrying line
+#: inside the burst path; nothing about correctness depends on typing fast.
 BURST_CHARS = 12
 BURST_DELAY_S = 0.5
-LONG_LINE_CHARS = 80
+LONG_LINE_CHARS = 56
 SETTLE_SHORT_S = 2.0
 SETTLE_LONG_S = 4.0
 SETTLE_COMMIT_S = 8.0
@@ -837,8 +843,8 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
         READ BACK from the committed configuration before anything else
         is trusted.
         """
-        _send(session, "show configuration system services outbound-ssh "
-                       "| display set | no-more")
+        _send(session, "show configuration | display set | match outbound",
+              long_line=True)
         out = _expect(session, host=host, port=port, step="readback")
         if "outbound-ssh" not in out or "device-id" not in out:
             raise ValueError(
