@@ -462,6 +462,13 @@ def test_resume_after_crash_reverifies_done_and_does_not_redelete(tmp_path):
     final = service.view(resumed["job_id"])
     assert final["status"] == "done"
     assert shared.count("eve.remove") == 1
+    # A resumed plane that now succeeds must clear the previous attempt's
+    # failure from the teardown report: no step left "failed: …" and no
+    # stale plane error beside state "done".
+    assert [s for s in final["teardown_steps"]
+            if str(s.get("outcome") or "").startswith("failed:")] == []
+    assert "error" not in final["planes"]["eve"]
+    assert final["planes"]["eve"]["state"] == "done"
 
 
 def test_preview_read_only_and_expiry_blocks_execution(tmp_path):

@@ -1288,7 +1288,9 @@ class DecommissionService:
                     if not self._verify(job, plane):
                         raise RuntimeError(f"{plane} post-condition was not observed")
                     for step in job.get("teardown_steps", []):
-                        if step.get("plane") == plane and step.get("outcome") == "pending":
+                        if step.get("plane") == plane and (
+                                step.get("outcome") == "pending"
+                                or str(step.get("outcome") or "").startswith("failed:")):
                             # A plane (or one of its strands) whose target was
                             # proven absent never ran its steps: report that
                             # honestly instead of claiming work the code did not do.
@@ -1312,6 +1314,7 @@ class DecommissionService:
                     self._append(job, "plane_failed", plane=plane, error=state["error"])
                     return
                 state["state"], state["finished_at"] = "done", utcnow()
+                state.pop("error", None)
                 self._append(job, "plane_done", plane=plane,
                              before_count=state.get("before_count"),
                              after_count=state.get("after_count"))
