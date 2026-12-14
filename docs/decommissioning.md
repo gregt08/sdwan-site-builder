@@ -36,6 +36,13 @@ id and name. Orchestrator ownership is the group id and every appliance's record
 `portalObjectId`, `nePk`, serial, and recorded tag; approval/discovery ids and live-only attributes
 are not substitutes. Every recorded identity must agree with live state.
 
+Artifact-derived Mist ownership must belong to the same saved site instance.
+Only build directories at or after the manifest's `generated_utc` are eligible;
+the Mist site, EC-V registration, and switch-template evidence come from one
+evidence directory, and a vEX artifact must carry that same Mist site id.
+Conflicting or unlinkable in-instance artifacts are ambiguous ownership and the
+preview refuses them for operator review.
+
 Preconfigurations staged by `preconfig_ztp` are site-owned resources: they are
 recorded in `preconfig-execute.json` (one row per appliance, name = the
 appliance hostname), listed in the preview, deleted with
@@ -90,7 +97,9 @@ the job before the next plane.
    every target's recorded identity and current binding and stop for review on
    an unknown device, identity disagreement, or changed assignment. Unassign
    and delete only the confirmed target MACs; the target list is never expanded
-   during execution. Re-read inventory before `delete-site` and stop if any
+   during execution. Identity, assignment, and unknown-device checks run again
+   on the fresh readback immediately before either inventory-delete path.
+   Re-read inventory before `delete-site` and stop if any
    device is bound to the site or any target remains. Delete the site, then
    delete only templates whose id and name are in this site's build evidence
    and confirm their ids are absent from the network-template readback.
@@ -116,7 +125,10 @@ Shared and foreign resources are preserved.
 
 ## Idempotency, resume, and clean state
 
-On resume, completed planes are freshly reverified. Incomplete planes read
+On resume, the fresh preview's immutable site/lab/group ids and Mist and
+orchestrator target identities are compared with the job's stored authorization;
+any difference stops for review without changing the job. Completed planes are
+then freshly reverified. Incomplete planes read
 current state and skip already-absent resources. A destructive response is
 not proof; these readbacks define clean:
 

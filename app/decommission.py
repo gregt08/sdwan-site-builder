@@ -531,6 +531,32 @@ class DecommissionService:
                 return value
         return {}
 
+    def _instance_build_dirs(self, code: str,
+                             manifest: dict[str, Any]) -> list[Path]:
+        """Newest-first build directories belonging to this saved site instance."""
+        dirs = sorted((p for p in (self.data_root / "builds").glob(f"{code}-*")
+                       if p.is_dir()), key=lambda p: p.name, reverse=True)
+        try:
+            generated = datetime.fromisoformat(
+                str(manifest["generated_utc"]).replace("Z", "+00:00"))
+            if generated.tzinfo is None:
+                raise ValueError("generated_utc has no timezone")
+            generated = generated.astimezone(timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            return dirs
+
+        in_instance = []
+        for directory in dirs:
+            suffix = directory.name[len(code) + 1:]
+            try:
+                built = datetime.strptime(suffix, "%Y%m%dT%H%M%SZ").replace(
+                    tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if built >= generated:
+                in_instance.append(directory)
+        return in_instance
+
     @staticmethod
     def _load(path: Path) -> dict[str, Any]:
         try:
@@ -546,12 +572,12 @@ class DecommissionService:
         build = self._latest_build_dir(code)
         if build:
             identity = self._latest_artifact(code, "identity-map.json")
-            mist = self._latest_artifact(code, "mist-site-execute.json")
-            vex = self._latest_artifact(code, "vex-adopt-execute.json")
+            mist = {}
+            vex = {}
             group = self._latest_artifact(code, "group-execute.json")
-            register = self._latest_artifact(code, "ecv-register-execute.json")
+            register = {}
             preconfig = self._latest_artifact(code, "preconfig-execute.json")
-            switch = self._latest_artifact(code, "mist-switch-template-execute.json")
+            switch = {}
             verify = self._latest_artifact(code, "verify-execute.json")
             if identity:
                 evidence.setdefault("eve", {
@@ -562,6 +588,48 @@ class DecommissionService:
                               for row in identity.get("changes", [])
                               if row.get("node_id")],
                 })
+            # Mist evidence is one site-instance snapshot, not a per-file merge
+            # across historical builds that happened to reuse this code.
+            if "mist" not in evidence:
+                instance_dirs = self._instance_build_dirs(code, manifest)
+                mist_rows = []
+                for directory in instance_dirs:
+                    value = self._load(directory / "mist-site-execute.json")
+                    if value:
+                        mist_rows.append((directory, value))
+                site_ids = {str((value.get("site") or {}).get("site_id") or "").strip()
+                            for _, value in mist_rows}
+                site_ids.discard("")
+                if len(site_ids) > 1:
+                    evidence["_mist_ambiguities"] = [
+                        "in-instance mist-site artifacts disagree on site_id: "
+                        + ", ".join(sorted(site_ids))]
+                newest_vex_path = next(
+                    (directory / "vex-adopt-execute.json"
+                     for directory in instance_dirs
+                     if (directory / "vex-adopt-execute.json").is_file()), None)
+                if mist_rows:
+                    evidence_dir, mist = mist_rows[0]
+                    register = self._load(evidence_dir / "ecv-register-execute.json")
+                    switch = self._load(
+                        evidence_dir / "mist-switch-template-execute.json")
+                    instance_site_id = str(
+                        (mist.get("site") or {}).get("site_id") or "").strip()
+                    if newest_vex_path is not None:
+                        candidate = self._load(newest_vex_path)
+                        vex_site_id = str(candidate.get("site_id") or "").strip()
+                        if not vex_site_id or self._site_id(vex_site_id) != self._site_id(
+                                instance_site_id):
+                            evidence.setdefault("_mist_ambiguities", []).append(
+                                "vex-adopt artifact site_id "
+                                f"{vex_site_id or '<missing>'} does not match Mist site "
+                                f"{instance_site_id or '<missing>'}")
+                        else:
+                            vex = candidate
+                elif newest_vex_path is not None:
+                    evidence.setdefault("_mist_ambiguities", []).append(
+                        "vex-adopt artifact cannot be linked because no in-instance "
+                        "Mist site evidence exists")
             site = mist.get("site") or {}
             assignments = mist.get("inventory") or mist.get("assignments") or {}
             mist_ids = [row for row in mist.get("mist_device_ids", [])
@@ -578,8 +646,11 @@ class DecommissionService:
                                      for row in register_apps}
             mist_devices = []
             for row in mist_ids:
+                live_id = row.get("live_device_id")
+                if str(live_id or "").strip().lower() == "unavailable":
+                    live_id = ""
                 mac = re.sub(r"[^0-9a-f]", "", str(
-                    row.get("live_device_id") or "").lower())
+                    live_id or row.get("manifest_mac") or "").lower())
                 if not mac:
                     continue
                 appliance = str(row.get("appliance") or "")
@@ -640,13 +711,6 @@ class DecommissionService:
                     }]
                 if "mist" not in evidence:
                     evidence["mist"] = mist_evidence
-                else:
-                    existing_mist = evidence["mist"]
-                    existing_mist.setdefault("devices", mist_devices)
-                    existing_macs = existing_mist.get("macs", [])
-                    existing_mist["macs"] = sorted({
-                        re.sub(r"[^0-9a-f]", "", str(mac).lower())
-                        for mac in [*existing_macs, *macs] if mac})
             grp = group.get("group") or {}
             apps = (register.get("appliances") or verify.get("appliances") or
                     group.get("approvals") or [])
@@ -740,6 +804,10 @@ class DecommissionService:
         return re.sub(r"[^0-9a-f]", "", str(row.get("mac") or "").lower())
 
     @staticmethod
+    def _site_id(value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    @staticmethod
     def _mist_identity_error(recorded: dict[str, Any],
                              live: dict[str, Any]) -> str | None:
         recorded_name = str(recorded.get("name") or "").strip().lower()
@@ -756,6 +824,67 @@ class DecommissionService:
     @staticmethod
     def _mist_live_label(row: dict[str, Any]) -> str:
         return str(row.get("name") or row.get("hostname") or row.get("model") or "unknown")
+
+    def _mist_revalidate(self, job: dict[str, Any] | None,
+                         inventory_rows: list[dict[str, Any]], *, site_id: str,
+                         recorded_devices: dict[str, dict[str, Any]],
+                         recorded_macs: set[str], stage: str) -> None:
+        """Fail closed on assignment, identity, or target-set drift."""
+        normalized_site = self._site_id(site_id)
+        by_mac = {self._mac(row): row for row in inventory_rows if self._mac(row)}
+        foreign = [row for mac, row in by_mac.items()
+                   if mac in recorded_macs
+                   and self._site_id(row.get("site_id")) not in ("", normalized_site)]
+        if foreign:
+            details = ", ".join(
+                f"{self._mac(row)} -> {row.get('site_id')}" for row in foreign)
+            raise RuntimeError(
+                f"Mist changed assignment at {stage} for {details}; review required")
+        identity_errors = [(mac, self._mist_identity_error(recorded_devices[mac], row))
+                           for mac, row in by_mac.items() if mac in recorded_devices]
+        identity_errors = [(mac, error) for mac, error in identity_errors if error]
+        if identity_errors:
+            raise RuntimeError("Mist " + "; ".join(
+                f"{mac}: {error}" for mac, error in identity_errors) +
+                f" at {stage}; review required")
+        unreviewed = [row for row in inventory_rows
+                      if self._mac(row) not in recorded_macs
+                      and self._site_id(row.get("site_id")) == normalized_site]
+        if unreviewed:
+            details = ", ".join(
+                f"{self._mac(row) or '<missing-mac>'} ({self._mist_live_label(row)})"
+                for row in unreviewed)
+            raise RuntimeError(
+                "Mist unrecorded device(s) bound to the site: " + details +
+                f" not in the confirmed target list at {stage}; review required")
+
+    @staticmethod
+    def _authorization(preview: dict[str, Any]) -> dict[str, Any]:
+        planes = preview.get("planes") or {}
+        mist = planes.get("mist") or {}
+        devices = mist.get("devices")
+        if devices is None:
+            mist_targets = sorted(("", re.sub(r"[^0-9a-f]", "", str(mac).lower()),
+                                   "", "") for mac in mist.get("macs", []) if mac)
+        else:
+            mist_targets = sorted((
+                str(row.get("kind") or ""),
+                re.sub(r"[^0-9a-f]", "", str(row.get("mac") or "").lower()),
+                str(row.get("name") or "").strip().lower(),
+                re.sub(r"[^0-9a-f]", "", str(row.get("serial") or "").lower()),
+            ) for row in devices if isinstance(row, dict))
+        orch = planes.get("orchestrator") or {}
+        appliances = sorted((
+            str(row.get("portal_object_id") or ""), str(row.get("nePk") or ""),
+            re.sub(r"[^0-9a-f]", "", str(row.get("serial") or "").lower()),
+        ) for row in orch.get("appliances", []) if isinstance(row, dict))
+        return {
+            "mist site": str((mist.get("site") or {}).get("id") or ""),
+            "eve lab": str((planes.get("eve") or {}).get("lab_uuid") or ""),
+            "orchestrator group": str(orch.get("group_id") or ""),
+            "mist targets": mist_targets,
+            "orchestrator appliances": appliances,
+        }
 
     @staticmethod
     def _site_tag_prefixes(code: str, manifest: dict[str, Any]) -> tuple[str, ...]:
@@ -925,8 +1054,13 @@ class DecommissionService:
         inventory = inventory if isinstance(inventory, list) else []
         templates = templates if isinstance(templates, list) else []
         ev_mist = evidence.get("mist") or {}
+        for detail in evidence.get("_mist_ambiguities", []):
+            refuse("mist", name,
+                   f"ambiguous ownership evidence: {detail} — review required")
         site_id = str(ev_mist.get("site_id") or "")
-        live_site = next((r for r in sites if str(r.get("id")) == site_id), None)
+        normalized_site_id = self._site_id(site_id)
+        live_site = next((r for r in sites
+                          if self._site_id(r.get("id")) == normalized_site_id), None)
         mist_absence = None
         mist_absence_readback = None
         macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower())
@@ -960,7 +1094,7 @@ class DecommissionService:
             refuse("mist", site_id or name, "unproven ownership: recorded device MACs are missing")
         for mac in macs if "mist" not in unreadable else []:
             row = next((r for r in inventory if self._mac(r) == mac), None)
-            if row and str(row.get("site_id") or "") not in ("", site_id):
+            if row and self._site_id(row.get("site_id")) not in ("", normalized_site_id):
                 refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
             identity_error = (self._mist_identity_error(recorded_devices[mac], row)
                               if row and mac in recorded_devices else None)
@@ -969,7 +1103,7 @@ class DecommissionService:
         for row in inventory if "mist" not in unreadable else []:
             mac = self._mac(row)
             if (site_id and mac not in set(macs) and
-                    str(row.get("site_id") or "") == site_id):
+                    self._site_id(row.get("site_id")) == normalized_site_id):
                 label = self._mist_live_label(row)
                 resource = mac or "<missing-mac>"
                 refuse("mist", resource,
@@ -1234,6 +1368,14 @@ class DecommissionService:
             raise PermissionError(f"decommission refused: {reasons}")
         existing = self._latest_job(code)
         if existing and existing.get("status") != "done":
+            authorized = self._authorization(existing.get("preview") or {})
+            fresh = self._authorization(preview)
+            difference = next((key for key in authorized
+                               if authorized[key] != fresh[key]), None)
+            if difference:
+                raise PermissionError(
+                    "confirmed preview differs from the authorized job "
+                    f"({difference}); review required")
             job = existing
             job["resumed_at"] = utcnow()
         else:
@@ -1513,44 +1655,30 @@ class DecommissionService:
                            for mac in target.get("macs", []) if mac} |
                           set(recorded_devices))
             recorded_macs = set(macs)
+            normalized_site_id = self._site_id(site_id)
             sites = self._call(job, plane, "read-sites-before", self.adapters.mist.sites)
             inv = self._call(job, plane, "read-inventory-before", self.adapters.mist.inventory)
             by_mac = {self._mac(row): row for row in inv if self._mac(row)}
-            state["before_count"] = (sum(str(r.get("id")) == site_id for r in sites) +
-                                     sum(str(r.get("site_id") or "") == site_id
+            state["before_count"] = (sum(self._site_id(r.get("id")) == normalized_site_id
+                                         for r in sites) +
+                                     sum(self._site_id(r.get("site_id")) == normalized_site_id
                                          for r in inv))
             bound = [row for mac, row in by_mac.items() if mac in recorded_macs and
-                     str(row.get("site_id") or "") == site_id]
+                     self._site_id(row.get("site_id")) == normalized_site_id]
             unassigned = [row for mac, row in by_mac.items() if mac in recorded_macs and
-                          str(row.get("site_id") or "") == ""]
+                          self._site_id(row.get("site_id")) == ""]
             already_released = sorted(recorded_macs - set(by_mac))
             unreviewed = [row for row in inv if self._mac(row) not in recorded_macs and
-                          str(row.get("site_id") or "") == site_id]
+                          self._site_id(row.get("site_id")) == normalized_site_id]
             state["target_plan"] = {
                 "target_macs": macs, "bound": sorted(self._mac(r) for r in bound),
                 "unassigned": sorted(self._mac(r) for r in unassigned),
                 "already_released": already_released,
                 "unreviewed_bound": sorted(self._mac(r) for r in unreviewed),
             }
-            foreign = [row for mac, row in by_mac.items() if mac in recorded_macs and
-                       str(row.get("site_id") or "") not in ("", site_id)]
-            if foreign:
-                details = ", ".join(
-                    f"{self._mac(row)} -> {row.get('site_id')}" for row in foreign)
-                raise RuntimeError(f"Mist changed assignment for {details}; review required")
-            identity_errors = [(mac, self._mist_identity_error(recorded_devices[mac], row))
-                               for mac, row in by_mac.items()
-                               if mac in recorded_devices]
-            identity_errors = [(mac, error) for mac, error in identity_errors if error]
-            if identity_errors:
-                raise RuntimeError("Mist " + "; ".join(
-                    f"{mac}: {error}" for mac, error in identity_errors) +
-                    "; review required")
-            if unreviewed:
-                details = ", ".join(
-                    f"{self._mac(row)} ({self._mist_live_label(row)})" for row in unreviewed)
-                raise RuntimeError("Mist unrecorded device(s) bound to the site: " + details +
-                                   " not in the confirmed target list; review required")
+            self._mist_revalidate(job, inv, site_id=site_id,
+                                  recorded_devices=recorded_devices,
+                                  recorded_macs=recorded_macs, stage="pre-flight")
             if bound:
                 try:
                     state["inventory_unassign_result"] = self._call(
@@ -1562,16 +1690,13 @@ class DecommissionService:
             unassign_readback = self._call(job, plane, "verify-unassign",
                                            self.adapters.mist.inventory)
             state["inventory_unassign_readback"] = unassign_readback
-            moved = [r for r in unassign_readback if self._mac(r) in recorded_macs and
-                     str(r.get("site_id") or "") not in ("", site_id)]
-            if moved:
-                details = ", ".join(
-                    f"{self._mac(row)} -> {row.get('site_id')}" for row in moved)
-                raise RuntimeError("Mist changed assignment after unassign for " + details +
-                                   "; review required")
+            self._mist_revalidate(job, unassign_readback, site_id=site_id,
+                                  recorded_devices=recorded_devices,
+                                  recorded_macs=recorded_macs,
+                                  stage="verify-unassign")
             still_bound = [r for r in unassign_readback
                            if self._mac(r) in recorded_macs
-                           and str(r.get("site_id") or "") == site_id]
+                           and self._site_id(r.get("site_id")) == normalized_site_id]
             if still_bound:
                 bound_macs = sorted({self._mac(r) for r in still_bound})
                 try:
@@ -1594,24 +1719,10 @@ class DecommissionService:
                         f"{json.dumps(envelope, sort_keys=True, default=str)}")
             pre_delete_read = self._call(job, plane, "read-inventory-before-delete",
                                          self.adapters.mist.inventory)
-            moved = [r for r in pre_delete_read if self._mac(r) in recorded_macs and
-                     str(r.get("site_id") or "") not in ("", site_id)]
-            if moved:
-                details = ", ".join(
-                    f"{self._mac(row)} -> {row.get('site_id')}" for row in moved)
-                raise RuntimeError(
-                    "Mist changed assignment before inventory delete for " + details +
-                    "; review required")
-            unknown_bound = [r for r in pre_delete_read
-                             if self._mac(r) not in recorded_macs and
-                             str(r.get("site_id") or "") == site_id]
-            if unknown_bound:
-                details = ", ".join(
-                    f"{self._mac(row) or '<missing-mac>'} ({self._mist_live_label(row)})"
-                    for row in unknown_bound)
-                raise RuntimeError(
-                    "Mist unrecorded device(s) bound to the site: " + details +
-                    " not in the confirmed target list; review required")
+            self._mist_revalidate(job, pre_delete_read, site_id=site_id,
+                                  recorded_devices=recorded_devices,
+                                  recorded_macs=recorded_macs,
+                                  stage="pre-delete")
             remaining = [r for r in pre_delete_read if self._mac(r) in recorded_macs]
             if remaining:
                 self._call(job, plane, "inventory-delete",
@@ -1630,7 +1741,7 @@ class DecommissionService:
             final_inventory = self._call(job, plane, "verify-site-inventory-empty",
                                          self.adapters.mist.inventory)
             refused = [r for r in final_inventory
-                       if (str(r.get("site_id") or "") == site_id or
+                       if (self._site_id(r.get("site_id")) == normalized_site_id or
                         self._mac(r) in recorded_macs)]
             if refused:
                 details = ", ".join(
@@ -1640,7 +1751,7 @@ class DecommissionService:
                     "Mist devices remain bound to the site or recorded in inventory for MAC(s): "
                     + details)
             sites = self._call(job, plane, "read-sites-before-delete", self.adapters.mist.sites)
-            if any(str(r.get("id")) == site_id for r in sites):
+            if any(self._site_id(r.get("id")) == normalized_site_id for r in sites):
                 self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)
             template_ids = {str(r["id"]) for r in target.get("templates", [])}
             template_results = []
@@ -1852,6 +1963,7 @@ class DecommissionService:
             }
         elif plane == "mist":
             site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
+            normalized_site_id = self._site_id(site_id)
             sites = self._call(job, plane, "verify-site-absent", self.adapters.mist.sites)
             if target.get("absence") == ABSENT_VERIFIED:
                 readback = self._mist_absence(
@@ -1867,10 +1979,12 @@ class DecommissionService:
             templates = self._call(job, plane, "verify-templates-absent",
                                    self.adapters.mist.templates)
             template_ids = {str(r["id"]) for r in target.get("templates", [])}
-            ok = (not any(str(r.get("id")) == site_id for r in sites) and
+            ok = (not any(self._site_id(r.get("id")) == normalized_site_id
+                          for r in sites) and
                   not any(self._mac(r) in macs for r in inv) and
                   not any(str(r.get("id") or "") in template_ids for r in templates))
-            count = sum(str(r.get("id")) == site_id for r in sites) + sum(
+            count = sum(self._site_id(r.get("id")) == normalized_site_id
+                        for r in sites) + sum(
                 self._mac(r) in macs for r in inv) + sum(
                 str(r.get("id") or "") in template_ids for r in templates)
         elif plane == "orchestrator":
