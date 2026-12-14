@@ -779,6 +779,57 @@ def test_preview_includes_vex_mac_from_adoption_artifact(tmp_path, vex_artifact)
         "020004668236", "aabbccddee01"]
 
 
+def test_stale_preview_missing_new_vex_evidence_stops_before_mist_writes(tmp_path):
+    build = build_artifacts(tmp_path, portal_identity=True)
+    service, log, _, _, *_ = make(tmp_path)
+    preview = service.preview("TST1", actor="tester")
+    assert preview["planes"]["mist"]["macs"] == ["aabbccddee01"]
+    (build / "vex-adopt-execute.json").write_text(json.dumps({
+        "mac": "02:00:04:66:82:36",
+        "adoption_proof": {"mist_device_id": "020004668236"},
+    }))
+
+    started = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(started["job_id"])
+    job = service.view(started["job_id"])
+
+    assert job["planes"]["mist"]["preview_drift"]["added_since_preview"] == [
+        "020004668236"]
+    assert "020004668236" in job["planes"]["mist"]["error"]
+    assert not any(entry.startswith(("mist.unassign", "mist.delete-inventory",
+                                     "mist.delete-site", "mist.delete-template"))
+                   for entry in log)
+
+
+def test_recorded_vex_is_previewed_and_cleaned_up_with_site_and_template(tmp_path):
+    build = build_artifacts(tmp_path, portal_identity=True)
+    (build / "vex-adopt-execute.json").write_text(json.dumps({
+        "mac": "02:00:04:66:82:36",
+        "adoption_proof": {"mist_device_id": "020004668236"},
+    }))
+    (build / "mist-switch-template-execute.json").write_text(json.dumps({
+        "template": {"template_id": "tpl-site", "name": "TST1-vEX-Baseline"},
+    }))
+    service, log, _, mist, *_ = make(tmp_path)
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
+    templates = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    mist.templates = lambda: list(templates)
+
+    def delete_template(template_id):
+        log.append(f"mist.delete-template:{template_id}")
+        templates[:] = [row for row in templates if row["id"] != template_id]
+
+    mist.delete_template = delete_template
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert job["preview"]["planes"]["mist"]["macs"] == [
+        "020004668236", "aabbccddee01"]
+    assert "mist.delete-site" in log
+    assert "mist.delete-template:tpl-site" in log
+    assert mist.inv == []
+
+
 def test_shared_group_refusal_names_the_foreign_appliances(tmp_path):
     """AC3's negative half: the gate is not loosened.
 
@@ -927,19 +978,87 @@ def test_inventory_device_bound_elsewhere_refuses_in_preview(tmp_path):
                for r in preview["refusals"])
 
 
-def test_extra_device_bound_to_recorded_site_is_released_before_site_delete(tmp_path):
+def test_unknown_device_bound_to_recorded_site_stops_without_mist_writes(tmp_path):
     service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
     mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
 
     job = run_confirmed(service)
 
-    assert job["status"] == "done"
-    assert job["planes"]["mist"]["extra_bound_macs"] == ["020004668236"]
-    assert not any(row["mac"].replace(":", "") == "020004668236"
-                   for row in mist.inv)
-    assert log.count("mist.unassign") == 2
-    assert log.index("mist.delete-inventory", log.index("mist.delete-inventory") + 1) < \
-        log.index("mist.delete-site")
+    assert job["planes"]["mist"]["state"] == "failed"
+    assert job["planes"]["mist"]["unknown_bound_macs"] == ["020004668236"]
+    assert "020004668236" in job["planes"]["mist"]["error"]
+    assert not any(entry in log for entry in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_reassigned_recorded_mac_stops_without_mist_writes(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv[0]["site_id"] = "other-site"
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+
+    assert job["planes"]["mist"]["reassigned_macs"] == ["aabbccddee01"]
+    assert "aabbccddee01" in job["planes"]["mist"]["error"]
+    assert not any(entry in log for entry in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_mixed_recorded_and_unknown_batch_has_zero_mist_writes(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
+
+    job = run_confirmed(service)
+
+    assert job["planes"]["mist"]["unknown_bound_macs"] == ["020004668236"]
+    assert not any(entry.startswith(("mist.unassign", "mist.delete-inventory",
+                                     "mist.delete-site", "mist.delete-template"))
+                   for entry in log)
+
+
+def test_mixed_recorded_and_reassigned_batch_has_zero_mist_writes(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["macs"].append("020004668236")
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv[1]["site_id"] = "other-site"
+
+    started = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(started["job_id"])
+    job = service.view(started["job_id"])
+
+    assert job["planes"]["mist"]["reassigned_macs"] == ["020004668236"]
+    assert not any(entry.startswith(("mist.unassign", "mist.delete-inventory",
+                                     "mist.delete-site", "mist.delete-template"))
+                   for entry in log)
+
+
+def test_binding_change_between_rechecks_stops_before_mutation(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    original = mist.inventory
+    reads = 0
+
+    def changing_inventory(site_id=None):
+        nonlocal reads
+        rows = original(site_id)
+        reads += 1
+        # Preview is read 1; Mist preflight is read 2; the immediate
+        # pre-unassign recheck is read 3.
+        if reads == 3:
+            mist.inv[0]["site_id"] = "other-site"
+            rows = list(mist.inv)
+        return rows
+
+    mist.inventory = changing_inventory
+    job = run_confirmed(service)
+
+    assert job["planes"]["mist"]["state"] == "failed"
+    assert "aabbccddee01" in job["planes"]["mist"]["error"]
+    assert "mist.unassign" not in log
 
 
 def test_owned_template_deleted_shared_template_preserved(tmp_path):

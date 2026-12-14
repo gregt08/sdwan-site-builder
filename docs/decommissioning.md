@@ -84,16 +84,18 @@ the job before the next plane.
    preconfiguration and confirms each id is gone, then deletes the group.
    Appliance, preconfiguration and group readbacks must be empty before
    continuing.
-3. **Mist:** refuse a target MAC bound to another site. Unassign the recorded
-   MACs with inventory `PUT`; require `GET .../inventory?site_id=<site-id>` to
-   be empty. Delete those MACs with a second inventory `PUT`; require the
-   org-wide inventory readback to contain none. Re-read the live inventory and
-   treat any remaining device whose `site_id` equals the recorded site id as
-   site-owned: unassign, verify, delete the bound rows, and verify again. Refuse
-   before `delete-site` if any device is still bound to the recorded site id or
-   a recorded MAC remains in inventory. Delete the site, then delete only
-   templates whose id and name are in this site's build evidence and confirm
-   their ids are absent from the network-template readback.
+3. **Mist:** only recorded-owned MACs in the preview are targets. Refuse before
+   any Mist mutation when the preview MAC set differs from current build
+   evidence, when a recorded target MAC is bound to another site (or its binding
+   changes before a mutation), or when any device not recorded for this site is
+   bound to the target site. Re-read and verify the bindings immediately before
+   each `PUT` / delete. Unassign the recorded MACs with inventory `PUT`; require
+   `GET .../inventory?site_id=<site-id>` to be empty. Delete those MACs with a
+   second inventory `PUT`; require the org-wide inventory readback to contain
+   none. Refuse before `delete-site` if any device is still bound to the
+   recorded site id or a recorded MAC remains in inventory. Delete the site,
+   then delete only templates whose id and name are in this site's build
+   evidence and confirm their ids are absent from the network-template readback.
 4. **Builder:** remove the saved site record last and verify it is absent.
 
 The job records EVE process names and pids before and after, runtime and lab
