@@ -91,6 +91,13 @@ PRODUCTION_REBOOT_BUDGET_S = mac_assign.REBOOT_WAIT_BUDGET_S
 PRODUCTION_BOOT_BUDGET_S = mac_assign.BOOT_WAIT_BUDGET_S
 
 
+@pytest.fixture(autouse=True)
+def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
+    monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+
+
 # ------------------------------------------------------------- fixtures
 def spring_manifest() -> dict[str, Any]:
     """Spring-Taylor shaped edge_ha manifest (the proven SPR1 spec)."""
@@ -173,16 +180,27 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 class FakeTransport:
     """One appliance-tree read; credential values never enter call logs."""
 
-    def __init__(self, tree: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, tree: list[dict[str, Any]] | None = None, *,
+                 discovered: list[dict[str, Any]] | None = None,
+                 approved: list[dict[str, Any]] | None = None) -> None:
         self.tree = tree or []
+        self.discovered = discovered or []
+        self.approved = approved or []
         self.seen: list[str] = []
 
     def __call__(self, request: Any, timeout: float) -> tuple[int, bytes]:
         self.seen.append(request.full_url)
-        return 200, json.dumps(self.tree).encode("utf-8")
+        payload = self.tree
+        if request.full_url.endswith("/appliance/discovered"):
+            payload = self.discovered
+        elif request.full_url.endswith("/appliance/approved"):
+            payload = self.approved
+        return 200, json.dumps(payload).encode("utf-8")
 
 
-def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None
+def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None,
+            discovered: list[dict[str, Any]] | None = None,
+            approved: list[dict[str, Any]] | None = None
             ) -> StageIO:
     """Execute-mode StageIO with the appliance-tree transport injected."""
     ledger = CallLedger()
@@ -191,7 +209,8 @@ def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None
     return StageIO(
         dry_run=False, out_dir=tmp_path / "out",
         http=ExecuteHttp({"orch": provider}, ledger,
-                         transport=FakeTransport(tree)),
+                         transport=FakeTransport(tree, discovered=discovered,
+                                                 approved=approved)),
     )
 
 
@@ -804,7 +823,7 @@ def test_execute_full_set_save_reboot_verify(
         # all at 20 s (13 reads total)
         assert len(session.read_timeouts) == 13
         assert 170.0 <= session.read_timeouts[5] <= 180.0
-        assert session.read_timeouts[0] == 5.0  # bounded boot probe
+        assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert [t for i, t in enumerate(session.read_timeouts)
                 if i not in (0, 5)] == [20.0] * 11
     for session in console.sessions[1::3]:
@@ -849,7 +868,7 @@ def test_execute_full_set_save_reboot_verify(
                              for i, name in enumerate(TARGETS)}
 
     # ---- pacing: configure + 4 writes + save + reboot = 7 per box ---
-    assert sleeps == [1.0] * 14
+    assert sleeps == [0.0] * 14
 
     # ---- summary ----------------------------------------------------
     assert result.summary == (
@@ -894,7 +913,7 @@ def test_execute_partial_state_writes_only_the_missing_three(
             "reboot noconfirm",
         ]
     # configure + 3 writes + save + reboot = 6 per box
-    assert sleeps == [1.0] * 12
+    assert sleeps == [0.0] * 12
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -956,11 +975,15 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
     )
 
 
-def test_enrolled_boxes_use_orch_state_with_zero_console_or_ssh(
+def test_enrolled_boxes_verify_console_identity_before_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tree presence is the hard post-join boundary: no port discovery,
-    login, show command, or console write is legitimate."""
-    ssh, console = install_seams(monkeypatch)
+    """Tree presence needs a bounded prompt identity probe before skip."""
+    set_eve_env(monkeypatch)
+    console = FakeConsole({
+        51701: [["Spring-Taylor-EC01 # "]],
+        51702: [["Spring-Taylor-EC02 # "]],
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
     tree = [
         {"nePk": "41.NE", "hostName": "Spring-Taylor-EC01"},
         {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02"},
@@ -969,11 +992,99 @@ def test_enrolled_boxes_use_orch_state_with_zero_console_or_ssh(
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert ssh.calls == []
-    assert console.opens == []
-    assert [call["method"] for call in io.calls] == ["GET"]
+    assert len(ssh.calls) == 1
+    assert [session.sent for session in console.sessions] == [[""], [""]]
+    assert [call["method"] for call in io.calls] == \
+        ["GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert "fast path — enrolled" in result.summary
-    assert "zero console reads, zero writes" in result.summary
+    assert "identity verified" in result.summary
+
+
+def test_enrolled_factory_prompt_runs_console_assignment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    scripts = {}
+    for node in NODE_PORTS:
+        scripts[node] = [["silverpeak-a1acd3 # "]] + set_sessions(
+            node, before="unassigned", after="assigned")
+    console = make_console(scripts)
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
+    assert result.ok, result.summary
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert any("show interfaces" in session.sent
+               for session in console.sessions)
+
+
+def test_enrolled_unobservable_factory_row_runs_console_assignment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    scripts = {}
+    for node in NODE_PORTS:
+        scripts[node] = [[f"{node} login:"]] + set_sessions(
+            node, before="unassigned", after="assigned")
+    console = make_console(scripts)
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": "silverpeak-a1acd3"}
+        for i in (1, 2)]
+    result = mac_assign.run(
+        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+    assert result.ok, result.summary
+    assert any("show interfaces" in session.sent
+               for session in console.sessions)
+
+
+def test_enrolled_unobservable_planned_row_uses_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    console = make_console({node: [[f"{node} login:"]]
+                            for node in NODE_PORTS})
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in (1, 2)]
+    result = mac_assign.run(
+        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+    assert result.ok, result.summary
+    assert all(session.sent == [""] for session in console.sessions)
+    assert "registration row hostname" in result.summary
+
+
+def test_enrolled_factory_identity_login_rejection_names_both_identities(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[card t_1647b43d] A joined-but-unconfigured box cannot be driven over
+    the console: the refusal names the OBSERVED factory identity against the
+    PLANNED one instead of guessing a post-join credential."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
+    rejected = rejected_login_sessions(1)[0]
+    console = FakeConsole({
+        51701: [["silverpeak-a1acd3 # "],   # bounded identity probe
+                rejected,                   # factory login attempt 1
+                rejected],                  # factory login attempt 2
+    })
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"}]
+    result = mac_assign.run(make_ctx(), make_io(tmp_path, tree=tree))
+
+    assert not result.ok
+    assert "silverpeak-a1acd3" in result.summary
+    assert "Spring-Taylor-EC01" in result.summary
+    assert "reset" in result.summary
+    assert "admin" not in result.summary
 
 
 def test_tree_row_absent_keeps_factory_login_path(
@@ -1055,7 +1166,8 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert session.sent == ["", "", "show interfaces"]
         # 20 s on the login + drain reads, the show read carrying the
         # REMAINING 180 s budget (deadline minus now)
-        assert session.read_timeouts[:2] == [5.0, 20.0]
+        assert 0.0 <= session.read_timeouts[0] <= 0.01
+        assert session.read_timeouts[1] == 20.0
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
@@ -1112,7 +1224,7 @@ def test_show_read_skips_a_stale_prompt_chunk(
         assert len(session.read_timeouts) == 14
         assert all(170.0 <= t <= 180.0
                    for t in session.read_timeouts[5:7])
-        assert session.read_timeouts[0] == 5.0  # bounded boot probe
+        assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert [t for i, t in enumerate(session.read_timeouts)
                 if i not in (0, 5, 6)] == [20.0] * 11
     for session in console.sessions[2::3]:
@@ -1122,7 +1234,7 @@ def test_show_read_skips_a_stale_prompt_chunk(
                 if i != 5] == [20.0] * 5
 
     # past the pool guard: 4 writes per box, then save + reboot
-    assert sleeps == [1.0] * 14
+    assert sleeps == [0.0] * 14
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
         assert [w["ifname"] for w in entry["writes"]] == TARGETS
@@ -1198,7 +1310,7 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert "INTERNAL" in result.summary
     # the set/save/reboot console writes all landed before the wait
     assert console.sessions[0].sent[-1] == "reboot noconfirm"
-    assert sleeps == [1.0] * 7     # configure + 4 writes + save + reboot
+    assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
         ["GET", "SSH-EXEC", "TELNET"]
     assert io.calls[2]["ok"] is False
@@ -1229,7 +1341,7 @@ def test_verify_failure_names_the_box_and_phase(
     assert "mac_assign verify phase failed for ec01" in result.summary
     assert "port 51701" in result.summary
     assert "lan0: Unassigned" in result.summary
-    assert sleeps == [1.0] * 7
+    assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
         ["GET", "SSH-EXEC", "TELNET"]
     assert io.calls[2]["status"] == "console-failed"

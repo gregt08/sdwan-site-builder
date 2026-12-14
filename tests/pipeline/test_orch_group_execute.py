@@ -51,6 +51,12 @@ STAGES_AFTER_ORCH_GROUP = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _short_retry_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_BUDGET_S", 0.01)
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_INTERVAL_S", 0.0)
+
+
 # ------------------------------------------------------------- fixtures
 def spring_manifest(*, with_tags: bool = True,
                     with_coords: bool = True,
@@ -603,11 +609,12 @@ def test_approve_portal_relay_handshake_settles_and_succeeds(
         ok({"id": "16.Network"}),           # 2 group create
         ok(DISCOVERED_ROWS),                 # 3 discovered read
         http_error(400, DH_BODY),            # 4 approve ec01: DH not ready
-        ok("19.NE"),                        # 5 settle retry: approved
-        ok("20.NE"),                        # 6 approve ec02
-        ok([]),                              # 7 discovered re-read
-        ok({"result": True}),                # 8 region POST
-        ok(REGION_MAP),                      # 9 region readback
+            ok(DISCOVERED_ROWS),                 # 5 re-resolve
+            ok("19.NE"),                        # 6 settle retry: approved
+            ok("20.NE"),                        # 7 approve ec02
+            ok([]),                              # 8 discovered re-read
+            ok({"result": True}),                # 9 region POST
+            ok(REGION_MAP),                      # 10 region readback
     )
     io = make_io(tmp_path, fake)
     result = orch_group.run(make_ctx(), io)
@@ -625,7 +632,7 @@ def test_approve_portal_relay_handshake_settles_and_succeeds(
     failed = [call for call in io.calls if not call["ok"]]
     assert len(failed) == 1
     assert "DH key exchange" in failed[0]["error"]
-    assert [call["seq"] for call in io.calls] == list(range(1, 10))
+    assert [call["seq"] for call in io.calls] == list(range(1, 11))
 
 
 def test_approve_relay_never_settles_fails_legibly(
@@ -638,6 +645,7 @@ def test_approve_relay_never_settles_fails_legibly(
         ok({"id": "16.Network"}),
         ok(DISCOVERED_ROWS),
         http_error(400, DH_BODY),            # never settles
+        ok(DISCOVERED_ROWS),                 # required re-resolution
         ok("19.NE"),                         # never reached
     )
     io = make_io(tmp_path, fake)
@@ -797,3 +805,93 @@ def test_approve_sends_numeric_coordinates_when_the_site_has_none(
     assert body["id"] == "32.Network"
     assert body["latitude"] == 0.0 and body["longitude"] == 0.0
     assert body["networkRole"] == 0
+
+
+def test_select_row_prefers_live_identity_and_serial_match() -> None:
+    stale = {"id": 120, "applianceInfo": {"site": "ACC1-EC02",
+             "hostName": "silverpeak-a1acd3", "serial": "STALE"},
+             "reachabilityStatus": "unreachable", "discoveredTime": "1"}
+    live = {"id": 122, "applianceInfo": {"site": "ACC1-EC02",
+            "hostName": "ACC1-EC02", "serial": "LIVE"},
+            "reachabilityStatus": "reachable", "discoveredTime": "2"}
+    assert orch_group.select_row(
+        [stale, live], "ACC1-EC02", planned_hostname="ACC1-EC02") is live
+    assert orch_group.select_row(
+        [stale, live], "ACC1-EC02", planned_hostname="ACC1-EC02",
+        serial="STALE") is stale
+
+
+def test_approve_reresolves_from_stale_to_live_row(tmp_path: Path) -> None:
+    rows = [
+        {"id": 120, "applianceInfo": {"site": "ACC1-EC02",
+         "hostName": "silverpeak-a1acd3"}, "reachable": False},
+        {"id": 122, "applianceInfo": {"site": "ACC1-EC02",
+         "hostName": "ACC1-EC02"}, "reachable": True},
+    ]
+    fake = FakeTransport().add(http_error(400, DH_BODY), ok(rows), ok("42.NE"))
+    io = make_io(tmp_path, fake)
+    result = orch_group._approve_with_settle(
+        io, "ec02", "ACC1-EC02", 120, "32.Network", 0, 0,
+        planned_hostname="ACC1-EC02",
+        resolve=lambda: orch_group._discovered_rows(io.call(
+            orch_group.STAGE, "orch", "GET", "/appliance/discovered")))
+    assert result == "42.NE"
+    assert [int(c["url"].split("id=")[1]) for c in fake.seen
+            if "discovered/approve" in c["url"]] == [120, 122]
+    assert ["approve" if "approve" in c["url"] else "get"
+            for c in fake.seen] == ["approve", "get", "approve"]
+
+
+def test_approve_switches_away_from_a_named_row_that_never_handshakes(
+        tmp_path: Path) -> None:
+    """[live ACC1 shape, card t_1647b43d] The STALE row carries the planned
+    hostname and reads reachable; the live box registered with its factory
+    hostname.  Ranking alone prefers the dead row forever, so a row that
+    already failed the handshake must be deprecated and the next candidate
+    approved."""
+    rows = [
+        {"id": 120, "applianceInfo": {"site": "ACC1-EC02",
+         "hostName": "ACC1-EC02", "softwareVersion": "9.7.2.1"},
+         "reachabilityStatus": "reachable"},
+        {"id": 122, "applianceInfo": {"site": "ACC1-EC02",
+         "hostName": "silverpeak-a1acd3", "softwareVersion": "9.6.4.1"},
+         "reachabilityStatus": "reachable"},
+    ]
+    preferred = orch_group.select_row(
+        rows, "ACC1-EC02", planned_hostname="ACC1-EC02")
+    assert preferred is not None and preferred["id"] == 120
+    deprecated = orch_group.select_row(
+        rows, "ACC1-EC02", planned_hostname="ACC1-EC02", exclude_ids={120})
+    assert deprecated is not None and deprecated["id"] == 122
+    fake = FakeTransport().add(http_error(400, DH_BODY), ok(rows), ok("42.NE"))
+    io = make_io(tmp_path, fake)
+    result = orch_group._approve_with_settle(
+        io, "ec02", "ACC1-EC02", 120, "32.Network", 0, 0,
+        planned_hostname="ACC1-EC02",
+        resolve=lambda: orch_group._discovered_rows(io.call(
+            orch_group.STAGE, "orch", "GET", "/appliance/discovered")))
+    assert result == "42.NE"
+    assert [int(c["url"].split("id=")[1]) for c in fake.seen
+            if "discovered/approve" in c["url"]] == [120, 122]
+
+
+def test_approve_expiry_lists_every_candidate(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_BUDGET_S", 0.0)
+    rows = [
+        {"id": 120, "hostname": "silverpeak-a1acd3", "softwareVersion": "9.7.2.1",
+         "serial": "SER120", "applianceInfo": {"site": "ACC1-EC02"}, "reachable": False},
+        {"id": 121, "hostname": "silverpeak-b2bc34", "softwareVersion": "9.6.4.1",
+         "serial": "SER121", "applianceInfo": {"site": "ACC1-EC02"}, "reachability": "down"},
+    ]
+    fake = FakeTransport().add(http_error(400, DH_BODY), ok(rows))
+    io = make_io(tmp_path, fake)
+    with pytest.raises(ValueError) as caught:
+        orch_group._approve_with_settle(
+            io, "ec02", "ACC1-EC02", 120, "32.Network", 0, 0,
+            resolve=lambda: orch_group._discovered_rows(io.call(
+                orch_group.STAGE, "orch", "GET", "/appliance/discovered")))
+    message = str(caught.value)
+    for value in ("120", "121", "silverpeak-a1acd3", "silverpeak-b2bc34",
+                  "9.7.2.1", "9.6.4.1", "SER120", "SER121", "DH key exchange"):
+        assert value in message
