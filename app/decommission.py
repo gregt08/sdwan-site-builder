@@ -532,18 +532,23 @@ class DecommissionService:
         return {}
 
     def _instance_build_dirs(self, code: str,
-                             manifest: dict[str, Any]) -> list[Path]:
+                             manifest: dict[str, Any]) -> tuple[list[Path], str | None]:
         """Newest-first build directories belonging to this saved site instance."""
         dirs = sorted((p for p in (self.data_root / "builds").glob(f"{code}-*")
                        if p.is_dir()), key=lambda p: p.name, reverse=True)
+        raw = manifest.get("generated_utc")
+        if raw is None:
+            return [], "generated_utc missing"
+        if not isinstance(raw, str):
+            return [], "generated_utc malformed"
         try:
             generated = datetime.fromisoformat(
-                str(manifest["generated_utc"]).replace("Z", "+00:00"))
-            if generated.tzinfo is None:
-                raise ValueError("generated_utc has no timezone")
-            generated = generated.astimezone(timezone.utc)
-        except (KeyError, TypeError, ValueError):
-            return dirs
+                raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        except ValueError:
+            return [], "generated_utc malformed"
+        if generated.tzinfo is None or generated.utcoffset() is None:
+            return [], "generated_utc no timezone"
+        generated = generated.astimezone(timezone.utc)
 
         in_instance = []
         for directory in dirs:
@@ -555,7 +560,7 @@ class DecommissionService:
                 continue
             if built >= generated:
                 in_instance.append(directory)
-        return in_instance
+        return in_instance, None
 
     @staticmethod
     def _load(path: Path) -> dict[str, Any]:
@@ -591,7 +596,21 @@ class DecommissionService:
             # Mist evidence is one site-instance snapshot, not a per-file merge
             # across historical builds that happened to reuse this code.
             if "mist" not in evidence:
-                instance_dirs = self._instance_build_dirs(code, manifest)
+                all_dirs = sorted(
+                    (p for p in (self.data_root / "builds").glob(f"{code}-*")
+                     if p.is_dir()), key=lambda p: p.name, reverse=True)
+                has_mist_artifacts = any(
+                    (directory / artifact).is_file()
+                    for directory in all_dirs
+                    for artifact in ("mist-site-execute.json",
+                                     "vex-adopt-execute.json"))
+                instance_dirs, instance_error = self._instance_build_dirs(
+                    code, manifest)
+                if has_mist_artifacts and instance_error:
+                    evidence["_mist_ambiguities"] = [
+                        "site instance cannot be established "
+                        f"({instance_error})"]
+                    instance_dirs = []
                 mist_rows = []
                 for directory in instance_dirs:
                     value = self._load(directory / "mist-site-execute.json")
@@ -862,17 +881,22 @@ class DecommissionService:
     def _authorization(preview: dict[str, Any]) -> dict[str, Any]:
         planes = preview.get("planes") or {}
         mist = planes.get("mist") or {}
-        devices = mist.get("devices")
-        if devices is None:
-            mist_targets = sorted(("", re.sub(r"[^0-9a-f]", "", str(mac).lower()),
-                                   "", "") for mac in mist.get("macs", []) if mac)
-        else:
-            mist_targets = sorted((
+        devices = mist.get("devices") or []
+        normalize = lambda value: re.sub(  # noqa: E731 - shared identity rule
+            r"[^0-9a-f]", "", str(value or "").lower())
+        mist_macs = {normalize(mac) for mac in mist.get("macs", [])}
+        mist_macs.update(normalize(row.get("mac")) for row in devices
+                         if isinstance(row, dict))
+        mist_macs.discard("")
+        mist_devices = sorted((
                 str(row.get("kind") or ""),
-                re.sub(r"[^0-9a-f]", "", str(row.get("mac") or "").lower()),
+                normalize(row.get("mac")),
                 str(row.get("name") or "").strip().lower(),
-                re.sub(r"[^0-9a-f]", "", str(row.get("serial") or "").lower()),
+                normalize(row.get("serial")),
             ) for row in devices if isinstance(row, dict))
+        mist_templates = sorted(
+            str(row.get("id")) for row in mist.get("templates", [])
+            if isinstance(row, dict) and row.get("id") not in (None, ""))
         orch = planes.get("orchestrator") or {}
         appliances = sorted((
             str(row.get("portal_object_id") or ""), str(row.get("nePk") or ""),
@@ -882,7 +906,9 @@ class DecommissionService:
             "mist site": str((mist.get("site") or {}).get("id") or ""),
             "eve lab": str((planes.get("eve") or {}).get("lab_uuid") or ""),
             "orchestrator group": str(orch.get("group_id") or ""),
-            "mist targets": mist_targets,
+            "mist macs": sorted(mist_macs),
+            "mist devices": mist_devices,
+            "mist templates": mist_templates,
             "orchestrator appliances": appliances,
         }
 

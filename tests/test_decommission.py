@@ -188,6 +188,7 @@ def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
     sites.mkdir()
     (sites / "TST1.json").write_text(json.dumps({
         "site": {"code": "TST1", "name": name},
+        "generated_utc": "2026-01-01T00:00:00Z",
         **({"decommission_ownership": evidence} if evidence is not None else {}),
     }))
     eve = eve or Eve(log)
@@ -313,6 +314,48 @@ def test_reused_code_does_not_inherit_old_vex_evidence(tmp_path):
     assert "020004668236" not in preview["planes"]["mist"]["macs"]
     assert any("unreviewed device bound to the site" in row["reason"]
                for row in preview["refusals"])
+
+
+@pytest.mark.parametrize(("generated_utc", "detail"), [
+    (None, "generated_utc missing"),
+    ("not-a-date", "generated_utc malformed"),
+    ("2026-06-01T00:00:00", "generated_utc no timezone"),
+])
+def test_mist_artifacts_require_established_site_instance(
+        tmp_path, generated_utc, detail):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    if generated_utc is None:
+        manifest.pop("generated_utc")
+    else:
+        manifest["generated_utc"] = generated_utc
+    manifest_path.write_text(json.dumps(manifest))
+    old = tmp_path / "builds" / "TST1-20250101T000000Z"
+    new = tmp_path / "builds" / "TST1-20260601T000001Z"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    (old / "vex-adopt-execute.json").write_text(json.dumps({
+        "site_id": "old-site", "mac": "020004668236"}))
+    (new / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "mist-site"},
+        "inventory": {"assigned_macs": ["aabbccddee01"]}}))
+    mist.inv.append({"mac": "020004668236", "site_id": "mist-site",
+                     "name": "old-vex"})
+
+    preview = service.preview("TST1")
+
+    assert any(
+        f"ambiguous ownership evidence: site instance cannot be established ({detail})"
+        in row["reason"] for row in preview["refusals"])
+    assert "020004668236" not in preview["planes"]["mist"]["macs"]
+    assert not any(row.get("mac") == "020004668236"
+                   for row in preview["planes"]["mist"]["devices"])
+    with pytest.raises(PermissionError, match="ambiguous ownership evidence"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(log)
 
 
 def test_mismatched_in_instance_vex_site_id_is_ambiguous(tmp_path):
@@ -572,6 +615,7 @@ def test_resume_after_crash_reverifies_done_and_does_not_redelete(tmp_path):
     service.run(resumed["job_id"])
     final = service.view(resumed["job_id"])
     assert final["status"] == "done"
+    assert final.get("resumed_at")
     assert shared.count("eve.remove") == 1
     # A resumed plane that now succeeds must clear the previous attempt's
     # failure from the teardown report: no step left "failed: …" and no
@@ -610,12 +654,68 @@ def test_resume_refuses_changed_mist_authorization_without_mutating_job(tmp_path
     before = path.read_bytes()
     cut = len(log)
 
-    with pytest.raises(PermissionError, match="mist targets"):
+    with pytest.raises(PermissionError, match="mist macs"):
         service.start("TST1", "TST1", actor="tester", background=False)
 
     assert path.read_bytes() == before
     assert not any(call in log[cut:] for call in
                    ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_resume_refuses_removed_effective_mist_mac_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["macs"] = ["aa:bb:cc:dd:ee:01", "aa-bb-cc-dd-ee-02"]
+    evidence["mist"]["devices"] = []
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv.append({"mac": "aa:bb:cc:dd:ee:02", "site_id": "mist-site"})
+    service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["mist"]["macs"] = ["aabbccddee01"]
+    manifest_path.write_text(json.dumps(manifest))
+    mist.inv = mist.inv[:1]
+    service.preview("TST1", actor="tester")
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist macs"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(
+        log[cut:])
+
+
+def test_resume_refuses_changed_mist_template_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["templates"] = [{"id": "tpl-old", "name": "TST1-vEX-Baseline"}]
+    service, log, *_ = make(tmp_path, evidence=evidence)
+    service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["mist"]["templates"] = [
+        {"id": "tpl-new", "name": "TST1-vEX-Baseline"}]
+    manifest_path.write_text(json.dumps(manifest))
+    service.preview("TST1", actor="tester")
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist templates"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(
+        log[cut:])
 
 
 def test_preview_read_only_and_expiry_blocks_execution(tmp_path):
@@ -1479,6 +1579,10 @@ def test_partial_build_preview_lists_preconfigs_and_verifies_absent_planes(tmp_p
     the two leaked preconfig rows are part of the teardown footprint.
     """
     service, log, _, _, orch, _ = _partial_service(tmp_path)
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("generated_utc")
+    manifest_path.write_text(json.dumps(manifest))
     preview = service.preview("TST1")
     assert preview["refusals"] == []
     assert preview["planes"]["mist"]["absence"] == ABSENT_VERIFIED

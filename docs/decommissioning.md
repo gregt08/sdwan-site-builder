@@ -37,8 +37,11 @@ id and name. Orchestrator ownership is the group id and every appliance's record
 are not substitutes. Every recorded identity must agree with live state.
 
 Artifact-derived Mist ownership must belong to the same saved site instance.
-Only build directories at or after the manifest's `generated_utc` are eligible;
-the Mist site, EC-V registration, and switch-template evidence come from one
+Only build directories at or after the manifest's `generated_utc` are eligible.
+`generated_utc` must be a valid ISO-8601 string with a timezone. If Mist
+artifacts exist and that timestamp is missing, malformed, or timezone-naive,
+the preview refuses because the site instance cannot be established.
+The Mist site, EC-V registration, and switch-template evidence come from one
 evidence directory, and a vEX artifact must carry that same Mist site id.
 Conflicting or unlinkable in-instance artifacts are ambiguous ownership and the
 preview refuses them for operator review.
@@ -108,6 +111,8 @@ the job before the next plane.
 The job records EVE process names and pids before and after, runtime and lab
 checks, both Mist inventory readbacks, deleted template ids and template
 readback, and the Orchestrator appliance/group readbacks.
+On resume, the fresh preview is re-compared with the authorized job across the
+full effective Mist MAC set, recorded device identities, and Mist template ids.
 
 ## Refusal and preservation rules
 
