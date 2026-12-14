@@ -188,6 +188,7 @@ def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
     sites.mkdir()
     (sites / "TST1.json").write_text(json.dumps({
         "site": {"code": "TST1", "name": name},
+        "generated_utc": "2026-01-01T00:00:00Z",
         **({"decommission_ownership": evidence} if evidence is not None else {}),
     }))
     eve = eve or Eve(log)
@@ -233,6 +234,159 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created",
                            "existed": group_block == "existing"}
     (build / "preconfig-execute.json").write_text(json.dumps(detail))
     return build
+
+
+@pytest.mark.parametrize("fast_path", [False, True])
+def test_mist_artifacts_produce_exact_recorded_device_targets(tmp_path, fast_path):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    build.mkdir(parents=True)
+    (build / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"name": "Test-Taylor", "site_id": "mist-site"},
+        "mist_device_ids": [
+            {"appliance": "ec01", "nePk": "83.NE", "live_device_id": "020001dfd927"},
+            {"appliance": "ec02", "nePk": "84.NE", "live_device_id": "unavailable",
+             "manifest_mac": "020001740347"},
+        ],
+        "ne_pk": {"appliances": [
+            {"appliance": "ec01", "hostname": "TST1-EC01", "nePk": "83.NE"},
+            {"appliance": "ec02", "hostname": "TST1-EC02", "nePk": "84.NE"},
+        ]},
+        "inventory": {"assigned_macs": ["020001740347", "020001dfd927"]},
+    }))
+    (build / "ecv-register-execute.json").write_text(json.dumps({"appliances": [
+        {"appliance": "ec01", "nePk": "83.NE", "serial": "00-1B-BC-46-33-B5"},
+        {"appliance": "ec02", "nePk": "84.NE", "serial": "00-1B-BC-46-33-B7"},
+    ]}))
+    vex = {"site": "TST1", "site_id": "mist-site", "target": "TST1-vEX",
+           "mac": "020004668236",
+           "adoption_proof": {"mist_device_id": "020004668236"}}
+    if not fast_path:
+        vex["console"] = {"device_id": "020004668236"}
+    (build / "vex-adopt-execute.json").write_text(json.dumps(vex))
+    mist.inv = [
+        {"mac": "020001dfd927", "site_id": "mist-site", "name": "TST1-EC01",
+         "serial": "00-1B-BC-46-33-B5"},
+        {"mac": "020001740347", "site_id": "mist-site", "hostname": "TST1-EC02",
+         "serial": "001BBC4633B7"},
+        {"mac": "020004668236", "site_id": "mist-site", "name": "TST1-vEX"},
+    ]
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert preview["planes"]["mist"]["macs"] == [
+        "020001740347", "020001dfd927", "020004668236"]
+    assert [(row["kind"], row["name"], row["mac"])
+            for row in preview["planes"]["mist"]["devices"]] == [
+        ("ec-v", "TST1-EC02", "020001740347"),
+        ("ec-v", "TST1-EC01", "020001dfd927"),
+        ("vex", "TST1-vEX", "020004668236"),
+    ]
+
+
+def test_reused_code_does_not_inherit_old_vex_evidence(tmp_path):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["generated_utc"] = "2026-06-01T00:00:00Z"
+    manifest_path.write_text(json.dumps(manifest))
+    old = tmp_path / "builds" / "TST1-20250101T000000Z"
+    new = tmp_path / "builds" / "TST1-20260601T000001Z"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    (old / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "old-site"}}))
+    (old / "vex-adopt-execute.json").write_text(json.dumps({
+        "site_id": "old-site", "mac": "020004668236"}))
+    (new / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "mist-site"},
+        "inventory": {"assigned_macs": ["aabbccddee01"]}}))
+    mist.inv.append({"mac": "020004668236", "site_id": "mist-site",
+                     "name": "new-vex"})
+
+    preview = service.preview("TST1")
+
+    assert "020004668236" not in preview["planes"]["mist"]["macs"]
+    assert any("unreviewed device bound to the site" in row["reason"]
+               for row in preview["refusals"])
+
+
+@pytest.mark.parametrize(("generated_utc", "detail"), [
+    (None, "generated_utc missing"),
+    ("not-a-date", "generated_utc malformed"),
+    ("2026-06-01T00:00:00", "generated_utc no timezone"),
+])
+def test_mist_artifacts_require_established_site_instance(
+        tmp_path, generated_utc, detail):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    if generated_utc is None:
+        manifest.pop("generated_utc")
+    else:
+        manifest["generated_utc"] = generated_utc
+    manifest_path.write_text(json.dumps(manifest))
+    old = tmp_path / "builds" / "TST1-20250101T000000Z"
+    new = tmp_path / "builds" / "TST1-20260601T000001Z"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    (old / "vex-adopt-execute.json").write_text(json.dumps({
+        "site_id": "old-site", "mac": "020004668236"}))
+    (new / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "mist-site"},
+        "inventory": {"assigned_macs": ["aabbccddee01"]}}))
+    mist.inv.append({"mac": "020004668236", "site_id": "mist-site",
+                     "name": "old-vex"})
+
+    preview = service.preview("TST1")
+
+    assert any(
+        f"ambiguous ownership evidence: site instance cannot be established ({detail})"
+        in row["reason"] for row in preview["refusals"])
+    assert "020004668236" not in preview["planes"]["mist"]["macs"]
+    assert not any(row.get("mac") == "020004668236"
+                   for row in preview["planes"]["mist"]["devices"])
+    with pytest.raises(PermissionError, match="ambiguous ownership evidence"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(log)
+
+
+def test_mismatched_in_instance_vex_site_id_is_ambiguous(tmp_path):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    build.mkdir(parents=True)
+    (build / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "mist-site"},
+        "inventory": {"assigned_macs": ["aabbccddee01"]}}))
+    (build / "vex-adopt-execute.json").write_text(json.dumps({
+        "site_id": "other-site", "mac": "020004668236"}))
+
+    assert any("ambiguous ownership evidence" in row["reason"]
+               for row in service.preview("TST1")["refusals"])
+
+
+def test_explicit_mist_evidence_is_not_merged_with_artifacts(tmp_path):
+    service, *_ = make(tmp_path, evidence=ownership())
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    build.mkdir(parents=True)
+    (build / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "other-site"}}))
+    (build / "vex-adopt-execute.json").write_text(json.dumps({
+        "site_id": "wrong", "mac": "020004668236"}))
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert preview["planes"]["mist"]["macs"] == ["aabbccddee01"]
 
 
 def run_confirmed(service):
@@ -461,6 +615,7 @@ def test_resume_after_crash_reverifies_done_and_does_not_redelete(tmp_path):
     service.run(resumed["job_id"])
     final = service.view(resumed["job_id"])
     assert final["status"] == "done"
+    assert final.get("resumed_at")
     assert shared.count("eve.remove") == 1
     # A resumed plane that now succeeds must clear the previous attempt's
     # failure from the teardown report: no step left "failed: …" and no
@@ -469,6 +624,98 @@ def test_resume_after_crash_reverifies_done_and_does_not_redelete(tmp_path):
             if str(s.get("outcome") or "").startswith("failed:")] == []
     assert "error" not in final["planes"]["eve"]
     assert final["planes"]["eve"]["state"] == "done"
+
+
+def test_resume_refuses_changed_mist_authorization_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["devices"] = [
+        {"kind": "ec-v", "mac": "aabbccddee01", "name": "edge-1",
+         "serial": "01"}]
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    first = service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["mist"]["macs"].append("aabbccddee02")
+    manifest["decommission_ownership"]["mist"]["devices"].append(
+        {"kind": "ec-v", "mac": "aabbccddee02", "name": "edge-2",
+         "serial": "02"})
+    manifest_path.write_text(json.dumps(manifest))
+    mist.inv[0].update({"name": "edge-1", "serial": "01"})
+    mist.inv.append({"mac": "aabbccddee02", "site_id": "mist-site",
+                     "name": "edge-2", "serial": "02"})
+    fresh = service.preview("TST1", actor="tester")
+    assert first["refusals"] == fresh["refusals"] == []
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist macs"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not any(call in log[cut:] for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_resume_refuses_removed_effective_mist_mac_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["macs"] = ["aa:bb:cc:dd:ee:01", "aa-bb-cc-dd-ee-02"]
+    evidence["mist"]["devices"] = []
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv.append({"mac": "aa:bb:cc:dd:ee:02", "site_id": "mist-site"})
+    service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["mist"]["macs"] = ["aabbccddee01"]
+    manifest_path.write_text(json.dumps(manifest))
+    mist.inv = mist.inv[:1]
+    service.preview("TST1", actor="tester")
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist macs"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(
+        log[cut:])
+
+
+def test_resume_refuses_changed_mist_template_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["templates"] = [{"id": "tpl-old", "name": "TST1-vEX-Baseline"}]
+    service, log, *_ = make(tmp_path, evidence=evidence)
+    service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["mist"]["templates"] = [
+        {"id": "tpl-new", "name": "TST1-vEX-Baseline"}]
+    manifest_path.write_text(json.dumps(manifest))
+    service.preview("TST1", actor="tester")
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist templates"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not {"mist.unassign", "mist.delete-inventory", "mist.delete-site"}.intersection(
+        log[cut:])
 
 
 def test_preview_read_only_and_expiry_blocks_execution(tmp_path):
@@ -927,19 +1174,225 @@ def test_inventory_device_bound_elsewhere_refuses_in_preview(tmp_path):
                for r in preview["refusals"])
 
 
-def test_extra_device_bound_to_recorded_site_is_released_before_site_delete(tmp_path):
+def test_unrecorded_same_site_device_refuses_preview_and_stops_stale_job(tmp_path):
     service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
-    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site",
+                     "name": "human-switch"})
 
+    fresh = service.preview("TST1")
+    assert any("unreviewed device bound to the site" in row["reason"] and
+               row["resource"] == "020004668236" for row in fresh["refusals"])
+
+    # Restore the authorizing preview to model a device appearing after review.
+    service._previews["TST1"]["preview"] = preview
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+
+    assert job["status"] == "failed"
+    assert "020004668236" in job["planes"]["mist"]["error"]
+    assert not any(call in log for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_recorded_device_moved_after_preview_stops_before_mist_mutation(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv[0]["site_id"] = "other-site"
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+
+    assert job["status"] == "failed"
+    assert "aabbccddee01 -> other-site" in job["planes"]["mist"]["error"]
+    assert not any(call in log for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_recorded_device_moved_during_unassign_is_not_deleted(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    deleted = []
+
+    def move_on_unassign(site_id, macs):
+        log.append("mist.unassign")
+        mist.inv[0]["site_id"] = "racing-site"
+        return {"ok": True}
+
+    mist.unassign = move_on_unassign
+    mist.delete_inventory = lambda macs: deleted.extend(macs)
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert "aabbccddee01 -> racing-site" in job["planes"]["mist"]["error"]
+    assert "aabbccddee01" not in deleted
+
+
+def test_recorded_device_moved_between_unassign_readback_and_delete_stops(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    deleted = []
+    original_delete = mist.delete_inventory
+    original_inventory = mist.inventory
+    state = {"armed": False, "reads": 0}
+
+    def armed_inventory(site_id=None):
+        rows = original_inventory(site_id)
+        if state["armed"]:
+            state["reads"] += 1
+            # Read 1 is verify-unassign; read 2 is read-inventory-before-delete.
+            if state["reads"] == 2:
+                mist.inv[0]["site_id"] = "racing-site"
+                rows = original_inventory(site_id)
+        return rows
+
+    def armed_unassign(site_id, macs):
+        state["armed"] = True
+        return Mist.unassign(mist, site_id, macs)
+
+    def record_delete(macs):
+        deleted.extend(macs)
+        return original_delete(macs)
+
+    mist.inventory = armed_inventory
+    mist.unassign = armed_unassign
+    mist.delete_inventory = record_delete
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert "aabbccddee01 -> racing-site" in job["planes"]["mist"]["error"]
+    assert deleted == []
+    assert "mist.delete-site" not in log
+
+
+@pytest.mark.parametrize("still_bound", [True, False])
+def test_identity_change_during_unassign_stops_before_inventory_delete(
+        tmp_path, still_bound):
+    evidence = ownership()
+    evidence["mist"]["devices"] = [
+        {"kind": "ec-v", "mac": "aabbccddee01", "name": "edge-1",
+         "serial": "0011"}]
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv[0].update({"name": "edge-1", "serial": "0011"})
+
+    def mutate_on_unassign(site_id, macs):
+        log.append("mist.unassign")
+        mist.inv[0]["name" if not still_bound else "serial"] = (
+            "changed" if not still_bound else "0022")
+        if not still_bound:
+            mist.inv[0]["site_id"] = ""
+        return {"ok": True}
+
+    mist.unassign = mutate_on_unassign
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_identity_change_on_pre_delete_read_stops_without_delete(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["devices"] = [
+        {"kind": "ec-v", "mac": "aabbccddee01", "name": "edge-1",
+         "serial": "0011"}]
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv[0].update({"name": "edge-1", "serial": "0011"})
+    original_inventory = mist.inventory
+    state = {"armed": False, "reads": 0}
+
+    def inventory(site_id=None):
+        if state["armed"]:
+            state["reads"] += 1
+            if state["reads"] == 2:
+                mist.inv[0]["name"] = "changed"
+        return original_inventory(site_id)
+
+    def unassign(site_id, macs):
+        state["armed"] = True
+        log.append("mist.unassign")
+        mist.inv[0]["site_id"] = ""
+        return {"ok": True}
+
+    mist.inventory = inventory
+    mist.unassign = unassign
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_unrecorded_unassigned_inventory_row_is_preserved(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "", "name": "spare"})
+    deleted = []
+    original_delete = mist.delete_inventory
+
+    def record_delete(macs):
+        deleted.extend(macs)
+        return original_delete(macs)
+
+    mist.delete_inventory = record_delete
     job = run_confirmed(service)
 
     assert job["status"] == "done"
-    assert job["planes"]["mist"]["extra_bound_macs"] == ["020004668236"]
-    assert not any(row["mac"].replace(":", "") == "020004668236"
-                   for row in mist.inv)
-    assert log.count("mist.unassign") == 2
-    assert log.index("mist.delete-inventory", log.index("mist.delete-inventory") + 1) < \
-        log.index("mist.delete-site")
+    assert "020004668236" not in deleted
+    assert any(row["mac"].replace(":", "") == "020004668236" for row in mist.inv)
+    assert "mist.delete-site" in log
+
+
+def test_recorded_ecvs_and_vex_complete_but_mixed_unrecorded_switch_stops(tmp_path):
+    evidence = ownership()
+    evidence["mist"] = {
+        "site_id": "mist-site",
+        "macs": ["020001dfd927", "020001740347", "020004668236"],
+        "devices": [
+            {"kind": "ec-v", "mac": "020001dfd927", "name": "TST1-EC01",
+             "serial": "001bbc4633b5", "nePk": "83.NE", "source": "mist-site-execute.json"},
+            {"kind": "ec-v", "mac": "020001740347", "name": "TST1-EC02",
+             "serial": "001bbc4633b7", "nePk": "84.NE", "source": "mist-site-execute.json"},
+            {"kind": "vex", "mac": "020004668236", "name": "TST1-vEX",
+             "serial": "", "nePk": "", "source": "vex-adopt-execute.json"},
+        ],
+    }
+
+    def inventory_rows():
+        return [
+            {"mac": "020001dfd927", "site_id": "mist-site", "name": "TST1-EC01",
+             "serial": "00-1B-BC-46-33-B5"},
+            {"mac": "020001740347", "site_id": "mist-site", "name": "TST1-EC02",
+             "serial": "00-1B-BC-46-33-B7"},
+            {"mac": "020004668236", "site_id": "mist-site", "name": "TST1-vEX"},
+        ]
+
+    (tmp_path / "clean").mkdir()
+    service, _, _, mist, *_ = make(tmp_path / "clean", evidence=evidence)
+    mist.inv = inventory_rows()
+    assert run_confirmed(service)["status"] == "done"
+
+    (tmp_path / "mixed").mkdir()
+    service, log, _, mist, *_ = make(tmp_path / "mixed", evidence=evidence)
+    mist.inv = inventory_rows() + [
+        {"mac": "020009999999", "site_id": "mist-site", "model": "EX4100"}]
+    preview = service.preview("TST1", actor="tester")
+    assert any(row["resource"] == "020009999999" for row in preview["refusals"])
+    preview["refusals"] = []  # exercise a stored preview predating the switch
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+    assert job["status"] == "failed"
+    assert "020009999999" in job["planes"]["mist"]["error"]
+    assert not any(call in log for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+    assert mist.inv == inventory_rows() + [
+        {"mac": "020009999999", "site_id": "mist-site", "model": "EX4100"}]
 
 
 def test_owned_template_deleted_shared_template_preserved(tmp_path):
@@ -1126,6 +1579,10 @@ def test_partial_build_preview_lists_preconfigs_and_verifies_absent_planes(tmp_p
     the two leaked preconfig rows are part of the teardown footprint.
     """
     service, log, _, _, orch, _ = _partial_service(tmp_path)
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("generated_utc")
+    manifest_path.write_text(json.dumps(manifest))
     preview = service.preview("TST1")
     assert preview["refusals"] == []
     assert preview["planes"]["mist"]["absence"] == ABSENT_VERIFIED
