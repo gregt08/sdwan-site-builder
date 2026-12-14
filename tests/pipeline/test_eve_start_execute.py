@@ -1241,6 +1241,26 @@ def test_wrapper_stop_command_accepts_canonical_ids() -> None:
         assert command.endswith(" -m 1")
 
 
+@pytest.mark.parametrize("bad_key,bad_value", [("6", "6; id"), ("5", "5; id")])
+def test_hostile_later_node_id_is_rejected_before_any_mutation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        bad_key: str, bad_value: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    nodes = lab_nodes(status=2)
+    nodes[bad_key]["id"] = bad_value
+    api, ssh, _console = install_seams(
+        monkeypatch, api=FakeApi(nodes=nodes), ssh=FakeSsh())
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "invalid EVE node id" in result.summary
+    assert not any("unl_wrapper" in c for c in ssh.calls)
+    assert not any(path.endswith("/start") for _m, path, _b, _c in api.calls)
+    assert api.calls[-1][1] == "/api/auth/logout"
+
+
 def test_hostile_node_map_id_is_rejected_before_ssh_or_start(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

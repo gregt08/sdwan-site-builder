@@ -703,6 +703,11 @@ def _execute(ctx: BuildContext, io: StageIO,
                 f"/api/labs/Lab/{ctx.code}.unl/nodes)"
             )
         targets = _resolve_targets(node_map, roles)
+        # Validate every resolved target BEFORE any process read or
+        # write-capable operation: a malformed later id must fail closed
+        # before an earlier node is wrapper-stopped or started.
+        node_ids = {role: validate_node_id(targets[role].get("id"))
+                    for role in roles}
 
         # E5 — per-node running evidence (2026-12-11 ORO1 incident, run
         # ce0cfd999ebe): ONE tolerant full-ps read — ``|| true`` keeps a
@@ -728,7 +733,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         phantom_resets: list[str] = []
         for role in roles:
             node = targets[role]
-            node_id = validate_node_id(node.get("id"))
+            node_id = node_ids[role]
             api_status = int(node.get("status") or 0)
             node_name = str(node.get("name") or "")
             entry: dict[str, Any] = {
