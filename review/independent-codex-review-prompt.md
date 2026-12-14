@@ -74,4 +74,6 @@ Any remaining risks, assumptions, or out-of-scope observations. If none, write
 `None.`
 
 ## Reviewed revision
-Confirm the head SHA you reviewed and the diff range.
+Use exactly these two lines in this section, with no other revision claims:
+Head: {{HEAD_SHA}}
+Diff range: {{BASE_SHA}}..{{HEAD_SHA}}

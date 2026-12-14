@@ -61,8 +61,12 @@ architectural decisions.
    Unix socket relayed by `socat` on loopback, and every proxy request must
    carry a per-run random capability token supplied only to Codex. There is no
    public `/shutdown` route; the launcher terminates the proxy by PID. Reviewer
-   commands can neither read the auth file, inherit host lab/API env vars, nor
-   reach external networks. `bwrap` is required; its absence blocks the review.
+   Codex runs under an overall deadline (`--review-timeout`, default 900s,
+   `REVIEW_TIMEOUT` env override); expiry terminates the sandbox process group,
+   stops the proxy, removes the temporary checkout, and records a blocked
+   result. Reviewer commands can neither read the auth file, inherit host
+   lab/API env vars, nor reach external networks. `bwrap` and `socat` are
+   required; their absence blocks the review.
 6. **Sanitized checkout.** The launcher fetches the exact base/head objects into
    a fresh temporary repository with no remotes, source hooks, or user Git
    config, and checks out a detached worktree at the exact head. Source hooks,
@@ -81,8 +85,9 @@ architectural decisions.
    sections, findings with `file:line` evidence and reproduction steps, tests
    run or missing, residual risks, and the reviewed revision. The launcher
    validates the first-line canonical verdict, single verdict occurrence,
-   exactly one of each required section heading, and that `## Reviewed revision`
-   itself contains the full expected base and head SHAs.
+   exactly one of each required section heading, and exact anchored `Head:`
+   and `Diff range: <base>..<head>` fields inside `## Reviewed revision`
+   (prose mentions or contradictory fields are rejected).
 10. **Post after checking for secrets.** Run the report and transcript through
     `scripts/scan_review_report.py`; only clean output may be posted in the
     Slack thread or attached. A hit quarantines the report/transcript and blocks

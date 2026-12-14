@@ -134,6 +134,9 @@ if MODE == "fail":
 if MODE == "fail_secret":
     sys.stderr.write("simulated failure with leaked ghp_" + "B" * 36 + "\\n")
     sys.exit(1)
+if MODE == "hang":
+    while True:
+        time.sleep(1)
 if MODE == "empty":
     pathlib.Path(out).write_text("", encoding="utf-8")
     sys.exit(0)
@@ -168,6 +171,14 @@ elif MODE == "wrong_revision":
         "## Findings\\nNone.\\n\\n## Tests run or missing\\nNone.\\n\\n"
         "## Residual risks\\nNone.\\n\\n## Reviewed revision\\n"
         "Head: " + ("0" * 40) + "\\nDiff range: " + ("0" * 40) + ".." + ("0" * 40) + "\\n"
+    )
+elif MODE == "contradictory_revision":
+    body = (
+        "VERDICT: PASS\\n\\n## Summary\\nMentions " + base + " and " + head + " in prose.\\n\\n"
+        "## Findings\\nNone.\\n\\n## Tests run or missing\\nNone.\\n\\n"
+        "## Residual risks\\nNone.\\n\\n## Reviewed revision\\n"
+        "Head: " + ("0" * 40) + "\\nDiff range: " + ("1" * 40) + ".." + ("0" * 40) + "\\n"
+        "Prose also mentions " + base + " and " + head + ".\\n"
     )
 else:
     sys.exit(11)
@@ -495,6 +506,34 @@ def test_wrong_revision_in_section_is_blocked(
     assert "strict verdict/revision validation" in meta["reason"]
 
 
+def test_contradictory_revision_fields_are_blocked(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="contradictory_revision")
+    assert result.returncode == 2
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "strict verdict/revision validation" in meta["reason"]
+
+
+def test_hanging_review_exceeds_overall_deadline(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    started = time.monotonic()
+    result, out_dir, _ = _run(
+        tmp_path, repo_path, base, head, mode="hang", extra=["--review-timeout", "2"]
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 2
+    assert elapsed < 15, elapsed
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "exceeded overall deadline of 2s" in meta["reason"]
+    assert meta["worktree_removed"] is True
+
+
 def test_missing_base_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
     repo_path, _base, head = repo
     result, out_dir, _ = _run(tmp_path, repo_path, "deadbeef", head, extra=[])
@@ -548,6 +587,8 @@ def test_secret_scanner_ignores_placeholders_and_covers_json_dotenv(tmp_path: Pa
         'password = "abc(def)123"\n',
         'api_key = "real[secret]value"\n',
         'token = "abc{def}ghi;jkl+mno"\n',
+        'DATABASE_PASSWORD_URL=postgres://user:***@db.example/app\n',
+        'API_TOKEN=https://user:p%40ss@example.com/path\n',
     ]
 
     clean_run = subprocess.run(

@@ -12,7 +12,7 @@
 # Usage:
 #   scripts/independent_codex_review.sh --pr 236 --base <sha> --head <sha> \
 #       [--repo <path>] [--out-dir <path>] [--repo-slug owner/repo] \
-#       [--codex-bin codex] [--model gpt-5.6-sol] \
+#       [--codex-bin codex] [--model gpt-5.6-sol] [--review-timeout 900] \
 #       [--keep-worktree] [--print-report]
 #
 # Exit codes: 0 review completed (PASS/FINDINGS), 2 blocked, 3 secret-scan block.
@@ -35,6 +35,7 @@ out_dir_arg=""
 template=""
 codex_bin="codex"
 model="${REVIEW_MODEL:-gpt-5.6-sol}"
+review_timeout="${REVIEW_TIMEOUT:-900}"
 keep_worktree=false
 print_report=false
 
@@ -64,6 +65,9 @@ while [ "$#" -gt 0 ]; do
     --model)
       [ "$#" -ge 2 ] || { echo "missing value for --model" >&2; usage >&2; exit 2; }
       model="$2"; shift 2 ;;
+    --review-timeout)
+      [ "$#" -ge 2 ] || { echo "missing value for --review-timeout" >&2; usage >&2; exit 2; }
+      review_timeout="$2"; shift 2 ;;
     --keep-worktree)
       keep_worktree=true; shift ;;
     --print-report)
@@ -545,7 +549,7 @@ scan_file_json() {
 
 set +e
 (
-  bwrap "${bwrap_args[@]}" \
+  timeout --kill-after=15 "${review_timeout}" bwrap "${bwrap_args[@]}" \
     --clearenv \
     --setenv HOME /home/reviewer \
     --setenv CODEX_HOME /home/reviewer/.codex \
@@ -593,6 +597,9 @@ if [ "$log_scan_rc" -ne 0 ] || [ "$log_scan_status" != "clean" ]; then
   block "secret-shaped content detected in Codex transcript (rules: ${log_scan_rules:-unknown}); output quarantined" 3
 fi
 
+if [ "$codex_rc" -eq 124 ] || [ "$codex_rc" -eq 137 ]; then
+  block "review exceeded overall deadline of ${review_timeout}s; process group terminated"
+fi
 if [ "$codex_rc" -ne 0 ]; then
   block "codex exec exited with code ${codex_rc} (see ${log_path})"
 fi
@@ -658,7 +665,14 @@ if not msec:
     print("")
     raise SystemExit(0)
 section_text = msec.group(1)
-if head not in section_text or base not in section_text:
+head_fields = re.findall(r"(?m)^Head:\s*([0-9a-f]{40})\s*$", section_text)
+range_fields = re.findall(
+    r"(?m)^Diff range:\s*([0-9a-f]{40})\.\.([0-9a-f]{40})\s*$", section_text
+)
+if len(head_fields) != 1 or head_fields[0] != head:
+    print("")
+    raise SystemExit(0)
+if len(range_fields) != 1 or range_fields[0] != (base, head):
     print("")
     raise SystemExit(0)
 print(m.group(1))

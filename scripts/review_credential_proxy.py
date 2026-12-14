@@ -112,7 +112,7 @@ def make_handler(token: str, account: str, upstream: str, capability: str):
             headers["Host"] = parsed.netloc
 
             conn: http.client.HTTPSConnection = http.client.HTTPSConnection(
-                host, port, timeout=300, context=ssl.create_default_context()
+                host, port, timeout=60, context=ssl.create_default_context()
             )
             try:
                 path = parsed.path or "/"
