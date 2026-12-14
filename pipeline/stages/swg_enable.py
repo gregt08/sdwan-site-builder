@@ -305,14 +305,14 @@ def _interfaces_info(payload: Any) -> dict[str, Any]:
     return info
 
 
-def _location_rows(payload: Any) -> list[dict[str, Any]]:
-    """``POST …/axis/locations`` -> its row list; anything else is a
+def _location_rows(payload: Any, method: str = "GET") -> list[dict[str, Any]]:
+    """``GET/POST …/axis/locations`` -> its row list; anything else is a
     loud refusal (the route answers a bare array — a scalar/envelope is
     not a readback any tunnel state could be reported from)."""
     if isinstance(payload, list):
         return [row for row in payload if isinstance(row, dict)]
     raise ValueError(
-        f"POST {LOCATIONS_PATH} returned an unreadable shape "
+        f"{method} {LOCATIONS_PATH} returned an unreadable shape "
         f"({type(payload).__name__}) — refusing to report tunnel state "
         f"from a shape it cannot read"
     )
@@ -654,13 +654,33 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # ---- 5. interfaces: org-global read, record + flag only ------------
     interfaces = _interfaces_info(_call(io, "GET", INTERFACES_PATH))
 
-    # ---- 6. locations readback (may be empty — orch builds async) ------
-    rows = _location_rows(_call(io, "POST", LOCATIONS_PATH, json=list(site_pks)))
+    # ---- 6. locations: GET-first, POST only appliance gaps ------------
+    # The locations POST is mutating even though its response is also a
+    # useful readback.  Read the org state first so a converged rerun never
+    # uses that write merely to observe rows.
+    current_rows = _location_rows(_call(io, "GET", LOCATIONS_PATH))
+    present_pks = {
+        str(row.get("nePk") or row.get("nepk") or "") for row in current_rows
+        if str(row.get("locationName") or "") == f"{ctx.code}{GTWAN_SUFFIX}"
+    }
+    missing_pks = [pk for pk in site_pks if pk not in present_pks]
+    posted_rows: list[dict[str, Any]] = []
+    if missing_pks:
+        posted_rows = _location_rows(
+            _call(io, "POST", LOCATIONS_PATH, json=missing_pks), "POST")
+    # The GET is authoritative for rows already present; the POST response
+    # supplies immediate evidence for newly requested appliance rows.
+    rows = current_rows + [row for row in posted_rows if row not in current_rows]
     names = [str(row.get("locationName") or "") for row in rows]
     gtwan = [name for name in names if name.endswith(GTWAN_SUFFIX)]
     locations: dict[str, Any] = {
         "path": LOCATIONS_PATH,
         "requested_ne_pks": site_pks,
+        "present_before": len(current_rows),
+        "missing_ne_pks": missing_pks,
+        "posted_ne_pks": missing_pks,
+        "posted": bool(missing_pks),
+        "posted_rows": len(posted_rows),
         "row_count": len(rows),
         "location_names": names,
         "gtwan_rows": len(gtwan),
@@ -720,7 +740,8 @@ def _execute_summary(detail: Any) -> str:
         parts.append("association: already associated (no write)")
     if locations["row_count"]:
         parts.append(
-            f"locations: {locations['row_count']} row(s) "
+            f"locations: {locations['row_count']} present, "
+            f"{locations['posted_rows']} posted "
             f"({locations['gtwan_rows']} x {locations['gtwan_location']})"
         )
     else:

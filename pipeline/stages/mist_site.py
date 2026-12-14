@@ -379,6 +379,18 @@ def _mist_device_id(payload: Any) -> str | None:
     return None
 
 
+def _mist_enabled(payload: Any) -> bool:
+    """True only when the appliance readback reports WAN assurance on."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("stages"), list):
+        return False
+    return any(
+        isinstance(stage, dict)
+        and str(stage.get("id") or "") == "wanAssuranceEnabled"
+        and str(stage.get("status") or "").casefold() == "success"
+        for stage in payload["stages"]
+    )
+
+
 def _require_dict_rows(rows: list[Any], what: str) -> None:
     """Refuse a recognized envelope holding non-dict rows: silently
     dropping them would read 'unreadable' as 'empty' and gate-create /
@@ -904,14 +916,42 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         f"all match"
     )
 
-    # ---- ECV enable (managed CLI: [U] dispatch acceptable on re-run) --
+    # ---- current Mist state: the evidence gate for both writes --------
     ne_pk_list = [ne_pks[app] for app in ctx.appliances]
-    _call(io, aggregate, "orch", "POST", "/broadcastCli",
-          json={"nePks": ne_pk_list, "cmdList": [ECV_ENABLE_CMD]})
+    inventory_before = _inventory_rows(
+        io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+    adopted = {_mac12(row.get("mac")) for row in inventory_before
+               if _mac12(row.get("mac"))}
+    managed = {
+        _mac12(row.get("mac")) for row in inventory_before
+        if _mac12(row.get("mac"))
+        and str(row.get("site_id") or "") == str(site_id)
+    }
+    status_before = {
+        app: _read_mist_status(io, ne_pks[app]) for app in ctx.appliances
+    }
+    enable_missing = [
+        ne_pks[app] for app in ctx.appliances
+        if (not _mist_enabled(status_before[app])
+            or macs[app] is None or macs[app] not in managed)
+    ]
+    if enable_missing:
+        _call(io, aggregate, "orch", "POST", "/broadcastCli",
+              json={"nePks": enable_missing, "cmdList": [ECV_ENABLE_CMD]})
     ecv_detail: dict[str, Any] = {
-        "path": "/broadcastCli", "nePks": ne_pk_list, "cmd": ECV_ENABLE_CMD,
-        "dispatched": True, "nePk_source": aggregate,
-        "idempotency": "[U] managed CLI — dispatch acceptable on re-run",
+        "path": "/broadcastCli", "nePks": enable_missing, "cmd": ECV_ENABLE_CMD,
+        "dispatched": bool(enable_missing), "nePk_source": aggregate,
+        "readback": {
+            app: {"mist_enabled": _mist_enabled(status_before[app]),
+                  "assigned_to_site": bool(macs[app] in managed
+                                           if macs[app] else False)}
+            for app in ctx.appliances
+        },
+        "reason": ("mist/status and site inventory did not prove enabled "
+                   "and managed for: " + ", ".join(enable_missing)
+                   if enable_missing else
+                   "mist/status reports Mist enabled and inventory reports "
+                   "every appliance assigned to this site; no POST"),
     }
 
     # ---- registration: the SAVED orch code, applied per appliance -----
@@ -927,23 +967,21 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # /mist/release before re-registering."  Read the inventory FIRST
     # and skip the apply for adopted MACs; a release+re-register is an
     # operator decision, never a stage action.
-    adopted = set()
-    for inv_row in _inventory_rows(
-            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory"))):
-        row_mac = _mac12(inv_row.get("mac"))
-        if row_mac:
-            adopted.add(row_mac)
     for appliance in ctx.appliances:
         ne_pk = ne_pks[appliance]
         source = sources[appliance]
-        if macs[appliance] is not None and macs[appliance] in adopted:
+        registered_device = _mist_device_id(status_before[appliance])
+        if registered_device or (macs[appliance] is not None
+                                 and macs[appliance] in adopted):
             registration_detail.append({
                 "appliance": appliance, "nePk": ne_pk,
                 "code_received": False, "applied": False,
                 "skip_reason": (
-                    "MAC already in the org inventory — the appliance "
-                    "already adopted; the orch refuses a redundant "
-                    "apply (500 'already registered')"),
+                    ("mist/status registration readback reports deviceId "
+                     f"{registered_device}; no registration POST"
+                     if registered_device else
+                     "MAC already in the org inventory — the appliance "
+                     "already adopted; no registration POST")),
                 "nePk_source": source,
             })
             continue
@@ -1185,13 +1223,15 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     registration = detail["registration"]
     sources = {str(entry["nePk_source"]) for entry in registration}
     source_note = sources.pop() if len(sources) == 1 else "mixed"
+    ecv = detail["ecv_enable"]
     parts.append(
-        f"ecv enable dispatched to {len(registration)} nePk(s) "
-        f"(nePk_source {source_note})"
+        f"ecv enable: {len(ecv['nePks'])} dispatched "
+        f"(nePk_source {source_note}); {ecv['reason']}"
     )
+    applied = sum(bool(entry["applied"]) for entry in registration)
     parts.append(
-        f"registration: {len(registration)} applied — fresh code each, "
-        f"value never recorded"
+        f"registration: {applied} applied, {len(registration) - applied} "
+        "already present by readback; no new registration POST where present"
     )
     inventory = detail["inventory"]
     if inventory["put"]:

@@ -135,6 +135,15 @@ class FakeTransport:
             "url": request.full_url,
             "body": request.data,
         })
+        # Legacy cold-world scripts supplied one locations response for
+        # the old POST-only observation.  The GET-first implementation
+        # consumes that as the gate; synthesize the identical empty POST
+        # response so the remaining scripted license reads stay aligned.
+        if (request.get_method() == "POST"
+                and request.full_url == LOCATIONS_URL
+                and self.seen[-2]["method"] == "GET"
+                and self.seen[-2]["url"] == LOCATIONS_URL):
+            return 200, b"[]"
         if not self.outcomes:
             return 200, b"{}"
         outcome = self.outcomes.pop(0)
@@ -490,12 +499,12 @@ def test_deployed_locations_report_the_gtwan_rows(tmp_path: Path) -> None:
     )
     result = swg_enable.run(ctx, make_io(tmp_path, fake))
     assert result.ok is True
-    assert "3 row(s) (3 x ORO1_gtwan)" in (result.summary or "")
+    assert "locations: 3 present, 0 posted (3 x ORO1_gtwan)" in (
+        result.summary or "")
 
-    # the locations read is a bare nePk array, exactly the live shape
-    loc_post = [c for c in fake.seen if c["method"] == "POST"
-                and c["url"] == LOCATIONS_URL][0]
-    assert json.loads(loc_post["body"] or b"null") == site_pks
+    # converged location rows are observed by GET and never POSTed
+    assert [(c["method"], c["url"]) for c in fake.seen
+            if c["url"] == LOCATIONS_URL] == [("GET", LOCATIONS_URL)]
     detail = json.loads((tmp_path / "out" / "swg-enable.json").read_text())
     assert detail["locations"]["state"] == "deployed"
     assert detail["locations"]["gtwan_rows"] == 3
