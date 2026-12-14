@@ -29,7 +29,7 @@ class Eve:
         self.log.append("eve.read")
         return self.lab
 
-    def process_survivors(self, stem, lab_uuid):
+    def process_survivors(self, stem, lab_uuid, name_stem=""):
         self.log.append("eve.read-processes")
         return list(self.survivors)
     def stop_node_process(self, pid):
@@ -91,6 +91,8 @@ class Orch:
         self.group_rows = [{"id": "22.Network", "name": "Test"}]
         self.preconfig_rows = []
         self.queued = set()
+        self.discovered_rows = []
+        self.denied_rows = []
 
     def appliances(self):
         self.log.append("orch.read-appliances")
@@ -105,6 +107,20 @@ class Orch:
     def preconfigs(self):
         self.log.append("orch.read-preconfigs")
         return list(self.preconfig_rows)
+    def discovered(self):
+        self.log.append("orch.read-discovered")
+        return list(self.discovered_rows)
+    def denied(self):
+        self.log.append("orch.read-denied")
+        return list(self.denied_rows)
+    def deny(self, row_id):
+        self.log.append(f"orch.deny:{row_id}")
+        rows = [row for row in self.discovered_rows
+                if str(row.get("id") or "") == str(row_id)]
+        self.discovered_rows = [row for row in self.discovered_rows
+                                if str(row.get("id") or "") != str(row_id)]
+        self.denied_rows.extend(rows)
+        return {"ok": True}
 
     def delete_appliance(self, portal):
         self.log.append("orch.delete-appliance")
@@ -165,7 +181,8 @@ def ownership(group="22.Network"):
 
 
 def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
-         orch=None, clock=None):
+         orch=None, clock=None, quiet=0.0, quiet_interval=1.0,
+         quiet_budget=10.0):
     log = []
     sites = tmp_path / "sites"
     sites.mkdir()
@@ -175,10 +192,16 @@ def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
     }))
     eve = eve or Eve(log)
     mist, orch, app = Mist(log), (orch or Orch(log)), App(log)
-    now = clock or (lambda: 1000.0)
+    clock_state = {"t": 1000.0}
+    now = clock or (lambda: clock_state["t"])
+    sleep = ((lambda _: None) if clock else
+             (lambda delay: clock_state.__setitem__("t", clock_state["t"] + delay)))
     service = DecommissionService(tmp_path, Adapters(eve, mist, orch, app),
-                                  now=now, sleep=lambda _: None,
-                                  orch_poll_interval=0, orch_poll_budget=10)
+                                  now=now, sleep=sleep,
+                                  orch_poll_interval=0, orch_poll_budget=10,
+                                  discovery_quiet_seconds=quiet,
+                                  discovery_poll_interval=quiet_interval,
+                                  discovery_poll_budget=quiet_budget)
     return service, log, eve, mist, orch, app
 
 
@@ -234,6 +257,149 @@ def test_verified_order_and_record_last(tmp_path):
     assert log.index("mist.delete-site") < log.index("app.delete")
     between = log[log.index("orch.delete-appliance") + 1:log.index("orch.delete-group")]
     assert between.count("orch.read-appliances") >= 2
+
+
+def discovery(row_id="disc-1", serial="SERIAL-1", tag="TST1-EC01"):
+    return {"id": row_id, "applianceInfo": {"serial": serial, "site": tag},
+            "hostName": "silverpeak-deadbeef", "nePk": "22.NE"}
+
+
+def test_resurrecting_discovered_row_is_denied_not_deleted(tmp_path):
+    """The portal re-pushes a deleted registration with a NEW id, same serial.
+
+    Live 2026-12-14 (ACC1/CYC7): ``DELETE /appliance/discovered/delete`` answers
+    200 and the row reappears minutes later with a new row id and the same
+    serial, so a delete loop can never converge.  The code must deny (the
+    persistent wall) and must never chase the resurrection with more deletes.
+    """
+
+    class ResurrectingOrch(Orch):
+        def __init__(self):
+            super().__init__([])
+            self.reappearances = 0
+
+        def delete_appliance(self, portal):
+            self.reappearances += 1
+            self.discovered_rows.append(discovery(f"resurrected-{self.reappearances}"))
+            return super().delete_appliance(portal)
+
+    orch = ResurrectingOrch()
+    orch.discovered_rows = [discovery()]
+    service, log, *_ = make(tmp_path, evidence=ownership(), orch=orch)
+    orch.log = log
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert "orch.deny:disc-1" in log
+    assert "orch.deny:resurrected-1" in log
+    # One delete for the recorded managed appliance; the resurrection is
+    # walled by a deny, never chased with another delete.
+    assert log.count("orch.delete-appliance") == 1
+    assert job["planes"]["orchestrator"]["verification_readback"]["discovered"] == []
+
+
+def test_deny_happens_before_managed_appliance_delete_and_is_verified(tmp_path):
+    orch = Orch([])
+    orch.discovered_rows = [discovery()]
+    service, log, *_ = make(tmp_path, evidence=ownership(), orch=orch)
+    orch.log = log
+    assert run_confirmed(service)["status"] == "done"
+    deny = log.index("orch.deny:disc-1")
+    assert deny < log.index("orch.read-discovered", deny) < log.index("orch.read-denied", deny)
+    assert log.index("orch.read-denied", deny) < log.index("orch.delete-appliance")
+
+
+def test_already_denied_row_is_left_alone(tmp_path):
+    orch = Orch([])
+    orch.denied_rows = [discovery()]
+    service, log, *_ = make(tmp_path, evidence=ownership(), orch=orch)
+    orch.log = log
+    assert run_confirmed(service)["status"] == "done"
+    assert not any(entry.startswith("orch.deny:") for entry in log)
+
+
+def test_discovered_row_without_id_refuses_in_preview(tmp_path):
+    orch = Orch([])
+    orch.discovered_rows = [discovery(row_id="")]
+    service, *_ = make(tmp_path, evidence=ownership(), orch=orch)
+    reasons = [row["reason"] for row in service.preview("TST1")["refusals"]]
+    assert "unproven ownership: discovered appliance 'SERIAL-1' carries no row id — the deny wall needs it" in reasons
+
+
+def test_lowercase_eve_node_survivor_is_matched_by_name_stem():
+    rows = [{"pid": 7, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst1-ecv01"]},
+            {"pid": 8, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst10-ecv01"]}]
+    assert _eve_process_survivors(rows, "TST1", "", 999,
+                                  ("Test-Taylor",)) == [{"pid": 7, "name": "tst1-ecv01"}]
+
+
+def test_report_contains_ordered_teardown_steps(tmp_path):
+    service, *_ = make(tmp_path, evidence=ownership())
+    job = run_confirmed(service)
+    steps = job["teardown_steps"]
+    assert [int(step["order"]) for step in steps] == sorted(int(step["order"]) for step in steps)
+    by_id = {step["id"]: step for step in steps}
+    assert int(by_id["eve-processes"]["order"]) < int(by_id["eve-runtime"]["order"])
+    assert int(by_id["orch-deny"]["order"]) < int(by_id["orch-appliances"]["order"])
+    # Every step reports an outcome; a step that ran is "done", a step whose
+    # target was proven absent says so instead of claiming work.
+    assert all(step["outcome"].startswith(("done", "skipped"))
+               for step in steps)
+    assert by_id["eve-processes"]["outcome"] == "done"
+    assert by_id["orch-deny"]["outcome"] == "done"
+
+
+def test_absent_plane_steps_are_reported_as_skipped(tmp_path):
+    """A proven-absent plane must not claim its teardown steps ran."""
+    service, log, _, _, _, _ = _partial_service(tmp_path)
+    job = run_confirmed(service)
+    outcomes = {step["id"]: step["outcome"] for step in job["teardown_steps"]}
+    for step_id in ("mist-unassign", "mist-inventory", "mist-site",
+                    "mist-templates", "orch-appliances", "orch-group"):
+        assert outcomes[step_id] == "skipped: absent (verified live)", step_id
+    assert outcomes["eve-processes"] == "done"      # EVE evidence exists
+
+
+def test_quiet_window_needs_a_full_window_without_new_rows(tmp_path):
+    class LateOrch(Orch):
+        def __init__(self):
+            super().__init__([])
+            self.discovery_reads = 0
+        def discovered(self):
+            self.discovery_reads += 1
+            if self.discovery_reads == 3:
+                self.discovered_rows = [discovery("late-1")]
+            return super().discovered()
+
+    orch = LateOrch()
+    service, log, *_ = make(tmp_path, evidence=ownership(), orch=orch,
+                            quiet=2, quiet_interval=1, quiet_budget=10)
+    orch.log = log
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert "orch.deny:late-1" in log
+    assert job["planes"]["orchestrator"]["late_denials"][0]["id"] == "late-1"
+
+
+def test_quiet_window_budget_failure_names_recurring_row(tmp_path):
+    class RecurringOrch(Orch):
+        def __init__(self):
+            super().__init__([])
+            self.discovery_reads = 0
+        def discovered(self):
+            self.discovery_reads += 1
+            if self.discovery_reads >= 3 and not self.discovered_rows:
+                self.discovered_rows = [discovery(f"repeat-{self.discovery_reads}")]
+            return super().discovered()
+
+    orch = RecurringOrch()
+    service, _, *_ = make(tmp_path, evidence=ownership(), orch=orch,
+                           quiet=5, quiet_interval=1, quiet_budget=2)
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert "quiet window budget expired" in job["planes"]["orchestrator"]["error"]
+    assert "repeat-" in job["planes"]["orchestrator"]["error"]
 
 
 def test_protected_name_and_group_both_report_matching_rules(tmp_path):
@@ -575,6 +741,7 @@ def test_recorded_portal_identity_makes_preview_readable_and_decommission_run(tm
         "orchestrator": "readable", "site_builder": "readable"}
     assert preview["planes"]["orchestrator"]["appliances"] == [
         {"name": "ec01", "nePk": "22.NE", "portal_object_id": "portal-1",
+         "serial": "001BBC463399", "tag": "Test-EC01",
          "group_id": "22.Network"}]
 
     job = service.start("TST1", "TST1", actor="tester", background=False)
@@ -585,7 +752,7 @@ def test_recorded_portal_identity_makes_preview_readable_and_decommission_run(tm
     assert "app.delete" in log
 
 
-def test_shared_group_with_a_genuinely_foreign_appliance_still_refuses(tmp_path):
+def test_shared_group_refusal_names_the_foreign_appliances(tmp_path):
     """AC3's negative half: the gate is not loosened.
 
     A live appliance in the same group that the build record does not own
@@ -599,7 +766,9 @@ def test_shared_group_with_a_genuinely_foreign_appliance_still_refuses(tmp_path)
 
     preview = service.preview("TST1")
     reasons = [row["reason"] for row in preview["refusals"]]
-    assert "shared group: live group contains appliances not recorded for this site" in reasons
+    reason = next(reason for reason in reasons if reason.startswith(
+        "shared group: live group contains appliances not recorded for this site"))
+    assert "23.NE" in reason and "Foreign-EC01" in reason
     with pytest.raises(PermissionError):
         service.start("TST1", "TST1", actor="tester", background=False)
     assert not any("delete" in entry for entry in log)

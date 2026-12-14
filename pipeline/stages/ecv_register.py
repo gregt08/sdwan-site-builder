@@ -1299,6 +1299,7 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                 f"undecommissionable"
             )
         entry["portalObjectId"] = portal_id
+        entry["serial"] = _tree_field(tree_row, "serial")
         entry["groupId"] = _tree_field(tree_row, "groupId", "group_id")
         entry["readback"] = {
             "hostName": observed_host,
@@ -1309,6 +1310,7 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                                 if ecos_pin else None),
             "regionName": expected_region,
             "portalObjectId": portal_id,
+            "serial": _tree_field(tree_row, "serial"),
         }
         detail["appliances"].append(entry)
     return detail

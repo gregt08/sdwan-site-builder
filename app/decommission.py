@@ -30,6 +30,29 @@ PROTECTED_GROUPS = frozenset({
     "0.Network",
 })
 PLANE_ORDER = ("eve", "orchestrator", "mist", "site_builder")
+#: Per-step absence flags for planes that prove absence STRAND by strand
+#: (the orchestrator carries no plane-level ``absence`` key).
+STEP_ABSENCE_FLAGS = {
+    "orch-appliances": "appliances_absence",
+    "orch-group": "group_absence",
+    "orch-preconfigs": "preconfigs_absence",
+}
+TEARDOWN_STEPS: tuple[dict[str, str], ...] = (
+    {"id": "eve-processes", "order": "1", "plane": "eve", "step": "stop EVE node processes and verify zero survivors", "why": "running VMs can re-register after their runtime directory is removed"},
+    {"id": "eve-mounts", "order": "2", "plane": "eve", "step": "unmount the runtime tree deepest-first", "why": "mounted runtime paths must be released before removal"},
+    {"id": "eve-lab", "order": "3", "plane": "eve", "step": "remove the EVE lab file", "why": "the lab definition is removed only after its processes and mounts are gone"},
+    {"id": "eve-runtime", "order": "4", "plane": "eve", "step": "remove the EVE runtime directory", "why": "runtime removal is last on EVE so it cannot hide surviving processes"},
+    {"id": "orch-deny", "order": "5", "plane": "orchestrator", "step": "deny discovered appliances", "why": "denial is the persistent registration wall"},
+    {"id": "orch-appliances", "order": "6", "plane": "orchestrator", "step": "delete managed appliances", "why": "remove recorded appliances from the managed tree"},
+    {"id": "orch-quiet", "order": "7", "plane": "orchestrator", "step": "observe the discovery quiet window", "why": "catch and deny registrations that arrive after teardown starts"},
+    {"id": "orch-preconfigs", "order": "8", "plane": "orchestrator", "step": "delete preconfigurations", "why": "remove site-owned bootstrap configuration"},
+    {"id": "orch-group", "order": "9", "plane": "orchestrator", "step": "delete the group", "why": "remove the now-empty site group"},
+    {"id": "mist-unassign", "order": "10", "plane": "mist", "step": "unassign Mist inventory", "why": "release devices from the site"},
+    {"id": "mist-inventory", "order": "11", "plane": "mist", "step": "delete Mist inventory", "why": "remove site-owned inventory"},
+    {"id": "mist-site", "order": "12", "plane": "mist", "step": "delete the Mist site", "why": "remove the empty site"},
+    {"id": "mist-templates", "order": "13", "plane": "mist", "step": "delete site-owned templates", "why": "remove templates after their site binding is gone"},
+    {"id": "builder-record", "order": "14", "plane": "site_builder", "step": "delete the builder record", "why": "local evidence is retained until every remote plane is complete"},
+)
 STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
 ABSENT_VERIFIED = "absent (verified live)"
@@ -57,7 +80,8 @@ def _jsonable(value: Any) -> Any:
 
 class EveAdapter(Protocol):
     def inspect(self, code: str) -> dict[str, Any] | None: ...
-    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]: ...
+    def process_survivors(self, lab_stem: str, lab_uuid: str,
+                          name_stem: str = "") -> list[dict[str, Any]]: ...
     def stop_node_process(self, pid: int) -> Any: ...
     def mounts(self, lab_uuid: str) -> list[str]: ...
     def unmount_lab(self, lab_uuid: str) -> Any: ...
@@ -80,6 +104,9 @@ class OrchAdapter(Protocol):
     def appliances(self) -> list[dict[str, Any]]: ...
     def groups(self) -> list[dict[str, Any]]: ...
     def preconfigs(self) -> list[dict[str, Any]]: ...
+    def discovered(self) -> list[dict[str, Any]]: ...
+    def denied(self) -> list[dict[str, Any]]: ...
+    def deny(self, row_id: str) -> Any: ...
     def delete_appliance(self, portal_object_id: str) -> Any: ...
     def delete_preconfig(self, preconfig_id: str) -> Any: ...
     def delete_group(self, group_id: str) -> Any: ...
@@ -132,7 +159,8 @@ def _rows(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
 
 
 def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
-                           runtime_root: str, checker_pid: int) -> list[dict[str, Any]]:
+                           runtime_root: str, checker_pid: int,
+                           name_stems: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     """Select genuine EVE processes from structured /proc evidence."""
     by_pid = {row["pid"]: row for row in proc_rows}
     excluded: set[int] = set()
@@ -147,7 +175,8 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
     matched: set[int] = set()
     wrappers: set[int] = set()
     wrapper_names: dict[int, str] = {}
-    target_prefix = f"{lab_stem}-"
+    target_prefixes = tuple(f"{stem}-".lower() for stem in
+                            (lab_stem, *name_stems) if stem)
     for row in proc_rows:
         pid = row["pid"]
         if pid in excluded:
@@ -157,7 +186,9 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
         if wrapper:
             for index, arg in enumerate(argv[:-1]):
                 target = argv[index + 1]
-                if arg == "-t" and target.startswith(target_prefix) and len(target) > len(target_prefix):
+                if (arg == "-t" and any(target.lower().startswith(prefix)
+                                        and len(target) > len(prefix)
+                                        for prefix in target_prefixes)):
                     wrappers.add(pid)
                     matched.add(pid)
                     wrapper_names[pid] = target
@@ -262,6 +293,18 @@ class HttpOrchAdapter:
                     "/gms/appliance/preconfiguration"),
                     ("preconfigurations", "preconfigs", "data", "rows"))
 
+    def discovered(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "orch", "GET",
+                    "/appliance/discovered"), ("appliances", "data", "rows"))
+
+    def denied(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "orch", "GET",
+                    "/appliance/denied"), ("appliances", "data", "rows"))
+
+    def deny(self, row_id: str) -> Any:
+        return self.http.call("decommission", "orch", "POST",
+                              "/appliance/discovered/deny", params={"id": row_id})
+
     def delete_appliance(self, portal_object_id: str) -> Any:
         try:
             return self.http.call("decommission", "orch", "DELETE",
@@ -327,7 +370,8 @@ class SshEveAdapter:
                 "nodes": [{"id": n.get("id"), "name": n.get("name"),
                            "uuid": n.get("uuid")} for n in root.iter("node")]}
 
-    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]:
+    def process_survivors(self, lab_stem: str, lab_uuid: str,
+                          name_stem: str = "") -> list[dict[str, Any]]:
         if (not _SAFE_ID.fullmatch(lab_stem) or
                 (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
             raise ValueError("unsafe EVE lab identity")
@@ -360,7 +404,8 @@ class SshEveAdapter:
             proc_rows.append({"pid": int(fields[0]), "ppid": int(fields[1]),
                               "cwd": cwd, "argv": argv, "name": name})
         root = f"{self.TMP}/{lab_uuid}" if lab_uuid else ""
-        return _eve_process_survivors(proc_rows, lab_stem, root, checker_pid)
+        return _eve_process_survivors(proc_rows, lab_stem, root, checker_pid,
+                                      (name_stem,) if name_stem else ())
 
     def stop_node_process(self, pid: int) -> Any:
         if not isinstance(pid, int) or pid <= 1:
@@ -446,10 +491,16 @@ class DecommissionService:
                  *, now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
                  orch_poll_interval: float = 10.0,
-                 orch_poll_budget: float = 600.0):
+                 orch_poll_budget: float = 600.0,
+                 discovery_quiet_seconds: float = 90.0,
+                 discovery_poll_interval: float = 10.0,
+                 discovery_poll_budget: float = 300.0):
         self.data_root, self.adapters = Path(data_root), adapters
         self.now, self.sleep = now, sleep
         self.orch_poll_interval, self.orch_poll_budget = orch_poll_interval, orch_poll_budget
+        self.discovery_quiet_seconds = discovery_quiet_seconds
+        self.discovery_poll_interval = discovery_poll_interval
+        self.discovery_poll_budget = discovery_poll_budget
         self._previews: dict[str, dict[str, Any]] = {}
         self._locks: dict[str, threading.Lock] = {}
 
@@ -552,6 +603,8 @@ class DecommissionService:
                                          joined.get("portalObjectId") or
                                          joined.get("portal_object_id") or
                                          ""),
+                    "serial": row.get("serial") or joined.get("serial") or
+                              (joined.get("readback") or {}).get("serial") or "",
                 })
                 normalized_apps.append(normalized)
             if grp:
@@ -670,6 +723,52 @@ class DecommissionService:
         values = [((info or {}).get("site") if isinstance(info, dict) else ""),
                   row.get("site"), row.get("name"), row.get("hostname")]
         return next((str(value) for value in values if value), "")
+
+    @staticmethod
+    def _serial(row: dict[str, Any]) -> str:
+        info = row.get("applianceInfo")
+        return str(((info or {}).get("serial") if isinstance(info, dict) else "")
+                   or row.get("serial") or "")
+
+    def _discovery_match(self, row: dict[str, Any],
+                         identities: list[dict[str, Any]], code: str) -> str | None:
+        values = {
+            "portalObjectId": self._portal_id(row),
+            "serial": self._serial(row),
+            "nePk": self._nepk(row),
+            "tag": self._appliance_tag_value(row),
+        }
+        for field, value in values.items():
+            if not value:
+                continue
+            for identity in identities:
+                candidates = {
+                    "portalObjectId": identity.get("portal_object_id"),
+                    "serial": identity.get("serial"),
+                    "nePk": identity.get("nePk"),
+                    "tag": identity.get("tag") or identity.get("name"),
+                }
+                candidate = candidates[field]
+                if candidate and str(candidate).lower() == value.lower():
+                    return field
+        tag = values["tag"].upper()
+        prefix = f"{code.upper()}-"
+        return "site-prefix" if tag.startswith(prefix) and len(tag) > len(prefix) else None
+
+    def _discovery_report(self, row: dict[str, Any], matched_by: str) -> dict[str, Any]:
+        info = row.get("applianceInfo") if isinstance(row.get("applianceInfo"), dict) else {}
+        return {"id": str(row.get("id") or ""), "serial": self._serial(row),
+                "tag": str(info.get("site") or row.get("site") or ""),
+                "hostname": str(row.get("hostName") or row.get("hostname") or
+                                row.get("name") or ""), "matched_by": matched_by}
+
+    def _same_discovery_identity(self, left: dict[str, Any],
+                                 right: dict[str, Any]) -> bool:
+        pairs = ((self._portal_id(left), self._portal_id(right)),
+                 (self._serial(left), self._serial(right)),
+                 (self._nepk(left), self._nepk(right)),
+                 (self._appliance_tag_value(left), self._appliance_tag_value(right)))
+        return any(a and b and a.lower() == b.lower() for a, b in pairs)
 
     def preview(self, code: str, *, actor: str = "unknown") -> dict[str, Any]:
         manifest = self._manifest(code)
@@ -798,9 +897,15 @@ class DecommissionService:
         groups = read("orchestrator", name, self.adapters.orchestrator.groups)
         preconfig_rows = read("orchestrator", name,
                               self.adapters.orchestrator.preconfigs)
+        discovered_rows = read("orchestrator", name,
+                               self.adapters.orchestrator.discovered)
+        denied_rows = read("orchestrator", name,
+                           self.adapters.orchestrator.denied)
         appliances = appliances if isinstance(appliances, list) else []
         groups = groups if isinstance(groups, list) else []
         preconfig_rows = preconfig_rows if isinstance(preconfig_rows, list) else []
+        discovered_rows = discovered_rows if isinstance(discovered_rows, list) else []
+        denied_rows = denied_rows if isinstance(denied_rows, list) else []
         ev_orch = evidence.get("orchestrator") or {}
         group_id = self._group_id({"id": ev_orch.get("group_id")})
         group_name = str(ev_orch.get("group_name") or "")
@@ -868,6 +973,8 @@ class DecommissionService:
                        "unproven ownership: live nePk/group disagrees with build record")
             recorded_apps.append({"name": item.get("name") or item.get("appliance"),
                                   "nePk": nepk, "portal_object_id": portal,
+                                  "serial": str(item.get("serial") or ""),
+                                  "tag": str(item.get("tag") or item.get("name") or ""),
                                   "group_id": group_id})
         appliances_absence = None
         appliances_absence_readback = None
@@ -889,8 +996,26 @@ class DecommissionService:
         # ids are missing"); reporting every live member as foreign on top
         # of that would bury the real gap (card t_61afb1c0).
         if foreign and recorded_apps and "orchestrator" not in unreadable:
+            descriptions = ", ".join(
+                f"{self._nepk(row) or self._portal_id(row)} "
+                f"({row.get('hostName') or row.get('hostname') or row.get('name') or ''})"
+                for row in foreign)
             refuse("orchestrator", group_id,
-                   "shared group: live group contains appliances not recorded for this site")
+                   "shared group: live group contains appliances not recorded for this site: "
+                   + descriptions)
+
+        discovered = []
+        denied = []
+        for rows, output in ((discovered_rows, discovered), (denied_rows, denied)):
+            for row in rows:
+                matched_by = self._discovery_match(row, recorded_apps, code)
+                if matched_by:
+                    output.append(self._discovery_report(row, matched_by))
+        for row in discovered:
+            if not row["id"]:
+                identity = row["serial"] or row["tag"]
+                refuse("orchestrator", identity,
+                       f"unproven ownership: discovered appliance '{identity}' carries no row id — the deny wall needs it")
 
         preconfigs = []
         recorded_preconfigs = evidence.get("preconfigs") or []
@@ -951,6 +1076,8 @@ class DecommissionService:
                                  "group_identified_by": group_identified_by,
                                  "group_present": any(self._group_id(r) == group_id for r in groups),
                                  "appliances": recorded_apps,
+                                 "discovered": discovered,
+                                 "denied": denied,
                                  "preconfigs": preconfigs,
                                  "group_absence": group_absence,
                                  "appliances_absence": appliances_absence,
@@ -1013,6 +1140,8 @@ class DecommissionService:
                    "planes": {p: {"state": "pending", "attempts": 0,
                                    "before_count": None, "after_count": None}
                               for p in PLANE_ORDER}, "events": []}
+            job["teardown_steps"] = [{**step, "outcome": "pending"}
+                                     for step in TEARDOWN_STEPS]
             self._save(job)
         # The job-local audit begins with the exact preview that authorized
         # it.  Neither this record nor later call records is ever rewritten.
@@ -1053,6 +1182,83 @@ class DecommissionService:
                      started_at=started, ok=True, response=_jsonable(response))
         return response
 
+    def _step(self, job: dict[str, Any], step_id: str, outcome: str) -> None:
+        for step in job.get("teardown_steps", []):
+            if step.get("id") == step_id:
+                step["outcome"] = outcome
+                self._save(job)
+                return
+
+    def _owned_discovery(self, rows: list[dict[str, Any]], target: dict[str, Any],
+                         code: str) -> list[tuple[dict[str, Any], str]]:
+        return [(row, matched) for row in rows
+                if (matched := self._discovery_match(
+                    row, list(target.get("appliances") or []), code))]
+
+    def _deny_discovered(self, job: dict[str, Any], rows: list[dict[str, Any]],
+                         *, late: bool = False) -> list[dict[str, Any]]:
+        plane, code = "orchestrator", job["code"]
+        target = job["preview"]["planes"][plane]
+        denied_now: list[dict[str, Any]] = []
+        for row, matched_by in self._owned_discovery(rows, target, code):
+            row_id = str(row.get("id") or "")
+            report = self._discovery_report(row, matched_by)
+            if not row_id:
+                identity = report["serial"] or report["tag"]
+                raise RuntimeError(f"discovered appliance '{identity}' carries no row id — the deny wall needs it")
+            self._call(job, plane, "deny-discovered",
+                       self.adapters.orchestrator.deny, row_id)
+            deadline = self.now() + self.discovery_poll_budget
+            while True:
+                current = self._call(job, plane, "verify-discovered-left",
+                                     self.adapters.orchestrator.discovered)
+                if not any(str(item.get("id") or "") == row_id for item in current):
+                    break
+                if self.now() >= deadline:
+                    raise RuntimeError(f"discovered row {row_id} remained after deny")
+                self.sleep(self.discovery_poll_interval)
+            # The denied wall is an ASYNC materialisation on the orchestrator's
+            # own poll cycle: settle the read instead of failing a deny that
+            # has already taken effect (a single-shot read here fails a run
+            # that is seconds from green).
+            while True:
+                denied_rows = self._call(job, plane, "verify-denied-wall",
+                                         self.adapters.orchestrator.denied)
+                if any(self._same_discovery_identity(row, denied)
+                       for denied in denied_rows):
+                    break
+                if self.now() >= deadline:
+                    raise RuntimeError(
+                        f"denied wall was not observed for discovered row {row_id}")
+                self.sleep(self.discovery_poll_interval)
+            # Never delete a denied row: deletion discards the persistent wall
+            # and permits the appliance to register into discovery again.
+            denied_now.append(report)
+        if late:
+            job["planes"][plane].setdefault("late_denials", []).extend(denied_now)
+        return denied_now
+
+    def _discovery_quiet_window(self, job: dict[str, Any]) -> None:
+        plane, code = "orchestrator", job["code"]
+        target = job["preview"]["planes"][plane]
+        started = quiet_since = self.now()
+        recurring: list[str] = []
+        while True:
+            rows = self._call(job, plane, "poll-discovered-quiet",
+                              self.adapters.orchestrator.discovered)
+            owned = self._owned_discovery(rows, target, code)
+            if owned:
+                recurring.extend(str(row.get("id") or self._serial(row) or
+                                     self._appliance_tag_value(row)) for row, _ in owned)
+                self._deny_discovered(job, rows, late=True)
+                quiet_since = self.now()
+            if self.now() - quiet_since >= self.discovery_quiet_seconds:
+                return
+            if self.now() - started >= self.discovery_poll_budget:
+                raise RuntimeError("discovery quiet window budget expired; recurring rows: "
+                                   + ", ".join(recurring))
+            self.sleep(self.discovery_poll_interval)
+
     def run(self, job_id: str) -> None:
         lock = self._locks.setdefault(job_id, threading.Lock())
         if not lock.acquire(blocking=False):
@@ -1074,8 +1280,26 @@ class DecommissionService:
                     self._execute_plane(job, plane)
                     if not self._verify(job, plane):
                         raise RuntimeError(f"{plane} post-condition was not observed")
+                    for step in job.get("teardown_steps", []):
+                        if step.get("plane") == plane and step.get("outcome") == "pending":
+                            # A plane (or one of its strands) whose target was
+                            # proven absent never ran its steps: report that
+                            # honestly instead of claiming work the code did not do.
+                            target = job["preview"]["planes"][plane]
+                            absent = (target.get("absence") == ABSENT_VERIFIED or
+                                      target.get(STEP_ABSENCE_FLAGS.get(
+                                          str(step["id"]), "")) == ABSENT_VERIFIED)
+                            self._step(job, str(step["id"]),
+                                       "skipped: absent (verified live)" if absent
+                                       else "done")
                 except Exception as exc:  # noqa: BLE001 - persist and stop
                     state["state"], state["error"] = "failed", scrub(str(exc))
+                    pending_step = next((step for step in job.get("teardown_steps", [])
+                                         if step.get("plane") == plane
+                                         and step.get("outcome") == "pending"), None)
+                    if pending_step:
+                        self._step(job, str(pending_step["id"]),
+                                   f"failed: {state['error']}")
                     state["finished_at"] = utcnow()
                     job["status"], job["updated_at"] = "failed", utcnow()
                     self._append(job, "plane_failed", plane=plane, error=state["error"])
@@ -1096,12 +1320,13 @@ class DecommissionService:
         if plane == "eve":
             target = preview["planes"][plane]
             lab_uuid = str(target.get("lab_uuid") or "")
+            name_stem = str(preview.get("site_name") or "")
             if target.get("absence") == ABSENT_VERIFIED:
                 live = self._call(job, plane, "reverify-lab-absence-before-write",
                                   self.adapters.eve.inspect, code)
                 survivors = self._call(job, plane,
                     "reverify-process-absence-before-write",
-                    self.adapters.eve.process_survivors, code, "")
+                    self.adapters.eve.process_survivors, code, "", name_stem)
                 state["before_count"] = int(live is not None) + len(survivors)
                 state["absence_readback"] = {
                     "lab_file_absent": live is None, "processes": survivors,
@@ -1117,7 +1342,8 @@ class DecommissionService:
                               self.adapters.eve.inspect, code)
             state["before_count"] = int(live is not None)
             survivors = self._call(job, plane, "read-process-survivors-before",
-                                   self.adapters.eve.process_survivors, code, lab_uuid)
+                                   self.adapters.eve.process_survivors, code, lab_uuid,
+                                   name_stem)
             state["processes_before"] = survivors
             state["process_count_before"] = len(survivors)
             state["before_count"] += len(survivors)
@@ -1125,13 +1351,15 @@ class DecommissionService:
                 self._call(job, plane, "stop-node-process",
                            self.adapters.eve.stop_node_process, int(row["pid"]))
             after_stop = self._call(job, plane, "read-process-survivors-after-stop",
-                                    self.adapters.eve.process_survivors, code, lab_uuid)
+                                    self.adapters.eve.process_survivors, code, lab_uuid,
+                                    name_stem)
             state["processes_after"] = after_stop
             state["process_count_after"] = len(after_stop)
             if after_stop:
                 raise RuntimeError("EVE qemu processes still alive after TERM/KILL: " +
                                    ", ".join(str(r.get("name") or r.get("pid"))
                                              for r in after_stop))
+            self._step(job, "eve-processes", "done")
             state["mounts_before"] = self._call(job, plane, "read-mounts-before",
                                                  self.adapters.eve.mounts, lab_uuid)
             state["mount_count_before"] = len(state["mounts_before"])
@@ -1144,13 +1372,16 @@ class DecommissionService:
             if state["mounts_after"]:
                 raise RuntimeError("EVE mounts remain after unmount: " +
                                    ", ".join(state["mounts_after"]))
+            self._step(job, "eve-mounts", "done")
             if live is not None:
                 self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
                            code, lab_uuid)
+            self._step(job, "eve-lab", "done" if live is not None else "skipped: already absent")
             if self._call(job, plane, "read-runtime-before",
                           self.adapters.eve.runtime_exists, lab_uuid):
                 self._call(job, plane, "remove-runtime", self.adapters.eve.remove_runtime,
                            lab_uuid)
+            self._step(job, "eve-runtime", "done")
         elif plane == "mist":
             target = preview["planes"][plane]
             if target.get("absence") == ABSENT_VERIFIED:
@@ -1273,6 +1504,12 @@ class DecommissionService:
         elif plane == "orchestrator":
             target = preview["planes"][plane]
             ids = {a["portal_object_id"] for a in target["appliances"]}
+            discovered = self._call(job, plane, "read-discovered-before",
+                                    self.adapters.orchestrator.discovered)
+            self._call(job, plane, "read-denied-before",
+                       self.adapters.orchestrator.denied)
+            self._deny_discovered(job, discovered)
+            self._step(job, "orch-deny", "done")
             rows = self._call(job, plane, "read-appliances-before",
                               self.adapters.orchestrator.appliances)
             prefixes = tuple(target.get("tag_prefixes") or ())
@@ -1302,6 +1539,12 @@ class DecommissionService:
                 if self.now() >= deadline:
                     raise RuntimeError("orchestrator appliance delete queue did not drain")
                 self.sleep(self.orch_poll_interval)
+            self._step(job, "orch-appliances",
+                       "skipped: absent (verified live)"
+                       if target.get("appliances_absence") == ABSENT_VERIFIED
+                       else "done")
+            self._discovery_quiet_window(job)
+            self._step(job, "orch-quiet", "done")
 
             preconfig_results = []
             for recorded in target.get("preconfigs", []):
@@ -1337,6 +1580,10 @@ class DecommissionService:
                 if any(str(row.get("id") or "") == actual_id for row in readback):
                     raise RuntimeError(f"preconfig {actual_id} remained after delete")
                 result["delete_outcome"] = "deleted_confirmed"
+            self._step(job, "orch-preconfigs",
+                       "skipped: absent (verified live)"
+                       if target.get("preconfigs_absence") == ABSENT_VERIFIED
+                       else "done")
             if target.get("preconfigs_absence") == ABSENT_VERIFIED:
                 preconfig_rows = self._call(job, plane,
                     "reverify-preconfigs-absence-before-write",
@@ -1371,6 +1618,10 @@ class DecommissionService:
             elif any(self._group_id(g) == target["group_id"] for g in groups):
                 self._call(job, plane, "delete-group", self.adapters.orchestrator.delete_group,
                            target["group_id"])
+            self._step(job, "orch-group",
+                       "skipped: absent (verified live)"
+                       if target.get("group_absence") == ABSENT_VERIFIED
+                       else "done")
         else:
             present = self._call(job, plane, "read-record-before",
                                  self.adapters.app.exists, code)
@@ -1385,7 +1636,8 @@ class DecommissionService:
             lab_absent = self._call(job, plane, "verify-lab-absent",
                                     self.adapters.eve.inspect, code) is None
             survivors = self._call(job, plane, "verify-processes-absent",
-                                   self.adapters.eve.process_survivors, code, lab_uuid)
+                                   self.adapters.eve.process_survivors, code, lab_uuid,
+                                   str(job["preview"].get("site_name") or ""))
             if target.get("absence") == ABSENT_VERIFIED:
                 ok = lab_absent and not survivors
                 count = int(not lab_absent) + len(survivors)
@@ -1441,6 +1693,14 @@ class DecommissionService:
                                 self.adapters.orchestrator.groups)
             preconfigs = self._call(job, plane, "verify-preconfigs-absent",
                                     self.adapters.orchestrator.preconfigs)
+            discovered_rows = self._call(job, plane, "verify-discovered-absent",
+                                         self.adapters.orchestrator.discovered)
+            denied_rows = self._call(job, plane, "verify-denied-present",
+                                     self.adapters.orchestrator.denied)
+            discovered_matches = [self._discovery_report(row, matched)
+                for row, matched in self._owned_discovery(discovered_rows, target, code)]
+            denied_matches = [self._discovery_report(row, matched)
+                for row, matched in self._owned_discovery(denied_rows, target, code)]
             if target.get("appliances_absence") == ABSENT_VERIFIED:
                 app_matches = [row for row in apps if self._site_tagged(
                     self._appliance_tag_value(row), prefixes)]
@@ -1465,11 +1725,13 @@ class DecommissionService:
                 preconfig_matches.extend(row for row in preconfigs
                     if self._site_tagged(row.get("name"), prefixes)
                     or self._site_tagged(row.get("tag"), prefixes))
-            count = len(app_matches) + len(group_matches) + len(preconfig_matches)
+            count = (len(app_matches) + len(group_matches) + len(preconfig_matches)
+                     + len(discovered_matches))
             ok = count == 0
             job["planes"][plane]["verification_readback"] = {
                 "appliances": app_matches, "groups": group_matches,
-                "preconfigs": preconfig_matches,
+                "preconfigs": preconfig_matches, "discovered": discovered_matches,
+                "denied": denied_matches,
             }
         else:
             present = self._call(job, plane, "verify-record-absent",
