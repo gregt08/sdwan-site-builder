@@ -17,16 +17,19 @@ phoned home and failed 600 s later as "no NEW vJUNOS row".
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from pipeline.stages import vex_console_apply as vca
 
+CTX = SimpleNamespace(name="Lab", code="LAB1", vex_hostname="Lab-vEX", mist_org_id="org")
 SHELL = "root@:~ # "
 OPERATIONAL = "root@lab-vex> "
 CONFIG = "root@lab-vex# "
 
 BLOB = [
-    "set system services outbound-ssh client mist device-id \"org.mac\"",
+    "set system services outbound-ssh client mist device-id \"org.020004000001\"",
     "set system services outbound-ssh client mist services netconf",
     "set system services outbound-ssh client mist secret \"x\"",
 ]
@@ -104,16 +107,18 @@ class FakeSession:
             dev.committed.extend(dev.staged)
             dev.staged = []
             self.buf += "commit complete\r\n"
-        elif line.startswith("show "):
+        elif line.startswith("run show "):
             self.buf += self._show(line)
+        elif line.startswith("show configuration"):
+            self.buf += "syntax error.\r\n"
         elif line == "exit":
             dev.mode = "operational"
 
     def _show(self, line: str) -> str:
-        if "outbound" not in line:
+        if "device-id" not in line:
             return ""
-        hits = [c for c in self.device.committed if "outbound-ssh" in c]
-        return "".join(c[len("set "):] + "\r\n" for c in hits)
+        hits = [c for c in self.device.committed if "device-id" in c]
+        return "".join(c + "\r\n" for c in hits)
 
     # -------------------------------------------------------------- reads
     def drain(self, window: float) -> str:
@@ -142,7 +147,7 @@ class FakeSession:
 @pytest.fixture(autouse=True)
 def _fast(monkeypatch):
     """The stage's live pacing (2-8 s settles) is not what is under test."""
-    for name in ("SETTLE_SHORT_S", "SETTLE_LONG_S", "SETTLE_COMMIT_S",
+    for name in ("BURST_DELAY_S", "SETTLE_SHORT_S", "SETTLE_LONG_S", "SETTLE_COMMIT_S",
                  "CONSOLE_READ_TIMEOUT_S", "CONSOLE_OPEN_RETRY_S"):
         monkeypatch.setattr(vca, name, 0.0, raising=False)
     # a POSITIVE budget: zero would skip the mode loop entirely
@@ -225,7 +230,7 @@ def test_drive_console_commits_from_a_fresh_shell_tty(monkeypatch) -> None:
     """TST2/TST3 regression: a brand-new box lands in the SHELL."""
     device = FakeDevice(mode="shell")
     wire(monkeypatch, device)
-    result = vca._drive_console(None, "h", 1, list(BLOB))
+    result = vca._drive_console(CTX, "h", 1, list(BLOB))
     assert result["committed"] is True
     assert result["config_readback"] is True
     assert result["blob_lines_applied"] == len(BLOB)
@@ -241,14 +246,14 @@ def test_drive_console_fails_when_the_box_only_ran_the_lines_in_bash(
     device = FakeDevice(mode="shell", honours_config=False)
     wire(monkeypatch, device)
     with pytest.raises(ValueError) as excinfo:
-        vca._drive_console(None, "h", 1, list(BLOB))
+        vca._drive_console(CTX, "h", 1, list(BLOB))
     assert "no outbound-ssh client" in str(excinfo.value)
 
 
 def test_each_long_secret_line_rides_its_own_session(monkeypatch) -> None:
     device = FakeDevice(mode="operational")
     opened = wire(monkeypatch, device)
-    vca._drive_console(None, "h", 1, list(BLOB))
+    vca._drive_console(CTX, "h", 1, list(BLOB))
     # purge + one session for all SHORT lines (if any) + one per long line
     # + the read-back session — the burst threshold decides the split, so it
     # is read from the stage rather than restated here.
@@ -263,5 +268,124 @@ def test_each_long_secret_line_rides_its_own_session(monkeypatch) -> None:
 def test_drive_console_leaves_the_tty_out_of_configuration(monkeypatch) -> None:
     device = FakeDevice(mode="shell")
     wire(monkeypatch, device)
-    vca._drive_console(None, "h", 1, list(BLOB))
+    vca._drive_console(CTX, "h", 1, list(BLOB))
     assert device.mode != "config", "a dangling edit buffer invites a re-paste"
+
+TARGET = "020004000001"
+OTHER = "020004000002"
+
+
+@pytest.mark.parametrize("value", ["other.020004000001", "org.invalid", "org.000000000000"])
+def test_foreign_or_bad_id_is_rejected(value):
+    with pytest.raises(ValueError) as exc:
+        vca._device_id(BLOB[0].replace("org." + TARGET, value), "org")
+    assert value not in str(exc.value)
+
+
+def test_readback_distinguishes_pending_empty_and_error():
+    assert vca._device_id(BLOB[0], "org") == TARGET
+    assert vca._device_id(BLOB[0].replace("." + TARGET, ""), "org") == ""
+    assert vca._device_id("[edit]\nroot#", "org") is None
+    for reply in ("syntax error.", BLOB[0] + "\n" + BLOB[0]):
+        with pytest.raises(ValueError):
+            vca._device_id(reply, "org")
+
+
+def test_exact_console_name(monkeypatch):
+    output = "-t OtherLab-vEX -C 1\n-t Lab-vEX -C 2\n"
+    monkeypatch.setattr(vca, "ssh_exec", lambda cmd: (0, output, ""))
+    assert vca._discover_port(CTX) == 2
+    output += "-t Lab-vEX -C 3"
+    with pytest.raises(ValueError):
+        vca._discover_port(CTX)
+
+
+class Inventory:
+    def __init__(self, rows):
+        self.rows = rows
+        self.writes = []
+
+    def call(self, stage, provider, method, path, **kwargs):
+        if method == "GET":
+            if path.endswith("/sites"):
+                return [{"name": "Lab", "id": "site"}]
+            if path.endswith("/outbound_ssh_cmd"):
+                return {"cmd": "\n".join(BLOB)}
+            assert path.endswith("/inventory")
+            return self.rows
+        self.writes.append(kwargs["json"])
+        if path.endswith("/inventory"):
+            assert kwargs["json"]["macs"] == [TARGET]
+            self.rows[-1]["site_id"] = "site"
+        else:
+            assert path.endswith(TARGET)
+            self.rows[-1].update(name="Lab-vEX", connected=True)
+
+
+def prepare(monkeypatch, committed):
+    from pipeline.stages import eve_lab
+    monkeypatch.setattr(eve_lab, "_ssh_env", lambda: ("h", "u", "k"))
+    monkeypatch.setattr(vca, "_discover_port", lambda ctx: 1)
+    monkeypatch.setattr(vca, "_ensure_managed", lambda *args: False)
+    monkeypatch.setattr(vca, "COLD_ROW_POLL_BUDGET_S", 0)
+    monkeypatch.setattr(vca, "POLL_BUDGET_S", 0)
+    device = FakeDevice()
+    device.committed = list(committed)
+    wire(monkeypatch, device)
+    return device
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_console_id_wins_over_inventory_order(monkeypatch, retry):
+    device = prepare(monkeypatch, BLOB if retry else [])
+    io = Inventory([dict(model="VJUNOS", mac=OTHER),
+                    dict(model="VJUNOS", mac="02:00:04:00:00:01")])
+    result = vca._execute(CTX, io)
+    assert result["mac"] == TARGET and len(io.writes) == 2
+    assert ("commit" in device.lines) == (not retry)
+    assert "run show configuration | display set | match device-id" in device.lines
+
+
+@pytest.mark.parametrize("rows", [
+    [dict(model="VJUNOS", mac=OTHER)],
+    [dict(model="VJUNOS", mac=TARGET)] * 2,
+    [dict(model="VJUNOS", mac=TARGET, site_id="elsewhere")],
+    [dict(model="VJUNOS", mac=TARGET, name="Other-vEX")],
+    [dict(model="EC-V", mac=TARGET)],
+])
+def test_no_mist_writes_without_unique_ownership(monkeypatch, rows):
+    prepare(monkeypatch, BLOB)
+    io = Inventory(rows)
+    with pytest.raises(ValueError):
+        vca._execute(CTX, io)
+    assert not io.writes
+
+
+def test_pending_id_does_not_claim_the_only_row(monkeypatch):
+    device = prepare(monkeypatch, [BLOB[0].replace("." + TARGET, "")])
+    io = Inventory([dict(model="VJUNOS", mac=OTHER)])
+    with pytest.raises(ValueError, match="no verified"):
+        vca._execute(CTX, io)
+    assert not io.writes and "commit" not in device.lines
+
+def test_interrupted_assignment_requires_same_console_before_rename(monkeypatch):
+    prepare(monkeypatch, BLOB)
+    io = Inventory([dict(model="VJUNOS", mac=OTHER, site_id="site")])
+    with pytest.raises(ValueError, match="differs"):
+        vca._execute(CTX, io)
+    assert not io.writes
+
+
+def test_bootstrap_id_can_settle_without_a_second_commit(monkeypatch):
+    device = prepare(monkeypatch, [BLOB[0].replace("." + TARGET, "")])
+    monkeypatch.setattr(vca, "COLD_ROW_POLL_BUDGET_S", 5)
+    monkeypatch.setattr(vca, "POLL_INTERVAL_S", 0)
+    original = vca._drive_console
+    def settle(*args):
+        result = original(*args)
+        device.committed = list(BLOB)
+        return result
+    monkeypatch.setattr(vca, "_drive_console", settle)
+    io = Inventory([dict(model="VJUNOS", mac=TARGET)])
+    assert vca._execute(CTX, io)["mac"] == TARGET
+    assert "commit" not in device.lines

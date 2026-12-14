@@ -22,18 +22,10 @@ site, NEVER the hostname pre-rename — a VJUNOS row is the box):
    then poll until it is named AND connected (``connected`` dips false for
    one redial cycle then returns true).  A row already assigned here is
    never re-assigned; a row assigned to ANOTHER site is never stolen.
-3. **claim / cold adopt:** no row for this site ->
-   - a fresh *unassigned* VJUNOS row (``site_id`` null, not named for
-     another site) is the box that already phoned home: claim it with
-     ``PUT /orgs/{org}/inventory`` ``{"op": "assign", "site_id": ...,
-     "macs": [...], "disable_auto_config": true}`` + rename + poll;
-   - otherwise the box has never joined: fetch the PER-GENERATION
-     outbound-ssh blob (``GET /orgs/{org}/ocdevices/outbound_ssh_cmd``,
-     provider ``mist`` — the Token header is injected by ``pipeline.http``
-     and this stage never reads env), purge any stale stanza, apply the
-     fresh lines with burst typing, ``commit check`` + ``commit``, then
-     poll for the NEW unassigned VJUNOS row and converge it (assign,
-     rename, poll).
+3. **claim / cold adopt:** read the committed Mist ID on the exact EVE
+   console. Only bootstrap a blank switch. Match the device-specific ID
+   against the organization's VJUNOS inventory, including on retries.
+   Inventory order, recency and the EVE interface MAC prove no ownership.
 
 Secrets (hard rules, same as ``mist_site`` / ``ecv_register``):
 
@@ -70,7 +62,7 @@ from typing import Any
 from ..ctx import BuildContext
 from . import StageIO, StageResult
 from .console_plan import is_long_line
-from .eve_start import _NAME_RE, _PORT_RE
+from .eve_start import _PORT_RE
 from .mist_site import (
     PURGE_COMMANDS,
     _find_site,
@@ -302,8 +294,7 @@ def _plan(ctx: BuildContext) -> dict[str, Any]:
                      "row assigned to another site",
         },
         "cold_path": {
-            "when": "no VJUNOS row for this site and no claimable "
-                    "unassigned row (the box never phoned home)",
+            "when": "no site switch and no committed Mist identity on the exact console",
             "blob": {
                 "method": "GET",
                 "path": f"/orgs/{ctx.mist_org_id}/ocdevices/outbound_ssh_cmd",
@@ -330,7 +321,7 @@ def _plan(ctx: BuildContext) -> dict[str, Any]:
                     "commit check", "commit",
                 ],
             },
-            "then": ("poll GET /orgs/{org}/inventory for the NEW unassigned "
+            "then": ("poll GET /orgs/{org}/inventory for the console-matched "
                      "VJUNOS row -> assign -> rename -> poll connected"),
         },
         "env_required": ["MIST_TOKEN", "MIST_ORG_ID", "EVE_HOST",
@@ -500,7 +491,9 @@ def _poll_ready(io: StageIO, ctx: BuildContext, site_id: str, mac: str,
             io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
         last = next((r for r in rows
                      if _mac12(r.get("mac")) == mac), None)
-        if last is not None and _named_for(last, ctx) and _connected(last):
+        if (last is not None and _is_vex_row(last)
+                and str(last.get("site_id") or "") == site_id
+                and _named_for(last, ctx) and _connected(last)):
             return last, attempts
         if time.monotonic() >= deadline:
             break
@@ -515,41 +508,52 @@ def _poll_ready(io: StageIO, ctx: BuildContext, site_id: str, mac: str,
     )
 
 
-def _poll_new_row(io: StageIO, ctx: BuildContext, known_macs: set[str],
-                  *, budget: float, interval: float
-                  ) -> tuple[dict[str, Any], int]:
-    """Poll for the NEW unassigned VJUNOS row the committed box phones in.
+def _device_id(reply: str, org: str) -> str | None:
+    """Return the Mist ID, '' for org-only bootstrap, None for a blank box."""
+    if _REJECT_RE.search(_gate_reply(reply)) or "more--" in reply.lower():
+        raise ValueError("Mist identity readback rejected or incomplete")
+    lines = [line.strip() for line in reply.splitlines()
+             if "outbound-ssh" in line and "device-id" in line]
+    if not lines:
+        if prompt_mode(reply) != MODE_CONFIG:
+            raise ValueError("missing or incomplete identity response")
+        if "outbound-ssh" in reply or re.search(r"(?m)^\s*set .*device-id", reply):
+            raise ValueError("unrecognized Mist identity readback")
+        return None
+    if len(lines) != 1:
+        raise ValueError("ambiguous Mist device identity")
+    match = re.fullmatch(
+        r'set system services outbound-ssh client \S+ device-id "?([^"\s]+)"?',
+        lines[0])
+    if not match:
+        raise ValueError("malformed Mist device identity")
+    if lines[0].count('"') not in (0, 2):
+        raise ValueError("incomplete Mist device identity")
+    owner, dot, suffix = match[1].partition(".")
+    if not org or owner.casefold() != org.casefold():
+        raise ValueError("switch belongs to a different Mist organization")
+    if not dot:
+        return ""
+    if not re.fullmatch(r"[0-9a-fA-F]{12}", suffix) or suffix == "000000000000":
+        raise ValueError("invalid Mist device ID suffix")
+    return suffix.lower()
 
-    ``VJUNOS + unassigned + fresh`` (MAC not seen before the console work,
-    ``site_id`` null, never named for ANOTHER site) — that row's MAC is the
-    identity for the assign/rename.
-    """
-    attempts = 0
-    deadline = time.monotonic() + budget
-    while True:
-        attempts += 1
-        rows = _inventory_rows(
-            io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
-        for row in rows:
-            if not _is_vex_row(row) or row.get("site_id"):
-                continue
-            mac = _mac12(row.get("mac"))
-            if not mac or mac in known_macs:
-                continue
-            name = _row_name(row)
-            if name and name.casefold() != ctx.vex_hostname.strip().casefold():
-                continue  # some other site's named row — never claimed
-            return row, attempts
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(interval)
-    raise ValueError(
-        f"no NEW unassigned {VEX_MODEL} row appeared in GET "
-        f"/orgs/{{org}}/inventory within {budget:.0f}s "
-        f"({attempts} poll(s)) of the console commit — the box never "
-        "phoned home (check its outbound-ssh reachability); nothing is "
-        "assigned blind"
-    )
+
+def _match_switch(rows: list[dict[str, Any]], ctx: BuildContext,
+                  site_id: str, mac: str) -> dict[str, Any] | None:
+    """The console determines the target. Check ownership on every poll."""
+    matches = [r for r in rows if _mac12(r.get("mac")) == mac]
+    if not matches:
+        return None
+    if len(matches) != 1 or not _is_vex_row(matches[0]):
+        raise ValueError("duplicate Mist identity or unexpected model")
+    row = matches[0]
+    if row.get("site_id") and str(row["site_id"]) != site_id:
+        raise ValueError("console device already belongs to another site")
+    if (_row_name(row) and not _named_for(row, ctx)
+            and _mac12(_row_name(row)) != mac):
+        raise ValueError("console device has a conflicting name")
+    return row
 
 
 # ------------------------------------------------------------ console work
@@ -668,14 +672,19 @@ def _discover_port(ctx: BuildContext) -> int:
             f"ps console-port probe failed (exit {status}) on the EVE host: "
             f"{_redact(err or out)}"
         )
+    ports = []
     for line in out.splitlines():
         name_match = _PS_NAME_RE.search(line)
         port_match = _PORT_RE.search(line)
         if not name_match or not port_match:
             continue
         name = name_match.group(1)
-        if _NAME_RE["vex"].search(name) and ctx.name.lower() in name.lower():
-            return int(port_match.group(1))
+        if name.casefold() == ctx.vex_hostname.casefold():
+            ports.append(int(port_match.group(1)))
+    if len(ports) == 1:
+        return ports[0]
+    if ports:
+        raise ValueError("multiple running consoles for the exact vEX name")
     raise ValueError(
         f"no running qemu_wrapper console line matches the vEX node "
         f"({ctx.name}-vEX, site {ctx.name!r}) in ps — the node is not "
@@ -723,7 +732,7 @@ def _root_auth_hash(env: dict[str, str] | None = None) -> str:
 
 
 def _drive_console(ctx: BuildContext, host: str, port: int,
-                   blob_lines: list[str]) -> dict[str, Any]:
+                   blob_lines: list[str] | None) -> dict[str, Any]:
     """The verified Spring/Sunnyvale recipe, session by session.
 
     Only the COLD path reaches here: an already-connected vEX is never
@@ -832,28 +841,19 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
         except Exception:  # pragma: no cover - best-effort
             pass
 
-    def _verify_committed(session: Any) -> str:
-        """Read the committed config back — a prompt is not evidence.
-
-        [Live 2026-12-13, TST2/TST3] every gate in this stage used to
-        accept a prompt as proof of a commit.  A box sitting in the
-        FreeBSD shell printed ``root@:~ #`` after each line, so the whole
-        preconfig "applied" into bash and the stage reported success while
-        the device held no configuration at all.  The stanza has to be
-        READ BACK from the committed configuration before anything else
-        is trusted.
-        """
-        _send(session, "show configuration | display set | match outbound",
+    def _read_identity(session: Any) -> str | None:
+        # _open_session enters configuration mode. "run" reads active config.
+        _send(session, "run show configuration | display set | match device-id",
               long_line=True)
         out = _expect(session, host=host, port=port, step="readback")
-        if "outbound-ssh" not in out or "device-id" not in out:
-            raise ValueError(
-                "commit was reported OK but the box's committed "
-                "configuration carries no outbound-ssh client — the lines "
-                "never reached configuration mode (console tail: "
-                f"{_redact(_gate_reply(out))[-200:]!r})"
-            )
-        return out
+        return _device_id(out, ctx.mist_org_id)
+
+    if blob_lines is None:
+        probe = _open_session()
+        try:
+            return {"device_id": _read_identity(probe)}
+        finally:
+            _close_session(probe)
 
     applied = 0
     secret_lines = 0
@@ -934,7 +934,9 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             # the commit must PROVE itself before the stage reports success
             verifier = _open_session()
             try:
-                _verify_committed(verifier)
+                identity = _read_identity(verifier)
+                if identity is None:
+                    raise ValueError("committed configuration has no outbound-ssh client")
             finally:
                 _close_session(verifier)
             return {
@@ -945,6 +947,7 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                 "secret_lines": secret_lines,
                 "committed": True,
                 "config_readback": True,
+                "device_id": identity,
                 "sessions": sessions,
                 "note": ("blob line TEXTS never recorded — counts only "
                          "(per-generation secret); long lines ride their "
@@ -1125,8 +1128,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     rows = _inventory_rows(
         io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
     vex_rows = [row for row in rows if _is_vex_row(row)]
-    known_macs = {mac for mac in (_mac12(r.get("mac")) for r in vex_rows)
-                  if mac}
     base: dict[str, Any] = {
         "site": ctx.code, "site_id": site_id, "model": VEX_MODEL,
         "target": ctx.vex_hostname, "writes": [],
@@ -1135,9 +1136,18 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     assigned = [row for row in vex_rows
                 if str(row.get("site_id") or "") == site_id]
     if assigned:
-        # Prefer the row already carrying our name; otherwise the only one.
-        row = next((r for r in assigned if _named_for(r, ctx)), assigned[0])
+        if len(assigned) != 1:
+            raise ValueError("multiple vEX devices assigned to the target site")
+        row = assigned[0]
         mac = _require_mac(row)
+        _match_switch(rows, ctx, site_id, mac)
+        if not _named_for(row, ctx):
+            # A previous run may have stopped between assignment and rename.
+            from . import eve_lab
+            host, _, _ = eve_lab._ssh_env()
+            probe = _drive_console(ctx, host, _discover_port(ctx), None)
+            if probe["device_id"] != mac:
+                raise ValueError("assigned vEX differs from console identity")
         if _named_for(row, ctx) and _connected(row):
             if _ensure_managed(io, ctx, site_id, mac):
                 return {
@@ -1215,56 +1225,48 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "box adopted elsewhere (unassign it first if it really is)"
         )
 
-    claimable = [row for row in vex_rows
-                 if not row.get("site_id")
-                 and (not _row_name(row) or _named_for(row, ctx))]
-    if claimable:
-        # The box phoned home but was never assigned: claim it — no console.
-        row = claimable[0]
-        mac = _require_mac(row)
-        detail = {**base, "mode": "claim", "mac": mac}
-        _assign(io, ctx, site_id, mac)
-        detail["writes"].append("assign")
-        _rename(io, ctx, site_id, mac)
-        detail["writes"].append("rename")
-        ready, attempts = _poll_ready(
-            io, ctx, site_id, mac,
-            budget=POLL_BUDGET_S, interval=POLL_INTERVAL_S)
-        detail["poll_attempts"] = attempts
-        if _ensure_managed(io, ctx, site_id, mac):
-            detail["writes"].append("managed")
-        detail["vex"] = {"name": _row_name(ready), "connected": True,
-                         "site_id": str(ready.get("site_id") or "")}
-        return detail
-
-    return _cold_adopt(ctx, io, site_id, known_macs, base)
-
-
-def _cold_adopt(ctx: BuildContext, io: StageIO, site_id: str,
-                known_macs: set[str], base: dict[str, Any]) -> dict[str, Any]:
-    """The never-adopted box: fresh blob -> console -> commit -> converge."""
-    # The blob is a PER-GENERATION secret: fetched here, held in locals,
-    # sent to the console, then dropped.  Never logged, never written.
-    blob = io.call(STAGE, "mist", "GET",
-                   _org_path(ctx, "/ocdevices/outbound_ssh_cmd"))
-    lines = _blob_lines(blob)
-    del blob
-
-    from . import eve_lab  # lazy: dry-run never loads the ssh transport
-
+    from . import eve_lab
     host, _user, _key_path = eve_lab._ssh_env()
     port = _discover_port(ctx)
-    console_detail = _drive_console(ctx, host, port, lines)
-    del lines
+    identity = _drive_console(ctx, host, port, None)["device_id"]
+    detail = {**base, "mode": "claim"}
+    if identity is None:
+        blob = io.call(STAGE, "mist", "GET",
+                       _org_path(ctx, "/ocdevices/outbound_ssh_cmd"))
+        if _discover_port(ctx) != port:
+            raise ValueError("vEX console changed before bootstrap")
+        console = _drive_console(ctx, host, port, _blob_lines(blob))
+        del blob
+        identity = console["device_id"]
+        detail.update(mode="cold-adopt", console=console)
 
-    row, attempts = _poll_new_row(
-        io, ctx, known_macs,
-        budget=COLD_ROW_POLL_BUDGET_S, interval=POLL_INTERVAL_S)
+    deadline = time.monotonic() + COLD_ROW_POLL_BUDGET_S
+    attempts = 0
+    while True:
+        attempts += 1
+        if identity:
+            rows = _inventory_rows(
+                io.call(STAGE, "mist", "GET", _org_path(ctx, "/inventory")))
+            if any(_is_vex_row(r) and str(r.get("site_id") or "") == site_id
+                   and _mac12(r.get("mac")) != identity for r in rows):
+                raise ValueError("another vEX appeared at the target site")
+            row = _match_switch(rows, ctx, site_id, identity)
+            if row is not None:
+                break
+        if time.monotonic() >= deadline:
+            raise ValueError("no verified console device ID matching Mist inventory; "
+                             "no switch assigned")
+        time.sleep(POLL_INTERVAL_S)
+        if not identity:
+            if _discover_port(ctx) != port:
+                raise ValueError("vEX console changed during adoption")
+            identity = _drive_console(ctx, host, port, None)["device_id"]
+
     mac = _require_mac(row)
-    detail = {**base, "mode": "cold-adopt", "mac": mac,
-              "console": console_detail, "row_poll_attempts": attempts}
-    _assign(io, ctx, site_id, mac)
-    detail["writes"].append("assign")
+    detail.update(mac=mac, row_poll_attempts=attempts)
+    if not row.get("site_id"):
+        _assign(io, ctx, site_id, mac)
+        detail["writes"].append("assign")
     _rename(io, ctx, site_id, mac)
     detail["writes"].append("rename")
     ready, ready_attempts = _poll_ready(
