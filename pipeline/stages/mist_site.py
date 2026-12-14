@@ -780,6 +780,10 @@ def _persist_device_ids(ctx: BuildContext,
     except OSError as exc:
         detail["skipped"] = f"manifest not writable: {type(exc).__name__}"
         return detail
+    # Keep the build snapshot in lockstep with the site record just written.
+    # Downstream stages in this same build (notably verify) must consume the
+    # persisted MACs, rather than the snapshot from BuildContext creation.
+    ctx.manifest[_APPLIANCE_MACS_KEY] = dict(merged)
     detail["verified"] = True
     return detail
 

@@ -58,7 +58,7 @@ from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import (OPT_IN_STAGES, StageIO, stages_for_lane,
                              STAGE_ORDER, ZTP_LANE_STAGES)
 from pipeline.stages import console_plan, eve_lab, orch_deploy, orch_extras
-from pipeline.stages import verify
+from pipeline.stages import mist_site, verify
 from test_eve_execute import FakeEve, set_eve_env  # the chunk-9 ssh seam
 
 #: Obviously-fake credentials — never real values, never printed.
@@ -905,8 +905,7 @@ def test_execute_hostname_not_approved_refuses_before_checks(
 
 # ------------------------------------------------------- lane / mode gates
 def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
-    """mist_onboarding false -> no Mist GET at all; the three mist
-    checks are absent from the detail (the checklist omits them too)."""
+    """mist_onboarding false -> no Mist GET; checks name why MACs are absent."""
     ctx = make_ctx(mist_onboarding=False)
     fake = FakeTransport().add(*verify_outcomes(ctx))
     io = make_io(tmp_path, fake)
@@ -917,12 +916,15 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert SITES_URL not in urls and INVENTORY_URL not in urls
     assert len(fake.seen) == 11
     detail = verify_detail(tmp_path)
-    ids = [c["id"] for c in detail["checks"]]
-    assert "mist-site-readback" not in ids
-    assert "mist-ecv-connected" not in ids
-    assert "mist-vex-connected" not in ids
+    mist_checks = {c["id"]: c for c in detail["checks"]
+                   if c["id"].startswith("mist-")}
+    assert set(mist_checks) == {
+        "mist-site-readback", "mist-ecv-connected", "mist-vex-connected"}
+    assert all(c["status"] == "skipped" for c in mist_checks.values())
+    assert "mist_onboarding=false" in mist_checks["mist-ecv-connected"]["reason"]
+    assert "did not run" in mist_checks["mist-ecv-connected"]["reason"]
     assert result.summary == (
-        "11 check(s): 10 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "14 check(s): 10 pass, 0 fail, 4 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
@@ -968,6 +970,31 @@ def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
     # the vEX check (name-based) still ran and passed
     vex = next(c for c in detail["checks"] if c["id"] == "mist-vex-connected")
     assert vex["status"] == "pass"
+
+
+def test_first_build_writeback_makes_ecv_check_run(
+        tmp_path: Path) -> None:
+    """mist_site's first-build persistence is visible to verify immediately."""
+    ctx = make_ctx()
+    del ctx.manifest["appliance_macs"]
+    ctx.manifest_path = write_manifest(tmp_path, ctx.manifest)
+
+    writeback = mist_site._persist_device_ids(
+        ctx, {"ec01": MAC01, "ec02": MAC02})
+    assert writeback["verified"] is True
+    assert json.loads(ctx.manifest_path.read_text(encoding="utf-8"))[
+        "appliance_macs"] == ctx.manifest["appliance_macs"]
+
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    result = verify.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    detail = verify_detail(tmp_path)
+    ecv = next(c for c in detail["checks"]
+               if c["id"] == "mist-ecv-connected")
+    assert ecv["status"] == "pass"
+    assert [call["url"] for call in fake.seen] == edge_ha_dispatch(ctx)
+    assert not any("mist/status" in call["url"] for call in fake.seen)
 
 
 # --------------------------------------------------- GET-only source gate

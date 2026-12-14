@@ -969,6 +969,12 @@ def _execute(ctx: BuildContext, io: StageIO,
                      {str(r.get("name") or "<no name>") for r in inv_rows}
                  )) or "<empty>")),
             )
+    else:
+        reason = ("mist_onboarding=false, so mist_site did not run and "
+                  "no appliance MACs were persisted")
+        record("mist-site-readback", "skipped", None, reason=reason)
+        record("mist-ecv-connected", "skipped", None, reason=reason)
+        record("mist-vex-connected", "skipped", None, reason=reason)
 
     # ---- preconfig sections (rendered contract, per peer) --------------
     if "preconfig-sections" in items:

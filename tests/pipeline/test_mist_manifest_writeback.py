@@ -41,8 +41,9 @@ def _ctx(path: Path | None, manifest: dict[str, Any] | None = None) -> Any:
 def test_drifted_macs_are_written_back_and_other_fields_survive(
         tmp_path: Path) -> None:
     path = _write(tmp_path)
+    ctx = _ctx(path)
     detail = mist_site._persist_device_ids(
-        _ctx(path),
+        ctx,
         {"ec01": "020001c82da2", "ec02": "02000182c897"})
 
     assert detail["verified"] is True
@@ -51,6 +52,7 @@ def test_drifted_macs_are_written_back_and_other_fields_survive(
     stored = json.loads(path.read_text("utf-8"))
     assert stored["appliance_macs"] == {"ec01": "020001c82da2",
                                         "ec02": "02000182c897"}
+    assert ctx.manifest["appliance_macs"] == stored["appliance_macs"]
     # every unrelated field survives the atomic rewrite untouched
     assert stored["site"] == SAVED["site"]
     assert stored["lan"] == SAVED["lan"]
