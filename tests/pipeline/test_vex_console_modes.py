@@ -329,6 +329,17 @@ def prepare(monkeypatch, committed):
     monkeypatch.setattr(vca, "_ensure_managed", lambda *args: False)
     monkeypatch.setattr(vca, "COLD_ROW_POLL_BUDGET_S", 0)
     monkeypatch.setattr(vca, "POLL_BUDGET_S", 0)
+    generation = {
+        "node_id": "5", "node_uuid": "generation-uuid",
+        "node_firstmac": "520100050000",
+        "trunk_neighbours": {"ge-0/0/0": "Lab-EC01",
+                             "ge-0/0/1": "Lab-EC02"},
+        "source": "LAB1.unl", "observed_at": "test",
+    }
+    monkeypatch.setattr(vca, "_generation_evidence",
+                        lambda ctx, io: generation)
+    monkeypatch.setattr(vca, "_write_adoption_proof",
+                        lambda *args, **kwargs: {"proved": True})
     device = FakeDevice()
     device.committed = list(committed)
     wire(monkeypatch, device)
