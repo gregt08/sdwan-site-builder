@@ -616,7 +616,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             if (pattern is not None
                     and ports.get(appliance) is None
                     and pattern.search(name)
-                    and ctx.name.lower() in name.lower()):
+                    and ctx.matches_console_site(name)):
                 ports[appliance] = int(port_match.group(1))
     for appliance in targets:
         if ports.get(appliance) is None:
