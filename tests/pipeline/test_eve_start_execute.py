@@ -1219,6 +1219,47 @@ def test_nested_node_map_shape_still_resolves(
     assert [node["node_id"] for node in detail["nodes"]] == [1, 6, 5]
 
 
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "3; id", "3 ", " 3", "3\n", "-1", "+3", "0", "03", "../3",
+        "3&&whoami", True, False, 0, -2, 3.0, None, "", "three",
+    ],
+)
+def test_wrapper_stop_command_rejects_noncanonical_node_ids(
+        bad_id: Any) -> None:
+    with pytest.raises(ValueError, match="invalid EVE node id"):
+        eve_start.wrapper_stop_command(
+            "/opt/unetlab/labs/Lab/SPR1.unl", bad_id)
+
+
+def test_wrapper_stop_command_accepts_canonical_ids() -> None:
+    for good in (3, "3"):
+        command = eve_start.wrapper_stop_command(
+            "/opt/unetlab/labs/Lab/SPR1.unl", good)
+        assert " -D 3 " in command
+        assert command.endswith(" -m 1")
+
+
+def test_hostile_node_map_id_is_rejected_before_ssh_or_start(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    nodes = lab_nodes(status=2)
+    nodes["1"]["id"] = "1; id"
+    api, ssh, _console = install_seams(
+        monkeypatch, api=FakeApi(nodes=nodes), ssh=FakeSsh())
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_start.run(make_ctx(), io)
+
+    assert result.ok is False
+    assert "invalid EVE node id" in result.summary
+    assert not any("unl_wrapper" in c for c in ssh.calls)
+    assert not any("/nodes/" in path and path.endswith("/start")
+                   for _m, path, _b, _c in api.calls)
+    assert api.calls[-1][1] == "/api/auth/logout"
+
+
 def test_empty_node_map_refuses_with_eve_lab_hint(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty node map means the lab is not on the EVE host (the

@@ -135,6 +135,26 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
 _PORT_RE = re.compile(r"-C\s+(\d+)")
 
 
+def validate_node_id(node_id: Any) -> int:
+    """Return a canonical positive-integer EVE node id.
+
+    Node ids come from the lab node map and are interpolated into EVE API
+    paths and host SSH wrapper commands. Reject bools, floats, signs,
+    whitespace, leading zeros, and shell metacharacters before either sink.
+    """
+    if isinstance(node_id, bool):
+        raise ValueError(f"invalid EVE node id: {node_id!r}")
+    if isinstance(node_id, int):
+        value = node_id
+    elif isinstance(node_id, str) and re.fullmatch(r"[1-9][0-9]*", node_id):
+        value = int(node_id)
+    else:
+        raise ValueError(f"invalid EVE node id: {node_id!r}")
+    if value <= 0:
+        raise ValueError(f"invalid EVE node id: {node_id!r}")
+    return value
+
+
 def wrapper_stop_command(lab_path: str, node_id: Any) -> str:
     """The host-level ``unl_wrapper`` stop for a phantom node.
 
@@ -156,8 +176,9 @@ def wrapper_stop_command(lab_path: str, node_id: Any) -> str:
     while the same command with the canonical wrapper path exits 0 on
     all three ORO1 nodes.
     """
+    validated_node_id = validate_node_id(node_id)
     return (f"/opt/unetlab/wrappers/unl_wrapper -a stop -T {WRAPPER_STOP_TENANT} "
-            f"-F {shlex.quote(str(lab_path))} -D {node_id} "
+            f"-F {shlex.quote(str(lab_path))} -D {validated_node_id} "
             f"-m {WRAPPER_STOP_MODE}")
 
 
@@ -707,11 +728,12 @@ def _execute(ctx: BuildContext, io: StageIO,
         phantom_resets: list[str] = []
         for role in roles:
             node = targets[role]
+            node_id = validate_node_id(node.get("id"))
             api_status = int(node.get("status") or 0)
             node_name = str(node.get("name") or "")
             entry: dict[str, Any] = {
                 "role": role,
-                "node_id": node.get("id"),
+                "node_id": node_id,
                 "name": node.get("name"),
                 "template": node.get("template"),
                 "api_status_before": api_status,
@@ -735,7 +757,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # 2->0 and the start GET below actually spawns qemu.
                 if api_status == 2:
                     _ssh(wrapper_stop_command(
-                        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node["id"]))
+                        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node_id))
                     entry["phantom_reset"] = True
                     phantom_resets.append(role)
                 delay = START_DELAY_S.get(role, 0.0)
@@ -743,7 +765,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                     time.sleep(delay)
                     entry["start_delay_s"] = delay
                 _api("GET",
-                     f"/api/labs/Lab/{ctx.code}.unl/nodes/{node['id']}/start",
+                     f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
                      cookies=jar)
                 entry["already_running"] = False
                 started.append(role)
