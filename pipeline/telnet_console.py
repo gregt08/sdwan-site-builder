@@ -117,6 +117,23 @@ class TelnetConsole:
                 )
             self._buf += self._recv_some()
 
+    def drain(self, window: float) -> str:
+        """Collect everything the tty says in *window* seconds (consumed).
+
+        Mode detection needs the WHOLE prompt tail, not a landmark: a
+        vJunos tty can sit in three contexts whose prompts share their
+        last character — shell ``root@:~ #``, configuration
+        ``root@host#``, operational ``root@host>``.  Matching ``#`` alone
+        confuses the FreeBSD shell with configuration mode, and every
+        ``set`` line then lands in bash (where ``set`` is a builtin that
+        silently succeeds and ``commit`` is "Command not found").
+        """
+        deadline = time.monotonic() + window
+        while time.monotonic() < deadline:
+            self._buf += self._recv_some()
+        text, self._buf = self._buf, ""
+        return text
+
     def read_until_any(self, patterns: list[str], timeout: float) -> str:
         """Read until ANY of *patterns* appears; return the span.
 
