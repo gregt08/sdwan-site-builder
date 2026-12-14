@@ -547,6 +547,7 @@ class DecommissionService:
         if build:
             identity = self._latest_artifact(code, "identity-map.json")
             mist = self._latest_artifact(code, "mist-site-execute.json")
+            vex = self._latest_artifact(code, "vex-adopt-execute.json")
             group = self._latest_artifact(code, "group-execute.json")
             register = self._latest_artifact(code, "ecv-register-execute.json")
             preconfig = self._latest_artifact(code, "preconfig-execute.json")
@@ -563,9 +564,15 @@ class DecommissionService:
                 })
             site = mist.get("site") or {}
             assignments = mist.get("inventory") or mist.get("assignments") or {}
-            macs = sorted({str(mac) for key in ("macs", "assigned", "unassigned",
-                                                "assigned_macs")
-                           for mac in (assignments.get(key) or []) if mac})
+            vex_mac = (vex.get("mac") or
+                       (vex.get("adoption_proof") or {}).get("mist_device_id") or
+                       (vex.get("console") or {}).get("device_id"))
+            macs = sorted({re.sub(r"[^0-9a-f]", "", str(mac).lower())
+                           for key in ("macs", "assigned", "unassigned",
+                                       "assigned_macs")
+                           for mac in (assignments.get(key) or []) if mac} |
+                          ({re.sub(r"[^0-9a-f]", "", str(vex_mac).lower())}
+                           if vex_mac else set()))
             if site:
                 mist_evidence = {"site_id": site.get("site_id"), "macs": macs}
                 template = switch.get("template") or {}
@@ -1450,6 +1457,69 @@ class DecommissionService:
                 raise RuntimeError(
                     "Mist inventory rows remain after delete for MAC(s): "
                     + ", ".join(remaining_macs))
+
+            live_inventory = self._call(job, plane, "read-inventory-extra-bound",
+                                        self.adapters.mist.inventory)
+            recorded_macs = set(macs)
+            normalized_site_id = site_id.strip().lower()
+            extra_macs = sorted({self._mac(r) for r in live_inventory
+                                 if str(r.get("site_id") or "").strip().lower() ==
+                                 normalized_site_id
+                                 and self._mac(r)
+                                 and self._mac(r) not in recorded_macs})
+            state["extra_bound_macs"] = extra_macs
+            if extra_macs:
+                try:
+                    state["extra_inventory_unassign_result"] = self._call(
+                        job, plane, "inventory-unassign",
+                        self.adapters.mist.unassign, site_id, extra_macs)
+                except MistInventoryOperationError as exc:
+                    state["extra_inventory_unassign_result"] = exc.envelope
+                extra_unassign_readback = self._call(
+                    job, plane, "verify-unassign", self.adapters.mist.inventory)
+                state["extra_inventory_unassign_readback"] = extra_unassign_readback
+                extra_still_bound = sorted({self._mac(r) for r in extra_unassign_readback
+                                            if self._mac(r) in set(extra_macs)
+                                            and str(r.get("site_id") or "").strip().lower() ==
+                                            normalized_site_id})
+                if extra_still_bound:
+                    try:
+                        state["extra_inventory_release_delete_result"] = self._call(
+                            job, plane, "inventory-delete-bound",
+                            self.adapters.mist.delete_inventory, extra_macs)
+                    except MistInventoryOperationError as exc:
+                        state["extra_inventory_release_delete_result"] = exc.envelope
+                    extra_release_readback = self._call(
+                        job, plane, "verify-inventory-release",
+                        self.adapters.mist.inventory)
+                    state["extra_inventory_release_readback"] = extra_release_readback
+
+                extra_remaining = [r for r in self._call(
+                    job, plane, "read-inventory-extra-before-delete",
+                    self.adapters.mist.inventory) if self._mac(r) in set(extra_macs)]
+                if extra_remaining:
+                    try:
+                        state["extra_inventory_delete_result"] = self._call(
+                            job, plane, "inventory-delete",
+                            self.adapters.mist.delete_inventory, extra_macs)
+                    except MistInventoryOperationError as exc:
+                        state["extra_inventory_delete_result"] = exc.envelope
+                extra_delete_readback = self._call(
+                    job, plane, "verify-inventory-delete",
+                    self.adapters.mist.inventory)
+                state["extra_inventory_delete_readback"] = extra_delete_readback
+
+            final_inventory = self._call(job, plane, "verify-site-inventory-empty",
+                                         self.adapters.mist.inventory)
+            refused_macs = sorted({self._mac(r) for r in final_inventory
+                                   if self._mac(r) and
+                                   (str(r.get("site_id") or "").strip().lower() ==
+                                    normalized_site_id or
+                                    self._mac(r) in recorded_macs)})
+            if refused_macs:
+                raise RuntimeError(
+                    "Mist devices remain bound to the site or recorded in inventory for MAC(s): "
+                    + ", ".join(refused_macs))
             sites = self._call(job, plane, "read-sites-before-delete", self.adapters.mist.sites)
             if any(str(r.get("id")) == site_id for r in sites):
                 self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)

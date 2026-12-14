@@ -752,6 +752,26 @@ def test_recorded_portal_identity_makes_preview_readable_and_decommission_run(tm
     assert "app.delete" in log
 
 
+@pytest.mark.parametrize("vex_artifact", [
+    {"site": "TST1", "site_id": "mist-site", "target": "TST1-vEX",
+     "mac": "02:00:04:66:82:36",
+     "adoption_proof": {"mist_device_id": "020004668236"},
+     "console": {"device_id": "020004668236"}},
+    {"site": "TST1", "site_id": "mist-site", "target": "TST1-vEX",
+     "mac": "02-00-04-66-82-36", "writes": [], "mode": "fast-path",
+     "adoption_proof": {"mist_device_id": "020004668236"}},
+])
+def test_preview_includes_vex_mac_from_adoption_artifact(tmp_path, vex_artifact):
+    build = build_artifacts(tmp_path, portal_identity=True)
+    (build / "vex-adopt-execute.json").write_text(json.dumps(vex_artifact))
+    service, *_ = make(tmp_path)
+
+    preview = service.preview("TST1")
+
+    assert preview["planes"]["mist"]["macs"] == [
+        "020004668236", "aabbccddee01"]
+
+
 def test_shared_group_refusal_names_the_foreign_appliances(tmp_path):
     """AC3's negative half: the gate is not loosened.
 
@@ -898,6 +918,21 @@ def test_inventory_device_bound_elsewhere_refuses_in_preview(tmp_path):
 
     assert any("inventory site binding disagrees" in r["reason"]
                for r in preview["refusals"])
+
+
+def test_extra_device_bound_to_recorded_site_is_released_before_site_delete(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "mist-site"})
+
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert job["planes"]["mist"]["extra_bound_macs"] == ["020004668236"]
+    assert not any(row["mac"].replace(":", "") == "020004668236"
+                   for row in mist.inv)
+    assert log.count("mist.unassign") == 2
+    assert log.index("mist.delete-inventory", log.index("mist.delete-inventory") + 1) < \
+        log.index("mist.delete-site")
 
 
 def test_owned_template_deleted_shared_template_preserved(tmp_path):
