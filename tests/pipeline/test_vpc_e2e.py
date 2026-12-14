@@ -349,6 +349,36 @@ def test_started_vpc_refusal_recovers_once_then_fails_with_evidence(
     assert "port 59006" in detail["error"]
 
 
+@pytest.mark.parametrize(
+    "bad_id",
+    ["3; id", "3 ", "-1", "+3", "0", "03", "3\n", "3&&true", True, 0, -2, 3.0, None],
+)
+def test_wrapper_stop_rejects_hostile_node_id_before_ssh(
+        monkeypatch, bad_id) -> None:
+    from pipeline.stages import eve_start
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(eve_start, "ssh_exec",
+                        lambda *args, **kwargs: calls.append((args, kwargs)))
+    with pytest.raises(ValueError, match="invalid EVE node id"):
+        vpc_e2e.wrapper_stop(make_ctx(), bad_id)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["3; id", "3 ", "-1", "+3", "0", "03", "3\n", "3&&true", True, 0, -2, 3.0, None],
+)
+def test_start_node_rejects_hostile_node_id_before_api(
+        monkeypatch, bad_id) -> None:
+    from pipeline.stages import eve_start
+
+    monkeypatch.setattr(eve_start, "_api_env",
+                        lambda: pytest.fail("EVE API env read before validation"))
+    with pytest.raises(ValueError, match="invalid EVE node id"):
+        vpc_e2e.start_node(make_ctx(), bad_id)
+
+
 def test_non_refused_console_error_fails_immediately_without_recovery(
         monkeypatch, tmp_path) -> None:
     attempts = 0

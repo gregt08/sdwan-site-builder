@@ -157,11 +157,12 @@ def start_node(ctx: BuildContext, node_id: Any,
     """
     from . import eve_start
 
+    validated_node_id = eve_start.validate_node_id(node_id)
     host, user, password = eve_start._api_env()
     jar = _login(host, user, password)
     try:
         st, _p, _n, _j = eve_start.api_call(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
+            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{validated_node_id}/start",
             host=host, cookies=jar)
         if not 200 <= st < 300:
             raise ValueError(f"starting the VPC node answered HTTP {st}")
@@ -183,13 +184,14 @@ def wrapper_stop(ctx: BuildContext, node_id: Any) -> None:
     """Reset one phantom VPC through ``eve_start``'s host-level helper."""
     from . import eve_lab, eve_start
 
+    validated_node_id = eve_start.validate_node_id(node_id)
     command = eve_start.wrapper_stop_command(
-        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node_id)
+        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", validated_node_id)
     status, stdout, stderr = eve_start.ssh_exec(command)
     if status != 0:
         message = (stderr or stdout or "no output").strip()
         raise ValueError(
-            f"host wrapper stop for VPC node {node_id} exited {status}: "
+            f"host wrapper stop for VPC node {validated_node_id} exited {status}: "
             f"{message}")
 
 
