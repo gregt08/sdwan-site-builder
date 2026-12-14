@@ -969,7 +969,9 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
             hostname = ctx.hostnames[appliance]
             tag = tags[appliance]
             approved_row = orch_group._match_discovered(approved_rows, tag)
-            discovered_row = orch_group._match_discovered(discovered_rows, tag)
+            discovered_row = orch_group.select_row(
+                discovered_rows, tag,
+                planned_hostname=ctx.hostnames[appliance])
             row = _match_staged_row(staged, hostname, tag, "")
             staged_by_appliance[appliance] = row
             if approved_row is not None or appliance in explicitly_approved:
@@ -1001,7 +1003,10 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                     )
                 orch_group._approve_with_settle(
                     io, appliance, tags[appliance], discovery_id, group_id,
-                    site.get("lat"), site.get("lng"))
+                    site.get("lat"), site.get("lng"),
+                    planned_hostname=ctx.hostnames[appliance],
+                    resolve=lambda: orch_group._discovered_rows(io.call(
+                        STAGE, "orch", "GET", "/appliance/discovered")))
                 explicitly_approved.add(appliance)
 
         # Approval may have happened above, but nePk is deliberately never

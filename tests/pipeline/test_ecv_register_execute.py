@@ -133,6 +133,13 @@ def _gate_budget_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     starvation / expiry tests re-patch the budget explicitly.
     """
     monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 0.0)
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ecv_register, "APPROVE_NUDGE_BUDGET_S", 0.0)
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_BUDGET_S", 0.01)
+    monkeypatch.setattr(orch_group, "APPROVE_RETRY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
+    monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -860,15 +867,19 @@ def test_idempotent_discovery_precheck_zero_console_writes(
                         json.dumps(detail))
 
 
-def test_enrolled_combined_mac_assign_and_register_never_touch_console(
+def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_console(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The post-join boundary holds across both stages in sequence: tree
-    enrollment fast-paths MAC assignment and the orch site tags verify
-    registration, with no SSH port discovery or TELNET open anywhere."""
+    enrollment requires read-only identity probes before MAC assignment's
+    fast path; registration then verifies tags without another console."""
     set_eve_env(monkeypatch)
     tree = gate_world()["tree"]
-    mac_fake = FakeTransport().add(ok(tree))
-    ssh, console = install_seams(monkeypatch)
+    mac_fake = FakeTransport().add(ok(tree), ok(DISCOVERED_ROWS), ok([]))
+    console = FakeConsole({
+        NODE_PORTS["Spring-Taylor-ecv01"]: ["Spring-Taylor-EC01 # "],
+        NODE_PORTS["Spring-Taylor-ecv02"]: ["Spring-Taylor-EC02 # "],
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
     mac_result = mac_assign.run(make_ctx(), make_io(tmp_path, mac_fake))
 
     register_fake = FakeTransport().add(
@@ -878,8 +889,9 @@ def test_enrolled_combined_mac_assign_and_register_never_touch_console(
 
     assert mac_result.ok, mac_result.summary
     assert register_result.ok, register_result.summary
-    assert ssh.calls == []
-    assert console.opens == []
+    assert len(ssh.calls) == 1
+    assert len(console.opens) == 2
+    assert all(session.sent == [""] for session in console.sessions)
     assert "fast path — enrolled" in mac_result.summary
     assert "registration verified from orch state" in register_result.summary
 
@@ -2517,6 +2529,38 @@ def test_gate_starvation_explicitly_approves_then_applies_once(
     assert apply_calls[0]["url"].endswith(
         "/gms/appliance/preconfiguration/apply?preconfigId=30&nePk=19.NE")
     assert fake.seen.index(approve) < fake.seen.index(apply_calls[0])
+
+
+def test_gate_duplicate_discovery_rows_approves_live_named_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale factory row listed first must never pin fallback approval."""
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 5.0)
+    world = gate_world()
+    starving = [dict(world["staged"][0], taskstatus=0,
+                     completionstatus=False, nepk=""), world["staged"][1]]
+    duplicate = [
+        {"id": 53, "applianceInfo": {"site": TAGS[0],
+         "hostname": "silverpeak-911816", "softwareVersion": "9.6.4.1"},
+         "reachabilityStatus": "unreachable"},
+        {"id": 54, "applianceInfo": {"site": TAGS[0],
+         "hostname": "Spring-Taylor-EC01", "softwareVersion": "9.7.2.1"},
+         "reachabilityStatus": "reachable"},
+    ]
+    tree = [{"nePk": "19.NE", "hostName": "Spring-Taylor-EC01"},
+            world["tree"][1]]
+    result, fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch,
+        gate_tail=(
+            ok(duplicate), ok(starving), ok([world["approved"][1]]), ok(tree),
+            ok([{"id": "28.Network", "name": "Spring",
+                 "parentId": "6.Network"}]),
+            ok("19.NE"), ok({"actionGroupId": 701}), *gate_outcomes(),
+        ))
+    assert result.ok, result.summary
+    approve_urls = [c["url"] for c in fake.seen
+                    if "/appliance/discovered/approve" in c["url"]]
+    assert approve_urls == [ORCH_BASE +
+                            "/appliance/discovered/approve?id=54"]
 
 
 def test_gate_approved_in_progress_is_write_free(

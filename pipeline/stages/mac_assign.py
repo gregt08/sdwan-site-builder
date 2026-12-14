@@ -48,16 +48,12 @@ day — this is ground truth, not a derivation):
   never ``Unassigned``.
 
 **Post-join console independence (Greg: "you don't know the password once
-it's joined to orch").**  ``GET /appliance`` is the hard boundary.  A box
-present by hostName/nePk is enrolled and takes an orch-state fast path with
-ZERO console/SSH calls; only a cold box absent from the tree may use factory
-admin/admin.  The tree's ``password`` is an Orchestrator storage form, not a
-console credential (clean delivery was rejected on both live consoles).
-Enrollment implies this pre-join MAC beat already completed because
-``mac_assign`` precedes ``ecv_register`` in the lane.  MAC drift is therefore
-undetectable post-join: verified live tree keys carry no MAC field.  No safe
-comparison with ``manifest.appliance_macs`` is possible; a joined box needing
-a MAC change must be re-imaged/reset and returned to the cold path.
+it's joined to orch").**  Tree membership alone is not identity proof.  An
+enrolled box gets a bounded read-only console identity probe and registration
+row reconciliation.  Only positive planned-hostname evidence takes the
+zero-write fast path; factory or missing identity runs the existing factory
+console flow.  A credential rejection there is a reset-required refusal,
+never an invitation to guess a post-join credential.
 
 **Console-read budgets (LIVE fixes, run 4ab5556e, 2026-12-12)** —
 ``show interfaces`` is a ~37 KB dump streaming at ~400 B/s (~90-100 s
@@ -176,6 +172,39 @@ _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
 #: literal ``Unassigned`` (fresh-box targets) / ``N/A`` (loopback).
 _HW_ADDR_RE = re.compile(r"^\s*HW\s+address\s*:\s*(\S+)", re.IGNORECASE)
+_IDENTITY_PROMPT_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9_.-]*)\s*[#>]\s*$", re.MULTILINE)
+
+
+def _console_identity(host: str, port: int, appliance: Appliance) -> str:
+    """Bounded, read-only prompt probe; an unobservable console is benign."""
+    session = None
+    text = ""
+    deadline = time.monotonic() + BOOT_WAIT_BUDGET_S
+    first = True
+    try:
+        session = ecv_register.open_console(host, port)
+        session.send_line("")
+        while first or time.monotonic() < deadline:
+            first = False
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                chunk = session.read_until_any(
+                    [*READ_PROMPTS, LOGIN_PROMPT],
+                    min(BOOT_POLL_READ_TIMEOUT_S, remaining))
+            except TimeoutError:
+                continue
+            text += chunk
+            matches = list(_IDENTITY_PROMPT_RE.finditer(text))
+            if matches:
+                return matches[-1].group(1)
+            if LOGIN_PROMPT in chunk or not chunk:
+                return ""
+    except Exception:
+        return ""
+    finally:
+        _close(session)
+    return ""
 
 
 # ------------------------------------------------------------- parsing
@@ -630,12 +659,21 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
 # ------------------------------------------------------- port discovery
 def _discover_ports(ctx: BuildContext, ledger: Any,
-                    _adopt: Any, appliances: list[Appliance] | None = None
+                    _adopt: Any, appliances: list[Appliance] | None = None,
+                    *, required: list[Appliance] | None = None
                     ) -> dict[Appliance, int]:
     """EVE console ports from ``ps`` — the SAME mapping ecv_register
-    uses (re-read every run, never cached: ports change every start)."""
+    uses (re-read every run, never cached: ports change every start).
+
+    ``required`` narrows the loud no-wrapper refusal to the boxes that
+    genuinely cannot proceed without a console (the cold ones).  An
+    ENROLLED box whose node is not running only loses its optional
+    identity probe; it must never fail a build whose cold peer needs the
+    console.
+    """
     from ..http import scrub
     targets = appliances if appliances is not None else list(ctx.appliances)
+    needed = targets if required is None else required
 
     command = "ps -eo args | grep qemu_wrapper | grep -v grep"
     before = len(ledger.records)
@@ -674,7 +712,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                     and pattern.search(name)
                     and ctx.name.lower() in name.lower()):
                 ports[appliance] = int(port_match.group(1))
-    for appliance in targets:
+    for appliance in needed:
         if ports.get(appliance) is None:
             pattern = _NAME_RE.get(appliance)
             raise ValueError(
@@ -718,21 +756,50 @@ def _enrolled_appliances(ctx: BuildContext, tree_payload: Any
     }
 
 
+def _error_chain_text(exc: BaseException) -> str:
+    """Every message in an exception's cause chain, lower-cased.
+
+    ``_console_flow`` re-raises a login failure as a phase-named
+    ``ValueError`` whose text carries only the redacted console tail — the
+    credential verdict ("failed ... with the FACTORY credential") lives on
+    the CAUSE.  Classifying a rejection therefore has to read the chain,
+    not just the wrapper.
+    """
+    seen: set[int] = set()
+    parts: list[str] = []
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(str(current))
+        current = current.__cause__ or current.__context__
+    return " ".join(parts).lower()
+
+
+def _probe_identity(host: str, port: int, appliance: Appliance,
+                    ledger: Any, _adopt: Any) -> str:
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
+    _adopt(before)
+    identity = _console_identity(host, port, appliance)
+    ledger.finish(seq, status="identity-probe", ok=True)
+    return identity
+
+
 # ------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Console MAC assignment for every appliance.
 
-    Call order: EVE ssh env gate -> appliance-tree enrollment read -> only
-    when at least one box is cold, ONE ps port read and per-cold-appliance
-    console flow.  Enrolled boxes make zero console/SSH calls.
+    Call order: appliance-tree enrollment read -> ONE ps port read -> bounded
+    identity probes for enrolled boxes -> console flow unless positive identity
+    evidence permits the zero-write enrolled fast path.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
-    interaction is recorded through the ledger into ``io.calls`` — one
-    ssh-exec record plus one telnet record per appliance, and NOTHING
-    on the Orchestrator.
+    interaction is recorded through the ledger into ``io.calls``: the tree
+    read, two registration reads when any box is enrolled, one EVE ps read,
+    and each bounded identity probe / assignment console session.
     """
-    from ..http import CallLedger
+    from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
 
     if not ctx.is_edge_ha:
@@ -752,31 +819,95 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         ctx, io.call(STAGE, "orch", "GET", "/appliance"))
     cold = [appliance for appliance in ctx.appliances
             if appliance not in enrolled]
-    # EVE configuration is a cold-path dependency only.  An enrolled run
-    # must not require EVE access because it performs zero SSH/console calls.
+    discovered_rows: list[dict[str, Any]] = []
+    approved_rows: list[dict[str, Any]] = []
+    if enrolled:
+        discovered_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        approved_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/approved"))
     host = ""
-    if cold:
+    port_fallback = ""
+    ports: dict[Appliance, int] = {}
+    try:
         host, _user, _key_path = eve_lab._ssh_env()
-    ports = _discover_ports(ctx, ledger, _adopt, cold) if cold else {}
+        ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
+                                required=cold)
+    except (ConfigMissingError, ValueError) as exc:
+        # An all-enrolled run keeps the pre-verification contract: EVE is
+        # an OPTIONAL evidence source there (the registration rows still
+        # decide).  A cold box still refuses loudly — its console work
+        # cannot be skipped.
+        if cold:
+            raise
+        ports = {}
+        port_fallback = (f"EVE console ports unavailable ({exc}); enrolled "
+                         "identity decided from registration rows alone")
     details: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         if appliance in enrolled:
-            details.append({
-                "appliance": appliance,
-                "hostname": ctx.hostnames[appliance],
-                "console_port": None,
-                "targets": _targets(ctx, appliance),
-                "pool": [],
-                "current_macs": {},
-                "assigned": True,
-                "writes": [],
-                "rebooted": False,
-                "verified": True,
-                "macs": {},
-                "skip_reason": (
-                    "fast path — enrolled (MACs assigned pre-join; orch "
-                    "state, zero console reads, zero writes)"),
-            })
+            observed = (_probe_identity(host, ports[appliance], appliance,
+                                        ledger, _adopt)
+                        if appliance in ports else "")
+            tag = ctx.expected_tags[appliance]
+            tag_rows = [row for row in (*discovered_rows, *approved_rows)
+                        if orch_group._tag_of(row) == tag.upper()]
+            planned = ctx.hostnames[appliance]
+            if observed:
+                verified = observed.lower() == planned.lower()
+                evidence = f"console hostname {observed!r}"
+            elif any(orch_group.row_is_factory(row) for row in tag_rows):
+                verified = False
+                evidence = "registration row reports factory identity"
+            elif any(orch_group.row_hostname(row).lower() == planned.lower()
+                     for row in tag_rows):
+                verified = True
+                evidence = f"registration row hostname {planned!r}"
+            else:
+                verified = False
+                evidence = "no positive identity evidence"
+            if verified:
+                details.append({
+                    "appliance": appliance,
+                    "hostname": planned,
+                    "console_port": ports.get(appliance),
+                    "targets": _targets(ctx, appliance),
+                    "pool": [],
+                    "current_macs": {},
+                    "assigned": True,
+                    "writes": [],
+                    "rebooted": False,
+                    "verified": True,
+                    "macs": {},
+                    "identity_evidence": evidence,
+                    "skip_reason": (
+                        "fast path — enrolled; identity verified "
+                        f"({evidence}); zero console writes"),
+                })
+                continue
+            if appliance not in ports:
+                raise ValueError(
+                    f"mac_assign set phase failed for {appliance}: {evidence}; "
+                    "console port is unavailable, so the required bounded "
+                    "factory console flow cannot run")
+            try:
+                detail = _assign_on_console(
+                    ctx, appliance, host, ports[appliance], ledger, _adopt)
+            except Exception as exc:
+                text = _error_chain_text(exc)
+                if ("login incorrect" in text or "credential" in text
+                        or "factory-only path" in text):
+                    raise ValueError(
+                        f"mac_assign set phase failed for {appliance}: "
+                        f"observed identity {observed or evidence!r} versus "
+                        f"planned identity {planned!r}; a joined-but-"
+                        "unconfigured box needs a reset (post-join "
+                        "credentials are never guessed)") from exc
+                raise
+            detail["identity_evidence"] = evidence
+            if detail.get("rebooted") and detail.get("verified"):
+                ctx.mac_assigned_tags.add(tag)
+            details.append(detail)
         else:
             detail = _assign_on_console(
                 ctx, appliance, host, ports[appliance], ledger, _adopt)
@@ -809,7 +940,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
             "post_join": ("GET /appliance enrollment is a hard zero-console "
-                          "boundary; cold boxes alone use factory admin/admin"),
+                          "write boundary only after positive identity evidence"),
+            "port_discovery_fallback": port_fallback,
         },
         "interface_macs": details,
     }
@@ -826,8 +958,11 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "skip — not edge_ha (orch_deploy's original gate: the beat "
             "only ever ran for the HA pair; zero calls)"
             if not ctx.is_edge_ha else
-            "GET /appliance enrollment gate per appliance: enrolled -> "
-            "orch-state fast path with zero console/SSH; cold -> EVE ps "
+            "GET /appliance enrollment gate per appliance; enrolled boxes "
+            "receive a bounded read-only console identity probe plus one "
+            "discovered/approved reconciliation, and only positive planned-"
+            "hostname evidence permits the zero-write fast path; otherwise "
+            "EVE ps "
             "port discovery -> factory admin/admin console login -> enable -> "
             "privileged) -> `show interfaces` (ONE read: the eth0..eth3 "
             "HW-address pool + every target's current HW address) -> "

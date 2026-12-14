@@ -60,7 +60,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -270,6 +270,84 @@ def _match_discovered(rows: list[dict[str, Any]],
     return None
 
 
+FACTORY_HOSTNAME_RE = re.compile(r"^silverpeak-[0-9a-z]{6,}$",
+                                 re.IGNORECASE)
+UNREACHABLE_VALUES = {"unreachable", "down", "false", "0", "offline"}
+
+
+def row_hostname(row: Mapping[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, Mapping) else {}
+    return str(info.get("hostName") or info.get("hostname") or
+               row.get("hostName") or row.get("hostname") or "").strip()
+
+
+def row_serial(row: Mapping[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, Mapping) else {}
+    return str(info.get("serial") or row.get("registrationUuid") or
+               row.get("serial") or row.get("serialNumber") or "").strip()
+
+
+def row_software(row: Mapping[str, Any]) -> str:
+    info = row.get("applianceInfo")
+    info = info if isinstance(info, Mapping) else {}
+    return str(info.get("softwareVersion") or
+               row.get("softwareVersion") or "").strip()
+
+
+def row_is_unreachable(row: Mapping[str, Any]) -> bool:
+    return any(key in row and
+               str(row.get(key)).strip().lower() in UNREACHABLE_VALUES
+               for key in ("reachabilityStatus", "reachability", "reachable"))
+
+
+def row_is_factory(row: Mapping[str, Any]) -> bool:
+    return bool(FACTORY_HOSTNAME_RE.match(row_hostname(row)) or
+                row_serial(row) == "000000000000")
+
+
+def select_row(rows: list[dict[str, Any]], tag: str, *,
+               planned_hostname: str = "", serial: str = "",
+               exclude_ids: Iterable[Any] = ()
+               ) -> dict[str, Any] | None:
+    """Choose the strongest live identity among rows carrying *tag*.
+
+    ``exclude_ids`` deprecates rows that already failed this retry window
+    (an approve whose portal handshake never completed): the live box can
+    carry the FACTORY hostname while a stale row carries the planned one,
+    so ranking alone would keep preferring the dead row.  When every
+    candidate is excluded the exclusion is dropped rather than returning
+    ``None`` — the caller still gets its diagnostic, not a false "no row".
+    """
+    matches = [row for row in rows if _tag_of(row) == tag.strip().upper()]
+    if not matches:
+        return None
+    excluded = {str(value) for value in exclude_ids}
+    fresh = [row for row in matches if str(row.get("id")) not in excluded]
+    matches = fresh or matches
+
+    def rank(row: dict[str, Any]) -> tuple[int, str, int]:
+        score = 8 if serial and serial == row_serial(row) else 0
+        if (planned_hostname and
+                planned_hostname.lower() == row_hostname(row).lower()):
+            score += 4
+        score += 0 if row_is_factory(row) else 2
+        score += 0 if row_is_unreachable(row) else 1
+        try:
+            row_id = int(row.get("id"))
+        except (TypeError, ValueError):
+            row_id = -1
+        discovered = str(row.get("discoveredTime") or "")
+        try:
+            time_key = f"1:{float(discovered):030.6f}"
+        except ValueError:
+            time_key = f"0:{discovered}"
+        return score, time_key, row_id
+
+    return max(matches, key=rank)
+
+
 def _ne_pk_from_response(payload: Any) -> str | None:
     """The approved appliance's ``"<n>.NE"`` nePk from the reply.
 
@@ -345,7 +423,10 @@ APPROVE_RETRY_INTERVAL_S = 15.0
 
 def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
                          discovery_id: Any, group_id: str,
-                         latitude: Any, longitude: Any) -> Any:
+                         latitude: Any, longitude: Any, *,
+                         planned_hostname: str = "", serial: str = "",
+                         resolve: Callable[[], list[dict[str, Any]]] | None = None
+                         ) -> Any:
     """POST the approve, settling through the portal-relay handshake.
 
     Each attempt is ledger-recorded (``io.call`` records before it
@@ -372,6 +453,11 @@ def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
 
     deadline = time.monotonic() + APPROVE_RETRY_BUDGET_S
     attempt = 0
+    re_resolutions = 0
+    reapprovals = 0
+    failed_ids: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    observed_candidates: list[dict[str, Any]] = []
     while True:
         attempt += 1
         try:
@@ -387,12 +473,37 @@ def _approve_with_settle(io: StageIO, appliance: Appliance, tag: str,
             if not any(marker in text for marker in
                        APPROVE_TRANSIENT_MARKERS):
                 raise
+            if resolve is not None:
+                re_resolutions += 1
+                failed_ids.add(str(discovery_id))
+                rows = resolve()
+                candidates = [row for row in rows
+                              if _tag_of(row) == tag.strip().upper()]
+                for row in candidates:
+                    if row not in observed_candidates:
+                        observed_candidates.append(row)
+                selected = select_row(rows, tag,
+                                      planned_hostname=planned_hostname,
+                                      serial=serial,
+                                      exclude_ids=failed_ids)
+                if selected is not None and selected.get("id") != discovery_id:
+                    discovery_id = selected.get("id")
+                    reapprovals += 1
             if time.monotonic() >= deadline:
+                rendered = "; ".join(
+                    f"id={row.get('id')!r}, hostname={row_hostname(row)!r}, "
+                    f"softwareVersion={row_software(row)!r}, "
+                    f"reachability={'unreachable' if row_is_unreachable(row) else 'reachable'}, "
+                    f"serial={row_serial(row)!r}"
+                    for row in observed_candidates) or "none"
                 raise ValueError(
                     f"approve for {appliance} (tag {tag}, discovery id "
                     f"{discovery_id!r}) kept failing for "
                     f"{APPROVE_RETRY_BUDGET_S:.0f}s with the portal-relay "
-                    f"error ({exc}) — the orch never finished its "
+                    f"error ({exc}); attempts={attempt}, "
+                    f"re-resolutions={re_resolutions}, row-switches={reapprovals}, "
+                    f"candidates=[{rendered}] "
+                    "— the orch never finished its "
                     "cloud-relay handshake to the just-registered box "
                     "(PortalWS: DH key exchange).  Check portal "
                     "connectivity from the orch, then re-run"
@@ -512,7 +623,8 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
     approvals: list[dict[str, Any]] = []
     not_discovered: list[str] = []
     for appliance in ctx.appliances:
-        row = _match_discovered(rows, tags[appliance])
+        row = select_row(rows, tags[appliance],
+                         planned_hostname=ctx.hostnames[appliance])
         if row is None:
             # Absent from discovered == already approved (it leaves the
             # list on approval) or not yet registered.  Recorded, not
@@ -528,7 +640,10 @@ def _execute(ctx: BuildContext, io: StageIO, region: str,
             )
         response = _approve_with_settle(
             io, appliance, tags[appliance], discovery_id, group_id,
-            latitude, longitude)
+            latitude, longitude,
+            planned_hostname=ctx.hostnames[appliance],
+            resolve=lambda: _discovered_rows(io.call(
+                STAGE, "orch", "GET", "/appliance/discovered")))
         ne_pk = _ne_pk_from_response(response)
         if ne_pk is None:
             raise ValueError(
