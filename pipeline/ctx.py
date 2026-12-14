@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -317,15 +318,34 @@ class BuildContext:
         return [self.ne_pk(app) for app in self.appliances]
 
     @property
+    def device_stem(self) -> str:
+        """Reserve five characters of a 63-character label for -EC01.
+
+        Keep existing legal names verbatim. Use the validated site code
+        instead of lossy punctuation replacement or truncation.
+        """
+        if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,56}[A-Za-z0-9])?", self.name):
+            return self.name
+        return self.code
+
+    def matches_console_site(self, node_name: str) -> bool:
+        """The role is checked separately by the console caller."""
+        if self.device_stem == self.name:
+            return self.name.lower() in node_name.lower()
+        return re.fullmatch(
+            re.escape(self.device_stem) + r"-ecv?0[12]", node_name, re.IGNORECASE
+        ) is not None
+
+    @property
     def hostnames(self) -> dict[Appliance, str]:
         return {
-            "ec01": f"{self.name}-EC01",
-            "ec02": f"{self.name}-EC02",
+            "ec01": f"{self.device_stem}-EC01",
+            "ec02": f"{self.device_stem}-EC02",
         }
 
     @property
     def vex_hostname(self) -> str:
-        return f"{self.name}-vEX"
+        return f"{self.device_stem}-vEX"
 
     @property
     def expected_tags(self) -> dict[str, str]:
@@ -444,7 +464,7 @@ class BuildContext:
 
         root = parse_lab(self.source_lab)
         lab_name = root.get("name") or self.source_lab.stem
-        tokens = self.token_map(lab_name, self.name)
+        tokens = self.token_map(lab_name, self.device_stem)
         nodes: list[dict[str, Any]] = []
         for node in root.iter("node"):
             entry: dict[str, Any] = {
