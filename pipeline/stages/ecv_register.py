@@ -1412,7 +1412,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 role = appliance  # ec01 / ec02
                 if (console_ports.get(appliance) is None
                         and _NAME_RE[role].search(name)
-                        and ctx.name.lower() in name.lower()):
+                        and ctx.matches_console_site(name)):
                     console_ports[appliance] = int(port_match.group(1))
         for appliance in pending:
             if console_ports.get(appliance) is None:
