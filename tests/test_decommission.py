@@ -327,18 +327,20 @@ def test_orchestrator_adapter_uses_exact_appliance_and_group_paths():
     ]
 
 
-def test_mist_inventory_operations_send_one_array_entry_per_mac():
-    http = MistOperationHttp({"reason": ["accepted"]})
+def test_mist_inventory_operations_send_object_with_macs():
+    http = MistOperationHttp({
+        "op": "unassign", "success": ["aabb", "ccdd"],
+        "error": [], "reason": [],
+    })
     adapter = HttpMistAdapter(http, "org-1")
 
     adapter.unassign("site-1", ["aabb", "ccdd"])
+    http.response["op"] = "delete"
     adapter.delete_inventory(["aabb", "ccdd"])
 
     assert [call["json"] for call in http.calls] == [
-        [{"op": "unassign", "mac": "aabb"},
-         {"op": "unassign", "mac": "ccdd"}],
-        [{"op": "delete", "mac": "aabb"},
-         {"op": "delete", "mac": "ccdd"}],
+        {"op": "unassign", "macs": ["aabb", "ccdd"]},
+        {"op": "delete", "macs": ["aabb", "ccdd"]},
     ]
 
 
@@ -352,6 +354,27 @@ def test_mist_inventory_all_empty_envelope_is_failure():
         adapter.unassign("site-1", ["aabb"])
 
     assert raised.value.envelope == envelope
+
+
+@pytest.mark.parametrize("envelope", [
+    {"op": "unassign", "success": ["aabb"], "error": ["ccdd"], "reason": []},
+    {"op": "unassign", "success": ["aabb"], "error": [], "reason": []},
+])
+def test_mist_inventory_response_requires_every_mac_and_no_errors(envelope):
+    adapter = HttpMistAdapter(MistOperationHttp(envelope), "org-1")
+
+    with pytest.raises(MistInventoryOperationError) as raised:
+        adapter.unassign("site-1", ["aabb", "ccdd"])
+
+    assert raised.value.envelope == envelope
+
+
+def test_mist_inventory_success_envelope_is_accepted():
+    envelope = {"op": "unassign", "success": ["aabb"],
+                "error": [], "reason": []}
+    adapter = HttpMistAdapter(MistOperationHttp(envelope), "org-1")
+
+    assert adapter.unassign("site-1", ["aabb"]) == envelope
 
 
 def test_orchestrator_delete_route_404_raises():
@@ -639,8 +662,30 @@ def test_inventory_is_unassigned_then_deleted_and_readbacks_recorded(tmp_path):
     job = run_confirmed(service)
 
     assert log.index("mist.unassign") < log.index("mist.delete-inventory")
-    assert job["planes"]["mist"]["inventory_unassign_readback"] == []
+    assert job["planes"]["mist"]["inventory_unassign_readback"] == [
+        {"mac": "aa:bb:cc:dd:ee:01", "site_id": ""}]
     assert job["planes"]["mist"]["inventory_delete_readback"] == []
+
+
+@pytest.mark.parametrize("released_site_id", [None, "", "absent"])
+def test_inventory_null_empty_or_absent_site_id_is_released(
+        tmp_path, released_site_id):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+
+    def unassign(site_id, macs):
+        log.append("mist.unassign")
+        if released_site_id == "absent":
+            mist.inv[0].pop("site_id")
+        else:
+            mist.inv[0]["site_id"] = released_site_id
+        return {"ok": True}
+
+    mist.unassign = unassign
+
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert "inventory_release_delete_result" not in job["planes"]["mist"]
 
 
 def test_inventory_orphan_left_after_delete_is_failure(tmp_path):

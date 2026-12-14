@@ -198,21 +198,28 @@ class HttpMistAdapter:
     def unassign(self, site_id: str, macs: list[str]) -> Any:
         response = self.http.call("decommission", "mist", "PUT",
             f"/orgs/{self.org}/inventory",
-            json=[{"op": "unassign", "mac": mac} for mac in macs])
-        return self._inventory_result(response)
+            json={"op": "unassign", "macs": macs})
+        return self._inventory_result("unassign", macs, response)
 
     def delete_inventory(self, macs: list[str]) -> Any:
         response = self.http.call("decommission", "mist", "PUT",
             f"/orgs/{self.org}/inventory",
-            json=[{"op": "delete", "mac": mac} for mac in macs])
-        return self._inventory_result(response)
+            json={"op": "delete", "macs": macs})
+        return self._inventory_result("delete", macs, response)
 
     @staticmethod
-    def _inventory_result(response: Any) -> Any:
-        result_keys = ("added", "error", "duplicated", "inventory_added",
-                       "inventory_duplicated", "reason")
-        if (isinstance(response, dict) and
-                all(key in response and response[key] == [] for key in result_keys)):
+    def _inventory_result(operation: str, macs: list[str], response: Any) -> Any:
+        expected_keys = {"op", "success", "error", "reason"}
+        valid = (
+            isinstance(response, dict)
+            and set(response) == expected_keys
+            and response.get("op") == operation
+            and isinstance(response.get("success"), list)
+            and isinstance(response.get("error"), list)
+            and response.get("error") == []
+            and all(mac in response.get("success", []) for mac in macs)
+        )
+        if not valid:
             raise MistInventoryOperationError(response)
         return response
 
@@ -231,10 +238,10 @@ class HttpMistAdapter:
 
 
 class MistInventoryOperationError(RuntimeError):
-    def __init__(self, envelope: dict[str, Any]):
+    def __init__(self, envelope: Any):
         self.envelope = envelope
         super().__init__(
-            "Mist inventory operation returned an all-empty envelope: "
+            "Mist inventory operation returned an unsuccessful envelope: "
             + json.dumps(envelope, sort_keys=True))
 
 
@@ -1172,9 +1179,11 @@ class DecommissionService:
                 except MistInventoryOperationError as exc:
                     state["inventory_unassign_result"] = exc.envelope
             unassign_readback = self._call(job, plane, "verify-unassign",
-                                           self.adapters.mist.inventory, site_id)
+                                           self.adapters.mist.inventory)
             state["inventory_unassign_readback"] = unassign_readback
-            still_bound = [r for r in unassign_readback if self._mac(r) in set(macs)]
+            still_bound = [r for r in unassign_readback
+                           if self._mac(r) in set(macs)
+                           and r.get("site_id") not in (None, "")]
             if still_bound:
                 bound_macs = sorted({self._mac(r) for r in still_bound})
                 try:
@@ -1184,10 +1193,11 @@ class DecommissionService:
                 except MistInventoryOperationError as exc:
                     state["inventory_release_delete_result"] = exc.envelope
                 release_readback = self._call(job, plane, "verify-inventory-release",
-                                              self.adapters.mist.inventory, site_id)
+                                              self.adapters.mist.inventory)
                 state["inventory_release_readback"] = release_readback
                 refused = sorted({self._mac(r) for r in release_readback
-                                  if self._mac(r) in set(bound_macs)})
+                                  if self._mac(r) in set(bound_macs)
+                                  and r.get("site_id") not in (None, "")})
                 if refused:
                     envelope = state.get("inventory_release_delete_result")
                     raise RuntimeError(
@@ -1203,8 +1213,12 @@ class DecommissionService:
             delete_readback = self._call(job, plane, "verify-inventory-delete",
                                          self.adapters.mist.inventory)
             state["inventory_delete_readback"] = delete_readback
-            if any(self._mac(r) in set(macs) for r in delete_readback):
-                raise RuntimeError("Mist inventory rows remain after delete")
+            remaining_macs = sorted({self._mac(r) for r in delete_readback
+                                     if self._mac(r) in set(macs)})
+            if remaining_macs:
+                raise RuntimeError(
+                    "Mist inventory rows remain after delete for MAC(s): "
+                    + ", ".join(remaining_macs))
             sites = self._call(job, plane, "read-sites-before-delete", self.adapters.mist.sites)
             if any(str(r.get("id")) == site_id for r in sites):
                 self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)
