@@ -37,6 +37,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
 
 MODE = __MODE__
@@ -84,13 +85,17 @@ def unauth_proxy_status():
         return None
     url = m.group(1).rstrip("/") + "/responses"
     request = urllib.request.Request(url, data=b"{}", method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return response.status
-    except urllib.error.HTTPError as exc:
-        return exc.code
-    except Exception as exc:
-        return type(exc).__name__
+    last = "URLError"
+    for _ in range(20):
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+        except Exception as exc:
+            last = type(exc).__name__
+            time.sleep(0.1)
+    return last
 
 
 cdir = opt("-C")

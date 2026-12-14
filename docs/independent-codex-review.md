@@ -91,7 +91,8 @@ architectural decisions.
 
 ## Prerequisites
 
-- `bwrap` (bubblewrap) installed; the launcher fails closed if it is unavailable.
+- `bwrap` (bubblewrap) and `socat` installed; the launcher fails closed if
+  either is unavailable.
 - Readable Codex auth at `${CODEX_HOME:-$HOME/.codex}/auth.json` on the host for
   the credential proxy. The launcher never copies or mounts it into the sandbox.
 - A trusted copy of the workflow files installed outside the repository under

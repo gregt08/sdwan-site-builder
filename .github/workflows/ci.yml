@@ -19,7 +19,7 @@ jobs:
       - name: Install bubblewrap for review-sandbox tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap socat
       - run: python -m pytest tests/ -v
       - name: App import smoke check
         run: python -c "from app.main import app; print('app import OK')"

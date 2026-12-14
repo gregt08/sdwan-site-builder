@@ -431,6 +431,9 @@ fi
 if ! command -v bwrap >/dev/null 2>&1; then
   block "bubblewrap (bwrap) is required for the isolated review sandbox"
 fi
+if ! command -v socat >/dev/null 2>&1; then
+  block "socat is required for the sandbox loopback-to-Unix-socket relay"
+fi
 source_codex_home="${CODEX_HOME:-$HOME/.codex}"
 auth_file="${source_codex_home}/auth.json"
 if [ ! -r "$auth_file" ]; then
