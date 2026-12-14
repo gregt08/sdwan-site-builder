@@ -1191,6 +1191,28 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                     f"{observed_region!r}, manifest expects "
                     f"{expected_region!r}"
                 )
+        # ---- ownership identity (decommission evidence) -----------------
+        # [Card t_61afb1c0] Decommission proves ownership by matching the
+        # RECORDED per-appliance identity against live ``portalObjectId``
+        # values.  This stage used to record only the discovery/approved
+        # row id (a numeric queue id such as 97), which can never match a
+        # live row (``6b1f85aba80fe9787e434b24``) — so every pipeline-built
+        # site was refused as "shared group: live group contains
+        # appliances not recorded for this site" and could never be
+        # decommissioned.  The tree row this readback already proved
+        # (hostname + site) carries the real identity; record it HERE, at
+        # build time, rather than teaching decommission to guess.
+        portal_id = _tree_field(tree_row, "portalObjectId", "portal_object_id")
+        if not portal_id:
+            raise ValueError(
+                f"preconfig convergence readback for {appliance} "
+                f"({hostname}) [{ne_pk}]: the appliance tree row carries no "
+                f"portalObjectId — decommission ownership evidence cannot be "
+                f"recorded, and a site with no recorded portal identity is "
+                f"undecommissionable"
+            )
+        entry["portalObjectId"] = portal_id
+        entry["groupId"] = _tree_field(tree_row, "groupId", "group_id")
         entry["readback"] = {
             "hostName": observed_host,
             "site": observed_site,
@@ -1199,6 +1221,7 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                                             "version")
                                 if ecos_pin else None),
             "regionName": expected_region,
+            "portalObjectId": portal_id,
         }
         detail["appliances"].append(entry)
     return detail
@@ -1524,7 +1547,36 @@ def _execute(ctx: BuildContext, io: StageIO,
     }
     if gate is not None:
         detail["preconfig_convergence"] = gate
+        _mirror_ownership_identity(detail["appliances"],
+                                   gate.get("appliances") or [])
     return detail
+
+
+def _mirror_ownership_identity(entries: list[dict[str, Any]],
+                               convergence: list[dict[str, Any]]) -> None:
+    """Copy the gate's recorded ownership identity onto the per-appliance
+    entries, so ``ecv-register-execute.json`` carries ``nePk`` +
+    ``portalObjectId`` in the ``appliances[]`` list decommission reads.
+
+    [Card t_61afb1c0] The artifact's ``appliances[]`` entries used to hold
+    only ``discovery_id`` / ``approved_id`` (numeric orch queue ids).  The
+    decommission ownership gate needs the identity a live row carries —
+    ``portalObjectId`` (+ its ``nePk``) — and it must come from the build
+    record, never from live state, or the gate would be proving ownership
+    with the very data it is supposed to verify.  Never synthesize a
+    value here: a missing identity stays missing and decommission refuses
+    loudly with "portal object id or nePk is missing".
+    """
+    by_appliance = {str(row.get("appliance")): row for row in convergence
+                    if isinstance(row, dict)}
+    for entry in entries:
+        row = by_appliance.get(str(entry.get("appliance")))
+        if not row:
+            continue
+        for key in ("nePk", "portalObjectId", "groupId"):
+            value = row.get(key)
+            if value:
+                entry[key] = value
 
 
 def _poll_failure_text(ctx: BuildContext, still_pending: list[Appliance],

@@ -562,6 +562,11 @@ def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
     tree = [
         {"nePk": ne_pk, "hostName": hostname,
          "ip": f"{ip_prefix}.{11 + i}",
+         # [Card t_61afb1c0] a live tree row carries the portal object id
+         # the decommission ownership gate matches on; the register
+         # artifact must record it per appliance.
+         "portalObjectId": f"portal-{ne_pk.split('.')[0]}",
+         "groupId": "19.Network",
          "applianceInfo": {"site": site}}
         for i, (hostname, ne_pk) in enumerate(zip(HOSTNAMES, ne_pks))
     ]
@@ -832,6 +837,9 @@ def test_idempotent_discovery_precheck_zero_console_writes(
         "hostName": "Spring-Taylor-EC01", "site": "SPR1",
         "ip": "10.10.10.11", "softwareVersion": None,
         "regionName": "NorthAmerica",
+        # [Card t_61afb1c0] the recorded ownership identity lives in the
+        # readback it came from, so the evidence is self-describing.
+        "portalObjectId": "portal-19",
     }
     for entry in detail["appliances"]:
         assert entry["already_registered"] is True
@@ -2333,6 +2341,48 @@ def test_gate_enrollment_ne_pk_comes_from_appliance_tree_live_shape(
         gate_tail=gate_outcomes(ne_pks=("41.NE", "42.NE")))
 
     assert result.ok, result.summary
+
+
+def test_gate_records_portal_object_identity_for_decommission(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Card t_61afb1c0] the register artifact must carry the identity a
+    LIVE orchestrator row carries — ``portalObjectId`` + ``nePk`` per
+    appliance — or decommission can never prove ownership of the site it
+    built.  Live tree-row shape: ``id``/``nePk``/``portalObjectId``/
+    ``groupId``/``hostName``.
+    """
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes())
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    by_appliance = {row["appliance"]: row for row in detail["appliances"]}
+    assert by_appliance["ec01"]["nePk"] == "19.NE"
+    assert by_appliance["ec01"]["portalObjectId"] == "portal-19"
+    assert by_appliance["ec01"]["groupId"] == "19.Network"
+    assert by_appliance["ec02"]["nePk"] == "20.NE"
+    assert by_appliance["ec02"]["portalObjectId"] == "portal-20"
+    # the convergence block records the same identity (its own evidence)
+    assert {row["appliance"]: row["portalObjectId"]
+            for row in detail["preconfig_convergence"]["appliances"]} == {
+        "ec01": "portal-19", "ec02": "portal-20"}
+
+
+def test_gate_refuses_when_the_tree_row_has_no_portal_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A build record without the portal identity is undecommissionable, so
+    the build fails loudly HERE instead of shipping a site that can never
+    be torn down (card t_61afb1c0)."""
+    world = gate_world()
+    tree = [dict(row) for row in world["tree"]]
+    for row in tree:
+        row.pop("portalObjectId")
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes(tree=tree))
+
+    assert result.ok is False
+    assert "carries no portalObjectId" in result.summary
+    assert "undecommissionable" in result.summary
 
 
 def test_gate_tree_without_applied_ne_pk_stays_lagging(
