@@ -69,6 +69,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 from typing import Any
 
@@ -255,7 +256,12 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     except (HttpCallError, ValueError) as exc:
         # Every interaction up to the failure is already recorded in
         # io.calls; the mapped error text rides the summary, the dry-run
-        # artifacts stay on disk, no execute artifact is written.
+        # artifacts stay on disk; a cleanup failure adds sanitized execute
+        # evidence so it is never silently lost.
+        failure_detail = getattr(exc, "stage_detail", None)
+        if isinstance(failure_detail, dict):
+            artifacts.append(io.write_json("eve-start-execute.json",
+                                           failure_detail))
         return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
     artifacts.append(io.write_json("eve-start-execute.json", detail))
     return StageResult(STAGE, True, artifacts, _execute_summary(base, detail))
@@ -307,10 +313,31 @@ def api_call(method: str, path: str, body: dict[str, Any] | None = None, *,
     except urllib.error.HTTPError as exc:  # FIRST: subclasses URLError
         snippet = ""
         try:
-            snippet = scrub((exc.read(300) or b"")
-                            .decode("utf-8", errors="replace"))
+            raw_error = (exc.read(300) or b"").decode(
+                "utf-8", errors="replace")
+            try:
+                error_body: Any = json.loads(raw_error)
+            except ValueError:
+                error_body = raw_error
+            snippet = _sanitized_auth_body(error_body)
         except Exception:  # body already consumed / unreadable
             pass
+        if (method.upper() == "POST" and path == "/api/auth/login"
+                and exc.code == 402
+                and "insufficient license" in snippet.lower()):
+            # [Greg 2026-12-14] EVE reports a FULL ADMIN-SLOT POOL as
+            # "Insufficient Licenses": it allows two concurrent
+            # administrators, and an open EVE-UI tab holds one.  Calling
+            # that a licence problem sends whoever reads the build log
+            # after node counts and licence keys instead of at the actual
+            # cause, so say what it is.
+            raise ValueError(
+                "EVE-NG refused the login with \"Insufficient Licenses\", "
+                "which means the EVE two-ADMINISTRATOR pool is full "
+                "(an open EVE UI session holds a slot). "
+                "Sign out of one EVE UI login, then resume the build from "
+                "its checkpoint because earlier writes may already exist."
+            ) from exc
         raise _map_http_error(exc.code, method.upper(), url, snippet) from exc
     except urllib.error.URLError as exc:
         raise TransportError(method.upper(), url, str(exc.reason)) from exc
@@ -335,6 +362,59 @@ def _parse_set_cookies(headers: Any) -> tuple[tuple[str, ...], dict[str, str]]:
         if separator and name.strip():
             jar[name.strip()] = value.strip()
     return tuple(jar), jar
+
+
+def _sanitized_auth_body(body: Any) -> str:
+    """Render an auth response without credentials, cookies, or tokens."""
+    from ..http import scrub
+
+    sensitive = ("cookie", "token", "password", "passwd", "credential",
+                 "secret", "session")
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(key): ("***" if any(part in str(key).lower()
+                                           for part in sensitive)
+                               else clean(item))
+                    for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(clean(item) for item in value)
+        return value
+
+    try:
+        rendered = json.dumps(clean(body), sort_keys=True)
+    except (TypeError, ValueError):
+        rendered = str(clean(body))
+    rendered = re.sub(
+        r"(?i)\b(cookie|session(?:id)?)(\s*[:=]\s*)([^\s,;\"'<>]{1,})",
+        r"\1\2***", rendered)
+    return scrub(rendered)[:300]
+
+
+def validate_login_response(status: int, body: Any,
+                            cookie_names: tuple[str, ...],
+                            jar: dict[str, str], *, host: str) -> None:
+    """Require EVE's success payload and an actually issued session cookie."""
+    from ..http import AuthError
+
+    success = (isinstance(body, dict) and body.get("code") == 200
+               and body.get("status") == "success")
+    issued_session = bool(cookie_names) and bool(jar)
+    if success and issued_session:
+        return
+    reasons = []
+    if not success:
+        reasons.append("response body did not confirm success")
+    if not issued_session:
+        reasons.append(
+            "set no session cookies (no session cookie was issued; expected "
+            "PHPSESSID / unetlab_session / unetlab_user)")
+    raise AuthError(
+        status, "POST", f"https://{host}/api/auth/login",
+        f"EVE login authentication failed ({'; '.join(reasons)}); "
+        f"sanitized body: {_sanitized_auth_body(body)}")
 
 
 def ssh_exec(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
@@ -564,7 +644,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         )
 
     jar: dict[str, str] = {}
-    detail: dict[str, Any] = {}
+    detail: dict[str, Any] = {"cleanup_errors": []}
     logout: dict[str, Any] = {
         "ok": False, "skip_reason": "login never succeeded — no session to release",
     }
@@ -574,16 +654,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         body, names, jar = _api("POST", "/api/auth/login",
                                 {"username": user, "password": password,
                                  "html5": "0"})
-        if not (isinstance(body, dict) and body.get("code") == 200
-                and body.get("status") == "success"):
-            raise ValueError(
-                f"EVE login refused: {scrub(body)[:200]}")
-        if not names:
-            raise ValueError(
-                "EVE login answered success but set no session cookies "
-                "(expected PHPSESSID / unetlab_session / unetlab_user) — "
-                "refusing to continue without a session"
-            )
+        validate_login_response(200, body, names, jar, host=host)
         cookie_names = tuple(names)
         logout = {"ok": False, "skip_reason": "not reached"}
 
@@ -710,8 +781,15 @@ def _execute(ctx: BuildContext, io: StageIO,
                 _api("GET", "/api/auth/logout", cookies=jar)
                 logout = {"ok": True}
             except Exception as exc:  # noqa: BLE001 - best-effort release
-                logout = {"ok": False, "error": scrub(exc)}
+                error = _sanitized_auth_body(str(exc))
+                logout = {"ok": False, "error": error}
+                detail.setdefault("cleanup_errors", []).append(error)
         detail["logout"] = logout
+        active_error = sys.exc_info()[1]
+        if active_error is not None and detail.get("cleanup_errors"):
+            failure_detail = dict(detail)
+            failure_detail["error"] = _sanitized_auth_body(str(active_error))
+            setattr(active_error, "stage_detail", failure_detail)
     return detail
 
 
