@@ -567,6 +567,9 @@ def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
          # artifact must record it per appliance.
          "portalObjectId": f"portal-{ne_pk.split('.')[0]}",
          "groupId": "19.Network",
+         # the real serial the tree carries even when the portal's
+         # discovery/approved ROW for the same box reports zeros
+         "serial": f"001BBC4633{i:02d}",
          "applianceInfo": {"site": site}}
         for i, (hostname, ne_pk) in enumerate(zip(HOSTNAMES, ne_pks))
     ]
@@ -1267,6 +1270,7 @@ def test_zero_serial_row_never_satisfies_the_poll(
         ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows), # poll 1 — discovered: zero-serial rows never satisfy
         ok([]),        # poll 1 — approved (both-lists)
+        ok([]),        # poll 1 — appliance tree (corroboration read: no proof)
     )
     console = FakeConsole(happy_console_scripts())
     install_seams(monkeypatch, console=console)
@@ -2087,6 +2091,7 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
         ok([]),        # denied pre-check (R9b, 2026-12-10)
         ok(zero_rows), # poll — discovered: zero-serial rows never satisfy
         ok([]),        # poll — approved (both-lists)
+        ok([]),        # poll — appliance tree (corroboration read: no proof)
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
 
@@ -2113,8 +2118,9 @@ def test_build_failure_skips_later_stages_and_keeps_secrets_out(
     no_secrets_anywhere(json.dumps(report))
     # +1: the approved pre-check reconciliation GET (2026-12-08); +1 more:
     # the denied pre-check GET (R9b, 2026-12-10); +1 more: the both-lists
-    # poll's approved read (2026-12-11)
-    assert report["landed_calls"] == 10
+    # poll's approved read (2026-12-11); +1 more: the poll's zero-serial
+    # corroboration tree read (2026-12-14 — one per iteration)
+    assert report["landed_calls"] == 11
 
 
 def test_build_fast_path_runs_clean_and_stops_before_orch_group(
@@ -2383,6 +2389,66 @@ def test_gate_refuses_when_the_tree_row_has_no_portal_identity(
     assert result.ok is False
     assert "carries no portalObjectId" in result.summary
     assert "undecommissionable" in result.summary
+
+
+def test_zero_serial_approved_row_is_corroborated_by_the_appliance_tree(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Live 2026-12-14, CYC7] one box of a fresh EC-V pair kept
+    ``applianceInfo.serial == '000000000000'`` on its approved row for the
+    whole run — enrolled, applied, real serial on the tree — and the
+    zero-serial guard failed a complete registration.  The row is usable
+    ONLY because the appliance tree proves the identity (our site code +
+    our rendered hostname + a real serial); the placeholder is replaced by
+    the tree's serial and the provenance is recorded.
+    """
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    install_seams(monkeypatch)
+    world = gate_world()
+    approved = json.loads(json.dumps(world["approved"]))
+    approved[1]["applianceInfo"]["serial"] = "000000000000"
+    discovered = [DISCOVERED_ROWS[0]]  # only ec01 shows in discovery
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok(discovered),        # pre-check: discovered
+        ok(approved),          # pre-check: approved (ec02 zero-serial)
+        ok(world["tree"]),     # the ONE corroboration read
+        *gate_outcomes())      # the gate's five reads (nothing pends → no denied read)
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    by_appliance = {row["appliance"]: row for row in detail["appliances"]}
+    assert by_appliance["ec02"]["already_registered"] is True
+    assert by_appliance["ec02"]["serial"] == "001BBC463301"
+    assert by_appliance["ec02"]["serial_source"] == "appliance-tree"
+    assert by_appliance["ec02"]["matched_on"] == "zero-serial-row+tree"
+    # ec01 matched from discovery and needs no corroboration at all
+    assert "serial_source" not in by_appliance["ec01"]
+    # exactly ONE corroboration tree read before the gate — never one per
+    # appliance (the gate's own /appliance readback comes later).
+    first_gate_read = next(index for index, call in enumerate(fake.seen)
+                           if call["url"].endswith(
+                               "/gms/appliance/preconfiguration"))
+    pre_gate_tree = [call for call in fake.seen[:first_gate_read]
+                     if call["url"].endswith("/appliance")]
+    assert len(pre_gate_tree) == 1
+
+
+def test_tree_identity_proof_requires_site_hostname_and_real_serial() -> None:
+    """The corroboration rule is strict: site code AND rendered hostname
+    AND a non-zero serial.  Nothing weaker ever proves an appliance."""
+    ctx = make_ctx()
+    good = {"nePk": "19.NE", "hostName": "Spring-Taylor-EC01",
+            "site": "SPR1", "serial": "001BBC463300"}
+    assert ecv_register._tree_row_proves_identity(ctx, [good], "ec01")[0] == good
+    for mutated in ({**good, "site": "OTHER"},
+                    {**good, "hostName": "Spring-Taylor-EC02"},
+                    {**good, "serial": "000000000000"},
+                    {**good, "site": ""}):
+        assert ecv_register._tree_row_proves_identity(
+            ctx, [mutated], "ec01")[0] is None
 
 
 def test_gate_tree_without_applied_ne_pk_stays_lagging(

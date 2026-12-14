@@ -388,6 +388,88 @@ def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any]
     return None
 
 
+def _zero_serial_row(rows: list[dict[str, Any]],
+                     tag: str) -> dict[str, Any] | None:
+    """A row carrying OUR tag whose portal serial is still ``000000000000``."""
+    want = tag.strip().upper()
+    if not want:
+        return None
+    for row in rows:
+        if _row_site(row).upper() == want and \
+                _row_serial(row) == ZERO_SERIAL:
+            return row
+    return None
+
+
+def _tree_row_proves_identity(ctx: BuildContext,
+                              tree_rows: list[dict[str, Any]],
+                              appliance: Appliance
+                              ) -> tuple[dict[str, Any] | None, str]:
+    """The appliance-tree row that PROVES this appliance is ours.
+
+    Requires all three, never fewer: the tree row's site code is this
+    site's code, its ``hostName`` is this appliance's rendered hostname,
+    and it carries a REAL (non-zero) serial.  A hostname alone, a planned
+    nePk (a guess) or another site's row never corroborates anything.
+
+    [Live 2026-12-14, CYC7] a freshly built EC-V pair produced one
+    approved row with a real serial and one whose ``applianceInfo.serial``
+    stayed ``000000000000`` for the whole run while the box was enrolled,
+    fully applied and carrying ``00-1B-BC-46-33-AD`` on the tree — the
+    discovery poll's zero-serial guard then failed an otherwise complete
+    registration.  The portal row's serial is a POPULATION LAG, not an
+    identity gap: the identity a zero-serial row carries is its site tag,
+    and the tree is the second plane that can confirm it.
+    """
+    code = str(getattr(ctx, "code", "") or "").strip().upper()
+    want_host = ctx.hostnames[appliance].strip().lower()
+    for row in tree_rows:
+        if _tree_field(row, "site").upper() != code:
+            continue
+        if _tree_field(row, "hostName", "hostname").lower() != want_host:
+            continue
+        serial = _tree_field(row, "serial")
+        if serial and serial != ZERO_SERIAL:
+            return row, serial
+    return None, ""
+
+
+def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
+                             ctx: BuildContext, appliance: Appliance,
+                             tag: str, rows: list[dict[str, Any]],
+                             cache: dict[str, Any]
+                             ) -> tuple[dict[str, Any] | None, str]:
+    """Accept a zero-serial row carrying OUR tag ONLY on tree corroboration.
+
+    The zero-serial guard stays: a row whose serial the portal never
+    populated is not evidence on its own (that guard caught a portal-shaped
+    phantom row, and a tag-matched row with no tree row still fails the
+    poll loudly).  What changes is that a SECOND independent read — the
+    appliance tree, matched by our site code AND our rendered hostname —
+    can supply the identity the portal row is missing, and then the row's
+    serial is taken from the tree instead of the placeholder.
+
+    The tree read happens ONLY when such a row exists, so the healthy
+    call sequence (every row already carrying a serial) is unchanged.
+    """
+    from . import orch_group
+
+    row = _zero_serial_row(rows, tag)
+    if row is None:
+        return None, ""
+    if "tree" not in cache:
+        cache["tree"] = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance"))
+    proof, serial = _tree_row_proves_identity(ctx, cache["tree"], appliance)
+    if proof is None:
+        return None, ""
+    corroborated = dict(row)
+    info = dict(corroborated.get("applianceInfo") or {})
+    info["serial"] = serial
+    corroborated["applianceInfo"] = info
+    return corroborated, "zero-serial-row+tree"
+
+
 #: A real Orchestrator nePk: ``<n>.NE`` (probe log: GET /deployment?nePk=19.NE).
 _NE_PK_RE = re.compile(r"^\d+\.NE$")
 
@@ -1327,6 +1409,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
+    tree_cache: dict[str, Any] = {}
     for appliance in ctx.appliances:
         tag = tags[appliance]
         row = match_discovered_row(rows, tag)
@@ -1366,6 +1449,29 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "poll_attempts": 0,
             }
             continue
+        row, provenance = _corroborate_zero_serial(
+            io, ctx, appliance, tag, rows + approved_rows, tree_cache)
+        if row is not None:
+            entries[appliance] = {
+                "appliance": appliance,
+                "hostname": ctx.hostnames[appliance],
+                "tag": tag,
+                "already_registered": True,
+                "skip_reason": ("registration verified from orch state "
+                                "(site tag present; zero console reads; the "
+                                "portal row's serial is still 000000000000 — "
+                                "identity corroborated by the appliance tree)"),
+                "console_port": None,
+                "registered": True,
+                "tag_matches": True,
+                "cleared_previous_tag": None,
+                "discovery_id": row.get("id"),
+                "serial": _row_serial(row) or None,
+                "serial_source": "appliance-tree",
+                "matched_on": provenance,
+                "poll_attempts": 0,
+            }
+            continue
         pending.append(appliance)
 
     # Greg's post-join invariant: tree presence forbids console access even
@@ -1373,8 +1479,10 @@ def _execute(ctx: BuildContext, io: StageIO,
     # state to repair outside this pre-join registration path, never a reason
     # to guess the unknowable post-enrollment console password.
     if pending:
-        tree_rows = orch_group._discovered_rows(
-            io.call(STAGE, "orch", "GET", "/appliance"))
+        if "tree" not in tree_cache:
+            tree_cache["tree"] = orch_group._discovered_rows(
+                io.call(STAGE, "orch", "GET", "/appliance"))
+        tree_rows = tree_cache["tree"]
         enrolled_pending = []
         for appliance in pending:
             if any(orch_group.tree_row_is_ours(ctx, row, appliance)
@@ -1476,6 +1584,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         for appliance in list(still_pending):
             tag = tags[appliance]
             row = match_discovered_row(last_rows, tag)
@@ -1483,6 +1592,14 @@ def _execute(ctx: BuildContext, io: StageIO,
             if row is None:
                 row = match_discovered_row(last_approved, tag)
                 source = "approved"
+            if row is None:
+                # a tag-carrying row whose portal serial never populated:
+                # accept ONLY when the appliance tree independently proves
+                # it (site + rendered hostname + real serial).  The probe is
+                # fresh EVERY iteration — never a stale tree read.
+                row, source = _corroborate_zero_serial(
+                    io, ctx, appliance, tag, last_rows + last_approved,
+                    tree_probe)
             if row is None:
                 continue
             matched_on[appliance] = attempts
