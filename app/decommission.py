@@ -31,6 +31,7 @@ PROTECTED_GROUPS = frozenset({
 PLANE_ORDER = ("eve", "orchestrator", "mist", "site_builder")
 STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
+ABSENT_VERIFIED = "absent (verified live)"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
@@ -77,7 +78,9 @@ class MistAdapter(Protocol):
 class OrchAdapter(Protocol):
     def appliances(self) -> list[dict[str, Any]]: ...
     def groups(self) -> list[dict[str, Any]]: ...
+    def preconfigs(self) -> list[dict[str, Any]]: ...
     def delete_appliance(self, portal_object_id: str) -> Any: ...
+    def delete_preconfig(self, preconfig_id: str) -> Any: ...
     def delete_group(self, group_id: str) -> Any: ...
 
 
@@ -176,6 +179,11 @@ class HttpOrchAdapter:
         return _rows(self.http.call("decommission", "orch", "GET",
                     "/gms/group"), ("groups", "data", "rows", "children"))
 
+    def preconfigs(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "orch", "GET",
+                    "/gms/appliance/preconfiguration"),
+                    ("preconfigurations", "preconfigs", "data", "rows"))
+
     def delete_appliance(self, portal_object_id: str) -> Any:
         try:
             return self.http.call("decommission", "orch", "DELETE",
@@ -205,6 +213,11 @@ class HttpOrchAdapter:
             if absent:
                 return {"status": exc.status, "satisfied": "already absent"}
             raise
+
+    def delete_preconfig(self, preconfig_id: str) -> Any:
+        return self.http.call("decommission", "orch", "DELETE",
+            "/gms/appliance/preconfiguration",
+            params={"preconfigId": preconfig_id})
 
 
 class SshEveAdapter:
@@ -237,16 +250,23 @@ class SshEveAdapter:
                            "uuid": n.get("uuid")} for n in root.iter("node")]}
 
     def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]:
-        if not _SAFE_ID.fullmatch(lab_stem) or not _SAFE_ID.fullmatch(lab_uuid):
+        if (not _SAFE_ID.fullmatch(lab_stem) or
+                (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
             raise ValueError("unsafe EVE lab identity")
-        root = f"{self.TMP}/{lab_uuid}"
+        cwd_case = ""
+        if lab_uuid:
+            root = f"{self.TMP}/{lab_uuid}"
+            cwd_case = (
+                "case \"$c\" in *qemu-system*|*'/qemu '*|qemu\\ *) "
+                "cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; "
+                "cwd=${cwd% (deleted)}; "
+                f"case \"$cwd\" in {root}|{root}/*) matched=\"$matched$pid \";; esac;; esac; ")
         script = (
             "matched=' '; wrappers=' '; for p in /proc/[0-9]*/cmdline; do "
             "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
             "pid=${p#/proc/}; pid=${pid%/cmdline}; "
             f"case \"$c\" in *qemu_wrapper*\" -t {lab_stem}-\"*) matched=\"$matched$pid \"; wrappers=\"$wrappers$pid \";; esac; "
-            "case \"$c\" in *qemu-system*|*'/qemu '*|qemu\\ *) cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; cwd=${cwd% (deleted)}; "
-            f"case \"$cwd\" in {root}|{root}/*) matched=\"$matched$pid \";; esac;; esac; done; "
+            f"{cwd_case}done; "
             "parents=$wrappers; while [ \"$parents\" != ' ' ]; do next=' '; for d in /proc/[0-9]*; do pid=${d#/proc/}; "
             "ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; case \"$parents\" in *\" $ppid \"*) case \"$matched\" in *\" $pid \"*) ;; *) matched=\"$matched$pid \"; next=\"$next$pid \";; esac;; esac; done; parents=$next; done; "
             "for pid in $matched; do c=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null) || continue; n=$(cat \"/proc/$pid/comm\" 2>/dev/null); "
@@ -396,6 +416,7 @@ class DecommissionService:
             mist = self._latest_artifact(code, "mist-site-execute.json")
             group = self._latest_artifact(code, "group-execute.json")
             register = self._latest_artifact(code, "ecv-register-execute.json")
+            preconfig = self._latest_artifact(code, "preconfig-execute.json")
             switch = self._latest_artifact(code, "mist-switch-template-execute.json")
             verify = self._latest_artifact(code, "verify-execute.json")
             if identity:
@@ -454,6 +475,23 @@ class DecommissionService:
             if grp:
                 evidence.setdefault("orchestrator", {
                     "group_id": grp.get("id"), "appliances": normalized_apps})
+            preconfig_apps = preconfig.get("appliances") or []
+            if "preconfigs" not in evidence:
+                evidence["preconfigs"] = [
+                    {"id": str(row.get("preconfig_id") or ""),
+                     "name": str(row.get("name") or "")}
+                    for row in preconfig_apps if isinstance(row, dict)
+                    and row.get("name")]
+            preconfig_group = preconfig.get("group") or {}
+            if ("orchestrator" not in evidence and
+                    preconfig_group.get("name")):
+                evidence["orchestrator"] = {
+                    "group_id": "",
+                    "group_name": preconfig_group.get("name"),
+                    "group_parent": preconfig_group.get("parent") or "6.Network",
+                    "group_created": preconfig_group.get("existed") is False,
+                    "appliances": [],
+                }
         return evidence
 
     def protection_rules(self, code: str, manifest: dict[str, Any]) -> list[str]:
@@ -494,6 +532,63 @@ class DecommissionService:
     def _mac(row: dict[str, Any]) -> str:
         return re.sub(r"[^0-9a-f]", "", str(row.get("mac") or "").lower())
 
+    @staticmethod
+    def _site_tag_prefixes(code: str, manifest: dict[str, Any]) -> tuple[str, ...]:
+        """Return exact appliance tags plus the dash-delimited site prefix."""
+        values = [f"{code.upper()}-"]
+        tags = manifest.get("appliance_tags") or {}
+        tag_values = tags.values() if isinstance(tags, dict) else tags
+        values.extend(str(value).strip().upper() for value in tag_values if value)
+        return tuple(dict.fromkeys(values))
+
+    @staticmethod
+    def _site_tagged(value: Any, prefixes: tuple[str, ...]) -> bool:
+        """Match an exact recorded tag or a code prefix without code collisions."""
+        text = str(value or "").strip().upper()
+        return bool(text and any(text == prefix or
+                   (prefix.endswith("-") and text.startswith(prefix))
+                   for prefix in prefixes))
+
+    @staticmethod
+    def _group_candidates(name: str) -> tuple[str, ...]:
+        """Every group name this site's build could legitimately have created.
+
+        ``orch_group`` and ``preconfig_ztp`` both name the group from
+        ``BuildContext.title`` — the site name up to its first dash — so a
+        site named ``Test-Taylor`` owns (or would create) the group ``Test``.
+        The full name stays in the set so an older record shape is still
+        checked rather than silently treated as absent.
+        """
+        text = str(name or "").strip()
+        if not text:
+            return ()
+        return tuple(dict.fromkeys([text.split("-")[0], text]))
+
+    @staticmethod
+    def _live_group_by_name(groups: list[dict[str, Any]], name: str,
+                            parent: Any) -> dict[str, Any] | None:
+        """Find the named group only beneath the build-recorded numeric parent."""
+        parent_head = str(parent or "6").split(".")[0]
+        return next((row for row in groups
+                     if str(row.get("name") or "").lower() == name.lower()
+                     and str(row.get("parentId") or row.get("parent_id") or "").split(".")[0]
+                     == parent_head), None)
+
+    @staticmethod
+    def _mist_absence(sites: list[dict[str, Any]], name: str) -> dict[str, Any]:
+        """Record exactly which live Mist rows proved the named site absent."""
+        matches = [str(row.get("id") or "") for row in sites
+                   if str(row.get("name") or "").lower() == name.lower()]
+        return {"name": name, "sites_read": len(sites),
+                "matching_site_ids": matches}
+
+    @staticmethod
+    def _appliance_tag_value(row: dict[str, Any]) -> str:
+        info = row.get("applianceInfo")
+        values = [((info or {}).get("site") if isinstance(info, dict) else ""),
+                  row.get("site"), row.get("name"), row.get("hostname")]
+        return next((str(value) for value in values if value), "")
+
     def preview(self, code: str, *, actor: str = "unknown") -> dict[str, Any]:
         manifest = self._manifest(code)
         evidence = self._evidence(code, manifest)
@@ -517,13 +612,30 @@ class DecommissionService:
                 refuse(plane, resource, f"unreadable: {error}")
                 return None
 
+        prefixes = self._site_tag_prefixes(code, manifest)
         # Live reads only; preview never invokes a mutating adapter method.
         live_eve = read("eve", code, self.adapters.eve.inspect, code)
         ev_eve = evidence.get("eve") or {}
+        eve_absence = None
+        eve_absence_readback = None
         if "eve" in unreadable:
             pass
         elif not ev_eve.get("lab_uuid"):
-            refuse("eve", code, "unproven ownership: recorded lab uuid is missing")
+            if live_eve is not None:
+                refuse("eve", code,
+                       "unproven ownership: live EVE lab exists without build evidence")
+            else:
+                survivors = read("eve", code, self.adapters.eve.process_survivors,
+                                 code, "")
+                if "eve" not in unreadable and survivors:
+                    refuse("eve", code,
+                           "unproven ownership: live EVE node processes exist without build evidence")
+                elif "eve" not in unreadable:
+                    eve_absence = ABSENT_VERIFIED
+                    eve_absence_readback = {
+                        "lab_file_absent": True, "processes": [],
+                        "runtime": "unverifiable (no recorded lab uuid)",
+                    }
         elif live_eve and str(live_eve.get("lab_uuid")) != str(ev_eve["lab_uuid"]):
             refuse("eve", code, "unproven ownership: live lab uuid disagrees with the build record")
         recorded_nodes = {str(n.get("id")): n for n in ev_eve.get("nodes", [])}
@@ -544,8 +656,23 @@ class DecommissionService:
         ev_mist = evidence.get("mist") or {}
         site_id = str(ev_mist.get("site_id") or "")
         live_site = next((r for r in sites if str(r.get("id")) == site_id), None)
+        mist_absence = None
+        mist_absence_readback = None
+        macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower())
+                       for m in ev_mist.get("macs", []) if m})
         if "mist" in unreadable:
             pass
+        elif not site_id and not macs:
+            if not name:
+                refuse("mist", name,
+                       "unproven ownership: site name is missing so live absence cannot be verified")
+            else:
+                mist_absence_readback = self._mist_absence(sites, name)
+                if mist_absence_readback["matching_site_ids"]:
+                    refuse("mist", name,
+                           f"unproven ownership: live Mist site '{name}' exists without build evidence")
+                else:
+                    mist_absence = ABSENT_VERIFIED
         elif not site_id:
             refuse("mist", name, "unproven ownership: recorded Mist site id is missing")
         elif live_site and str(live_site.get("name") or "") != name:
@@ -554,8 +681,7 @@ class DecommissionService:
                 str(r.get("name") or "") == name for r in sites):
             refuse("mist", name,
                    "unproven ownership: live Mist site name exists under a different id")
-        macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower()) for m in ev_mist.get("macs", []) if m})
-        if not macs:
+        if site_id and not macs:
             refuse("mist", site_id or name, "unproven ownership: recorded device MACs are missing")
         for mac in macs if "mist" not in unreadable else []:
             row = next((r for r in inventory if self._mac(r) == mac), None)
@@ -588,15 +714,62 @@ class DecommissionService:
 
         appliances = read("orchestrator", name, self.adapters.orchestrator.appliances)
         groups = read("orchestrator", name, self.adapters.orchestrator.groups)
+        preconfig_rows = read("orchestrator", name,
+                              self.adapters.orchestrator.preconfigs)
         appliances = appliances if isinstance(appliances, list) else []
         groups = groups if isinstance(groups, list) else []
+        preconfig_rows = preconfig_rows if isinstance(preconfig_rows, list) else []
         ev_orch = evidence.get("orchestrator") or {}
         group_id = self._group_id({"id": ev_orch.get("group_id")})
+        group_name = str(ev_orch.get("group_name") or "")
+        group_parent = str(ev_orch.get("group_parent") or "6.Network")
+        group_created = ev_orch.get("group_created") is True
+        group_absence = None
+        group_identified_by = None
         if group_id in PROTECTED_GROUPS:
             refuse("orchestrator", group_id,
                    f"protected orchestrator-group rule matched: {group_id}")
-        if not group_id:
-            refuse("orchestrator", name, "unproven ownership: recorded group id is missing")
+        if not group_id and "orchestrator" not in unreadable:
+            if group_name:
+                live_group = self._live_group_by_name(groups, group_name, group_parent)
+                different_parent = next((row for row in groups
+                    if str(row.get("name") or "").lower() == group_name.lower()
+                    and row is not live_group), None)
+                if different_parent:
+                    refuse("orchestrator", group_name,
+                           f"unproven ownership: live group '{group_name}' sits under a different parent than the build record")
+                elif live_group and group_created:
+                    group_id = self._group_id(live_group)
+                    group_identified_by = "build-attested name"
+                elif live_group:
+                    refuse("orchestrator", group_name,
+                           f"unproven ownership: live group '{group_name}' is not attested "
+                           f"as created by this build")
+                else:
+                    group_absence = ABSENT_VERIFIED
+            else:
+                # No recorded group evidence at all: the only group this site's
+                # build could have created is the one ``orch_group`` /
+                # ``preconfig_ztp`` name from ``ctx.title`` (the site name up to
+                # its first dash).  A live node under that name (or under the
+                # full site name, for an older record shape) is ambiguous
+                # ownership, never "nothing to remove".
+                live_group = next(
+                    (row for candidate in self._group_candidates(name)
+                     for row in [self._live_group_by_name(groups, candidate, "6.Network")]
+                     if row), None)
+                if live_group:
+                    found = str(live_group.get("name") or name)
+                    refuse("orchestrator", found,
+                           f"unproven ownership: live orchestrator group '{found}' exists without build evidence")
+                else:
+                    group_name, group_parent = name, "6.Network"
+                    group_absence = ABSENT_VERIFIED
+        if group_id in PROTECTED_GROUPS and not any(
+                r["reason"] == f"protected orchestrator-group rule matched: {group_id}"
+                for r in refusals):
+            refuse("orchestrator", group_id,
+                   f"protected orchestrator-group rule matched: {group_id}")
         recorded_apps = []
         for item in ev_orch.get("appliances", []):
             if not isinstance(item, dict):
@@ -614,9 +787,19 @@ class DecommissionService:
             recorded_apps.append({"name": item.get("name") or item.get("appliance"),
                                   "nePk": nepk, "portal_object_id": portal,
                                   "group_id": group_id})
-        if not recorded_apps:
-            refuse("orchestrator", group_id or name,
-                   "unproven ownership: recorded appliance ids are missing")
+        appliances_absence = None
+        appliances_absence_readback = None
+        if not recorded_apps and "orchestrator" not in unreadable:
+            tagged_apps = [r for r in appliances if self._site_tagged(
+                self._appliance_tag_value(r), prefixes)]
+            if tagged_apps:
+                row = tagged_apps[0]
+                refuse("orchestrator", group_id or name,
+                       f"unproven ownership: live orchestrator appliance '{self._appliance_tag_value(row)}' exists without build evidence")
+            else:
+                appliances_absence = ABSENT_VERIFIED
+                appliances_absence_readback = {
+                    "appliances_read": len(appliances), "tagged": []}
         members = [r for r in appliances if self._group_id(r) == group_id]
         owned_ids = {r["portal_object_id"] for r in recorded_apps}
         foreign = [r for r in members if self._portal_id(r) not in owned_ids]
@@ -626,6 +809,39 @@ class DecommissionService:
         if foreign and recorded_apps and "orchestrator" not in unreadable:
             refuse("orchestrator", group_id,
                    "shared group: live group contains appliances not recorded for this site")
+
+        preconfigs = []
+        recorded_preconfigs = evidence.get("preconfigs") or []
+        recorded_names = {str(row.get("name") or "").lower()
+                          for row in recorded_preconfigs}
+        matched_live_ids: set[str] = set()
+        for recorded in recorded_preconfigs:
+            recorded_id = str(recorded.get("id") or "")
+            recorded_name = str(recorded.get("name") or "")
+            by_id = next((row for row in preconfig_rows
+                          if recorded_id and str(row.get("id") or "") == recorded_id), None)
+            if by_id and str(by_id.get("name") or "").lower() != recorded_name.lower():
+                refuse("orchestrator", recorded_id,
+                       f"unproven ownership: live preconfig {recorded_id} name disagrees with the build record")
+            live = by_id or next((row for row in preconfig_rows
+                                  if str(row.get("name") or "").lower() == recorded_name.lower()), None)
+            live_id = str((live or {}).get("id") or "")
+            if live_id:
+                matched_live_ids.add(live_id)
+            preconfigs.append({"id": recorded_id, "name": recorded_name,
+                               "live_id": live_id, "present": live is not None})
+        unrecorded = next((row for row in preconfig_rows
+            if str(row.get("id") or "") not in matched_live_ids
+            and str(row.get("name") or "").lower() not in recorded_names
+            and (self._site_tagged(row.get("name"), prefixes)
+                 or self._site_tagged(row.get("tag"), prefixes))), None)
+        if unrecorded and "orchestrator" not in unreadable:
+            pre_name = str(unrecorded.get("name") or unrecorded.get("tag") or "")
+            refuse("orchestrator", pre_name,
+                   f"unproven ownership: live preconfig '{pre_name}' exists without build evidence")
+        preconfigs_absence = (ABSENT_VERIFIED if not recorded_preconfigs
+                              and unrecorded is None and "orchestrator" not in unreadable
+                              else None)
 
         app_present = read("site_builder", code, self.adapters.app.exists, code)
 
@@ -640,14 +856,25 @@ class DecommissionService:
                         "lab_uuid": ev_eve.get("lab_uuid"),
                         "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
                         "present": live_eve is not None,
-                        "status": plane_status("eve")},
+                        "status": plane_status("eve"), "absence": eve_absence,
+                        "absence_readback": eve_absence_readback},
                 "mist": {"site": live_site or {"id": site_id, "name": name},
                          "macs": macs, "templates": recorded_templates,
                          "present": live_site is not None,
-                         "status": plane_status("mist")},
+                         "status": plane_status("mist"), "absence": mist_absence,
+                         "absence_readback": mist_absence_readback},
                 "orchestrator": {"group_id": group_id,
+                                 "group_name": group_name,
+                                 "group_parent": group_parent,
+                                 "group_identified_by": group_identified_by,
                                  "group_present": any(self._group_id(r) == group_id for r in groups),
                                  "appliances": recorded_apps,
+                                 "preconfigs": preconfigs,
+                                 "group_absence": group_absence,
+                                 "appliances_absence": appliances_absence,
+                                 "appliances_absence_readback": appliances_absence_readback,
+                                 "preconfigs_absence": preconfigs_absence,
+                                 "tag_prefixes": prefixes,
                                  "status": plane_status("orchestrator")},
                 "site_builder": {"code": code, "present": bool(app_present),
                                  "status": plane_status("site_builder")},
@@ -786,6 +1013,20 @@ class DecommissionService:
         if plane == "eve":
             target = preview["planes"][plane]
             lab_uuid = str(target.get("lab_uuid") or "")
+            if target.get("absence") == ABSENT_VERIFIED:
+                live = self._call(job, plane, "reverify-lab-absence-before-write",
+                                  self.adapters.eve.inspect, code)
+                survivors = self._call(job, plane,
+                    "reverify-process-absence-before-write",
+                    self.adapters.eve.process_survivors, code, "")
+                state["before_count"] = int(live is not None) + len(survivors)
+                state["absence_readback"] = {
+                    "lab_file_absent": live is None, "processes": survivors,
+                    "runtime": "unverifiable (no recorded lab uuid)",
+                }
+                if live is not None or survivors:
+                    raise RuntimeError("EVE absence changed after preview")
+                return
             if (not _SAFE_ID.fullmatch(code) or
                     not _SAFE_ID.fullmatch(str(target.get("lab_uuid") or ""))):
                 raise ValueError("unsafe or missing recorded EVE identity")
@@ -829,6 +1070,15 @@ class DecommissionService:
                            lab_uuid)
         elif plane == "mist":
             target = preview["planes"][plane]
+            if target.get("absence") == ABSENT_VERIFIED:
+                sites = self._call(job, plane, "reverify-site-absence-before-write",
+                                   self.adapters.mist.sites)
+                readback = self._mist_absence(sites, str(target["site"].get("name") or ""))
+                state["before_count"] = len(readback["matching_site_ids"])
+                state["absence_readback"] = readback
+                if readback["matching_site_ids"]:
+                    raise RuntimeError("Mist site appeared after preview")
+                return
             site_id, macs = str(target["site"].get("id") or ""), list(target["macs"])
             sites = self._call(job, plane, "read-sites-before", self.adapters.mist.sites)
             inv = self._call(job, plane, "read-inventory-before", self.adapters.mist.inventory)
@@ -912,6 +1162,14 @@ class DecommissionService:
             ids = {a["portal_object_id"] for a in target["appliances"]}
             rows = self._call(job, plane, "read-appliances-before",
                               self.adapters.orchestrator.appliances)
+            prefixes = tuple(target.get("tag_prefixes") or ())
+            if target.get("appliances_absence") == ABSENT_VERIFIED:
+                tagged = [row for row in rows if self._site_tagged(
+                    self._appliance_tag_value(row), prefixes)]
+                state["appliances_absence_readback"] = {
+                    "appliances_read": len(rows), "tagged": tagged}
+                if tagged:
+                    raise RuntimeError("orchestrator appliance appeared after preview")
             present = [r for r in rows if self._portal_id(r) in ids]
             groups = self._call(job, plane, "read-groups-before",
                                 self.adapters.orchestrator.groups)
@@ -931,9 +1189,73 @@ class DecommissionService:
                 if self.now() >= deadline:
                     raise RuntimeError("orchestrator appliance delete queue did not drain")
                 self.sleep(self.orch_poll_interval)
+
+            preconfig_results = []
+            for recorded in target.get("preconfigs", []):
+                preconfig_rows = self._call(job, plane, "read-preconfigs-before-delete",
+                    self.adapters.orchestrator.preconfigs)
+                recorded_names = {str(row.get("name") or "").lower()
+                                  for row in target.get("preconfigs", [])}
+                unrecorded = next((row for row in preconfig_rows
+                    if str(row.get("name") or "").lower() not in recorded_names
+                    and (self._site_tagged(row.get("name"), prefixes)
+                         or self._site_tagged(row.get("tag"), prefixes))), None)
+                if unrecorded:
+                    raise RuntimeError("unrecorded site preconfig appeared after preview")
+                live_id = str(recorded.get("live_id") or "")
+                name = str(recorded.get("name") or "")
+                live = next((row for row in preconfig_rows
+                             if live_id and str(row.get("id") or "") == live_id), None)
+                live = live or next((row for row in preconfig_rows
+                    if str(row.get("name") or "").lower() == name.lower()), None)
+                result = {"id": str(recorded.get("id") or ""), "name": name}
+                preconfig_results.append(result)
+                state["preconfig_results"] = preconfig_results
+                if live is None:
+                    result["delete_outcome"] = "already_absent_verified"
+                    continue
+                actual_id = str(live.get("id") or "")
+                if str(live.get("name") or "").lower() != name.lower():
+                    raise RuntimeError("preconfig live name disagrees with build record")
+                self._call(job, plane, "delete-preconfig",
+                           self.adapters.orchestrator.delete_preconfig, actual_id)
+                readback = self._call(job, plane, "verify-preconfig-delete",
+                                      self.adapters.orchestrator.preconfigs)
+                if any(str(row.get("id") or "") == actual_id for row in readback):
+                    raise RuntimeError(f"preconfig {actual_id} remained after delete")
+                result["delete_outcome"] = "deleted_confirmed"
+            if target.get("preconfigs_absence") == ABSENT_VERIFIED:
+                preconfig_rows = self._call(job, plane,
+                    "reverify-preconfigs-absence-before-write",
+                    self.adapters.orchestrator.preconfigs)
+                tagged = [row for row in preconfig_rows
+                          if self._site_tagged(row.get("name"), prefixes)
+                          or self._site_tagged(row.get("tag"), prefixes)]
+                state["preconfigs_absence_readback"] = {
+                    "preconfigs_read": len(preconfig_rows), "tagged": tagged}
+                if tagged:
+                    raise RuntimeError("orchestrator preconfig appeared after preview")
             groups = self._call(job, plane, "read-groups-before-delete",
                                 self.adapters.orchestrator.groups)
-            if any(self._group_id(g) == target["group_id"] for g in groups):
+            if target.get("group_absence") == ABSENT_VERIFIED:
+                live_group = self._live_group_by_name(
+                    groups, str(target.get("group_name") or ""),
+                    target.get("group_parent") or "6.Network")
+                state["group_absence_readback"] = {"matching_groups": [live_group] if live_group else []}
+                if live_group:
+                    raise RuntimeError("orchestrator group appeared after preview")
+            elif target.get("group_identified_by") == "build-attested name":
+                live_group = self._live_group_by_name(
+                    groups, str(target.get("group_name") or ""),
+                    target.get("group_parent") or "6.Network")
+                if live_group is None:
+                    state["group_delete_outcome"] = "already_absent_verified"
+                elif self._group_id(live_group) != target["group_id"]:
+                    raise RuntimeError("orchestrator group identity changed after preview")
+                else:
+                    self._call(job, plane, "delete-group", self.adapters.orchestrator.delete_group,
+                               target["group_id"])
+            elif any(self._group_id(g) == target["group_id"] for g in groups):
                 self._call(job, plane, "delete-group", self.adapters.orchestrator.delete_group,
                            target["group_id"])
         else:
@@ -951,6 +1273,17 @@ class DecommissionService:
                                     self.adapters.eve.inspect, code) is None
             survivors = self._call(job, plane, "verify-processes-absent",
                                    self.adapters.eve.process_survivors, code, lab_uuid)
+            if target.get("absence") == ABSENT_VERIFIED:
+                ok = lab_absent and not survivors
+                count = int(not lab_absent) + len(survivors)
+                job["planes"][plane]["verification_readback"] = {
+                    "lab_absent": lab_absent, "processes": survivors,
+                    "runtime": "unverifiable (no recorded lab uuid)",
+                }
+                job["planes"][plane]["after_count"] = count
+                self._append(job, "verification", plane=plane, ok=ok,
+                             after_count=count)
+                return ok
             runtime_absent = not self._call(job, plane, "verify-runtime-absent",
                                             self.adapters.eve.runtime_exists,
                                             lab_uuid)
@@ -966,6 +1299,16 @@ class DecommissionService:
         elif plane == "mist":
             site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
             sites = self._call(job, plane, "verify-site-absent", self.adapters.mist.sites)
+            if target.get("absence") == ABSENT_VERIFIED:
+                readback = self._mist_absence(
+                    sites, str(target["site"].get("name") or ""))
+                count = len(readback["matching_site_ids"])
+                ok = count == 0
+                job["planes"][plane]["verification_readback"] = readback
+                job["planes"][plane]["after_count"] = count
+                self._append(job, "verification", plane=plane, ok=ok,
+                             after_count=count)
+                return ok
             inv = self._call(job, plane, "verify-macs-absent", self.adapters.mist.inventory)
             templates = self._call(job, plane, "verify-templates-absent",
                                    self.adapters.mist.templates)
@@ -978,13 +1321,43 @@ class DecommissionService:
                 str(r.get("id") or "") in template_ids for r in templates)
         elif plane == "orchestrator":
             ids = {a["portal_object_id"] for a in target["appliances"]}
+            prefixes = tuple(target.get("tag_prefixes") or ())
             apps = self._call(job, plane, "verify-appliances-absent",
                               self.adapters.orchestrator.appliances)
             groups = self._call(job, plane, "verify-group-absent",
                                 self.adapters.orchestrator.groups)
-            count = sum(self._portal_id(r) in ids for r in apps) + sum(
-                self._group_id(g) == target["group_id"] for g in groups)
+            preconfigs = self._call(job, plane, "verify-preconfigs-absent",
+                                    self.adapters.orchestrator.preconfigs)
+            if target.get("appliances_absence") == ABSENT_VERIFIED:
+                app_matches = [row for row in apps if self._site_tagged(
+                    self._appliance_tag_value(row), prefixes)]
+            else:
+                app_matches = [row for row in apps if self._portal_id(row) in ids]
+            if target.get("group_absence") == ABSENT_VERIFIED:
+                group = self._live_group_by_name(
+                    groups, str(target.get("group_name") or ""),
+                    target.get("group_parent") or "6.Network")
+                group_matches = [group] if group else []
+            else:
+                group_matches = [row for row in groups
+                                 if self._group_id(row) == target["group_id"]]
+            preconfig_matches = []
+            for recorded in target.get("preconfigs", []):
+                recorded_id = str(recorded.get("id") or "")
+                name = str(recorded.get("name") or "").lower()
+                preconfig_matches.extend(row for row in preconfigs
+                    if (recorded_id and str(row.get("id") or "") == recorded_id)
+                    or str(row.get("name") or "").lower() == name)
+            if target.get("preconfigs_absence") == ABSENT_VERIFIED:
+                preconfig_matches.extend(row for row in preconfigs
+                    if self._site_tagged(row.get("name"), prefixes)
+                    or self._site_tagged(row.get("tag"), prefixes))
+            count = len(app_matches) + len(group_matches) + len(preconfig_matches)
             ok = count == 0
+            job["planes"][plane]["verification_readback"] = {
+                "appliances": app_matches, "groups": group_matches,
+                "preconfigs": preconfig_matches,
+            }
         else:
             present = self._call(job, plane, "verify-record-absent",
                                  self.adapters.app.exists, code)

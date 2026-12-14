@@ -1903,9 +1903,9 @@ function stopDecommissionPolling(){
   decommissionTimer = null;
 }
 function planeDetails(name, p){
-  if (name === "eve") return `${p.lab_file || ""}; ${(p.nodes || []).length} node(s); uuid ${p.lab_uuid || "missing"}`;
-  if (name === "mist") return `site ${(p.site || {}).name || ""} (${(p.site || {}).id || "missing"}); ${(p.macs || []).length} MAC(s)`;
-  if (name === "orchestrator") return `group ${p.group_id || "missing"}; ${(p.appliances || []).length} appliance(s)`;
+  if (name === "eve") return `${p.lab_file || ""}; ${(p.nodes || []).length} node(s); uuid ${p.lab_uuid || "missing"}${p.absence ? " (verified absent)" : ""}`;
+  if (name === "mist") return `site ${(p.site || {}).name || ""} (${(p.site || {}).id || "missing"}); ${(p.macs || []).length} MAC(s)${p.absence ? " (verified absent)" : ""}`;
+  if (name === "orchestrator") return `group ${p.group_id || p.group_name || "missing"}; ${(p.appliances || []).length} appliance(s); ${(p.preconfigs || []).length} preconfig(s)${p.group_absence || p.appliances_absence ? " (verified absent)" : ""}`;
   return `record ${p.code || ""}`;
 }
 function decommissionPreviewHTML(code, preview){
