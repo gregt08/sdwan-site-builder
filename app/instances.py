@@ -1,0 +1,94 @@
+"""Immutable per-site-instance identity persisted across saved-site edits.
+
+A saved site's ``generated_utc`` changes on every edit (``build_manifest``
+stamps a fresh export time), so decommissioning cannot use that field as
+the ownership boundary: editing a site would move the boundary past the
+artifacts of an already-running build.  The instance identity lives in a
+sidecar under ``$DATA_DIR/sites/.instances/<CODE>.json`` (never inside
+the manifest, whose key contract is frozen).  It is created with the
+site, preserved by edits, removed on delete, and bound into each build
+registry record.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+LEGACY_PREFIX = "legacy-utc:"
+
+
+def _instance_path(data_root: Path | str, code: str) -> Path:
+    return Path(data_root) / "sites" / ".instances" / f"{code}.json"
+
+
+def legacy_instance_id(raw_generated_utc: Any) -> str | None:
+    """Fallback identity for a pre-sidecar manifest."""
+    if isinstance(raw_generated_utc, str) and raw_generated_utc.strip():
+        return f"{LEGACY_PREFIX}{raw_generated_utc}"
+    return None
+
+
+def read_instance(data_root: Path | str, code: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(_instance_path(data_root, code).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    if not isinstance(value.get("instance_id"), str) or not value["instance_id"]:
+        return None
+    return value
+
+
+def _write_instance(data_root: Path | str, code: str, record: dict[str, Any]) -> dict[str, Any]:
+    path = _instance_path(data_root, code)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return record
+
+
+def create_instance(data_root: Path | str, code: str, *,
+                    created_utc: str | None = None) -> dict[str, Any]:
+    """Assign a brand-new identity (a genuine site creation/recreation)."""
+    created = (created_utc if isinstance(created_utc, str) and created_utc.strip()
+               else datetime.now(timezone.utc).isoformat())
+    return _write_instance(data_root, code, {
+        "instance_id": uuid.uuid4().hex,
+        "created_utc": created,
+    })
+
+
+def ensure_instance(data_root: Path | str, code: str, *,
+                    existing_manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the existing identity, or seed one from the prior manifest.
+
+    For a pre-sidecar record the seed reuses the legacy fallback identity
+    (``legacy-utc:<prior generated_utc>``) rather than a fresh UUID, so
+    builds that already recorded that fallback keep matching this site
+    instance and their artifacts stay within the decommission boundary.
+    """
+    current = read_instance(data_root, code)
+    if current is not None:
+        return current
+    raw = (existing_manifest or {}).get("generated_utc")
+    legacy = legacy_instance_id(raw)
+    if legacy is not None:
+        return _write_instance(data_root, code, {
+            "instance_id": legacy,
+            "created_utc": str(raw),
+        })
+    return create_instance(data_root, code,
+                           created_utc=raw if isinstance(raw, str) else None)
+
+
+def remove_instance(data_root: Path | str, code: str) -> None:
+    """Drop the identity on site delete, so a re-create starts a new one."""
+    try:
+        _instance_path(data_root, code).unlink()
+    except OSError:
+        pass

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from pipeline.http import CallLedger, ExecuteHttp, HttpError, scrub
+from . import instances as site_instances
 
 PROTECTED_NAMES = frozenset({
     "Yoder-Taylor", "Pittsgrove-Taylor", "Orlando-Taylor",
@@ -519,48 +520,173 @@ class DecommissionService:
         return value
 
     def _latest_build_dir(self, code: str) -> Path | None:
-        dirs = [p for p in (self.data_root / "builds").glob(f"{code}-*") if p.is_dir()]
-        return max(dirs, key=lambda p: p.name) if dirs else None
+        dirs = self._build_dirs(code)
+        return dirs[0] if dirs else None
+
+    def _build_dirs(self, code: str) -> list[Path]:
+        return sorted(
+            (p for p in (self.data_root / "builds").glob(f"{code}-*")
+             if p.is_dir()),
+            key=lambda p: p.name, reverse=True)
 
     def _latest_artifact(self, code: str, name: str) -> dict[str, Any]:
-        dirs = sorted((p for p in (self.data_root / "builds").glob(f"{code}-*")
-                       if p.is_dir()), key=lambda p: p.name, reverse=True)
-        for directory in dirs:
+        for directory in self._build_dirs(code):
             value = self._load(directory / name)
             if value:
                 return value
         return {}
 
-    def _instance_build_dirs(self, code: str,
-                             manifest: dict[str, Any]) -> tuple[list[Path], str | None]:
-        """Newest-first build directories belonging to this saved site instance."""
-        dirs = sorted((p for p in (self.data_root / "builds").glob(f"{code}-*")
-                       if p.is_dir()), key=lambda p: p.name, reverse=True)
-        raw = manifest.get("generated_utc")
-        if raw is None:
-            return [], "generated_utc missing"
+    @staticmethod
+    def _parse_iso_timestamp(raw: Any) -> datetime | None:
         if not isinstance(raw, str):
-            return [], "generated_utc malformed"
+            return None
         try:
-            generated = datetime.fromisoformat(
+            value = datetime.fromisoformat(
                 raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
         except ValueError:
-            return [], "generated_utc malformed"
-        if generated.tzinfo is None or generated.utcoffset() is None:
-            return [], "generated_utc no timezone"
-        generated = generated.astimezone(timezone.utc)
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
 
-        in_instance = []
-        for directory in dirs:
-            suffix = directory.name[len(code) + 1:]
-            try:
-                built = datetime.strptime(suffix, "%Y%m%dT%H%M%SZ").replace(
-                    tzinfo=timezone.utc)
-            except ValueError:
+    @staticmethod
+    def _record_matches_dir(raw_out_dir: Any, directory: Path) -> bool:
+        if not isinstance(raw_out_dir, str) or not raw_out_dir.strip():
+            return False
+        raw = Path(raw_out_dir)
+        try:
+            if raw.resolve() == directory.resolve():
+                return True
+        except OSError:
+            if raw == directory:
+                return True
+        return (raw.name == directory.name and
+                raw.parent.name == directory.parent.name)
+
+    @staticmethod
+    def _directory_base_timestamp(code: str,
+                                  directory: Path) -> datetime | None:
+        prefix = f"{code}-"
+        if not directory.name.startswith(prefix):
+            return None
+        suffix = directory.name[len(prefix):]
+        match = re.fullmatch(
+            r"(\d{8}T\d{6}Z)(?:-([0-9a-fA-F]{8}))?", suffix)
+        if match is None:
+            return None
+        try:
+            stamp = datetime.strptime(
+                match.group(1), "%Y%m%dT%H%M%SZ")
+        except ValueError:
+            return None
+        return stamp.replace(tzinfo=timezone.utc)
+
+    @staticmethod
+    def _timestamp_precision_is_seconds(raw: Any) -> bool:
+        return not (isinstance(raw, str)
+                    and re.search(r"\d{2}:\d{2}:\d{2}\.\d+", raw))
+
+    def _build_registry_records(self, code: str) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for path in sorted((self.data_root / "builds").glob("*.json")):
+            value = self._load(path)
+            if not value or value.get("code") != code:
                 continue
-            if built >= generated:
-                in_instance.append(directory)
-        return in_instance, None
+            out_dir = value.get("out_dir")
+            if isinstance(out_dir, str) and out_dir.strip():
+                records.append(value)
+        return records
+
+    def _instance_build_dirs(self, code: str,
+                             manifest: dict[str, Any]) -> tuple[list[Path], str | None]:
+        """Newest-first build directories belonging to this saved-site instance.
+
+        Membership is bound to the immutable site-instance identity in the
+        build registry; full-precision ``started_utc`` orders the result.
+        Legacy records/directories without an identity fall back to timestamp
+        matching against the persisted boundary, failing closed when the
+        directory's truncated second could straddle a fractional boundary.
+        """
+        dirs = self._build_dirs(code)
+        instance = site_instances.read_instance(self.data_root, code)
+        boundary: datetime | None = None
+        current_id: str | None = None
+        if instance is not None:
+            current_id = str(instance.get("instance_id") or "")
+            boundary = self._parse_iso_timestamp(instance.get("created_utc"))
+            if boundary is None:
+                boundary = self._parse_iso_timestamp(
+                    manifest.get("generated_utc"))
+        else:
+            raw = manifest.get("generated_utc")
+            if raw is None:
+                return [], "generated_utc missing"
+            if not isinstance(raw, str):
+                return [], "generated_utc malformed"
+            try:
+                generated = datetime.fromisoformat(
+                    raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+            except ValueError:
+                return [], "generated_utc malformed"
+            if generated.tzinfo is None or generated.utcoffset() is None:
+                return [], "generated_utc no timezone"
+            boundary = generated.astimezone(timezone.utc)
+            current_id = site_instances.legacy_instance_id(raw)
+
+        records = self._build_registry_records(code)
+        included: list[tuple[datetime, str, Path]] = []
+        for directory in dirs:
+            matches = [record for record in records
+                       if self._record_matches_dir(
+                           record.get("out_dir"), directory)]
+            if len(matches) > 1:
+                return [], (f"build registry has conflicting records for "
+                            f"{directory.name}")
+            record = matches[0] if matches else None
+            record_id = None
+            if record is not None and record.get("site_instance_id"):
+                record_id = str(record.get("site_instance_id"))
+            if record_id is not None and current_id is not None:
+                if record_id != current_id:
+                    continue  # belongs to a previous/recreated site instance
+                started = self._parse_iso_timestamp(record.get("started_utc"))
+                if started is None:
+                    return [], (f"build registry started_utc is malformed for "
+                                f"{directory.name}")
+                included.append((started, directory.name, directory))
+                continue
+
+            raw_started = record.get("started_utc") if record is not None else None
+            built = self._parse_iso_timestamp(raw_started)
+            if built is not None:
+                seconds_precision = self._timestamp_precision_is_seconds(
+                    raw_started)
+            else:
+                built = self._directory_base_timestamp(code, directory)
+                if built is None:
+                    continue  # unrelated/unparseable directory name
+                seconds_precision = True
+            if boundary is None:
+                return [], "site instance creation timestamp is malformed"
+            if not seconds_precision or boundary.microsecond == 0:
+                if built >= boundary:
+                    included.append((built, directory.name, directory))
+                continue
+            if built.replace(microsecond=0) == boundary.replace(microsecond=0):
+                return [], (f"build timestamp precision is ambiguous for "
+                            f"{directory.name}")
+            if built >= boundary:
+                included.append((built, directory.name, directory))
+        included.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        return [row[2] for row in included], None
+
+    def _first_artifact(self, dirs: list[Path],
+                        name: str) -> tuple[Path | None, dict[str, Any]]:
+        for directory in dirs:
+            value = self._load(directory / name)
+            if value:
+                return directory, value
+        return None, {}
 
     @staticmethod
     def _load(path: Path) -> dict[str, Any]:
@@ -576,14 +702,36 @@ class DecommissionService:
         evidence = dict(manifest.get("decommission_ownership") or {})
         build = self._latest_build_dir(code)
         if build:
-            identity = self._latest_artifact(code, "identity-map.json")
+            all_dirs = self._build_dirs(code)
+            instance_dirs, instance_error = self._instance_build_dirs(
+                code, manifest)
+            has_instance_artifacts = any(
+                (directory / artifact).is_file()
+                for directory in all_dirs
+                for artifact in ("mist-site-execute.json",
+                                 "vex-adopt-execute.json",
+                                 "ecv-register-execute.json"))
+            if has_instance_artifacts and instance_error:
+                evidence["_mist_ambiguities"] = [
+                    "site instance cannot be established "
+                    f"({instance_error})"]
+            # Registration evidence is independent of Mist/verification
+            # artifacts (ZTP registers before swg_enable/mist_site can fail)
+            # and is always scoped to the current site instance.
+            scoped_dirs = instance_dirs if not instance_error else []
+            artifact_dirs = instance_dirs if not instance_error else all_dirs
+            _, identity = self._first_artifact(artifact_dirs, "identity-map.json")
             mist = {}
             vex = {}
-            group = self._latest_artifact(code, "group-execute.json")
-            register = {}
-            preconfig = self._latest_artifact(code, "preconfig-execute.json")
+            _, group = self._first_artifact(artifact_dirs, "group-execute.json")
+            _, register = self._first_artifact(
+                scoped_dirs, "ecv-register-execute.json")
+            snapshot_register: dict[str, Any] = {}
+            _, preconfig = self._first_artifact(
+                artifact_dirs, "preconfig-execute.json")
             switch = {}
-            verify = self._latest_artifact(code, "verify-execute.json")
+            _, verify = self._first_artifact(
+                artifact_dirs, "verify-execute.json")
             if identity:
                 evidence.setdefault("eve", {
                     "lab_uuid": identity.get("lab_uuid"),
@@ -596,20 +744,7 @@ class DecommissionService:
             # Mist evidence is one site-instance snapshot, not a per-file merge
             # across historical builds that happened to reuse this code.
             if "mist" not in evidence:
-                all_dirs = sorted(
-                    (p for p in (self.data_root / "builds").glob(f"{code}-*")
-                     if p.is_dir()), key=lambda p: p.name, reverse=True)
-                has_mist_artifacts = any(
-                    (directory / artifact).is_file()
-                    for directory in all_dirs
-                    for artifact in ("mist-site-execute.json",
-                                     "vex-adopt-execute.json"))
-                instance_dirs, instance_error = self._instance_build_dirs(
-                    code, manifest)
-                if has_mist_artifacts and instance_error:
-                    evidence["_mist_ambiguities"] = [
-                        "site instance cannot be established "
-                        f"({instance_error})"]
+                if instance_error:
                     instance_dirs = []
                 mist_rows = []
                 for directory in instance_dirs:
@@ -629,7 +764,10 @@ class DecommissionService:
                      if (directory / "vex-adopt-execute.json").is_file()), None)
                 if mist_rows:
                     evidence_dir, mist = mist_rows[0]
-                    register = self._load(evidence_dir / "ecv-register-execute.json")
+                    # Mist identity enrichment reads the registration artifact
+                    # from the SAME snapshot directory, never another build's.
+                    snapshot_register = self._load(
+                        evidence_dir / "ecv-register-execute.json")
                     switch = self._load(
                         evidence_dir / "mist-switch-template-execute.json")
                     instance_site_id = str(
@@ -655,7 +793,7 @@ class DecommissionService:
                         if isinstance(row, dict)]
             ne_apps = [row for row in (mist.get("ne_pk") or {}).get("appliances", [])
                        if isinstance(row, dict)]
-            register_apps = [row for row in register.get("appliances", [])
+            register_apps = [row for row in snapshot_register.get("appliances", [])
                              if isinstance(row, dict)]
             ne_by_appliance = {str(row.get("appliance") or ""): row
                                for row in ne_apps}
@@ -844,23 +982,67 @@ class DecommissionService:
     def _mist_live_label(row: dict[str, Any]) -> str:
         return str(row.get("name") or row.get("hostname") or row.get("model") or "unknown")
 
+    @staticmethod
+    def _inventory_rows_by_mac(
+            inventory_rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in inventory_rows:
+            mac = DecommissionService._mac(row)
+            if mac:
+                grouped.setdefault(mac, []).append(row)
+        return grouped
+
+    def _duplicate_inventory_conflict(
+            self, mac: str, rows: list[dict[str, Any]]) -> str | None:
+        if len(rows) <= 1:
+            return None
+        sites = {self._site_id(row.get("site_id")) for row in rows}
+        names = {str(row.get("name") or row.get("hostname") or "")
+                 .strip().lower() for row in rows}
+        serials = {re.sub(r"[^0-9a-f]", "", str(row.get("serial") or "")
+                          .lower()) for row in rows}
+        if len(sites) <= 1 and len(names) <= 1 and len(serials) <= 1:
+            return None
+        details = "; ".join(
+            f"row {index + 1} site_id={row.get('site_id')!r} "
+            f"name={row.get('name') or row.get('hostname') or ''!r} "
+            f"serial={row.get('serial') or ''!r}"
+            for index, row in enumerate(rows))
+        return f"conflicting duplicate inventory rows for {mac}: {details}"
+
     def _mist_revalidate(self, job: dict[str, Any] | None,
                          inventory_rows: list[dict[str, Any]], *, site_id: str,
                          recorded_devices: dict[str, dict[str, Any]],
                          recorded_macs: set[str], stage: str) -> None:
-        """Fail closed on assignment, identity, or target-set drift."""
+        """Fail closed on assignment, identity, or target-set drift.
+
+        Every inventory row for each normalized target MAC is validated (never
+        a last-row/first-row projection), and contradictory duplicate rows are
+        refused before any mutation list is built.
+        """
         normalized_site = self._site_id(site_id)
-        by_mac = {self._mac(row): row for row in inventory_rows if self._mac(row)}
-        foreign = [row for mac, row in by_mac.items()
-                   if mac in recorded_macs
-                   and self._site_id(row.get("site_id")) not in ("", normalized_site)]
+        grouped = self._inventory_rows_by_mac(inventory_rows)
+        duplicate_errors = []
+        for mac in sorted(recorded_macs):
+            conflict = self._duplicate_inventory_conflict(
+                mac, grouped.get(mac, []))
+            if conflict:
+                duplicate_errors.append(conflict)
+        if duplicate_errors:
+            raise RuntimeError(
+                "; ".join(duplicate_errors) + f" at {stage}; review required")
+        target_rows = [(mac, row) for mac in sorted(recorded_macs)
+                       for row in grouped.get(mac, [])]
+        foreign = [(mac, row) for mac, row in target_rows
+                   if self._site_id(row.get("site_id")) not in
+                   ("", normalized_site)]
         if foreign:
             details = ", ".join(
-                f"{self._mac(row)} -> {row.get('site_id')}" for row in foreign)
+                f"{mac} -> {row.get('site_id')}" for mac, row in foreign)
             raise RuntimeError(
                 f"Mist changed assignment at {stage} for {details}; review required")
         identity_errors = [(mac, self._mist_identity_error(recorded_devices[mac], row))
-                           for mac, row in by_mac.items() if mac in recorded_devices]
+                           for mac, row in target_rows if mac in recorded_devices]
         identity_errors = [(mac, error) for mac, error in identity_errors if error]
         if identity_errors:
             raise RuntimeError("Mist " + "; ".join(
@@ -901,7 +1083,12 @@ class DecommissionService:
         appliances = sorted((
             str(row.get("portal_object_id") or ""), str(row.get("nePk") or ""),
             re.sub(r"[^0-9a-f]", "", str(row.get("serial") or "").lower()),
+            str(row.get("tag") or "").strip().lower(),
         ) for row in orch.get("appliances", []) if isinstance(row, dict))
+        preconfigs = sorted((
+            str(row.get("id") or ""),
+            str(row.get("name") or "").strip().lower(),
+        ) for row in orch.get("preconfigs", []) if isinstance(row, dict))
         return {
             "mist site": str((mist.get("site") or {}).get("id") or ""),
             "eve lab": str((planes.get("eve") or {}).get("lab_uuid") or ""),
@@ -910,6 +1097,7 @@ class DecommissionService:
             "mist devices": mist_devices,
             "mist templates": mist_templates,
             "orchestrator appliances": appliances,
+            "orchestrator preconfigs": preconfigs,
         }
 
     @staticmethod
@@ -1118,14 +1306,20 @@ class DecommissionService:
                    "unproven ownership: live Mist site name exists under a different id")
         if site_id and not macs:
             refuse("mist", site_id or name, "unproven ownership: recorded device MACs are missing")
+        inventory_by_mac = self._inventory_rows_by_mac(inventory)
         for mac in macs if "mist" not in unreadable else []:
-            row = next((r for r in inventory if self._mac(r) == mac), None)
-            if row and self._site_id(row.get("site_id")) not in ("", normalized_site_id):
-                refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
-            identity_error = (self._mist_identity_error(recorded_devices[mac], row)
-                              if row and mac in recorded_devices else None)
-            if identity_error:
-                refuse("mist", mac, identity_error)
+            rows = inventory_by_mac.get(mac, [])
+            conflict = self._duplicate_inventory_conflict(mac, rows)
+            if conflict:
+                refuse("mist", mac, conflict)
+            for row in rows:
+                if self._site_id(row.get("site_id")) not in ("", normalized_site_id):
+                    refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
+                if mac in recorded_devices:
+                    identity_error = self._mist_identity_error(
+                        recorded_devices[mac], row)
+                    if identity_error:
+                        refuse("mist", mac, identity_error)
         for row in inventory if "mist" not in unreadable else []:
             mac = self._mac(row)
             if (site_id and mac not in set(macs) and
@@ -1238,7 +1432,7 @@ class DecommissionService:
             if live and (self._nepk(live) != nepk or self._group_id(live) != group_id):
                 refuse("orchestrator", portal,
                        "unproven ownership: live nePk/group disagrees with build record")
-            recorded_apps.append({"name": item.get("name") or item.get("appliance"),
+            recorded_apps.append({"name": item.get("appliance") or item.get("name"),
                                   "nePk": nepk, "portal_object_id": portal,
                                   "serial": str(item.get("serial") or ""),
                                   "tag": str(item.get("tag") or item.get("name") or ""),
@@ -1684,16 +1878,21 @@ class DecommissionService:
             normalized_site_id = self._site_id(site_id)
             sites = self._call(job, plane, "read-sites-before", self.adapters.mist.sites)
             inv = self._call(job, plane, "read-inventory-before", self.adapters.mist.inventory)
-            by_mac = {self._mac(row): row for row in inv if self._mac(row)}
+            self._mist_revalidate(job, inv, site_id=site_id,
+                                  recorded_devices=recorded_devices,
+                                  recorded_macs=recorded_macs, stage="pre-flight")
+            grouped = self._inventory_rows_by_mac(inv)
             state["before_count"] = (sum(self._site_id(r.get("id")) == normalized_site_id
                                          for r in sites) +
                                      sum(self._site_id(r.get("site_id")) == normalized_site_id
                                          for r in inv))
-            bound = [row for mac, row in by_mac.items() if mac in recorded_macs and
+            target_rows = [row for mac in sorted(recorded_macs)
+                           for row in grouped.get(mac, [])]
+            bound = [row for row in target_rows if
                      self._site_id(row.get("site_id")) == normalized_site_id]
-            unassigned = [row for mac, row in by_mac.items() if mac in recorded_macs and
+            unassigned = [row for row in target_rows if
                           self._site_id(row.get("site_id")) == ""]
-            already_released = sorted(recorded_macs - set(by_mac))
+            already_released = sorted(recorded_macs - set(grouped))
             unreviewed = [row for row in inv if self._mac(row) not in recorded_macs and
                           self._site_id(row.get("site_id")) == normalized_site_id]
             state["target_plan"] = {
@@ -1702,9 +1901,6 @@ class DecommissionService:
                 "already_released": already_released,
                 "unreviewed_bound": sorted(self._mac(r) for r in unreviewed),
             }
-            self._mist_revalidate(job, inv, site_id=site_id,
-                                  recorded_devices=recorded_devices,
-                                  recorded_macs=recorded_macs, stage="pre-flight")
             if bound:
                 try:
                     state["inventory_unassign_result"] = self._call(
@@ -1734,6 +1930,11 @@ class DecommissionService:
                 release_readback = self._call(job, plane, "verify-inventory-release",
                                               self.adapters.mist.inventory)
                 state["inventory_release_readback"] = release_readback
+                self._mist_revalidate(
+                    job, release_readback, site_id=site_id,
+                    recorded_devices=recorded_devices,
+                    recorded_macs=recorded_macs,
+                    stage="verify-inventory-release")
                 refused = sorted({self._mac(r) for r in release_readback
                                   if self._mac(r) in set(bound_macs)
                                   and r.get("site_id") not in (None, "")})
@@ -1757,6 +1958,11 @@ class DecommissionService:
             delete_readback = self._call(job, plane, "verify-inventory-delete",
                                          self.adapters.mist.inventory)
             state["inventory_delete_readback"] = delete_readback
+            self._mist_revalidate(
+                job, delete_readback, site_id=site_id,
+                recorded_devices=recorded_devices,
+                recorded_macs=recorded_macs,
+                stage="verify-inventory-delete")
             remaining_macs = sorted({self._mac(r) for r in delete_readback
                                      if self._mac(r) in recorded_macs})
             if remaining_macs:
