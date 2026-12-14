@@ -1592,9 +1592,27 @@ class DecommissionService:
                         "Mist inventory release refused for MAC(s) "
                         f"{', '.join(refused)}; envelope="
                         f"{json.dumps(envelope, sort_keys=True, default=str)}")
-            remaining = [r for r in self._call(job, plane, "read-inventory-before-delete",
-                                               self.adapters.mist.inventory)
-                         if self._mac(r) in recorded_macs]
+            pre_delete_read = self._call(job, plane, "read-inventory-before-delete",
+                                         self.adapters.mist.inventory)
+            moved = [r for r in pre_delete_read if self._mac(r) in recorded_macs and
+                     str(r.get("site_id") or "") not in ("", site_id)]
+            if moved:
+                details = ", ".join(
+                    f"{self._mac(row)} -> {row.get('site_id')}" for row in moved)
+                raise RuntimeError(
+                    "Mist changed assignment before inventory delete for " + details +
+                    "; review required")
+            unknown_bound = [r for r in pre_delete_read
+                             if self._mac(r) not in recorded_macs and
+                             str(r.get("site_id") or "") == site_id]
+            if unknown_bound:
+                details = ", ".join(
+                    f"{self._mac(row) or '<missing-mac>'} ({self._mist_live_label(row)})"
+                    for row in unknown_bound)
+                raise RuntimeError(
+                    "Mist unrecorded device(s) bound to the site: " + details +
+                    " not in the confirmed target list; review required")
+            remaining = [r for r in pre_delete_read if self._mac(r) in recorded_macs]
             if remaining:
                 self._call(job, plane, "inventory-delete",
                            self.adapters.mist.delete_inventory,

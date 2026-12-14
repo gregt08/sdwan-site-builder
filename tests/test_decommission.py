@@ -1034,6 +1034,42 @@ def test_recorded_device_moved_during_unassign_is_not_deleted(tmp_path):
     assert "aabbccddee01" not in deleted
 
 
+def test_recorded_device_moved_between_unassign_readback_and_delete_stops(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    deleted = []
+    original_delete = mist.delete_inventory
+    original_inventory = mist.inventory
+    state = {"armed": False, "reads": 0}
+
+    def armed_inventory(site_id=None):
+        rows = original_inventory(site_id)
+        if state["armed"]:
+            state["reads"] += 1
+            # Read 1 is verify-unassign; read 2 is read-inventory-before-delete.
+            if state["reads"] == 2:
+                mist.inv[0]["site_id"] = "racing-site"
+                rows = original_inventory(site_id)
+        return rows
+
+    def armed_unassign(site_id, macs):
+        state["armed"] = True
+        return Mist.unassign(mist, site_id, macs)
+
+    def record_delete(macs):
+        deleted.extend(macs)
+        return original_delete(macs)
+
+    mist.inventory = armed_inventory
+    mist.unassign = armed_unassign
+    mist.delete_inventory = record_delete
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert "aabbccddee01 -> racing-site" in job["planes"]["mist"]["error"]
+    assert deleted == []
+    assert "mist.delete-site" not in log
+
+
 def test_unrecorded_unassigned_inventory_row_is_preserved(tmp_path):
     service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
     mist.inv.append({"mac": "02:00:04:66:82:36", "site_id": "", "name": "spare"})
