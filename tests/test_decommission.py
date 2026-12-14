@@ -1706,3 +1706,537 @@ def test_stem_only_survivor_sweep_omits_runtime_cwd_match():
     adapter._exec = lambda command: commands.append(command) or ""
     assert adapter.process_survivors("TST1", "") == []
     assert "readlink" not in commands[0]
+
+
+# ---------------------------------------------------------------------------
+# Issue #241 review regressions (all offline).
+
+def _write_registry_record(tmp_path: Path, *, build_id: str, code: str,
+                           out_dir: Path, started_utc: str,
+                           site_instance_id: str | None = None) -> Path:
+    builds_dir = tmp_path / "builds"
+    builds_dir.mkdir(parents=True, exist_ok=True)
+    record: dict[str, object] = {
+        "build_id": build_id, "code": code, "lane": "preconfig_ztp",
+        "status": "ok", "dry_run": False, "started_utc": started_utc,
+        "finished_utc": started_utc, "stages": [], "artifacts": [],
+        "error": None, "out_dir": str(out_dir),
+    }
+    if site_instance_id is not None:
+        record["site_instance_id"] = site_instance_id
+    path = builds_dir / f"{build_id}.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_mist_artifact(build: Path, site_id: str = "mist-site",
+                         macs: list[str] | None = None) -> None:
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"name": "Test-Taylor", "site_id": site_id},
+        "inventory": {"site_id": site_id,
+                      "assigned_macs": list(macs or ["aabbccddee01"])},
+    }), encoding="utf-8")
+
+
+def _write_registration_artifact(build: Path, *, nepk: str = "22.NE",
+                                 portal: str = "portal-1",
+                                 serial: str = "0011",
+                                 tag: str = "TST1-EC01",
+                                 appliance: str = "ec01") -> None:
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "ecv-register-execute.json").write_text(json.dumps({
+        "code": "TST1",
+        "appliances": [{
+            "appliance": appliance, "name": f"TST1-{appliance.upper()}",
+            "hostname": "Test-EC01", "tag": tag, "nePk": nepk,
+            "portalObjectId": portal, "groupId": "22.Network",
+            "serial": serial,
+        }],
+    }), encoding="utf-8")
+
+
+def _write_group_artifact(build: Path, group_id: str = "22.Network") -> None:
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "group-execute.json").write_text(json.dumps({
+        "lane": "preconfig_ztp",
+        "group": {"name": "Test", "parentId": "6.Network",
+                  "id": group_id, "existing": False},
+        "approvals": [],
+    }), encoding="utf-8")
+
+
+_DESTRUCTIVE = {
+    "eve.unmount", "eve.remove", "eve.remove-runtime", "mist.unassign",
+    "mist.delete-inventory", "mist.delete-template", "mist.delete-site",
+    "orch.delete-appliance", "orch.delete-group", "orch.deny:disc-old",
+    "orch.delete-preconfig:96", "orch.delete-preconfig:97",
+    "app.delete",
+}
+
+
+# --- P0-1: conflicting duplicate inventory rows -----------------------------
+def _conflicting_inventory_rows():
+    return [
+        {"mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site",
+         "name": "edge-1", "serial": "0011"},
+        {"mac": "aa-bb-cc-dd-ee-01", "site_id": "other-site",
+         "name": "edge-1", "serial": "0011"},
+        {"mac": "aabbccddee01", "site_id": "mist-site",
+         "name": "edge-1", "serial": "0011"},
+    ]
+
+
+def test_conflicting_duplicate_inventory_rows_refuse_preview_without_writes(
+        tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.inv = _conflicting_inventory_rows()
+
+    preview = service.preview("TST1")
+    reasons = [row["reason"] for row in preview["refusals"]]
+
+    assert any("conflicting duplicate inventory rows" in reason
+               and "aabbccddee01" in reason and "other-site" in reason
+               for reason in reasons), reasons
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not _DESTRUCTIVE.intersection(log)
+
+
+def test_conflicting_duplicate_inventory_rows_stop_at_preflight(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    assert service.preview("TST1")["refusals"] == []
+    mist.inv = _conflicting_inventory_rows()
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+
+    assert final["planes"]["mist"]["state"] == "failed"
+    error = final["planes"]["mist"]["error"]
+    assert "conflicting duplicate inventory rows" in error
+    assert "aabbccddee01" in error and "other-site" in error
+    assert not {"mist.unassign", "mist.delete-inventory",
+                "mist.delete-site"}.intersection(log)
+
+
+def test_conflicting_duplicate_inventory_rows_before_bound_delete(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    assert service.preview("TST1")["refusals"] == []
+
+    def unassign(site_id, macs):
+        log.append("mist.unassign")
+        mist.inv.extend([
+            {"mac": "aa:bb:cc:dd:ee:01", "site_id": "other-site",
+             "name": "edge-1", "serial": "0011"},
+        ])
+        return {"ok": True}
+
+    mist.unassign = unassign
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+
+    assert final["planes"]["mist"]["state"] == "failed"
+    assert "conflicting duplicate inventory rows" in final["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_conflicting_duplicate_inventory_rows_before_remaining_delete(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    assert service.preview("TST1")["refusals"] == []
+    original_inventory = mist.inventory
+    state = {"armed": False, "reads": 0}
+
+    def inventory(site_id=None):
+        if state["armed"]:
+            state["reads"] += 1
+            # 1 = verify-unassign, 2 = pre-delete readback.
+            if state["reads"] == 2:
+                mist.inv = [
+                    {"mac": "aa:bb:cc:dd:ee:01", "site_id": "",
+                     "name": "edge-1", "serial": "0011"},
+                    {"mac": "aabbccddee01", "site_id": "other-site",
+                     "name": "edge-1", "serial": "0011"},
+                ]
+        return original_inventory(site_id)
+
+    original_unassign = mist.unassign
+
+    def unassign(site_id, macs):
+        state["armed"] = True
+        return original_unassign(site_id, macs)
+
+    mist.inventory = inventory
+    mist.unassign = unassign
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+
+    assert final["planes"]["mist"]["state"] == "failed"
+    assert "conflicting duplicate inventory rows" in final["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+# --- P0-2: registration evidence independent of Mist ------------------------
+@pytest.mark.parametrize("explicit_mist", [False, True])
+def test_registration_evidence_survives_without_mist_artifacts(
+        tmp_path, explicit_mist):
+    evidence = None
+    if explicit_mist:
+        evidence = {"mist": {
+            "site_id": "mist-site", "macs": ["aabbccddee01"],
+            "devices": [{"kind": "ec-v", "mac": "aabbccddee01",
+                         "name": "TST1-EC01", "serial": "0011"}],
+        }}
+    service, log, eve, mist, orch, _ = make(tmp_path, evidence=evidence)
+    eve.lab = None
+    eve.runtime = False
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    _write_registration_artifact(build)
+    _write_group_artifact(build)
+    if explicit_mist:
+        mist.site_rows = [{"id": "mist-site", "name": "Test-Taylor"}]
+        mist.inv = [{"mac": "aabbccddee01", "site_id": "mist-site",
+                     "name": "TST1-EC01", "serial": "0011"}]
+    else:
+        mist.site_rows = []
+        mist.inv = []
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert preview["planes"]["orchestrator"]["appliances"] == [{
+        "name": "ec01", "nePk": "22.NE", "portal_object_id": "portal-1",
+        "serial": "0011", "tag": "TST1-EC01", "group_id": "22.Network",
+    }]
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert "orch.delete-appliance" in log
+
+
+def test_newer_partial_build_registration_is_not_replaced_by_old_snapshot(
+        tmp_path):
+    service, log, eve, mist, orch, _ = make(
+        tmp_path,
+        evidence={"mist": {
+            "site_id": "mist-site", "macs": ["aabbccddee01"],
+            "devices": [{"kind": "ec-v", "mac": "aabbccddee01",
+                         "name": "TST1-EC01", "serial": "0011"}],
+        }},
+    )
+    eve.lab = None
+    eve.runtime = False
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["generated_utc"] = "2026-06-01T00:00:00Z"
+    manifest_path.write_text(json.dumps(manifest))
+
+    old = tmp_path / "builds" / "TST1-20260601T000001Z"
+    _write_mist_artifact(old)
+    _write_registration_artifact(old, nepk="83.NE", portal="portal-old",
+                                 serial="0011")
+    new = tmp_path / "builds" / "TST1-20260601T000002Z"
+    _write_registration_artifact(new, nepk="99.NE", portal="portal-new",
+                                 serial="0022")
+    _write_group_artifact(new)
+
+    orch.apps = [{"name": "TST1-EC01", "nePk": "99.NE",
+                  "portalObjectId": "portal-new", "groupId": "22.Network"}]
+    orch.group_rows = [{"id": "22.Network", "name": "Test"}]
+    mist.site_rows = [{"id": "mist-site", "name": "Test-Taylor"}]
+    mist.inv = [{"mac": "aabbccddee01", "site_id": "mist-site",
+                 "name": "TST1-EC01", "serial": "0011"}]
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert [row["portal_object_id"] for row in
+            preview["planes"]["orchestrator"]["appliances"]] == ["portal-new"]
+    assert [row.get("serial") for row in
+            preview["planes"]["mist"]["devices"]] == ["0011"]
+
+
+# --- P0-3: resume authorization covers tags and preconfig identities --------
+def _create_failed_job(service) -> Path:
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def test_resume_refuses_appliance_tag_change_without_mutating_job(tmp_path):
+    evidence = ownership()
+    evidence["orchestrator"]["appliances"][0].update({
+        "tag": "OLD-EC01", "serial": "0011"})
+    service, log, _, mist, orch, *_ = make(tmp_path, evidence=evidence)
+    path = _create_failed_job(service)
+
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["orchestrator"]["appliances"][0]["tag"] = (
+        "NEW-EC01")
+    manifest_path.write_text(json.dumps(manifest))
+    orch.discovered_rows = [{
+        "id": "disc-old", "applianceInfo": {"serial": "ZZZ", "site": "OLD-EC01"},
+        "hostName": "oldbox", "nePk": "999.NE",
+    }]
+
+    fresh = service.preview("TST1", actor="tester")
+    assert fresh["refusals"] == []
+    assert fresh["planes"]["orchestrator"]["discovered"] == []
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="orchestrator appliances"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not any(call.startswith("orch.deny:")
+                   for call in log[cut:])
+    assert not _DESTRUCTIVE.intersection(log[cut:])
+
+
+@pytest.mark.parametrize("new_preconfig", [
+    {"id": "97", "name": "TST1-EC01"},
+    {"id": "96", "name": "TST1-EC02"},
+    {"id": "97", "name": "TST1-EC02"},
+])
+def test_resume_refuses_preconfig_identity_change_without_mutating_job(
+        tmp_path, new_preconfig):
+    evidence = ownership()
+    evidence["preconfigs"] = [{"id": "96", "name": "TST1-EC01"}]
+    service, log, _, mist, orch, *_ = make(tmp_path, evidence=evidence)
+    orch.preconfig_rows = [{"id": "96", "name": "TST1-EC01"}]
+    path = _create_failed_job(service)
+
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["decommission_ownership"]["preconfigs"] = [new_preconfig]
+    manifest_path.write_text(json.dumps(manifest))
+    orch.preconfig_rows = [new_preconfig]
+
+    fresh = service.preview("TST1", actor="tester")
+    assert fresh["refusals"] == []
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="orchestrator preconfigs"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not _DESTRUCTIVE.intersection(log[cut:])
+
+
+# --- P1-4: build registry instance membership and collision dirs ------------
+def test_registry_full_precision_includes_truncated_build_directory(tmp_path):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, log, eve, mist, orch, _ = make(tmp_path, evidence=evidence)
+    eve.lab = None
+    eve.runtime = False
+    orch.apps = []
+    orch.group_rows = []
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["generated_utc"] = "2026-06-01T12:00:00.500000+00:00"
+    manifest_path.write_text(json.dumps(manifest))
+    build = tmp_path / "builds" / "TST1-20260601T120000Z"
+    _write_mist_artifact(build)
+    _write_registry_record(
+        tmp_path, build_id="build001", code="TST1", out_dir=build,
+        started_utc="2026-06-01T12:00:00.800000+00:00")
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert preview["planes"]["mist"]["macs"] == ["aabbccddee01"]
+
+
+@pytest.mark.parametrize("with_registry", [False, True])
+def test_collision_suffixed_build_directory_is_included(
+        tmp_path, with_registry):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, log, eve, mist, orch, _ = make(tmp_path, evidence=evidence)
+    eve.lab = None
+    eve.runtime = False
+    orch.apps = []
+    orch.group_rows = []
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["generated_utc"] = (
+        "2026-06-01T12:00:01.200000+00:00" if with_registry
+        else "2026-06-01T12:00:01Z")
+    manifest_path.write_text(json.dumps(manifest))
+    build = tmp_path / "builds" / "TST1-20260601T120001Z-1234abcd"
+    _write_mist_artifact(build)
+    if with_registry:
+        _write_registry_record(
+            tmp_path, build_id="build002", code="TST1", out_dir=build,
+            started_utc="2026-06-01T12:00:01.800000+00:00")
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert preview["planes"]["mist"]["macs"] == ["aabbccddee01"]
+
+
+def test_ambiguous_timestamp_precision_fails_closed(tmp_path):
+    evidence = ownership()
+    evidence.pop("mist")
+    service, log, eve, mist, orch, _ = make(tmp_path, evidence=evidence)
+    eve.lab = None
+    eve.runtime = False
+    orch.apps = []
+    orch.group_rows = []
+    manifest_path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["generated_utc"] = "2026-06-01T12:00:00.500000+00:00"
+    manifest_path.write_text(json.dumps(manifest))
+    build = tmp_path / "builds" / "TST1-20260601T120000Z"
+    _write_mist_artifact(build)
+
+    preview = service.preview("TST1")
+    reasons = [row["reason"] for row in preview["refusals"]]
+
+    assert any("ambiguous ownership evidence" in reason
+               and "site instance cannot be established" in reason
+               for reason in reasons), reasons
+    assert preview["planes"]["mist"]["macs"] == []
+    assert not _DESTRUCTIVE.intersection(log)
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not _DESTRUCTIVE.intersection(log)
+
+
+# --- P1-5: saved-site edit preserves the site instance ----------------------
+def _api_site_payload(**overrides):
+    base = {
+        "name": "Riverbend", "code": "RVB1",
+        "address": "42 Canal Rd, Riverbend, OH", "country_code": "US",
+        "timezone": "America/New_York", "lat": 39.5, "lng": -84.2,
+        "notes": "", "lan_cidr": "192.168.40.0/24", "vlan": 40,
+        "edge_ha": True, "hpe_sse": True, "mist_onboarding": True,
+        "ids_mode": "ips_lookaside", "advanced_security_license": True,
+        "template_groups": ["Default Template Group", "SEC",
+                            "PEER-PRIORITY"],
+        "region": "NorthAmerica", "base_license_tier": "Unlimited",
+        "wan_labels": {"ec01": "18,19", "ec02": "19,18"},
+        "vrrp": {"instances": [
+            {"side": "lan", "vlan": 40, "vip": "192.168.40.1"}]},
+    }
+    base.update(overrides)
+    return base
+
+
+def _decommission_service_for(tmp_path, log):
+    eve = Eve(log)
+    eve.lab = None
+    eve.runtime = False
+    mist = Mist(log)
+    mist.site_rows = [{"id": "mist-site", "name": "Riverbend"}]
+    mist.inv = [{"mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site"}]
+    orch = Orch(log)
+    orch.apps = []
+    orch.group_rows = []
+    orch.preconfig_rows = []
+    orch.discovered_rows = []
+    orch.denied_rows = []
+    app = App(log)
+    return DecommissionService(
+        tmp_path, Adapters(eve, mist, orch, app),
+        now=lambda: 1000.0, sleep=lambda _: None,
+        orch_poll_interval=0, orch_poll_budget=10,
+        discovery_quiet_seconds=0.0, discovery_poll_interval=0.0,
+        discovery_poll_budget=10,
+    )
+
+
+def test_saved_site_edit_preserves_instance_and_recreation_excludes_old(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app import builds
+
+    class DummyThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(builds.threading, "Thread", DummyThread)
+    builds._BUILDS.clear()
+
+    with TestClient(main.app) as client:
+        assert client.post("/api/sites", json={
+            "sites": [_api_site_payload()]}).status_code == 200
+        first = client.post("/api/build", json={"code": "RVB1"})
+        assert first.status_code == 200, first.text
+        first_id = first.json()["build_id"]
+        registry = tmp_path / "builds" / f"{first_id}.json"
+        record = json.loads(registry.read_text())
+        instance_id = record.get("site_instance_id")
+        assert instance_id
+        out_dir = Path(record["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Start time far in the future so timestamp filtering alone would
+        # always include old artifacts; membership must be identity-bound.
+        record["started_utc"] = "2099-01-01T00:00:00+00:00"
+        registry.write_text(json.dumps(record, indent=2) + "\n")
+        (out_dir / "mist-site-execute.json").write_text(json.dumps({
+            "site": {"name": "Riverbend", "site_id": "mist-site"},
+            "inventory": {"site_id": "mist-site",
+                          "assigned_macs": ["aabbccddee01"]},
+        }))
+
+        service = _decommission_service_for(tmp_path, [])
+        before = service.preview("RVB1")
+        assert before["refusals"] == []
+        assert before["planes"]["mist"]["macs"] == ["aabbccddee01"]
+
+        edit = client.put("/api/sites/RVB1", json={
+            "sites": [_api_site_payload(notes="edited")]})
+        assert edit.status_code == 200, edit.text
+        builds._BUILDS[first_id]["status"] = "ok"
+        second = client.post("/api/build", json={"code": "RVB1"})
+        assert second.status_code == 200, second.text
+        second_record = json.loads(
+            (tmp_path / "builds" / f"{second.json()['build_id']}.json").read_text())
+        assert second_record.get("site_instance_id") == instance_id
+
+        after = service.preview("RVB1")
+        assert after["refusals"] == []
+        assert after["planes"]["mist"]["macs"] == ["aabbccddee01"]
+        assert after["planes"]["mist"]["site"]["id"] == "mist-site"
+        job = service.start("RVB1", "RVB1", actor="tester", background=False)
+        service.run(job["job_id"])
+        assert service.view(job["job_id"])["status"] == "done"
+
+        assert client.delete("/api/sites/RVB1").status_code == 200
+        assert client.post("/api/sites", json={
+            "sites": [_api_site_payload(notes="recreated")]}).status_code == 200
+        builds._BUILDS[second.json()["build_id"]]["status"] = "ok"
+        third = client.post("/api/build", json={"code": "RVB1"})
+        assert third.status_code == 200, third.text
+        third_record = json.loads(
+            (tmp_path / "builds" / f"{third.json()['build_id']}.json").read_text())
+        assert third_record.get("site_instance_id")
+        assert third_record["site_instance_id"] != instance_id
+
+        # The old instance's artifacts still exist on disk with a future
+        # timestamp; the live Mist site must not be claimed by them.
+        service.adapters.mist.site_rows = [
+            {"id": "mist-site", "name": "Riverbend"}]
+        recreated = service.preview("RVB1")
+        reasons = [row["reason"] for row in recreated["refusals"]]
+        assert recreated["planes"]["mist"]["macs"] == []
+        assert any("live Mist site 'Riverbend' exists without build evidence"
+                   in reason for reason in reasons), reasons
+    builds._BUILDS.clear()

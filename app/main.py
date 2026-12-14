@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from . import builds, geocode, geocode
 from . import decommission
+from . import instances as site_instances
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
     DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
@@ -375,10 +376,21 @@ def api_save(submission: SiteSubmission) -> Any:
         )
     saved: list[dict[str, Any]] = []
     for index, site in enumerate(submission.sites):
-        manifest = build_manifest(site)
         path = _manifest_path(site.code)
         if path is None:  # single choke point — validation should never let this happen
             raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
+        existed = path.is_file()
+        manifest = build_manifest(site)
+        if existed:
+            # A re-save over an existing record is an update, not recreation.
+            site_instances.ensure_instance(
+                data_dir(), site.code,
+                existing_manifest=_read_manifest(path))
+        else:
+            # No saved record means a genuine creation (or recreation after
+            # delete): bind a fresh immutable site-instance identity.
+            site_instances.create_instance(
+                data_dir(), site.code, created_utc=manifest.get("generated_utc"))
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)  # atomic-ish: readers never see a half-written file
@@ -429,6 +441,10 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
             status_code=400,
             content={"valid": False, "errors": errors, "warnings": warnings},
         )
+    # Preserve the immutable site-instance identity across edits (seeding one
+    # from the existing manifest for a legacy record with no sidecar).
+    site_instances.ensure_instance(
+        data_dir(), code, existing_manifest=_read_manifest(path))
     manifest = build_manifest(site)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -470,6 +486,7 @@ def api_delete_site(code: str) -> dict[str, Any]:
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
     path.unlink()
+    site_instances.remove_instance(data_dir(), code)
     return {"deleted": code, "status": "removed"}
 
 

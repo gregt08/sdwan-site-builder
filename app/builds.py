@@ -38,6 +38,7 @@ from typing import Any, Callable
 from pipeline import build_site
 from pipeline.manifest import ManifestError
 from pipeline.stages import StageResult, stages_for_lane
+from . import instances as site_instances
 
 #: Env vars the deployed CT sets for live option polling — their VALUES
 #: must never appear in an API response, even inside an exception text.
@@ -301,6 +302,21 @@ def fail_interrupted_runs() -> int:
 
 
 # ------------------------------------------------------------- launching
+def _site_instance_id(code: str) -> str | None:
+    """The saved site's immutable instance identity, bound into this record."""
+    root = data_dir()
+    record = site_instances.read_instance(root, code)
+    if record is not None:
+        return str(record["instance_id"])
+    try:
+        manifest = json.loads((sites_dir() / f"{code}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    return site_instances.legacy_instance_id(manifest.get("generated_utc"))
+
+
 def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
 
@@ -341,6 +357,7 @@ def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any
         "error": None,
         # internal only — public_view() never projects this key
         "out_dir": str(out_dir),
+        "site_instance_id": _site_instance_id(code),
     }
     with _lock:
         for existing in _BUILDS.values():
