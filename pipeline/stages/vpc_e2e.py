@@ -69,6 +69,34 @@ VPC_PROMPT = "VPCS>"
 # --------------------------------------------------------------------------
 # seams
 # --------------------------------------------------------------------------
+def _login(host: str, user: str, password: str) -> dict[str, str]:
+    """One EVE admin session — the caller MUST give it back.
+
+    [Greg 2026-12-14] EVE-NG allows two concurrent administrator slots and
+    reports a full pool as ``402 Insufficient Licenses``.  Logging in and
+    dropping the cookie jar leaks a slot until it times out, which starves
+    the operator's own EVE-UI logins (and the next stage's).
+    """
+    from . import eve_start
+
+    status, _body, _names, jar = eve_start.api_call(
+        "POST", "/api/auth/login",
+        {"username": user, "password": password, "html5": "-1"}, host=host)
+    if not 200 <= status < 300:
+        raise ValueError(f"EVE login answered HTTP {status}")
+    return jar
+
+
+def _logout(host: str, jar: dict[str, str]) -> None:
+    """Release the administrator slot (best-effort, never fatal)."""
+    from . import eve_start
+
+    try:
+        eve_start.api_call("GET", "/api/auth/logout", host=host, cookies=jar)
+    except Exception:      # a leak is not worth failing an otherwise-good run
+        pass
+
+
 def eve_nodes(ctx: BuildContext) -> dict[str, Any]:
     """The EVE node map for this site's lab, keyed by node id.
 
@@ -79,15 +107,15 @@ def eve_nodes(ctx: BuildContext) -> dict[str, Any]:
     from . import eve_start
 
     host, user, password = eve_start._api_env()
-    status, _body, _names, jar = eve_start.api_call(
-        "POST", "/api/auth/login",
-        {"username": user, "password": password, "html5": "-1"}, host=host)
-    if not 200 <= status < 300:
-        raise ValueError(f"EVE login answered HTTP {status}")
-    st, payload, _n, _j = eve_start.api_call(
-        "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", host=host, cookies=jar)
-    if not 200 <= st < 300 or not isinstance(payload, dict):
-        raise ValueError(f"EVE node map answered HTTP {st}")
+    jar = _login(host, user, password)
+    try:
+        st, payload, _n, _j = eve_start.api_call(
+            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", host=host,
+            cookies=jar)
+        if not 200 <= st < 300 or not isinstance(payload, dict):
+            raise ValueError(f"EVE node map answered HTTP {st}")
+    finally:
+        _logout(host, jar)
     data = payload.get("data")
     return data if isinstance(data, dict) else {}
 
@@ -102,16 +130,15 @@ def start_node(ctx: BuildContext, node_id: Any) -> None:
     from . import eve_start
 
     host, user, password = eve_start._api_env()
-    status, _b, _n, jar = eve_start.api_call(
-        "POST", "/api/auth/login",
-        {"username": user, "password": password, "html5": "-1"}, host=host)
-    if not 200 <= status < 300:
-        raise ValueError(f"EVE login answered HTTP {status}")
-    st, _p, _n, _j = eve_start.api_call(
-        "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
-        host=host, cookies=jar)
-    if not 200 <= st < 300:
-        raise ValueError(f"starting the VPC node answered HTTP {st}")
+    jar = _login(host, user, password)
+    try:
+        st, _p, _n, _j = eve_start.api_call(
+            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
+            host=host, cookies=jar)
+        if not 200 <= st < 300:
+            raise ValueError(f"starting the VPC node answered HTTP {st}")
+    finally:
+        _logout(host, jar)
 
 
 def open_console(host: str, port: int, *,

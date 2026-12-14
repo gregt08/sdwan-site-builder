@@ -311,6 +311,20 @@ def api_call(method: str, path: str, body: dict[str, Any] | None = None, *,
                             .decode("utf-8", errors="replace"))
         except Exception:  # body already consumed / unreadable
             pass
+        if exc.code == 402 and "insufficient license" in snippet.lower():
+            # [Greg 2026-12-14] EVE reports a FULL ADMIN-SLOT POOL as
+            # "Insufficient Licenses": it allows two concurrent
+            # administrators, and an open EVE-UI tab holds one.  Calling
+            # that a licence problem sends whoever reads the build log
+            # after node counts and licence keys instead of at the actual
+            # cause, so say what it is.
+            raise ValueError(
+                "EVE-NG refused the login with \"Insufficient Licenses\", "
+                "which on this host means the two concurrent ADMINISTRATOR "
+                "slots are both in use (an open EVE-UI session counts). "
+                "Sign out of one EVE UI login, then re-run — no nodes were "
+                "started, so the build can be resumed."
+            ) from exc
         raise _map_http_error(exc.code, method.upper(), url, snippet) from exc
     except urllib.error.URLError as exc:
         raise TransportError(method.upper(), url, str(exc.reason)) from exc
