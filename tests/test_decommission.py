@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
+import base64
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.decommission import (ABSENT_VERIFIED, Adapters, DecommissionService,
-                              HttpOrchAdapter, SshEveAdapter)
+                              HttpOrchAdapter, SshEveAdapter,
+                              _eve_process_survivors)
 from app import main
 from pipeline.http import HttpError, NotFound
 
@@ -745,14 +747,42 @@ def test_mount_unmount_failure_stops_before_runtime_removal(tmp_path):
 def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     adapter = object.__new__(SshEveAdapter)
     commands = []
+    def encoded(pid, ppid, cwd, argv, name):
+        encode = lambda value: base64.b64encode(value).decode()
+        return f"{pid}\t{ppid}\t{encode(cwd.encode())}\t{encode(b''.join(arg.encode() + bytes([0]) for arg in argv))}\t{encode(name.encode())}"
     adapter._exec = lambda command: commands.append(command) or \
-        "101\twrapper-node\n102\tqemu-system-x86_64\n"
+        "\n".join(["SELF\t999",
+                    encoded(101, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
+                    encoded(102, 1, "/opt/unetlab/tmp/2/lab-u/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
     rows = adapter.process_survivors("TST1", "lab-u")
     assert [row["pid"] for row in rows] == [101, 102]
     command = commands[0]
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
     assert "cwd=${cwd% (deleted)}" in command
+
+
+def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
+    rows = [
+        {"pid": 40, "ppid": 1, "cwd": "/", "argv": ["sshd"], "name": "sshd"},
+        {"pid": 41, "ppid": 40, "cwd": "/", "argv": ["sh", "-c", "scan"], "name": "sh"},
+        {"pid": 42, "ppid": 41, "cwd": "/", "argv": ["sh", "-c", "qemu_wrapper -t TST1-ec01"], "name": "sh"},
+        {"pid": 50, "ppid": 1, "cwd": "/", "argv": ["sh", "-c", "*qemu_wrapper*\" -t TST1-\"*)"], "name": "sh"},
+    ]
+    assert _eve_process_survivors(rows, "TST1", "/opt/unetlab/tmp/2/lab-u", 42) == []
+
+
+def test_survivor_filter_keeps_genuine_wrapper_qemu_and_wrapper_child():
+    rows = [
+        {"pid": 101, "ppid": 1, "cwd": "/", "argv": ["/opt/unetlab/wrappers/qemu_wrapper", "-t", "TST1-ec01", "-C", "57981"], "name": "python3"},
+        {"pid": 102, "ppid": 101, "cwd": "/", "argv": ["helper"], "name": "helper"},
+        {"pid": 103, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/lab-u/1", "argv": ["/usr/bin/qemu-system-x86_64"], "name": "qemu-system-x86"},
+    ]
+    assert _eve_process_survivors(rows, "TST1", "/opt/unetlab/tmp/2/lab-u", 999) == [
+        {"pid": 101, "name": "TST1-ec01"},
+        {"pid": 102, "name": "helper"},
+        {"pid": 103, "name": "qemu-system-x86"},
+    ]
 
 
 def _partial_service(tmp_path, *, group_block="created", eve_evidence=True):
