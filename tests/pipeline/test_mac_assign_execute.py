@@ -1026,7 +1026,7 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
     patch_sleep(monkeypatch)
     scripts = {}
     for node in NODE_PORTS:
-        scripts[node] = [[f"{node} login:"]] + set_sessions(
+        scripts[node] = [["silverpeak-a1acd3 login:"]] + set_sessions(
             node, before="unassigned", after="assigned")
     console = make_console(scripts)
     install_seams(monkeypatch, console=console)
@@ -1046,7 +1046,7 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
 def test_enrolled_unobservable_planned_row_uses_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
-    console = make_console({node: [[f"{node} login:"]]
+    console = make_console({node: [[TimeoutError()]]
                             for node in NODE_PORTS})
     install_seams(monkeypatch, console=console)
     tree = [{"hostName": "Spring-Taylor-EC01"},
@@ -1060,6 +1060,37 @@ def test_enrolled_unobservable_planned_row_uses_fast_path(
     assert result.ok, result.summary
     assert all(session.sent == [""] for session in console.sessions)
     assert "registration row hostname" in result.summary
+
+
+def test_enrolled_planned_login_banner_overrides_factory_registration_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live rerun shape: the configured console banner is positive identity
+    even though registration retains the appliance's factory hostname."""
+    set_eve_env(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": [["Spring-Taylor-EC01 login: "]],
+        "Spring-Taylor-ec02": [["Spring-Taylor-EC02 login: "]],
+    })
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    approved = [
+        {"applianceInfo": {
+            "hostname": "silverpeak-f42c16",
+            "site": f"SPR1-EC0{i}",
+        }}
+        for i in (1, 2)
+    ]
+
+    result = mac_assign.run(
+        make_ctx(), make_io(tmp_path, tree=tree, approved=approved))
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(session.sent == [""] for session in console.sessions)
+    assert all(call["method"] != "CONSOLE-WRITE" for call in result.calls)
+    assert "fast path — enrolled" in result.summary
+    assert "console hostname" in result.summary
 
 
 def test_enrolled_factory_identity_login_rejection_names_both_identities(

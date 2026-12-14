@@ -174,6 +174,8 @@ _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
 _HW_ADDR_RE = re.compile(r"^\s*HW\s+address\s*:\s*(\S+)", re.IGNORECASE)
 _IDENTITY_PROMPT_RE = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9_.-]*)\s*[#>]\s*$", re.MULTILINE)
+_LOGIN_BANNER_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9_.-]*)\s+login:", re.IGNORECASE)
 
 
 def _console_identity(host: str, port: int, appliance: Appliance) -> str:
@@ -195,6 +197,9 @@ def _console_identity(host: str, port: int, appliance: Appliance) -> str:
             except TimeoutError:
                 continue
             text += chunk
+            login_matches = list(_LOGIN_BANNER_RE.finditer(text))
+            if login_matches:
+                return login_matches[-1].group(1)
             matches = list(_IDENTITY_PROMPT_RE.finditer(text))
             if matches:
                 return matches[-1].group(1)
