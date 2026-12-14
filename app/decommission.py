@@ -28,7 +28,7 @@ PROTECTED_GROUPS = frozenset({
     "5.Network", "6.Network", "7.Network", "13.Network", "14.Network",
     "0.Network",
 })
-PLANE_ORDER = ("eve", "mist", "orchestrator", "site_builder")
+PLANE_ORDER = ("eve", "orchestrator", "mist", "site_builder")
 STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -55,16 +55,23 @@ def _jsonable(value: Any) -> Any:
 
 class EveAdapter(Protocol):
     def inspect(self, code: str) -> dict[str, Any] | None: ...
-    def kill_node_processes(self, lab_uuid: str, node_names: list[str]) -> Any: ...
+    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]: ...
+    def stop_node_process(self, pid: int) -> Any: ...
+    def mounts(self, lab_uuid: str) -> list[str]: ...
     def unmount_lab(self, lab_uuid: str) -> Any: ...
     def remove_lab(self, code: str, lab_uuid: str) -> Any: ...
+    def remove_runtime(self, lab_uuid: str) -> Any: ...
+    def runtime_exists(self, lab_uuid: str) -> bool: ...
 
 
 class MistAdapter(Protocol):
     def sites(self) -> list[dict[str, Any]]: ...
-    def inventory(self) -> list[dict[str, Any]]: ...
+    def inventory(self, site_id: str | None = None) -> list[dict[str, Any]]: ...
     def unassign(self, site_id: str, macs: list[str]) -> Any: ...
+    def delete_inventory(self, macs: list[str]) -> Any: ...
     def delete_site(self, site_id: str) -> Any: ...
+    def templates(self) -> list[dict[str, Any]]: ...
+    def delete_template(self, template_id: str) -> Any: ...
 
 
 class OrchAdapter(Protocol):
@@ -128,9 +135,10 @@ class HttpMistAdapter:
         return _rows(self.http.call("decommission", "mist", "GET",
                     f"/orgs/{self.org}/sites"), ("sites", "data", "rows"))
 
-    def inventory(self) -> list[dict[str, Any]]:
+    def inventory(self, site_id: str | None = None) -> list[dict[str, Any]]:
         return _rows(self.http.call("decommission", "mist", "GET",
-                    f"/orgs/{self.org}/inventory"),
+                    f"/orgs/{self.org}/inventory",
+                    **({"params": {"site_id": site_id}} if site_id else {})),
                     ("inventory", "devices", "data", "rows"))
 
     def unassign(self, site_id: str, macs: list[str]) -> Any:
@@ -138,9 +146,22 @@ class HttpMistAdapter:
             f"/orgs/{self.org}/inventory",
             json={"op": "unassign", "site_id": site_id, "macs": macs})
 
+    def delete_inventory(self, macs: list[str]) -> Any:
+        return self.http.call("decommission", "mist", "PUT",
+            f"/orgs/{self.org}/inventory", json={"op": "delete", "macs": macs})
+
     def delete_site(self, site_id: str) -> Any:
         return self.http.call("decommission", "mist", "DELETE",
                               f"/sites/{site_id}")
+
+    def templates(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "mist", "GET",
+                    f"/orgs/{self.org}/networktemplates"),
+                    ("networktemplates", "templates", "data", "rows"))
+
+    def delete_template(self, template_id: str) -> Any:
+        return self.http.call("decommission", "mist", "DELETE",
+            f"/orgs/{self.org}/networktemplates/{template_id}")
 
 
 class HttpOrchAdapter:
@@ -215,34 +236,76 @@ class SshEveAdapter:
                 "nodes": [{"id": n.get("id"), "name": n.get("name"),
                            "uuid": n.get("uuid")} for n in root.iter("node")]}
 
-    def kill_node_processes(self, lab_uuid: str, node_names: list[str]) -> Any:
-        # Read every cmdline and compare against recorded node names.  We kill
-        # the PID itself; there is deliberately no pkill/pgrep invocation.
-        quoted = " ".join(shlex.quote(n) for n in node_names)
+    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]:
+        if not _SAFE_ID.fullmatch(lab_stem) or not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab identity")
+        root = f"{self.TMP}/{lab_uuid}"
         script = (
-            "for p in /proc/[0-9]*/cmdline; do "
+            "matched=' '; wrappers=' '; for p in /proc/[0-9]*/cmdline; do "
             "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
-            "case \"$c\" in *qemu*) ;; *) continue;; esac; "
-            f"for n in {quoted}; do case \"$c\" in *\" $n \"*) "
-            "pid=${p#/proc/}; pid=${pid%/cmdline}; kill \"$pid\" 2>/dev/null || true;; esac; done; done"
+            "pid=${p#/proc/}; pid=${pid%/cmdline}; "
+            f"case \"$c\" in *qemu_wrapper*\" -t {lab_stem}-\"*) matched=\"$matched$pid \"; wrappers=\"$wrappers$pid \";; esac; "
+            "case \"$c\" in *qemu-system*|*'/qemu '*|qemu\\ *) cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; cwd=${cwd% (deleted)}; "
+            f"case \"$cwd\" in {root}|{root}/*) matched=\"$matched$pid \";; esac;; esac; done; "
+            "parents=$wrappers; while [ \"$parents\" != ' ' ]; do next=' '; for d in /proc/[0-9]*; do pid=${d#/proc/}; "
+            "ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; case \"$parents\" in *\" $ppid \"*) case \"$matched\" in *\" $pid \"*) ;; *) matched=\"$matched$pid \"; next=\"$next$pid \";; esac;; esac; done; parents=$next; done; "
+            "for pid in $matched; do c=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null) || continue; n=$(cat \"/proc/$pid/comm\" 2>/dev/null); "
+            "case \"$c\" in *qemu_wrapper*) set -- $c; while [ $# -gt 1 ]; do [ \"$1\" = -t ] && { n=$2; break; }; shift; done;; esac; "
+            "printf '%s\\t%s\\n' \"$pid\" \"$n\"; done"
+        )
+        rows: list[dict[str, Any]] = []
+        for line in self._exec(script).splitlines():
+            pid, _, name = line.partition("\t")
+            if pid.isdigit() and name:
+                rows.append({"pid": int(pid), "name": name})
+        return rows
+
+    def stop_node_process(self, pid: int) -> Any:
+        if not isinstance(pid, int) or pid <= 1:
+            raise ValueError("unsafe EVE process id")
+        script = (
+            f"pid={pid}; kill -0 $pid 2>/dev/null || exit 0; kill -TERM $pid 2>/dev/null || true; i=0; "
+            "while kill -0 $pid 2>/dev/null && [ $i -lt 20 ]; do i=$((i+1)); sleep 1; done; "
+            "kill -0 $pid 2>/dev/null && kill -KILL $pid 2>/dev/null || true"
         )
         return self._exec(script)
 
-    def unmount_lab(self, lab_uuid: str) -> Any:
+    def mounts(self, lab_uuid: str) -> list[str]:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
         root = f"{self.TMP}/{lab_uuid}"
-        # deepest-first is encoded by reverse version sort.
         cmd = (f"findmnt -rn -o TARGET | awk '$0==\"{root}\" || "
-               f"index($0,\"{root}/\")==1' | sort -Vr | "
-               "while IFS= read -r m; do umount -l -- \"$m\"; done")
+               f"index($0,\"{root}/\")==1' | sort -Vr")
+        return [row for row in self._exec(cmd).splitlines() if row]
+
+    def unmount_lab(self, lab_uuid: str) -> Any:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
+        root = f"{self.TMP}/{lab_uuid}"
+        select = (f"findmnt -rn -o TARGET | awk '$0==\"{root}\" || "
+                  f"index($0,\"{root}/\")==1' | sort -Vr")
+        cmd = (f"mounts=$({select}); while IFS= read -r m; do [ -z \"$m\" ] || "
+               "umount -- \"$m\" || exit 1; done <<EOF\n$mounts\nEOF\n"
+               f"remaining=$({select}); [ -z \"$remaining\" ] || "
+               "{ printf 'mounts remain: %s\\n' \"$remaining\" >&2; exit 1; }")
         return self._exec(cmd)
 
     def remove_lab(self, code: str, lab_uuid: str) -> Any:
         if not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid):
             raise ValueError("unsafe EVE identifier")
-        return self._exec(
-            f"rm -f -- {shlex.quote(f'{self.LABS}/{code}.unl')} && "
-            f"rm -rf -- {shlex.quote(f'{self.TMP}/{lab_uuid}')}"
-        )
+        return self._exec(f"rm -f -- {shlex.quote(f'{self.LABS}/{code}.unl')}")
+
+    def remove_runtime(self, lab_uuid: str) -> Any:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
+        return self._exec(f"rm -rf -- {shlex.quote(f'{self.TMP}/{lab_uuid}')}")
+
+    def runtime_exists(self, lab_uuid: str) -> bool:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
+        status, _, _ = self.client.exec(
+            f"test -e {shlex.quote(f'{self.TMP}/{lab_uuid}')}", timeout=30)
+        return status == 0
 
 
 class _LazyAdapter:
@@ -333,6 +396,7 @@ class DecommissionService:
             mist = self._latest_artifact(code, "mist-site-execute.json")
             group = self._latest_artifact(code, "group-execute.json")
             register = self._latest_artifact(code, "ecv-register-execute.json")
+            switch = self._latest_artifact(code, "mist-switch-template-execute.json")
             verify = self._latest_artifact(code, "verify-execute.json")
             if identity:
                 evidence.setdefault("eve", {
@@ -349,8 +413,14 @@ class DecommissionService:
                                                 "assigned_macs")
                            for mac in (assignments.get(key) or []) if mac})
             if site:
-                evidence.setdefault("mist", {"site_id": site.get("site_id"),
-                                             "macs": macs})
+                mist_evidence = {"site_id": site.get("site_id"), "macs": macs}
+                template = switch.get("template") or {}
+                if template:
+                    mist_evidence["templates"] = [{
+                        "id": template.get("template_id"),
+                        "name": template.get("name"),
+                    }]
+                evidence.setdefault("mist", mist_evidence)
             grp = group.get("group") or {}
             apps = (register.get("appliances") or verify.get("appliances") or
                     group.get("approvals") or [])
@@ -467,8 +537,10 @@ class DecommissionService:
 
         sites = read("mist", name, self.adapters.mist.sites)
         inventory = read("mist", name, self.adapters.mist.inventory)
+        templates = read("mist", name, self.adapters.mist.templates)
         sites = sites if isinstance(sites, list) else []
         inventory = inventory if isinstance(inventory, list) else []
+        templates = templates if isinstance(templates, list) else []
         ev_mist = evidence.get("mist") or {}
         site_id = str(ev_mist.get("site_id") or "")
         live_site = next((r for r in sites if str(r.get("id")) == site_id), None)
@@ -489,6 +561,30 @@ class DecommissionService:
             row = next((r for r in inventory if self._mac(r) == mac), None)
             if row and str(row.get("site_id") or "") not in ("", site_id):
                 refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
+        recorded_templates = []
+        for item in ev_mist.get("templates", []):
+            template_id = str(item.get("id") or item.get("template_id") or "")
+            template_name = str(item.get("name") or "")
+            if (not template_id or not template_name or
+                    template_name == "Client-Site-Switch-Baseline"):
+                refuse("mist", template_name or template_id or name,
+                       "unproven ownership: site-owned template id/name is missing or protected")
+                continue
+            live_template = next((r for r in templates
+                                  if str(r.get("id") or "") == template_id), None)
+            if live_template and str(live_template.get("name") or "") != template_name:
+                refuse("mist", template_id,
+                       "unproven ownership: live template name disagrees with build record")
+            if any(str(r.get("id") or "") != site_id and
+                   str(r.get("networktemplate_id") or "") == template_id for r in sites):
+                refuse("mist", template_id, "shared template: bound to another live site")
+            recorded_templates.append({"id": template_id, "name": template_name})
+        expected_name = f"{code}-vEX-Baseline"
+        owned_template_ids = {r["id"] for r in recorded_templates}
+        if any(str(r.get("id") or "") not in owned_template_ids for r in templates
+               if str(r.get("name") or "") == expected_name):
+            refuse("mist", expected_name,
+                   "unproven ownership: matching template exists without build evidence")
 
         appliances = read("orchestrator", name, self.adapters.orchestrator.appliances)
         groups = read("orchestrator", name, self.adapters.orchestrator.groups)
@@ -546,7 +642,8 @@ class DecommissionService:
                         "present": live_eve is not None,
                         "status": plane_status("eve")},
                 "mist": {"site": live_site or {"id": site_id, "name": name},
-                         "macs": macs, "present": live_site is not None,
+                         "macs": macs, "templates": recorded_templates,
+                         "present": live_site is not None,
                          "status": plane_status("mist")},
                 "orchestrator": {"group_id": group_id,
                                  "group_present": any(self._group_id(r) == group_id for r in groups),
@@ -688,36 +785,128 @@ class DecommissionService:
         code = job["code"]
         if plane == "eve":
             target = preview["planes"][plane]
+            lab_uuid = str(target.get("lab_uuid") or "")
             if (not _SAFE_ID.fullmatch(code) or
                     not _SAFE_ID.fullmatch(str(target.get("lab_uuid") or ""))):
                 raise ValueError("unsafe or missing recorded EVE identity")
             live = self._call(job, plane, "read-lab-before",
                               self.adapters.eve.inspect, code)
             state["before_count"] = int(live is not None)
-            if live is None:
-                return
-            nodes = [str(n.get("name")) for n in target["nodes"] if n.get("name")]
-            self._call(job, plane, "kill-node-processes", self.adapters.eve.kill_node_processes,
-                       str(target["lab_uuid"]), nodes)
-            self._call(job, plane, "unmount-deepest-first", self.adapters.eve.unmount_lab,
-                       str(target["lab_uuid"]))
-            self._call(job, plane, "remove-lab-and-tmp", self.adapters.eve.remove_lab,
-                       code, str(target["lab_uuid"]))
+            survivors = self._call(job, plane, "read-process-survivors-before",
+                                   self.adapters.eve.process_survivors, code, lab_uuid)
+            state["processes_before"] = survivors
+            state["process_count_before"] = len(survivors)
+            state["before_count"] += len(survivors)
+            for row in survivors:
+                self._call(job, plane, "stop-node-process",
+                           self.adapters.eve.stop_node_process, int(row["pid"]))
+            after_stop = self._call(job, plane, "read-process-survivors-after-stop",
+                                    self.adapters.eve.process_survivors, code, lab_uuid)
+            state["processes_after"] = after_stop
+            state["process_count_after"] = len(after_stop)
+            if after_stop:
+                raise RuntimeError("EVE qemu processes still alive after TERM/KILL: " +
+                                   ", ".join(str(r.get("name") or r.get("pid"))
+                                             for r in after_stop))
+            state["mounts_before"] = self._call(job, plane, "read-mounts-before",
+                                                 self.adapters.eve.mounts, lab_uuid)
+            state["mount_count_before"] = len(state["mounts_before"])
+            if state["mounts_before"]:
+                self._call(job, plane, "unmount-deepest-first", self.adapters.eve.unmount_lab,
+                           lab_uuid)
+            state["mounts_after"] = self._call(job, plane, "read-mounts-after",
+                                                self.adapters.eve.mounts, lab_uuid)
+            state["mount_count_after"] = len(state["mounts_after"])
+            if state["mounts_after"]:
+                raise RuntimeError("EVE mounts remain after unmount: " +
+                                   ", ".join(state["mounts_after"]))
+            if live is not None:
+                self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
+                           code, lab_uuid)
+            if self._call(job, plane, "read-runtime-before",
+                          self.adapters.eve.runtime_exists, lab_uuid):
+                self._call(job, plane, "remove-runtime", self.adapters.eve.remove_runtime,
+                           lab_uuid)
         elif plane == "mist":
             target = preview["planes"][plane]
             site_id, macs = str(target["site"].get("id") or ""), list(target["macs"])
             sites = self._call(job, plane, "read-sites-before", self.adapters.mist.sites)
             inv = self._call(job, plane, "read-inventory-before", self.adapters.mist.inventory)
+            foreign = [r for r in inv if self._mac(r) in set(macs) and
+                       str(r.get("site_id") or "") not in ("", site_id)]
+            if foreign:
+                raise RuntimeError("Mist target MAC is bound to a different site")
             bound = [r for r in inv if self._mac(r) in set(macs) and str(r.get("site_id") or "") == site_id]
             state["before_count"] = len(bound) + sum(str(r.get("id")) == site_id for r in sites)
             if bound:
                 self._call(job, plane, "inventory-unassign", self.adapters.mist.unassign, site_id, macs)
-                inv = self._call(job, plane, "verify-unassign", self.adapters.mist.inventory)
-                if any(self._mac(r) in set(macs) and str(r.get("site_id") or "") == site_id for r in inv):
-                    raise RuntimeError("Mist MACs still carry the site binding after unassign")
+            unassign_readback = self._call(job, plane, "verify-unassign",
+                                           self.adapters.mist.inventory, site_id)
+            state["inventory_unassign_readback"] = unassign_readback
+            if unassign_readback:
+                raise RuntimeError("Mist site inventory is not empty after unassign")
+            remaining = [r for r in self._call(job, plane, "read-inventory-before-delete",
+                                               self.adapters.mist.inventory)
+                         if self._mac(r) in set(macs)]
+            if remaining:
+                self._call(job, plane, "inventory-delete",
+                           self.adapters.mist.delete_inventory, macs)
+            delete_readback = self._call(job, plane, "verify-inventory-delete",
+                                         self.adapters.mist.inventory)
+            state["inventory_delete_readback"] = delete_readback
+            if any(self._mac(r) in set(macs) for r in delete_readback):
+                raise RuntimeError("Mist inventory rows remain after delete")
             sites = self._call(job, plane, "read-sites-before-delete", self.adapters.mist.sites)
             if any(str(r.get("id")) == site_id for r in sites):
                 self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)
+            template_ids = {str(r["id"]) for r in target.get("templates", [])}
+            template_results = []
+            deleted = []
+            for recorded in target.get("templates", []):
+                template_id = str(recorded.get("id") or "")
+                recorded_name = str(recorded.get("name") or "")
+                live_sites = self._call(job, plane, "recheck-template-bindings",
+                                        self.adapters.mist.sites)
+                live_templates = self._call(job, plane, "recheck-template-identity",
+                                            self.adapters.mist.templates)
+                live = next((r for r in live_templates
+                             if str(r.get("id") or "") == template_id), None)
+                bindings = [str(r.get("id") or "") for r in live_sites
+                            if str(r.get("networktemplate_id") or "") == template_id]
+                result = {"id": template_id, "name": recorded_name,
+                          "binding_recheck": {"bound": bool(bindings),
+                                              "site_ids": bindings}}
+                template_results.append(result)
+                state["template_results"] = template_results
+                if live is None:
+                    result["delete_outcome"] = "already_absent_verified"
+                    continue
+                live_name = str(live.get("name") or "")
+                if live_name == "Client-Site-Switch-Baseline":
+                    result["delete_outcome"] = "refused_protected"
+                    raise RuntimeError("protected shared switch template cannot be deleted")
+                if live_name != recorded_name:
+                    result["delete_outcome"] = "refused_name_mismatch"
+                    raise RuntimeError("Mist template live name disagrees with recorded name")
+                if bindings:
+                    result["delete_outcome"] = "refused_live_binding"
+                    raise RuntimeError("Mist template is bound to a live site")
+                self._call(job, plane, "delete-template",
+                           self.adapters.mist.delete_template, template_id)
+                readback = self._call(job, plane, "verify-template-delete",
+                                      self.adapters.mist.templates)
+                if any(str(r.get("id") or "") == template_id for r in readback):
+                    result["delete_outcome"] = "delete_not_confirmed"
+                    raise RuntimeError("Mist site-owned template remains after delete")
+                result["delete_outcome"] = "deleted_confirmed"
+                deleted.append(template_id)
+            template_readback = self._call(job, plane, "verify-templates-delete",
+                                           self.adapters.mist.templates)
+            state["deleted_template_ids"] = deleted
+            state["template_results"] = template_results
+            state["template_readback"] = template_readback
+            if any(str(r.get("id") or "") in template_ids for r in template_readback):
+                raise RuntimeError("Mist site-owned template remains after delete")
         elif plane == "orchestrator":
             target = preview["planes"][plane]
             ids = {a["portal_object_id"] for a in target["appliances"]}
@@ -757,17 +946,36 @@ class DecommissionService:
     def _verify(self, job: dict[str, Any], plane: str) -> bool:
         target, code = job["preview"]["planes"][plane], job["code"]
         if plane == "eve":
-            ok = self._call(job, plane, "verify-lab-absent",
-                            self.adapters.eve.inspect, code) is None
-            count = int(not ok)
+            lab_uuid = str(target.get("lab_uuid") or "")
+            lab_absent = self._call(job, plane, "verify-lab-absent",
+                                    self.adapters.eve.inspect, code) is None
+            survivors = self._call(job, plane, "verify-processes-absent",
+                                   self.adapters.eve.process_survivors, code, lab_uuid)
+            runtime_absent = not self._call(job, plane, "verify-runtime-absent",
+                                            self.adapters.eve.runtime_exists,
+                                            lab_uuid)
+            mounts = self._call(job, plane, "verify-mounts-absent",
+                                self.adapters.eve.mounts, lab_uuid)
+            ok = lab_absent and not survivors and runtime_absent and not mounts
+            count = (int(not lab_absent) + len(survivors) +
+                     int(not runtime_absent) + len(mounts))
+            job["planes"][plane]["verification_readback"] = {
+                "lab_absent": lab_absent, "processes": survivors,
+                "runtime_absent": runtime_absent, "mounts": mounts,
+            }
         elif plane == "mist":
             site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
             sites = self._call(job, plane, "verify-site-absent", self.adapters.mist.sites)
-            inv = self._call(job, plane, "verify-macs-unbound", self.adapters.mist.inventory)
+            inv = self._call(job, plane, "verify-macs-absent", self.adapters.mist.inventory)
+            templates = self._call(job, plane, "verify-templates-absent",
+                                   self.adapters.mist.templates)
+            template_ids = {str(r["id"]) for r in target.get("templates", [])}
             ok = (not any(str(r.get("id")) == site_id for r in sites) and
-                  not any(self._mac(r) in macs and str(r.get("site_id") or "") == site_id for r in inv))
+                  not any(self._mac(r) in macs for r in inv) and
+                  not any(str(r.get("id") or "") in template_ids for r in templates))
             count = sum(str(r.get("id")) == site_id for r in sites) + sum(
-                self._mac(r) in macs and str(r.get("site_id") or "") == site_id for r in inv)
+                self._mac(r) in macs for r in inv) + sum(
+                str(r.get("id") or "") in template_ids for r in templates)
         elif plane == "orchestrator":
             ids = {a["portal_object_id"] for a in target["appliances"]}
             apps = self._call(job, plane, "verify-appliances-absent",

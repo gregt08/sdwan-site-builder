@@ -15,6 +15,7 @@ Web interface for specifying, validating, and exporting **TI Solutions client-si
 - Server-side validation: site-code collisions, LAN subnet collisions against known lab subnets and saved sites, VLAN uniqueness, addressing sanity, IPS-without-license warnings
 - Export **build manifests** in the exact JSON shape the build pipeline consumes (schema_version 1) — per-site download or bulk zip
 - **Build (dry run)** button: run the full pipeline in-process for any saved site with live stage-by-stage status, artifacts on disk, and secret-scrubbed responses — see [docs/build-api.md](docs/build-api.md)
+- Evidence-gated, resumable teardown of a built site — see [docs/decommissioning.md](docs/decommissioning.md)
 
 ## Architecture
 

@@ -7,14 +7,17 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.decommission import Adapters, DecommissionService, HttpOrchAdapter
+from app.decommission import Adapters, DecommissionService, HttpOrchAdapter, SshEveAdapter
 from app import main
 from pipeline.http import HttpError, NotFound
 
 
 class Eve:
-    def __init__(self, log, *, sticky=False, crash=False):
+    def __init__(self, log, *, sticky=False, crash=False, survivors=None):
         self.log, self.sticky, self.crash = log, sticky, crash
+        self.survivors = list(survivors or [])
+        self.runtime = True
+        self.mount_rows = []
         self.lab = {"file": "/opt/unetlab/labs/Lab/TST1.unl", "lab_uuid": "lab-u",
                     "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}]}
 
@@ -22,8 +25,15 @@ class Eve:
         self.log.append("eve.read")
         return self.lab
 
-    def kill_node_processes(self, lab_uuid, names): self.log.append("eve.kill")
-    def unmount_lab(self, lab_uuid): self.log.append("eve.unmount")
+    def process_survivors(self, stem, lab_uuid):
+        self.log.append("eve.read-processes")
+        return list(self.survivors)
+    def stop_node_process(self, pid):
+        self.log.append(f"eve.stop:{pid}")
+        if not self.sticky:
+            self.survivors = [r for r in self.survivors if r["pid"] != pid]
+    def mounts(self, lab_uuid): self.log.append("eve.read-mounts"); return list(self.mount_rows)
+    def unmount_lab(self, lab_uuid): self.log.append("eve.unmount"); self.mount_rows = []
 
     def remove_lab(self, code, lab_uuid):
         self.log.append("eve.remove")
@@ -32,6 +42,8 @@ class Eve:
         if self.crash:
             self.crash = False
             raise RuntimeError("simulated crash after remove")
+    def remove_runtime(self, lab_uuid): self.log.append("eve.remove-runtime"); self.runtime = False
+    def runtime_exists(self, lab_uuid): self.log.append("eve.read-runtime"); return self.runtime
 
 
 class Mist:
@@ -41,7 +53,10 @@ class Mist:
         self.inv = [{"mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site"}]
 
     def sites(self): self.log.append("mist.read-sites"); return list(self.site_rows)
-    def inventory(self): self.log.append("mist.read-inventory"); return list(self.inv)
+    def inventory(self, site_id=None):
+        self.log.append("mist.read-inventory")
+        rows = self.inv if site_id is None else [r for r in self.inv if r.get("site_id") == site_id]
+        return list(rows)
 
     def unassign(self, site_id, macs):
         self.log.append("mist.unassign")
@@ -50,10 +65,18 @@ class Mist:
                 row["site_id"] = ""
         return {"ok": True}
 
+    def delete_inventory(self, macs):
+        self.log.append("mist.delete-inventory")
+        self.inv = [r for r in self.inv if r["mac"].replace(":", "") not in macs]
+        return {"ok": True}
+
     def delete_site(self, site_id):
         self.log.append("mist.delete-site")
         self.site_rows = [r for r in self.site_rows if r["id"] != site_id]
         return {"ok": True}
+
+    def templates(self): self.log.append("mist.read-templates"); return []
+    def delete_template(self, template_id): self.log.append("mist.delete-template")
 
 
 class Orch:
@@ -149,11 +172,12 @@ def test_verified_order_and_record_last(tmp_path):
     service.adapters.orchestrator.log = log
     job = run_confirmed(service)
     assert job["status"] == "done"
-    assert log.index("eve.remove") < log.index("mist.unassign")
-    assert log.index("mist.unassign") < log.index("mist.delete-site")
-    assert log.index("mist.delete-site") < log.index("orch.delete-appliance")
+    assert log.index("eve.remove") < log.index("orch.delete-appliance")
     assert log.index("orch.delete-appliance") < log.index("orch.delete-group")
-    assert log.index("orch.delete-group") < log.index("app.delete")
+    assert log.index("orch.delete-group") < log.index("mist.unassign")
+    assert log.index("mist.unassign") < log.index("mist.delete-inventory")
+    assert log.index("mist.delete-inventory") < log.index("mist.delete-site")
+    assert log.index("mist.delete-site") < log.index("app.delete")
     between = log[log.index("orch.delete-appliance") + 1:log.index("orch.delete-group")]
     assert between.count("orch.read-appliances") >= 2
 
@@ -196,7 +220,8 @@ def test_failed_postcondition_stops_before_next_plane(tmp_path):
 def test_idempotent_second_run_has_zero_destructive_calls(tmp_path):
     service, log, *_ = make(tmp_path, evidence=ownership())
     assert run_confirmed(service)["status"] == "done"
-    destructive = {"eve.kill", "eve.unmount", "eve.remove", "mist.unassign",
+    destructive = {"eve.unmount", "eve.remove", "eve.remove-runtime", "mist.unassign",
+                   "mist.delete-inventory", "mist.delete-template",
                    "mist.delete-site", "orch.delete-appliance", "orch.delete-group", "app.delete"}
     cut = len(log)
     assert run_confirmed(service)["status"] == "done"
@@ -223,9 +248,9 @@ def test_preview_read_only_and_expiry_blocks_execution(tmp_path):
     now = [100.0]
     service, log, *_ = make(tmp_path, evidence=ownership(), clock=lambda: now[0])
     service.preview("TST1")
-    assert not any(x in log for x in ("eve.kill", "eve.remove", "mist.unassign",
+    assert not any(x.startswith("eve.stop:") or x in ("eve.remove", "mist.unassign",
                                       "mist.delete-site", "orch.delete-appliance",
-                                      "orch.delete-group", "app.delete"))
+                                      "orch.delete-group", "app.delete") for x in log)
     now[0] += 601
     with pytest.raises(PermissionError, match="10 minutes"):
         service.start("TST1", "TST1", actor="tester", background=False)
@@ -317,7 +342,7 @@ def test_happy_preview_has_zero_mutating_calls_on_all_planes(tmp_path):
 
     assert preview["refusals"] == []
     assert {plane["status"] for plane in preview["planes"].values()} == {"readable"}
-    assert not any("delete" in call or call in ("eve.kill", "eve.unmount", "eve.remove",
+    assert not any("delete" in call or call.startswith("eve.stop:") or call in ("eve.unmount", "eve.remove",
                                                  "mist.unassign", "app.delete") for call in log)
 
 
@@ -474,3 +499,216 @@ def test_shared_group_with_a_genuinely_foreign_appliance_still_refuses(tmp_path)
     with pytest.raises(PermissionError):
         service.start("TST1", "TST1", actor="tester", background=False)
     assert not any("delete" in entry for entry in log)
+
+
+def test_eve_survivor_is_stopped_and_zero_survivors_recorded(tmp_path):
+    eve = Eve([], survivors=[{"pid": 123, "name": "TST1-EC01"}])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert "eve.stop:123" in log
+    assert job["planes"]["eve"]["processes_before"] == [
+        {"pid": 123, "name": "TST1-EC01"}]
+    assert job["planes"]["eve"]["processes_after"] == []
+
+
+def test_eve_survivor_that_will_not_die_fails_closed(tmp_path):
+    eve = Eve([], sticky=True, survivors=[{"pid": 123, "name": "TST1-EC01"}])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    assert job["planes"]["eve"]["state"] == "failed"
+    assert "still alive" in job["planes"]["eve"]["error"]
+    assert "orch.delete-appliance" not in log
+
+
+@pytest.mark.parametrize(("source", "pid"), [
+    ("wrapper-child", 124),
+    ("qemu-cwd", 125),
+])
+def test_eve_child_only_and_plain_qemu_survivors_are_killed_by_pid(
+        tmp_path, source, pid):
+    eve = Eve([], survivors=[{"pid": pid, "name": "qemu-system-x86_64",
+                              "source": source}])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert f"eve.stop:{pid}" in log
+    assert job["planes"]["eve"]["process_count_after"] == 0
+
+
+def test_eve_clean_process_sweep_records_zero(tmp_path):
+    service, *_ = make(tmp_path, evidence=ownership())
+
+    job = run_confirmed(service)
+
+    assert job["planes"]["eve"]["processes_before"] == []
+    assert job["planes"]["eve"]["processes_after"] == []
+
+
+def test_inventory_is_unassigned_then_deleted_and_readbacks_recorded(tmp_path):
+    service, log, *_ = make(tmp_path, evidence=ownership())
+
+    job = run_confirmed(service)
+
+    assert log.index("mist.unassign") < log.index("mist.delete-inventory")
+    assert job["planes"]["mist"]["inventory_unassign_readback"] == []
+    assert job["planes"]["mist"]["inventory_delete_readback"] == []
+
+
+def test_inventory_orphan_left_after_delete_is_failure(tmp_path):
+    service, _, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.delete_inventory = lambda macs: {"ignored": True}
+
+    job = run_confirmed(service)
+
+    assert job["planes"]["mist"]["state"] == "failed"
+    assert "remain after delete" in job["planes"]["mist"]["error"]
+
+
+def test_inventory_device_bound_elsewhere_refuses_in_preview(tmp_path):
+    service, _, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.inv[0]["site_id"] = "other-site"
+
+    preview = service.preview("TST1")
+
+    assert any("inventory site binding disagrees" in r["reason"]
+               for r in preview["refusals"])
+
+
+def test_owned_template_deleted_shared_template_preserved(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["templates"] = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
+    rows = [
+        {"id": "tpl-site", "name": "TST1-vEX-Baseline"},
+        {"id": "tpl-shared", "name": "Client-Site-Switch-Baseline"},
+    ]
+    mist.templates = lambda: list(rows)
+
+    def delete_template(template_id):
+        log.append(f"mist.delete-template:{template_id}")
+        rows[:] = [r for r in rows if r["id"] != template_id]
+
+    mist.delete_template = delete_template
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert job["planes"]["mist"]["deleted_template_ids"] == ["tpl-site"]
+    assert job["planes"]["mist"]["template_results"][0]["delete_outcome"] == \
+        "deleted_confirmed"
+    assert "mist.delete-template:tpl-site" in log
+    assert "mist.delete-template:tpl-shared" not in log
+    assert rows == [{"id": "tpl-shared", "name": "Client-Site-Switch-Baseline"}]
+
+
+def test_pattern_template_without_build_evidence_refuses(tmp_path):
+    service, _, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.templates = lambda: [{"id": "orphan", "name": "TST1-vEX-Baseline"}]
+
+    preview = service.preview("TST1")
+
+    assert any("without build evidence" in r["reason"] for r in preview["refusals"])
+
+
+def test_template_bound_to_other_site_refuses(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["templates"] = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.templates = lambda: [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    mist.site_rows.append({"id": "other", "name": "Other",
+                           "networktemplate_id": "tpl-site"})
+
+    preview = service.preview("TST1")
+
+    assert any("bound to another live site" in r["reason"]
+               for r in preview["refusals"])
+
+
+def _owned_template_service(tmp_path):
+    evidence = ownership()
+    evidence["mist"]["templates"] = [
+        {"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    return make(tmp_path, evidence=evidence)
+
+
+def test_template_bound_between_preview_and_execute_refuses_without_delete(tmp_path):
+    service, log, _, mist, *_ = _owned_template_service(tmp_path)
+    rows = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    mist.templates = lambda: list(rows)
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    mist.site_rows.append({"id": "racing-site", "name": "Racing",
+                           "networktemplate_id": "tpl-site"})
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+    assert final["planes"]["mist"]["state"] == "failed"
+    assert final["planes"]["mist"]["template_results"][0]["delete_outcome"] == \
+        "refused_live_binding"
+    assert "mist.delete-template" not in log
+
+
+def test_template_renamed_after_preview_refuses_without_delete(tmp_path):
+    service, log, _, mist, *_ = _owned_template_service(tmp_path)
+    rows = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    mist.templates = lambda: list(rows)
+    service.preview("TST1")
+    rows[0]["name"] = "renamed"
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+    assert final["planes"]["mist"]["state"] == "failed"
+    assert final["planes"]["mist"]["template_results"][0]["delete_outcome"] == \
+        "refused_name_mismatch"
+    assert "mist.delete-template" not in log
+
+
+def test_template_absent_at_execute_is_verified_already_gone(tmp_path):
+    service, _, _, mist, *_ = _owned_template_service(tmp_path)
+    rows = [{"id": "tpl-site", "name": "TST1-vEX-Baseline"}]
+    mist.templates = lambda: list(rows)
+    service.preview("TST1")
+    rows.clear()
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+    assert final["status"] == "done"
+    assert final["planes"]["mist"]["template_results"] == [{
+        "id": "tpl-site", "name": "TST1-vEX-Baseline",
+        "binding_recheck": {"bound": False, "site_ids": []},
+        "delete_outcome": "already_absent_verified"}]
+
+
+def test_mount_unmount_failure_stops_before_runtime_removal(tmp_path):
+    eve = Eve([])
+    eve.mount_rows = ["/opt/unetlab/tmp/2/lab-u/node"]
+    def fail_unmount(lab_uuid):
+        eve.log.append("eve.unmount")
+        raise RuntimeError("umount failed")
+    eve.unmount_lab = fail_unmount
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    assert job["planes"]["eve"]["state"] == "failed"
+    assert "eve.remove-runtime" not in log
+    assert eve.runtime is True
+
+
+def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
+    adapter = object.__new__(SshEveAdapter)
+    commands = []
+    adapter._exec = lambda command: commands.append(command) or \
+        "101\twrapper-node\n102\tqemu-system-x86_64\n"
+    rows = adapter.process_survivors("TST1", "lab-u")
+    assert [row["pid"] for row in rows] == [101, 102]
+    command = commands[0]
+    assert "PPid:" in command
+    assert 'readlink "/proc/$pid/cwd"' in command
+    assert "cwd=${cwd% (deleted)}" in command
