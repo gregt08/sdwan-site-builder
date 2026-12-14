@@ -36,13 +36,15 @@ SECRET_ASSIGNMENT = re.compile(
 
 
 def _looks_like_placeholder(value: str) -> bool:
-    """Ignore obvious placeholders/identifiers and quoted code expressions."""
-    if value.startswith(("<", "$", "{{", "[[", "*", "\\")):
+    """Ignore obvious placeholders/identifiers and complete code expressions."""
+    if value.startswith(("<", "$", "{{", "[[", "*", "\\", "+")):
         return True
     if value in {"...", "***", "changeme"}:
         return True
-    # Quoted code/expressions in reproduction commands are not literals.
-    if any(ch in value for ch in "()+;{}[]"):
+    # A quoted fragment of a code expression in a reproduction command, e.g.
+    # "+json.dumps(" — only specific expression starts are exempt, not literal
+    # secrets that merely contain punctuation.
+    if value.startswith(("json.dumps", "os.environ", "pathlib.", "subprocess.")):
         return True
     # ALL-CAPS identifiers such as VEX_ROOT_PASSWORD or AUTH_TOKEN.
     letters = [ch for ch in value if ch.isalpha()]

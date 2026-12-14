@@ -535,6 +535,17 @@ fi
 isolation_method="bubblewrap"
 auth_isolation="host-side-credential-proxy"
 provider_cfg="model_providers.review-proxy={ name = \"Trusted review proxy\", base_url = \"${proxy_url}\", wire_api = \"responses\", env_key = \"REVIEW_PROXY_KEY\" }"
+
+scan_file_json() {
+  local file="$1"
+  set +e
+  local out
+  out="$(python3 "$scanner" "$file")"
+  local rc=$?
+  set -e
+  printf '%s\n%s\n' "$rc" "$out"
+}
+
 set +e
 (
   bwrap "${bwrap_args[@]}" \
@@ -564,22 +575,33 @@ set +e
 codex_rc=$?
 set -e
 chmod 600 "$log_path" 2>/dev/null || true
+
+# Always scan the transcript first — including nonzero-exit and empty-report
+# paths — before branching on Codex success.
+log_scan="$(scan_file_json "$log_path")"
+log_scan_rc="$(printf '%s' "$log_scan" | sed -n '1p')"
+log_scan_json="$(printf '%s' "$log_scan" | sed -n '2p')"
+log_scan_status="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status","error"))' 2>/dev/null || echo error)"
+log_scan_matches="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("matches",""))' 2>/dev/null || echo "")"
+log_scan_rules="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("rules",[])))' 2>/dev/null || echo "")"
+if [ "$log_scan_rc" -ne 0 ] || [ "$log_scan_status" != "clean" ]; then
+  mv "$log_path" "${out_dir}/codex.blocked.log"
+  chmod 600 "${out_dir}/codex.blocked.log" 2>/dev/null || true
+  log_path="${out_dir}/codex.blocked.log"
+  if [ -f "$report_tmp" ]; then
+    mv "$report_tmp" "${out_dir}/report.blocked.txt"
+    chmod 600 "${out_dir}/report.blocked.txt" 2>/dev/null || true
+    report_path="${out_dir}/report.blocked.txt"
+  fi
+  block "secret-shaped content detected in Codex transcript (rules: ${log_scan_rules:-unknown}); output quarantined" 3
+fi
+
 if [ "$codex_rc" -ne 0 ]; then
   block "codex exec exited with code ${codex_rc} (see ${log_path})"
 fi
 if [ ! -s "$report_tmp" ]; then
   block "codex produced no review report (see ${log_path})"
 fi
-
-scan_file_json() {
-  local file="$1"
-  set +e
-  local out
-  out="$(python3 "$scanner" "$file")"
-  local rc=$?
-  set -e
-  printf '%s\n%s\n' "$rc" "$out"
-}
 
 report_scan="$(scan_file_json "$report_tmp")"
 scan_rc="$(printf '%s' "$report_scan" | sed -n '1p')"
@@ -588,27 +610,11 @@ scan_status="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(jso
 scan_matches="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("matches",""))' 2>/dev/null || echo "")"
 scan_rules="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("rules",[])))' 2>/dev/null || echo "")"
 
-log_scan="$(scan_file_json "$log_path")"
-log_scan_rc="$(printf '%s' "$log_scan" | sed -n '1p')"
-log_scan_json="$(printf '%s' "$log_scan" | sed -n '2p')"
-log_scan_status="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status","error"))' 2>/dev/null || echo error)"
-log_scan_matches="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("matches",""))' 2>/dev/null || echo "")"
-log_scan_rules="$(printf '%s' "$log_scan_json" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("rules",[])))' 2>/dev/null || echo "")"
-
 if [ "$scan_rc" -ne 0 ] || [ "$scan_status" != "clean" ]; then
   report_path="${out_dir}/report.blocked.txt"
   mv "$report_tmp" "$report_path"
   chmod 600 "$report_path" 2>/dev/null || true
   block "secret-shaped content detected in review report (rules: ${scan_rules:-unknown}); report quarantined" 3
-fi
-if [ "$log_scan_rc" -ne 0 ] || [ "$log_scan_status" != "clean" ]; then
-  mv "$log_path" "${out_dir}/codex.blocked.log"
-  chmod 600 "${out_dir}/codex.blocked.log" 2>/dev/null || true
-  log_path="${out_dir}/codex.blocked.log"
-  mv "$report_tmp" "${out_dir}/report.blocked.txt"
-  chmod 600 "${out_dir}/report.blocked.txt" 2>/dev/null || true
-  report_path="${out_dir}/report.blocked.txt"
-  block "secret-shaped content detected in Codex transcript (rules: ${log_scan_rules:-unknown}); output quarantined" 3
 fi
 
 report_path="${out_dir}/report.md"

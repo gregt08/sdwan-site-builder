@@ -133,6 +133,9 @@ base = mbase.group(1) if mbase else ""
 if MODE == "fail":
     sys.stderr.write("simulated codex failure\\n")
     sys.exit(1)
+if MODE == "fail_secret":
+    sys.stderr.write("simulated failure with leaked ghp_" + "B" * 36 + "\\n")
+    sys.exit(1)
 if MODE == "empty":
     pathlib.Path(out).write_text("", encoding="utf-8")
     sys.exit(0)
@@ -447,7 +450,24 @@ def test_codex_failure_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -
     assert meta["status"] == "blocked"
     assert meta["codex_exit_code"] == 1
     assert "codex exec exited with code 1" in meta["reason"]
+    assert meta["log_secret_scan"]["status"] == "clean"
     assert _git(repo_path, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_failed_run_secret_transcript_is_quarantined(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="fail_secret")
+    assert result.returncode == 3
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "secret-shaped content detected in Codex transcript" in meta["reason"]
+    assert meta["log_secret_scan"]["status"] == "hit"
+    assert "github-token" in meta["log_secret_scan"]["rules"]
+    assert not (out_dir / "codex.log").exists()
+    assert (out_dir / "codex.blocked.log").exists()
+    assert (out_dir / "codex.blocked.log").stat().st_mode & 0o077 == 0
 
 
 def test_missing_verdict_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
@@ -526,6 +546,11 @@ def test_secret_scanner_ignores_placeholders_and_covers_json_dotenv(tmp_path: Pa
     dotenv_hit.write_text("MIST_TOKEN=synthetic-dotenv-value-456\n", encoding="utf-8")
     plain_hit = tmp_path / "plain_hit.txt"
     plain_hit.write_text('password = "actual-secret-value"\n', encoding="utf-8")
+    punct_hits = [
+        'password = "abc(def)123"\n',
+        'api_key = "real[secret]value"\n',
+        'token = "abc{def}ghi;jkl+mno"\n',
+    ]
 
     clean_run = subprocess.run(
         ["python3", str(SCANNER), str(clean)], text=True, capture_output=True
@@ -542,6 +567,14 @@ def test_secret_scanner_ignores_placeholders_and_covers_json_dotenv(tmp_path: Pa
         assert "secret-assignment" in payload["rules"]
         assert "synthetic-" not in run.stdout
         assert "actual-secret-value" not in run.stdout
+    for text in punct_hits:
+        hit = tmp_path / "punct_hit.txt"
+        hit.write_text(text, encoding="utf-8")
+        run = subprocess.run(
+            ["python3", str(SCANNER), str(hit)], text=True, capture_output=True
+        )
+        assert run.returncode == 3, (text, run.stdout)
+        assert "secret-assignment" in json.loads(run.stdout)["rules"]
 
 
 def test_host_proxy_injects_synthetic_credentials_outside_sandbox(tmp_path: Path) -> None:
