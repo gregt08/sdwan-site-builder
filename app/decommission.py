@@ -7,6 +7,7 @@ never reach a live plane by accident.
 from __future__ import annotations
 
 import json
+import base64
 import os
 import re
 import shlex
@@ -128,6 +129,56 @@ def _rows(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
                 out.extend(_rows(value, keys))
         return out
     return []
+
+
+def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
+                           runtime_root: str, checker_pid: int) -> list[dict[str, Any]]:
+    """Select genuine EVE processes from structured /proc evidence."""
+    by_pid = {row["pid"]: row for row in proc_rows}
+    excluded: set[int] = set()
+    pid = checker_pid
+    while pid > 0 and pid not in excluded:
+        excluded.add(pid)
+        row = by_pid.get(pid)
+        if row is None:
+            break
+        pid = row["ppid"]
+
+    matched: set[int] = set()
+    wrappers: set[int] = set()
+    wrapper_names: dict[int, str] = {}
+    target_prefix = f"{lab_stem}-"
+    for row in proc_rows:
+        pid = row["pid"]
+        if pid in excluded:
+            continue
+        argv = row["argv"]
+        wrapper = any(os.path.basename(arg) == "qemu_wrapper" for arg in argv[:2])
+        if wrapper:
+            for index, arg in enumerate(argv[:-1]):
+                target = argv[index + 1]
+                if arg == "-t" and target.startswith(target_prefix) and len(target) > len(target_prefix):
+                    wrappers.add(pid)
+                    matched.add(pid)
+                    wrapper_names[pid] = target
+                    break
+        executable = os.path.basename(argv[0]) if argv else ""
+        cwd = row["cwd"]
+        if (runtime_root and
+                (executable.startswith("qemu-system") or executable == "qemu") and
+                (cwd == runtime_root or cwd.startswith(runtime_root + "/"))):
+            matched.add(pid)
+
+    parents = set(wrappers)
+    while parents:
+        children = {row["pid"] for row in proc_rows
+                    if row["pid"] not in excluded and row["pid"] not in matched
+                    and row["ppid"] in parents}
+        matched.update(children)
+        parents = children
+
+    return [{"pid": row["pid"], "name": wrapper_names.get(row["pid"], row["name"])}
+            for row in proc_rows if row["pid"] in matched]
 
 
 class HttpMistAdapter:
@@ -253,32 +304,36 @@ class SshEveAdapter:
         if (not _SAFE_ID.fullmatch(lab_stem) or
                 (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
             raise ValueError("unsafe EVE lab identity")
-        cwd_case = ""
-        if lab_uuid:
-            root = f"{self.TMP}/{lab_uuid}"
-            cwd_case = (
-                "case \"$c\" in *qemu-system*|*'/qemu '*|qemu\\ *) "
-                "cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; "
-                "cwd=${cwd% (deleted)}; "
-                f"case \"$cwd\" in {root}|{root}/*) matched=\"$matched$pid \";; esac;; esac; ")
+        cwd_read = ("cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; "
+                    "cwd=${cwd% (deleted)}; ") if lab_uuid else "cwd=; "
         script = (
-            "matched=' '; wrappers=' '; for p in /proc/[0-9]*/cmdline; do "
-            "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
-            "pid=${p#/proc/}; pid=${pid%/cmdline}; "
-            f"case \"$c\" in *qemu_wrapper*\" -t {lab_stem}-\"*) matched=\"$matched$pid \"; wrappers=\"$wrappers$pid \";; esac; "
-            f"{cwd_case}done; "
-            "parents=$wrappers; while [ \"$parents\" != ' ' ]; do next=' '; for d in /proc/[0-9]*; do pid=${d#/proc/}; "
-            "ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; case \"$parents\" in *\" $ppid \"*) case \"$matched\" in *\" $pid \"*) ;; *) matched=\"$matched$pid \"; next=\"$next$pid \";; esac;; esac; done; parents=$next; done; "
-            "for pid in $matched; do c=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null) || continue; n=$(cat \"/proc/$pid/comm\" 2>/dev/null); "
-            "case \"$c\" in *qemu_wrapper*) set -- $c; while [ $# -gt 1 ]; do [ \"$1\" = -t ] && { n=$2; break; }; shift; done;; esac; "
-            "printf '%s\\t%s\\n' \"$pid\" \"$n\"; done"
+            "printf 'SELF\\t%s\\n' \"$$\"; for d in /proc/[0-9]*; do "
+            "pid=${d#/proc/}; ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; "
+            "[ -r \"$d/cmdline\" ] || continue; "
+            f"{cwd_read}"
+            "printf '%s\\t%s\\t' \"$pid\" \"$ppid\"; "
+            "printf '%s' \"$cwd\" | base64 | tr -d '\\n'; printf '\\t'; "
+            "base64 < \"$d/cmdline\" 2>/dev/null | tr -d '\\n'; printf '\\t'; "
+            "base64 < \"$d/comm\" 2>/dev/null | tr -d '\\n'; printf '\\n'; done"
         )
-        rows: list[dict[str, Any]] = []
-        for line in self._exec(script).splitlines():
-            pid, _, name = line.partition("\t")
-            if pid.isdigit() and name:
-                rows.append({"pid": int(pid), "name": name})
-        return rows
+        output = self._exec(script).splitlines()
+        checker_pid = int(output[0].partition("\t")[2]) if output and output[0].startswith("SELF\t") else -1
+        proc_rows: list[dict[str, Any]] = []
+        for line in output[1:]:
+            fields = line.split("\t")
+            if len(fields) != 5 or not fields[0].isdigit() or not fields[1].isdigit():
+                continue
+            try:
+                cwd = base64.b64decode(fields[2]).decode(errors="replace")
+                argv = [part.decode(errors="replace") for part in
+                        base64.b64decode(fields[3]).split(b"\0") if part]
+                name = base64.b64decode(fields[4]).decode(errors="replace").rstrip("\n")
+            except (ValueError, base64.binascii.Error):
+                continue
+            proc_rows.append({"pid": int(fields[0]), "ppid": int(fields[1]),
+                              "cwd": cwd, "argv": argv, "name": name})
+        root = f"{self.TMP}/{lab_uuid}" if lab_uuid else ""
+        return _eve_process_survivors(proc_rows, lab_stem, root, checker_pid)
 
     def stop_node_process(self, pid: int) -> Any:
         if not isinstance(pid, int) or pid <= 1:
