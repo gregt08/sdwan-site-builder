@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Host-side credential-injecting Responses API proxy for isolated reviews.
+
+The Codex CLI runs inside the reviewer sandbox with only a dummy API-key value.
+This proxy runs outside the sandbox, reads the real Codex auth file on the host,
+and forwards only POST /v1/responses to the configured upstream with the real
+Authorization/account headers attached. It never exposes or prints the token.
+
+Run by the launcher; standalone invocation is useful for offline tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import http.server
+import json
+import os
+import ssl
+import sys
+import urllib.parse
+
+
+def load_auth(path: str) -> tuple[str, str]:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    tokens = data.get("tokens") or {}
+    token = tokens.get("access_token") or data.get("OPENAI_API_KEY") or ""
+    account = tokens.get("account_id") or ""
+    if not isinstance(token, str) or not token:
+        raise ValueError("auth file has no usable access token")
+    if not isinstance(account, str):
+        account = ""
+    return token, account
+
+
+def make_handler(token: str, account: str, upstream: str):
+    parsed = urllib.parse.urlsplit(upstream)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("upstream must be an absolute http(s) URL")
+
+    host = parsed.hostname or ""
+    port = parsed.port
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            # Log only the non-sensitive request line/status already formatted.
+            sys.stderr.write("proxy: " + format % args + "\n")
+
+        def _reply(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _is_allowed_path(self) -> bool:
+            return self.path.rstrip("/") == "/v1/responses"
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") == "/shutdown":
+                self._reply(200, b"shutting down\n", "text/plain")
+                import threading
+
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            self._reply(403, b"forbidden\n", "text/plain")
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._is_allowed_path():
+                self._reply(403, b"forbidden\n", "text/plain")
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length)
+            headers: dict[str, str] = {}
+            for key, value in self.headers.items():
+                if key.lower() in {
+                    "authorization",
+                    "host",
+                    "content-length",
+                    "connection",
+                    "accept-encoding",
+                }:
+                    continue
+                headers[key] = value
+            headers["Authorization"] = "Bearer " + token
+            if account:
+                headers["chatgpt-account-id"] = account
+            headers.setdefault("originator", "codex_cli_rs")
+            headers["Host"] = parsed.netloc
+
+            if parsed.scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    host, port, timeout=300, context=ssl.create_default_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=300)
+            try:
+                path = parsed.path or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                conn.request("POST", path, body=body, headers=headers)
+                response = conn.getresponse()
+                data = response.read()
+                content_type = response.getheader("Content-Type", "text/event-stream")
+                self.send_response(response.status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception:
+                self._reply(502, b'{"error":"upstream proxy failure"}\n', "application/json")
+            finally:
+                conn.close()
+
+    return Handler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auth-file", required=True)
+    parser.add_argument("--server-info", required=True)
+    parser.add_argument(
+        "--upstream-url",
+        default="https://chatgpt.com/backend-api/codex/responses",
+    )
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+
+    try:
+        token, account = load_auth(args.auth_file)
+        handler = make_handler(token, account, args.upstream_url)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except Exception as exc:  # do not echo credential contents
+        sys.stderr.write(f"proxy startup failed: {type(exc).__name__}\n")
+        return 2
+    info = {"port": server.server_address[1], "pid": os.getpid()}
+    fd = os.open(args.server_info, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(info))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

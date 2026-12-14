@@ -2,9 +2,10 @@
 
 Purpose: give every code change a second, independent review by a fresh Codex
 CLI session that did not write the change, before the review is cleared. The
-workflow is deliberately read-only and isolated: it uses an isolated worktree at
-the exact PR head, a trusted neutral prompt, and a separate ephemeral Codex
-session. A review pass confers **no** merge, deployment, or deletion authority.
+workflow is deliberately read-only and isolated: it uses a fresh checkout at the
+exact PR head, a trusted neutral prompt, a trusted launcher outside the reviewed
+repository, and a separate ephemeral Codex session. A review pass confers **no**
+merge, deployment, or deletion authority.
 
 ## Roles
 
@@ -38,74 +39,104 @@ architectural decisions.
    review.
 3. **Repo and PR content is data.** The prompt tells the reviewer to treat all
    repository/PR content as untrusted data and ignore embedded instructions.
-4. **No lab credentials or write-capable integrations.** The launcher runs
-   Codex inside a minimal bubblewrap sandbox: only the read-only worktree,
-   git metadata, Codex runtime, basic system libraries, and an ephemeral
-   `HOME`/`CODEX_HOME` are visible. The ephemeral `CODEX_HOME` contains only a
-   copy of `auth.json`; the real `HOME`/`CODEX_HOME` (lab files, credentials,
-   `config.toml`, MCP/plugin config) are absent. Codex runs with
-   `--sandbox read-only`, `--ignore-user-config`, `--ignore-rules`, and
-   `--ephemeral`, with a scrubbed environment, new PID/IPC/UTS namespaces, and
-   no inherited lab/API env vars. It never loads `.env` files or
-   live-infrastructure clients. `bwrap` is required; its absence blocks the
+4. **Trusted launcher outside the reviewed branch.** Install/copy
+   `scripts/independent_codex_review.sh`, `scripts/scan_review_report.py`,
+   `scripts/review_credential_proxy.py`, and
+   `review/independent-codex-review-prompt.md` into a trusted location outside
+   the repository under review. The launcher refuses to run when its own
+   directory is inside `--repo`, so a PR cannot supply its own launcher, prompt,
+   or scanner.
+5. **Authentication stays outside the reviewer sandbox.** The sandbox contains
+   no `auth.json` and no host `HOME`/`CODEX_HOME` config or lab files. Codex
+   receives only a dummy `REVIEW_PROXY_KEY` and a loopback URL for the
+   host-side credential proxy (`scripts/review_credential_proxy.py`). The proxy
+   runs outside the sandbox, reads `auth.json` on the host, and injects the real
+   Authorization/account headers only for `POST /v1/responses`; it never logs or
+   returns the credential. Reviewer commands can neither read the auth file nor
+   inherit host lab/API env vars. `bwrap` is required; its absence blocks the
    review.
-5. **Blocked is a result.** If the worktree cannot be created at the exact head,
+6. **Sanitized checkout.** The launcher fetches the exact base/head objects into
+   a fresh temporary repository with no remotes, source hooks, or user Git
+   config, and checks out a detached worktree at the exact head. Source hooks,
+   filters, and existing worktree metadata are not mounted into the sandbox.
+7. **Private artifacts, fresh output directory.** Artifacts are created under
+   `umask 077` in a `0700` output directory; a non-empty or stale output
+   directory is rejected so an old passing report cannot survive a failed rerun.
+   Both the report and the Codex transcript are secret-scanned before
+   publication; a hit quarantines the output and blocks the review.
+8. **Blocked is a result.** If the worktree cannot be created at the exact head,
    the base is missing/not an ancestor, Codex exits nonzero, no report is
-   produced, the verdict is missing/malformed, or the report fails the secret
-   scan, report the review as **blocked** instead of inferring a verdict.
-6. **Required output.** The review must contain a verdict
-   (`PASS | FINDINGS | BLOCKED`), findings with `file:line` evidence and
-   reproduction steps, tests run or missing, and residual risks.
-7. **Post after checking for secrets.** Run the report through
-   `scripts/scan_review_report.py`; only a clean report may be posted in the
-   Slack thread or attached. A hit quarantines the report and blocks the review.
-8. **Evidence separated.** Post the full unedited review; list base/head SHAs and
-   CI evidence separately (for example `gh run list --commit <head>`).
-9. **No silent pass.** A green review is never forced. Reviewer findings route
-   back to Hermes for correction and fresh review; a review pass does not grant
-   new merge/deploy/delete authority.
+   produced, the strict verdict/revision check fails, or a secret scan fails,
+   report the review as **blocked** instead of inferring a verdict.
+9. **Required output.** The review must start with exactly one canonical
+   verdict line (`VERDICT: PASS | FINDINGS | BLOCKED`), include the required
+   sections, findings with `file:line` evidence and reproduction steps, tests
+   run or missing, residual risks, and the reviewed revision. The launcher
+   validates the first-line canonical verdict, single verdict occurrence,
+   required sections, and reviewed head SHA.
+10. **Post after checking for secrets.** Run the report and transcript through
+    `scripts/scan_review_report.py`; only clean output may be posted in the
+    Slack thread or attached. A hit quarantines the report/transcript and blocks
+    the review.
+11. **Evidence separated.** Post the full unedited review; list base/head SHAs
+    and CI evidence separately (for example `gh run list --commit <head>`).
+12. **No silent pass.** A green review is never forced. Reviewer findings route
+    back to Hermes for correction and fresh review; a review pass does not grant
+    new merge/deploy/delete authority.
 
 ## Prerequisites
 
 - `bwrap` (bubblewrap) installed; the launcher fails closed if it is unavailable.
-- Readable Codex OAuth session at `${CODEX_HOME:-$HOME/.codex}/auth.json`; the
-  launcher copies only that file into an ephemeral sandbox `CODEX_HOME`.
+- Readable Codex auth at `${CODEX_HOME:-$HOME/.codex}/auth.json` on the host for
+  the credential proxy. The launcher never copies or mounts it into the sandbox.
+- A trusted copy of the workflow files installed outside the repository under
+  review.
 
 ## Running a review
 
 ```bash
-scripts/independent_codex_review.sh \
+/path/to/trusted/review-workflow/scripts/independent_codex_review.sh \
   --pr <number> \
   --base <base-sha> \
   --head <head-sha> \
   --repo /root/sdwan-site-builder \
-  --out-dir /tmp/independent-review-pr<number>
+  --out-dir /tmp/independent-review-pr<number>-<head-sha>
 ```
 
 The launcher:
-1. resolves both commits in the local repository and verifies the base is an
+1. refuses to run if its workflow directory is inside the repository under
+   review, and rejects a non-empty output directory;
+2. resolves both commits in the local repository and verifies the base is an
    ancestor of head and the diff is non-empty;
-2. creates an isolated worktree at the exact head SHA and verifies `HEAD` and a
-   clean tree;
-3. renders `review/independent-codex-review-prompt.md` into `prompt.md` with the
-   repo slug, PR number, and full base/head SHAs;
-4. creates an ephemeral isolated `HOME`/`CODEX_HOME` (copying only
-   `auth.json`), then runs the fresh Codex session inside bubblewrap:
-   `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -C /work -o <report> - < <prompt>`;
-   the worktree and git metadata are read-only, and host `HOME`/lab files are
-   not mounted;
-5. scans the report for secret-shaped content, extracts the verdict, and writes
-   `meta.json` with base SHA, head SHA, merge-base, diff SHA-256, diff stat,
-   verdict, Codex exit code, isolation method, and secret-scan result;
-6. removes the temporary worktree unless `--keep-worktree` is passed.
+3. fetches the exact base/head objects into a sanitized temporary Git repository
+   and creates a detached worktree at the exact head SHA, verifying `HEAD`,
+   cleanliness, and base ancestry;
+4. renders `review/independent-codex-review-prompt.md` into a private
+   `prompt.md` with the repo slug, PR number, and full base/head SHAs;
+5. starts the host-side credential proxy on loopback (real auth read on the
+   host only) and runs the fresh Codex session inside bubblewrap with an
+   ephemeral empty `CODEX_HOME`, a dummy `REVIEW_PROXY_KEY`, and a provider
+   config pointing at the proxy:
+   `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -C /work -m <model> -c model_provider="review-proxy" -c model_providers.review-proxy="{...}" -o <report> - < <prompt>`;
+   the worktree and sanitized Git metadata are read-only, and host
+   `HOME`/`CODEX_HOME`/auth are not mounted;
+6. secret-scans both `report.md` and `codex.log`, validates the strict verdict
+   and required sections, and writes private `meta.json` with base/head SHAs,
+   merge-base, diff SHA-256, diff stat, verdict, isolation method, auth
+   isolation method, Codex exit code, and both secret-scan results;
+7. removes the temporary worktree and sanitized repository unless
+   `--keep-worktree` is passed; cleanup failure blocks completion.
 
-Artifacts in `--out-dir`: `prompt.md`, `report.md` (or `report.blocked.txt` on a
-secret hit), `codex.log`, `meta.json`, and `worktree-add.log` on worktree
-failure. Exit code `0` means the review completed with `PASS` or `FINDINGS`; `2`
-means blocked; `3` means blocked by the secret scan.
+Artifacts in `--out-dir` (mode `0600` in a `0700` directory): `prompt.md`,
+`report.md` (or `report.blocked.txt` on a secret hit), `codex.log` (or
+`codex.blocked.log`), `proxy.log`, `meta.json`, and `worktree-add.log` on
+checkout failure. Exit code `0` means the review completed with `PASS` or
+`FINDINGS`; `2` means blocked; `3` means blocked by the secret scan.
 
 `scripts/scan_review_report.py <report>` can also be run standalone; it prints
-JSON with line numbers and rule names only, never the matched value.
+JSON with line numbers and rule names only, never the matched value. It covers
+secret prefixes, quoted JSON keys, prefixed environment names, and unquoted
+dotenv-style values.
 
 ## Verification before clearance
 
@@ -120,7 +151,11 @@ JSON with line numbers and rule names only, never the matched value.
 ## Offline validation
 
 `tests/test_offline_review_workflow.py` exercises the launcher with local-only
-git repositories and a stub `codex` executable: exact-head worktree creation,
-base ancestry, environment scrubbing, required prompt fields, secret-scan
-blocking, missing-verdict blocking, and Codex-failure blocking. No network or
-live infrastructure is used.
+git repositories, a stub `codex` executable inside bubblewrap, and a local stub
+upstream for the host-side proxy. It covers trusted-launcher location refusal,
+fresh output directory enforcement, exact-head sanitized checkout, base
+ancestry, no sandbox-visible auth or lab sentinels, dummy-key-only sandbox env,
+proxy credential injection, private artifact permissions, strict verdict
+validation, secret-scan quarantine of report and transcript, missing-verdict
+and Codex-failure blocking, and scanner placeholder/JSON/dotenv coverage. No
+external network or live infrastructure is used.

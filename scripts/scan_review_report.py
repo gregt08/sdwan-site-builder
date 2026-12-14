@@ -21,18 +21,28 @@ PATTERNS = [
     ("bearer-token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}\b")),
 ]
 
+KEY_NAME = (
+    r"[A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|secret[_-]?key|auth[_-]?token|token|"
+    r"credential|secret)[A-Za-z0-9_.-]*"
+)
 SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:password|passwd|api[_-]?key|client[_-]?secret|"
-    r"access[_-]?token|refresh[_-]?token|secret[_-]?key|auth[_-]?token|"
-    r"token)\s*[:=]\s*[\"']([^\"'\s]{8,})[\"']"
+    r"(?ix)"
+    r"(?:[\"'](?P<qkey>" + KEY_NAME + r")[\"']|(?P<key>\b" + KEY_NAME + r"))"
+    r"\s*[:=]\s*"
+    r"(?:\"(?P<dq>[^\"\r\n]{8,})\"|'(?P<sq>[^'\r\n]{8,})'|"
+    r"(?P<uq>[A-Za-z0-9._~+/=-]{8,})(?=\s*(?:$|[#;,&}])))"
 )
 
 
 def _looks_like_placeholder(value: str) -> bool:
-    """Ignore obvious placeholders/identifiers quoted in code excerpts."""
-    if value.startswith(("<", "$", "{{", "[[", "*")):
+    """Ignore obvious placeholders/identifiers and quoted code expressions."""
+    if value.startswith(("<", "$", "{{", "[[", "*", "\\")):
         return True
     if value in {"...", "***", "changeme"}:
+        return True
+    # Quoted code/expressions in reproduction commands are not literals.
+    if any(ch in value for ch in "()+;{}[]"):
         return True
     # ALL-CAPS identifiers such as VEX_ROOT_PASSWORD or AUTH_TOKEN.
     letters = [ch for ch in value if ch.isalpha()]
@@ -44,18 +54,22 @@ def _looks_like_placeholder(value: str) -> bool:
 def scan(text: str) -> list[dict[str, object]]:
     findings: list[dict[str, object]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        matched_rule = False
         for name, rx in PATTERNS:
             if rx.search(line):
                 findings.append({"line": lineno, "rule": name})
-                matched_rule = True
         for match in SECRET_ASSIGNMENT.finditer(line):
-            if not _looks_like_placeholder(match.group(1)):
+            value = match.group("dq") or match.group("sq") or match.group("uq") or ""
+            if not _looks_like_placeholder(value):
                 findings.append({"line": lineno, "rule": "secret-assignment"})
-                matched_rule = True
-        if matched_rule:
-            continue
-    return findings
+    # Deduplicate repeated hits on the same line/rule.
+    unique: list[dict[str, object]] = []
+    seen: set[tuple[object, object]] = set()
+    for item in findings:
+        key = (item["line"], item["rule"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
 
 
 def main(argv: list[str]) -> int:

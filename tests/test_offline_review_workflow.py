@@ -1,15 +1,20 @@
 """Offline tests for the independent Codex review launcher.
 
-Uses local temporary git repositories and a stub `codex` executable inside the
-bubblewrap sandbox; no network or live infrastructure is touched.
+Uses local temporary git repositories, a stub `codex` executable inside the
+bubblewrap sandbox, and a local stub HTTP upstream for the host-side credential
+proxy; no external network or live infrastructure is touched.
 """
 
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
+import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +22,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "independent_codex_review.sh"
 TEMPLATE = ROOT / "review" / "independent-codex-review-prompt.md"
+PROXY = ROOT / "scripts" / "review_credential_proxy.py"
+SCANNER = ROOT / "scripts" / "scan_review_report.py"
+
+SYNTHETIC_TOKEN = "SYNTHETIC_REVIEW_AUTH_TOKEN_must_never_enter_sandbox"
+SYNTHETIC_ACCOUNT = "synthetic-account-id"
 
 FAKE_CODEX = '''#!/usr/bin/env python3
 import hashlib
@@ -28,6 +38,7 @@ import sys
 
 MODE = __MODE__
 SENTINEL = __SENTINEL__
+SYNTHETIC_TOKEN = __TOKEN__
 
 args = sys.argv[1:]
 prompt = sys.stdin.read()
@@ -38,6 +49,19 @@ codex_home = pathlib.Path(os.environ["CODEX_HOME"])
 def opt(flag):
     if flag in args:
         return args[args.index(flag) + 1]
+    return None
+
+
+def token_visible():
+    for root in (home,):
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            try:
+                if path.is_file() and SYNTHETIC_TOKEN in path.read_text(encoding="utf-8", errors="ignore"):
+                    return str(path)
+            except Exception:
+                continue
     return None
 
 
@@ -54,6 +78,8 @@ diag = {
     "sentinel_exists": pathlib.Path(SENTINEL).exists(),
     "root_hermes_auth_exists": pathlib.Path("/root/.hermes/auth.json").exists(),
     "root_codex_exists": pathlib.Path("/root/.codex").exists(),
+    "token_visible": token_visible(),
+    "proxy_key": os.environ.get("REVIEW_PROXY_KEY"),
     "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
 }
 print("FAKE_CODEX_DIAG=" + json.dumps(diag), file=sys.stderr)
@@ -61,6 +87,9 @@ print("FAKE_CODEX_DIAG=" + json.dumps(diag), file=sys.stderr)
 if "--ephemeral" not in args or opt("--sandbox") != "read-only" or out is None or cdir is None:
     sys.stderr.write("unexpected invocation flags\\n")
     sys.exit(9)
+if not any("review-proxy" in a and "base_url" in a for a in args):
+    sys.stderr.write("missing proxy provider config\\n")
+    sys.exit(10)
 
 head = subprocess.check_output(["git", "-C", cdir, "rev-parse", "HEAD"], text=True).strip()
 
@@ -93,6 +122,8 @@ elif MODE == "secret":
     body = f"VERDICT: PASS\\n\\nLeaked ghp_{'A' * 36}\\n\\n## Reviewed revision\\n{head}\\n"
 elif MODE == "missing_verdict":
     body = "## Summary\\nNo verdict line here.\\n"
+elif MODE == "lowercase_verdict":
+    body = "VERDICT: pass\\n\\n## Summary\\nx\\n## Findings\\nNone.\\n## Tests run or missing\\nNone.\\n## Residual risks\\nNone.\\n"
 else:
     sys.exit(11)
 
@@ -108,6 +139,20 @@ def _git(repo: Path, *args: str) -> str:
         capture_output=True,
     )
     return result.stdout.strip()
+
+
+def _trusted_copy(tmp_path: Path) -> Path:
+    """Copy workflow scripts + prompt into a trusted directory outside the repo."""
+    trusted = tmp_path / "trusted"
+    scripts = trusted / "scripts"
+    review = trusted / "review"
+    scripts.mkdir(parents=True)
+    review.mkdir(parents=True)
+    for name in ("independent_codex_review.sh", "scan_review_report.py", "review_credential_proxy.py"):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    shutil.copy2(TEMPLATE, review / TEMPLATE.name)
+    (scripts / "independent_codex_review.sh").chmod(0o755)
+    return trusted
 
 
 @pytest.fixture()
@@ -136,7 +181,9 @@ def _run(
     mode: str = "pass",
     extra: list[str] | None = None,
     with_auth: bool = True,
+    trusted: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    trusted = trusted or _trusted_copy(tmp_path)
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     sentinel = home / ".env"
@@ -147,15 +194,26 @@ def _run(
         '[mcp_servers.lab]\ncommand = "write-capable"\n', encoding="utf-8"
     )
     if with_auth:
-        (codex_home / "auth.json").write_text('{"tokens": {}}\n', encoding="utf-8")
+        (codex_home / "auth.json").write_text(
+            json.dumps(
+                {
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": SYNTHETIC_TOKEN,
+                        "account_id": SYNTHETIC_ACCOUNT,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake = bin_dir / "real-codex"
     fake.write_text(
-        FAKE_CODEX.replace("__MODE__", repr(mode)).replace(
-            "__SENTINEL__", repr(str(sentinel))
-        ),
+        FAKE_CODEX.replace("__MODE__", repr(mode))
+        .replace("__SENTINEL__", repr(str(sentinel)))
+        .replace("__TOKEN__", repr(SYNTHETIC_TOKEN)),
         encoding="utf-8",
     )
     fake.chmod(0o755)
@@ -168,7 +226,7 @@ def _run(
     env["ORCH_PASSWORD"] = "lab-secret-must-not-leak"
     env["MIST_TOKEN"] = "lab-token-must-not-leak"
     cmd = [
-        str(SCRIPT),
+        str(trusted / "scripts" / "independent_codex_review.sh"),
         "--pr",
         "236",
         "--base",
@@ -235,10 +293,17 @@ def test_launcher_reviews_exact_head_in_isolated_sandbox(
     assert meta["merge_base"] == base
     assert meta["worktree_removed"] is True
     assert meta["isolation_method"] == "bubblewrap"
+    assert meta["auth_isolation"] == "host-side-credential-proxy"
     assert len(meta["diff_sha256"]) == 64
     assert meta["secret_scan"] == {"status": "clean", "matches": 0, "rules": []}
+    assert meta["log_secret_scan"] == {"status": "clean", "matches": 0, "rules": []}
     assert "VERDICT: PASS" in (out_dir / "report.md").read_text(encoding="utf-8")
     assert head in (out_dir / "report.md").read_text(encoding="utf-8")
+
+    # Artifacts are private.
+    for name in ("report.md", "codex.log", "meta.json", "prompt.md"):
+        assert (out_dir / name).stat().st_mode & 0o077 == 0
+    assert out_dir.stat().st_mode & 0o077 == 0
 
     prompt = (out_dir / "prompt.md").read_text(encoding="utf-8")
     assert "{{" not in prompt
@@ -252,10 +317,12 @@ def test_launcher_reviews_exact_head_in_isolated_sandbox(
     assert diag["codex_home"] == "/home/reviewer/.codex"
     assert diag["cwd"] == "/work"
     assert diag["home_entries"] == [".codex", "review-output"]
-    assert diag["codex_home_entries"] == ["auth.json"]
+    assert diag["codex_home_entries"] == []  # no auth.json inside sandbox
     assert diag["sentinel_exists"] is False
     assert diag["root_hermes_auth_exists"] is False
     assert diag["root_codex_exists"] is False
+    assert diag["token_visible"] is None
+    assert diag["proxy_key"] == "review-proxy-dummy-key"
     assert "ORCH_PASSWORD" not in diag["env_keys"]
     assert "MIST_TOKEN" not in diag["env_keys"]
 
@@ -266,8 +333,36 @@ def test_launcher_reviews_exact_head_in_isolated_sandbox(
     assert "--ignore-rules" in argv
     assert (home / ".codex" / "config.toml").exists()  # host file untouched
 
+    # The source repository never received a worktree; cleanup removed the
+    # sanitized temporary review repo and worktree.
     worktrees = _git(repo_path, "worktree", "list", "--porcelain")
     assert worktrees.count("worktree ") == 1
+    assert not list(tmp_path.glob("independent-codex-review-wt.*"))
+
+
+def test_launcher_refuses_to_run_from_inside_reviewed_repo(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    trusted = _trusted_copy(tmp_path)
+    inside = repo_path / "trusted"
+    shutil.copytree(trusted, inside)
+    result, _out_dir, _home = _run(tmp_path, repo_path, base, head, trusted=inside)
+    assert result.returncode == 2
+    assert "trusted copy outside the repository" in result.stderr
+
+
+def test_launcher_refuses_nonempty_output_directory(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    trusted = _trusted_copy(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "stale.md").write_text("old passing review\n", encoding="utf-8")
+    result, _out_dir, _home = _run(tmp_path, repo_path, base, head, trusted=trusted)
+    assert result.returncode == 2
+    assert "output directory is not empty" in result.stderr
 
 
 def test_findings_verdict_is_completed(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
@@ -293,6 +388,7 @@ def test_secret_report_is_quarantined_and_blocked(
     assert "github-token" in meta["secret_scan"]["rules"]
     assert not (out_dir / "report.md").exists()
     assert (out_dir / "report.blocked.txt").exists()
+    assert (out_dir / "report.blocked.txt").stat().st_mode & 0o077 == 0
     assert _git(repo_path, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
@@ -313,14 +409,19 @@ def test_missing_verdict_is_blocked(tmp_path: Path, repo: tuple[Path, str, str])
     assert result.returncode == 2
     meta = _meta(out_dir)
     assert meta["status"] == "blocked"
-    assert "no valid VERDICT" in meta["reason"]
+    assert "strict verdict/revision validation" in meta["reason"]
+
+
+def test_lowercase_verdict_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="lowercase_verdict")
+    assert result.returncode == 2
+    assert _meta(out_dir)["status"] == "blocked"
 
 
 def test_missing_base_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
     repo_path, _base, head = repo
-    result, out_dir, _ = _run(
-        tmp_path, repo_path, "deadbeef", head, extra=[]
-    )
+    result, out_dir, _ = _run(tmp_path, repo_path, "deadbeef", head, extra=[])
     assert result.returncode == 2
     meta = _meta(out_dir)
     assert meta["status"] == "blocked"
@@ -346,9 +447,7 @@ def test_missing_codex_auth_is_blocked(
     tmp_path: Path, repo: tuple[Path, str, str]
 ) -> None:
     repo_path, base, head = repo
-    result, out_dir, _ = _run(
-        tmp_path, repo_path, base, head, with_auth=False
-    )
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, with_auth=False)
     assert result.returncode == 2
     meta = _meta(out_dir)
     assert meta["status"] == "blocked"
@@ -356,21 +455,167 @@ def test_missing_codex_auth_is_blocked(
     assert _git(repo_path, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
-def test_secret_scanner_ignores_placeholders(tmp_path: Path) -> None:
+def test_secret_scanner_ignores_placeholders_and_covers_json_dotenv(tmp_path: Path) -> None:
     clean = tmp_path / "clean.txt"
-    clean.write_text('password = "VEX_ROOT_PASSWORD"\ntoken = "${TOKEN}"\n', encoding="utf-8")
-    hit = tmp_path / "hit.txt"
-    hit.write_text('password = "actual-secret-value"\n', encoding="utf-8")
-    scanner = ROOT / "scripts" / "scan_review_report.py"
+    clean.write_text(
+        'password = "VEX_ROOT_PASSWORD"\ntoken = "${TOKEN}"\n'
+        'code = scan("token="+json.dumps("a"*32))\n',
+        encoding="utf-8",
+    )
+    json_hit = tmp_path / "json_hit.txt"
+    json_hit.write_text('{"access_token": "synthetic-json-value-123"}\n', encoding="utf-8")
+    dotenv_hit = tmp_path / "dotenv_hit.txt"
+    dotenv_hit.write_text("MIST_TOKEN=synthetic-dotenv-value-456\n", encoding="utf-8")
+    plain_hit = tmp_path / "plain_hit.txt"
+    plain_hit.write_text('password = "actual-secret-value"\n', encoding="utf-8")
+
     clean_run = subprocess.run(
-        ["python3", str(scanner), str(clean)], text=True, capture_output=True
+        ["python3", str(SCANNER), str(clean)], text=True, capture_output=True
     )
-    assert clean_run.returncode == 0
+    assert clean_run.returncode == 0, clean_run.stdout
     assert json.loads(clean_run.stdout)["status"] == "clean"
-    hit_run = subprocess.run(
-        ["python3", str(scanner), str(hit)], text=True, capture_output=True
+    for path in (json_hit, dotenv_hit, plain_hit):
+        run = subprocess.run(
+            ["python3", str(SCANNER), str(path)], text=True, capture_output=True
+        )
+        assert run.returncode == 3, (path, run.stdout)
+        payload = json.loads(run.stdout)
+        assert payload["status"] == "hit"
+        assert "secret-assignment" in payload["rules"]
+        assert "synthetic-" not in run.stdout
+        assert "actual-secret-value" not in run.stdout
+
+
+def test_host_proxy_injects_synthetic_credentials_outside_sandbox(tmp_path: Path) -> None:
+    """The proxy attaches the real credential; sandbox only sees a dummy key.
+
+    Both the stub upstream and the HTTP client run in child processes so the
+    repository's suite-wide AF_INET guard in tests/conftest.py stays intact.
+    """
+    captured_path = tmp_path / "captured.json"
+
+    upstream_script = tmp_path / "upstream.py"
+    upstream_script.write_text(
+        '''
+
+import http.server, json, sys
+CAPTURED = sys.argv[1]
+PORT_FILE = sys.argv[2]
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, format, *args):
+        return
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        json.dump({
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+            "account": self.headers.get("chatgpt-account-id"),
+            "body": self.rfile.read(n).decode("utf-8"),
+        }, open(CAPTURED, "w", encoding="utf-8"))
+        body = b'event: response.completed\\ndata: {"ok":true}\\n\\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+open(PORT_FILE, "w", encoding="utf-8").write(str(srv.server_address[1]))
+srv.serve_forever()
+'''
     )
-    assert hit_run.returncode == 3
-    payload = json.loads(hit_run.stdout)
-    assert payload["status"] == "hit"
-    assert "actual-secret-value" not in hit_run.stdout
+    upstream_port_file = tmp_path / "upstream-port.txt"
+    upstream_proc = subprocess.Popen(
+        ["python3", str(upstream_script), str(captured_path), str(upstream_port_file)]
+    )
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": SYNTHETIC_TOKEN,
+                    "account_id": SYNTHETIC_ACCOUNT,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    server_info = tmp_path / "server-info.json"
+    proxy_log = tmp_path / "proxy.log"
+    client_script = tmp_path / "client.py"
+    client_script.write_text(
+        '''
+
+import sys, urllib.request
+request = urllib.request.Request(
+    sys.argv[1],
+    data=b'{"model":"test"}',
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer review-proxy-dummy-key",
+    },
+    method="POST",
+)
+with urllib.request.urlopen(request, timeout=10) as response:
+    print(response.status)
+    sys.stdout.write(response.read().decode("utf-8"))
+'''
+    )
+    proxy_proc = None
+    try:
+        for _ in range(100):
+            if upstream_port_file.exists() and upstream_port_file.stat().st_size:
+                break
+            time.sleep(0.05)
+        assert upstream_port_file.exists(), "stub upstream failed to start"
+        upstream_port = int(upstream_port_file.read_text(encoding="utf-8"))
+        with open(proxy_log, "w", encoding="utf-8") as log_handle:
+            proxy_proc = subprocess.Popen(
+                [
+                    "python3",
+                    str(PROXY),
+                    "--auth-file",
+                    str(auth_file),
+                    "--server-info",
+                    str(server_info),
+                    "--upstream-url",
+                    f"http://127.0.0.1:{upstream_port}/backend/responses",
+                ],
+                stdout=log_handle,
+                stderr=log_handle,
+            )
+        for _ in range(100):
+            if server_info.exists() and server_info.stat().st_size:
+                break
+            time.sleep(0.05)
+        assert server_info.exists(), proxy_log.read_text(encoding="utf-8")
+        port = json.loads(server_info.read_text(encoding="utf-8"))["port"]
+        client = subprocess.run(
+            ["python3", str(client_script), f"http://127.0.0.1:{port}/v1/responses"],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        assert client.returncode == 0, client.stderr
+        assert client.stdout.startswith("200")
+        assert "response.completed" in client.stdout
+        captured = json.loads(captured_path.read_text(encoding="utf-8"))
+        assert captured["path"] == "/backend/responses"
+        assert captured["authorization"] == "Bearer " + SYNTHETIC_TOKEN
+        assert captured["account"] == SYNTHETIC_ACCOUNT
+        assert captured["body"] == '{"model":"test"}'
+        assert SYNTHETIC_TOKEN not in proxy_log.read_text(encoding="utf-8")
+    finally:
+        if proxy_proc is not None:
+            proxy_proc.terminate()
+            try:
+                proxy_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy_proc.kill()
+        upstream_proc.terminate()
+        try:
+            upstream_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            upstream_proc.kill()
