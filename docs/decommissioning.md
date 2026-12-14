@@ -29,8 +29,9 @@ plane; the operator must then submit the exact site code within ten minutes.
 The authorizing preview is retained in the job.
 
 EVE ownership is the recorded lab UUID and node ids, names, and UUIDs. Mist
-ownership is the site id, MACs (the EC-V inventory rows plus the adopted vEX
-device recorded in `vex-adopt-execute.json`), and each site-owned switch-template
+ownership is the site id, the recorded builder-ownership device list (EC-V MACs
+from `mist-site-execute.json` and the vEX MAC from
+`vex-adopt-execute.json`), and each site-owned switch-template
 id and name. Orchestrator ownership is the group id and every appliance's recorded
 `portalObjectId`, `nePk`, serial, and recorded tag; approval/discovery ids and live-only attributes
 are not substitutes. Every recorded identity must agree with live state.
@@ -84,16 +85,15 @@ the job before the next plane.
    preconfiguration and confirms each id is gone, then deletes the group.
    Appliance, preconfiguration and group readbacks must be empty before
    continuing.
-3. **Mist:** refuse a target MAC bound to another site. Unassign the recorded
-   MACs with inventory `PUT`; require `GET .../inventory?site_id=<site-id>` to
-   be empty. Delete those MACs with a second inventory `PUT`; require the
-   org-wide inventory readback to contain none. Re-read the live inventory and
-   treat any remaining device whose `site_id` equals the recorded site id as
-   site-owned: unassign, verify, delete the bound rows, and verify again. Refuse
-   before `delete-site` if any device is still bound to the recorded site id or
-   a recorded MAC remains in inventory. Delete the site, then delete only
-   templates whose id and name are in this site's build evidence and confirm
-   their ids are absent from the network-template readback.
+3. **Mist:** the preview lists the exact recorded device targets and refuses any
+   unreviewed device bound to the site. Immediately before mutation, recheck
+   every target's recorded identity and current binding and stop for review on
+   an unknown device, identity disagreement, or changed assignment. Unassign
+   and delete only the confirmed target MACs; the target list is never expanded
+   during execution. Re-read inventory before `delete-site` and stop if any
+   device is bound to the site or any target remains. Delete the site, then
+   delete only templates whose id and name are in this site's build evidence
+   and confirm their ids are absent from the network-template readback.
 4. **Builder:** remove the saved site record last and verify it is absent.
 
 The job records EVE process names and pids before and after, runtime and lab
