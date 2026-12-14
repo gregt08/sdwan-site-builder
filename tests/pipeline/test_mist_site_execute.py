@@ -341,8 +341,10 @@ def happy_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok(SITES_CURRENT),                 # 2 sites gate GET
         ok({"id": SITE_ID, "name": ctx.name}),   # 3 create POST
         ok([YODER_ROW, site_row(ctx)]),    # 4 readback GET
+        ok(INVENTORY_PRE_REG),            # current inventory evidence
+        ok({"isMistSupported": True, "stages": []}),  # ec01 disabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 disabled
         ok(True),                          # 5 broadcastCli
-        ok(INVENTORY_PRE_REG),            # 5b adopted-gate read (new)
         ok({"registrationCode": JWT_EC01}),   # 6 code ec01
         ok(True),                          # 7 apply ec01
         ok({"registrationCode": JWT_EC02}),   # 8 code ec02
@@ -363,8 +365,9 @@ def rerun_outcomes(ctx: BuildContext) -> tuple[Any, ...]:
         ok(SOFTWARE_VERSIONS),             # ECOS gate ec01 (new)
         ok(SOFTWARE_VERSIONS),             # ECOS gate ec02 (new)
         ok([YODER_ROW, site_row(ctx)]),    # 2 sites gate — found
-        ok(True),                          # 3 broadcastCli ([U] re-dispatch)
-        ok(INVENTORY_ASSIGNED),            # 4 adopted-gate: MACs present
+        ok(INVENTORY_ASSIGNED),            # current inventory evidence
+        ok(mist_status(MAC01)),            # enabled + registered readback
+        ok(mist_status(MAC02)),            # enabled + registered readback
         ok(mist_status(MAC01)),            # 4b live deviceId ec01 (new)
         ok(mist_status(MAC02)),            # 4c live deviceId ec02 (new)
         ok(INVENTORY_ASSIGNED),            # 5 inventory — all assigned
@@ -394,7 +397,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     echo_body = json.dumps(
         {"error": "bad request", "code": JWT_EC01}).encode("utf-8")
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:10],      # approved .. code ec01
+        *happy_outcomes(ctx)[:12],      # approved .. code ec01
         http_error(400, echo_body),    # apply ec01 — echoes the code
     )
     io = make_io(tmp_path, fake)
@@ -408,7 +411,7 @@ def test_execute_apply_failure_echoing_code_is_redacted(
     assert_no_jwt_leak(result.summary, json.dumps(io.calls))
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
     # ec02 was never dispatched (stop-on-failure)
-    assert len(fake.seen) == 11
+    assert len(fake.seen) == 13
     assert fake.outcomes == []
 
 
@@ -442,7 +445,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     any PUT (silently dropping it could clobber assignment state)."""
     ctx = make_ctx()
     fake = FakeTransport().add(
-        *happy_outcomes(ctx)[:13],     # approved .. apply ec02
+        *happy_outcomes(ctx)[:15],     # approved .. apply ec02
         ok(mist_status(MAC01)),         # live deviceId ec01 (new)
         ok(mist_status(MAC02)),         # live deviceId ec02 (new)
         ok([{"mac": MAC01, "site_id": SITE_ID}, "garbage"]),
@@ -455,7 +458,7 @@ def test_execute_inventory_mixed_rows_refuse_before_put(
     assert result.summary.startswith("ValueError:")
     assert "non-dict row" in result.summary
     assert "inventory" in result.summary
-    assert len(fake.seen) == 16        # nothing after the gate GET
+    assert len(fake.seen) == 18        # nothing after the gate GET
     assert len(fake.outcomes) == 1
 
 
@@ -479,8 +482,10 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         ("GET", SITES_URL),            # guarded-create gate
         ("POST", SITES_URL),           # create
         ("GET", SITES_URL),            # readback (proven Phase 5 recipe)
+        ("GET", INVENTORY_URL),  # current assignment evidence
+        ("GET", status_url("19.NE")),   # enable/registration gate
+        ("GET", status_url("20.NE")),   # enable/registration gate
         ("POST", BROADCAST_URL),
-        ("GET", INVENTORY_URL),  # adopted-gate read (new)
         ("GET", REG_CODE_URL),   # the SAVED orch code (new)
         ("POST", apply_url("19.NE")),
         ("GET", REG_CODE_URL),   # the SAVED orch code (new)
@@ -494,35 +499,35 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     # orch-routed onboarding calls the X-Auth-Token header
     assert seen[4]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"
-    assert seen[7]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
-    assert seen[8]["headers"]["authorization"] == \
+    assert seen[10]["headers"]["x-auth-token"] == ENV["ORCH_API_KEY"]
+    assert seen[7]["headers"]["authorization"] == \
         f"Token {ENV['MIST_TOKEN']}"   # adopted-gate read: mist-routed
 
     # ---- bodies: the site-create body is exactly the artifact's ------
     assert json.loads(seen[5]["body"]) == \
         mist_site.build_site_create(ctx)["body"]
     # broadcastCli: reconciled nePks + the single managed-CLI command
-    assert json.loads(seen[7]["body"]) == {
+    assert json.loads(seen[10]["body"]) == {
         "nePks": ["19.NE", "20.NE"], "cmdList": ["hpe-integration mist enable"]}
     # registration apply: the FRESH JWT value (transits the transport
     # only — the ledger never records request bodies)
-    assert json.loads(seen[10]["body"]) == {"code": JWT_EC01}
-    assert json.loads(seen[12]["body"]) == {"code": JWT_EC02}
+    assert json.loads(seen[12]["body"]) == {"code": JWT_EC01}
+    assert json.loads(seen[14]["body"]) == {"code": JWT_EC02}
     # inventory assign: op/site_id/mac12s, only the unassigned pair
-    assert json.loads(seen[16]["body"]) == {
+    assert json.loads(seen[18]["body"]) == {
         "op": "assign", "site_id": SITE_ID, "macs": [MAC01, MAC02]}
 
     # ---- ledger: contiguous seqs, all ok, selective nePk_source ------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 18))
+    assert [call["seq"] for call in calls] == list(range(1, 20))
     assert all(call["ok"] for call in calls)
     assert "nePk_source" not in calls[0]    # the reconciliation reads
     assert "nePk_source" not in calls[1]    # (approved list + tree join)
-    for index in (2, 3, 4, 5, 6, 8, 13, 14, 15, 16):  # mist-site calls
+    for index in (2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 18):
         assert "nePk_source" not in calls[index]
-    assert calls[7]["nePk_source"] == "allocated"    # broadcastCli
-    assert calls[10]["nePk_source"] == "allocated"   # apply ec01
-    assert calls[12]["nePk_source"] == "allocated"   # apply ec02
+    assert calls[10]["nePk_source"] == "allocated"    # broadcastCli
+    assert calls[12]["nePk_source"] == "allocated"   # apply ec01
+    assert calls[14]["nePk_source"] == "allocated"   # apply ec02
     assert calls[5]["response_id"] == SITE_ID       # id_field lift
     # the ledger stores NO request bodies at all — the apply JWT never
     # had a place to leak into
@@ -542,7 +547,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "readback": "compared 7 requested field(s) — all match",
     }
     assert detail["ecv_enable"]["nePks"] == ["19.NE", "20.NE"]
-    assert detail["ecv_enable"]["idempotency"].startswith("[U]")
+    assert "did not prove" in detail["ecv_enable"]["reason"]
     assert detail["registration"] == [
         {"appliance": "ec01", "nePk": "19.NE", "code_received": True,
          "applied": True,
@@ -570,7 +575,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
 
     assert "site_id " + SITE_ID in result.summary
     assert "nePk_source allocated" in result.summary
-    assert "fresh code each, value never recorded" in result.summary
+    assert "registration: 2 applied, 0 already present" in result.summary
     assert "inventory: assigned 2 mac(s)" in result.summary
     assert result.artifacts[-1] == "mist-site-execute.json"
 
@@ -596,8 +601,10 @@ def test_registration_code_value_never_recorded(tmp_path: Path) -> None:
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         # code ec01 arrives under the verified key, plus a foreign
         # secret-shaped value the stage must not echo anywhere
         ok({"registrationCode": JWT_EC01, "sessionToken": sneaky}),
@@ -640,8 +647,10 @@ def test_registration_code_missing_fails_without_echoing_payload(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),           # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"authBlob": secret_shaped}),   # no code-shaped key present
         ok(True),                           # apply — never reached
     )
@@ -654,7 +663,7 @@ def test_registration_code_missing_fails_without_echoing_payload(
     assert "authBlob" in result.summary       # key NAME, never the value
     assert secret_shaped not in result.summary
     assert secret_shaped not in json.dumps(io.calls)
-    assert len(fake.seen) == 10
+    assert len(fake.seen) == 12
     assert fake.outcomes == [ok(True)]        # apply never consumed
 
 
@@ -680,10 +689,11 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
         ("GET", ecos_url("19.NE")),    # ECOS gate ec01 (new)
         ("GET", ecos_url("20.NE")),    # ECOS gate ec02 (new)
         ("GET", SITES_URL),
-        ("POST", BROADCAST_URL),
-        ("GET", INVENTORY_URL),   # adopted-gate read (new)
-        ("GET", status_url("19.NE")),   # live deviceId ec01 (new)
-        ("GET", status_url("20.NE")),   # live deviceId ec02 (new)
+        ("GET", INVENTORY_URL),   # assignment evidence
+        ("GET", status_url("19.NE")),   # enabled + registered
+        ("GET", status_url("20.NE")),   # enabled + registered
+        ("GET", status_url("19.NE")),   # live deviceId ec01
+        ("GET", status_url("20.NE")),   # live deviceId ec02
         ("GET", INVENTORY_URL),   # assign gate read
     ]
     # the registration JWTs (run-1 AND the R2 pair) appear NOWHERE —
@@ -698,9 +708,10 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert detail["site"]["skip_reason"] == \
         "same-name site exists (guarded create)"
     assert all(entry["applied"] is False
-               and "already adopted" in entry["skip_reason"]
+               and "no registration POST" in entry["skip_reason"]
                for entry in detail["registration"])
     assert detail["inventory"]["put"] is False
+    assert detail["ecv_enable"]["dispatched"] is False
     assert detail["inventory"]["skip_reason"] == \
         "all MACs already assigned to this site (no PUT)"
     assert "exists (create skipped)" in result.summary
@@ -755,8 +766,10 @@ def test_execute_existing_site_drift_is_converged_by_put(
         ok([YODER_ROW, stale]),
         ok(True),             # PUT /sites/{id} — the converge
         ok([YODER_ROW, fresh]),  # re-GET after the PUT
-        ok(True),             # broadcastCli
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),             # broadcastCli
         ok({"registrationCode": JWT_EC01}),  # code ec01
         ok(True),             # apply ec01
         ok({"registrationCode": JWT_EC02}),  # code ec02
@@ -818,8 +831,10 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -836,15 +851,17 @@ def test_execute_reconciliation_uses_approved_ne_pks(tmp_path: Path) -> None:
     seen = fake.seen
     all_text = json.dumps([call["url"] for call in seen])
     assert "19.NE" not in all_text and "20.NE" not in all_text
-    assert seen[10]["url"] == apply_url("31.NE")
-    assert seen[12]["url"] == apply_url("32.NE")
+    assert seen[12]["url"] == apply_url("31.NE")
+    assert seen[14]["url"] == apply_url("32.NE")
     # the live deviceId reads ride the RECONCILED nePks too (new)
-    assert seen[13]["url"] == status_url("31.NE")
-    assert seen[14]["url"] == status_url("32.NE")
-    assert json.loads(seen[7]["body"])["nePks"] == ["31.NE", "32.NE"]
+    assert seen[8]["url"] == status_url("31.NE")
+    assert seen[9]["url"] == status_url("32.NE")
+    assert seen[15]["url"] == status_url("31.NE")
+    assert seen[16]["url"] == status_url("32.NE")
+    assert json.loads(seen[10]["body"])["nePks"] == ["31.NE", "32.NE"]
     calls = io.calls
     assert all(call["nePk_source"] == "reconciled"
-               for call in (calls[7], calls[10], calls[12]))
+               for call in (calls[10], calls[12], calls[14]))
     detail = mist_detail(tmp_path)
     assert detail["ne_pk"]["appliances"][0]["nePk_source"] == "reconciled"
     assert detail["registration"][1]["nePk"] == "32.NE"
@@ -871,8 +888,10 @@ def test_execute_live_device_id_beats_drifted_manifest_mac(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate: neither MAC known yet
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -916,8 +935,10 @@ def test_execute_phone_home_settle_poll_retries_until_present(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate: MACs not phoned home yet
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -1005,8 +1026,10 @@ def test_execute_missing_manifest_macs_refuses_without_device_id(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),                      # broadcastCli
         ok(INVENTORY_PRE_REG),         # adopted-gate read
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),                      # broadcastCli
         ok({"registrationCode": JWT_EC01}),
         ok(True),                      # apply ec01
         ok({"registrationCode": JWT_EC02}),
@@ -1041,8 +1064,10 @@ def test_execute_device_id_settles_until_the_box_phones_home(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),                      # broadcastCli
         ok(INVENTORY_PRE_REG),         # adopted-gate read
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),                      # broadcastCli
         ok({"registrationCode": JWT_EC01}),
         ok(True),                      # apply ec01
         ok({"registrationCode": JWT_EC02}),
@@ -1083,8 +1108,10 @@ def test_execute_redundant_apply_500_is_a_skip(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),             # broadcastCli
         ok(INVENTORY_PRE_REG),   # adopted-gate: MACs not phoned home
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),             # broadcastCli
         ok({"registrationCode": JWT_EC01}),
         http_error(500, b"Device is already registered. Call DELETE "
                         b"/mist/release before re-registering."),
@@ -1125,8 +1152,10 @@ def test_execute_mac_not_in_inventory_fails_no_put(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -1143,7 +1172,7 @@ def test_execute_mac_not_in_inventory_fails_no_put(
     assert result.summary.startswith("ValueError:")
     assert "not in GET /orgs/{org}/inventory after" in result.summary
     assert MAC02 in result.summary
-    assert len(fake.seen) == 16
+    assert len(fake.seen) == 18
     assert fake.outcomes == [ok(True)]
 
 
@@ -1160,8 +1189,10 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -1178,7 +1209,7 @@ def test_execute_mac_assigned_elsewhere_refuses_to_steal(
     assert result.ok is False
     assert "refusing to steal" in result.summary
     assert "site-yoder" in result.summary
-    assert len(fake.seen) == 16
+    assert len(fake.seen) == 18
 
 
 # ------------------------------------------------- shape refusals (gates)
@@ -1216,8 +1247,10 @@ def test_execute_unrecognized_inventory_shape_never_puts(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
-        ok(True),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
+        ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
+        ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
+        ok(True),
         ok({"registrationCode": JWT_EC01}),
         ok(True),
         ok({"registrationCode": JWT_EC02}),
@@ -1232,7 +1265,7 @@ def test_execute_unrecognized_inventory_shape_never_puts(
 
     assert result.ok is False
     assert "refusing to PUT blind" in result.summary
-    assert len(fake.seen) == 16
+    assert len(fake.seen) == 18
     assert fake.outcomes == [ok(True)]
 
 
@@ -1251,6 +1284,9 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
+        ok(INVENTORY_PRE_REG),
+        ok({"isMistSupported": True, "stages": []}),
+        ok({"isMistSupported": True, "stages": []}),
         http_error(500, b"orch exploded"),
     )
     io = make_io(tmp_path, fake)
@@ -1260,11 +1296,11 @@ def test_execute_failure_at_call_n_skips_rest_of_stage(
     assert result.summary.startswith("ServerError:")
     assert "HTTP 500" in result.summary
     assert "orch exploded" in result.summary
-    assert len(fake.seen) == 8
+    assert len(fake.seen) == 11
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, True, True, True, True, True, False]
-    assert calls[7]["stage"] == "mist_site"
-    assert calls[7]["nePk_source"] == "allocated"
+    assert [call["ok"] for call in calls] == [True] * 10 + [False]
+    assert calls[10]["stage"] == "mist_site"
+    assert calls[10]["nePk_source"] == "allocated"
     # dry-run-style artifacts stay on disk; the execute one does not
     assert (tmp_path / "out" / "mist-site-create.json").exists()
     assert (tmp_path / "out" / "ecv-mist-enable.json").exists()
@@ -1449,7 +1485,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
     # +2: mist_site live deviceId reads x2 (2026-12-10)
     # -2: verify's VRRP reads (removed with the VRRP check)
-    assert report["landed_calls"] == 77
+    assert report["landed_calls"] == 79
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1462,7 +1498,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 77   # +3: verify section readbacks
+    assert len(fake.seen) == 79
                                    # +1: orch_deploy activation gate read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES
@@ -1501,6 +1537,9 @@ def test_execute_failure_mid_run_via_run_build(
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
+            ok(INVENTORY_PRE_REG),
+            ok({"isMistSupported": True, "stages": []}),
+            ok({"isMistSupported": True, "stages": []}),
         http_error(500, b"orch exploded"),   # broadcastCli fails
     )
     monkeypatch.setattr(http_module, "urllib_transport", fake)
@@ -1527,16 +1566,16 @@ def test_execute_failure_mid_run_via_run_build(
     # +1: orch_deploy GET /edge-ha/groups gate (2026-12-08)
     # +2: orch_deploy MAC reads (2026-12-08 phase 9.1)
     # +1: orch_extras GET /appliance tree join (2026-12-08)
-    assert report["landed_calls"] == 53
+    assert report["landed_calls"] == 56
     assert report["failed_calls"] == 1
     calls = report["calls"]
-    assert [call["seq"] for call in calls] == list(range(1, 55))
-    assert calls[53]["stage"] == "mist_site"
-    assert calls[53]["ok"] is False
-    assert calls[53]["nePk_source"] == "allocated"
+    assert [call["seq"] for call in calls] == list(range(1, 58))
+    assert calls[56]["stage"] == "mist_site"
+    assert calls[56]["ok"] is False
+    assert calls[56]["nePk_source"] == "allocated"
     # execute implies stop-on-failure: the rest of the lane is skipped
     assert report["stages_skipped"] == STAGES_AFTER_MIST_SITE
-    assert len(fake.seen) == 54
+    assert len(fake.seen) == 57
     # no secret VALUE ever reaches the report
     report_text = json.dumps(report)
     assert ENV["ORCH_API_KEY"] not in report_text
