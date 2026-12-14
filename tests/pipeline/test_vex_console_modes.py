@@ -164,6 +164,21 @@ def wire(monkeypatch, device: FakeDevice) -> list[FakeSession]:
 
 
 # --------------------------------------------------------------- mode model
+def test_a_hostnameless_box_prompts_without_the_at_sign() -> None:
+    """Live TST3: no hostname set, so the prompts are just root> / root#."""
+    assert vca.prompt_mode("root> ") == vca.MODE_OPERATIONAL
+    assert vca.prompt_mode("root# ") == vca.MODE_CONFIG
+    assert vca.prompt_mode("root@:~ # ") == vca.MODE_SHELL
+
+
+def test_enter_mode_walks_from_a_bare_operational_prompt(monkeypatch) -> None:
+    device = FakeDevice(mode="operational")
+    session = FakeSession(device)
+    session.buf = "root> "
+    vca._enter_mode(session, vca.MODE_CONFIG, host="h", port=1, step="t")
+    assert device.mode == "config"
+
+
 def test_the_shell_prompt_is_not_configuration_mode() -> None:
     """The bug in one line: both prompts end in '#'."""
     assert vca.prompt_mode(SHELL) == vca.MODE_SHELL

@@ -124,12 +124,24 @@ MODE_PROMPT_TIMEOUT_S = 120.0
 
 
 def prompt_mode(text: str) -> str | None:
-    """The tty context named by the LAST prompt line in *text*, if any."""
+    """The tty context named by the LAST prompt line in *text*, if any.
+
+    Four shapes, because a vJunos with NO hostname drops the host part::
+
+        root@:~ #        shell (hostname unset)
+        root@host:~ #    shell
+        root>            operational, hostname unset   <-- live TST3 prompt
+        root#            configuration, hostname unset
+        root@host>       operational
+        root@host#       configuration
+
+    The shell is the only context whose prompt carries ``:~``.
+    """
     last = ""
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("root@") or (
-                stripped.startswith("root:") and "#" in stripped[-3:]):
+        if stripped.startswith("root@") or stripped.startswith("root>") \
+                or stripped.startswith("root#"):
             last = stripped
     if not last:
         return None
@@ -163,10 +175,13 @@ def _enter_mode(session: Any, want: str, *, host: str, port: Any,
         if mode == want:
             return seen
         if mode is None:
-            nudges += 1
-            if nudges % 5 == 0:      # silent tty: nudge it again
+            # a silent tty gets ONE re-nudge, never a stream of bare CRs
+            if nudges == 0:
                 session.send_line("")
                 time.sleep(SETTLE_SHORT_S)
+            nudges += 1
+            if nudges > 3:
+                break
             continue
         if mode == MODE_SHELL and want != MODE_SHELL:
             # `cli` bridges shell -> operational; harmless if already there
