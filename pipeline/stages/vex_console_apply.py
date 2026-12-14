@@ -104,6 +104,89 @@ CONSOLE_OPEN_RETRY_S = 20.0
 PROMPT_SHELL = ">"
 PROMPT_CONF = "#"
 CONSOLE_READ_TIMEOUT_S = 90.0
+
+#: [Live 2026-12-13, TST2/TST3] the vJunos tty has THREE contexts and only
+#: one of them accepts ``set``/``commit``::
+#:
+#:     root@:~ #          the FreeBSD SHELL  (set = bash builtin, silent no-op)
+#:     root@<host> >      operational mode
+#:     root@<host>#       configuration mode
+#:
+#: Matching the character ``#`` conflates the first with the third, so a
+#: stage that "waited for #" happily pasted a whole preconfig into bash,
+#: reported ``commit ok``, and left the box unconfigured — the site built,
+#: the EC-Vs registered, and the vEX never phoned home.  Mode is decided
+#: from the LAST prompt line only, and the shell is recognised by ``:~``.
+MODE_SHELL = "shell"
+MODE_OPERATIONAL = "operational"
+MODE_CONFIG = "config"
+MODE_PROMPT_TIMEOUT_S = 120.0
+
+
+def prompt_mode(text: str) -> str | None:
+    """The tty context named by the LAST prompt line in *text*, if any."""
+    last = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("root@") or (
+                stripped.startswith("root:") and "#" in stripped[-3:]):
+            last = stripped
+    if not last:
+        return None
+    if ":~" in last:
+        return MODE_SHELL
+    if last.endswith("#"):
+        return MODE_CONFIG
+    if last.endswith(">"):
+        return MODE_OPERATIONAL
+    return None
+
+
+def _enter_mode(session: Any, want: str, *, host: str, port: Any,
+                step: str) -> str:
+    """Drive the tty into *want*, one documented transition at a time.
+
+    shell -> operational (``cli``) -> configuration (``configure``); the
+    reverse for ``exit``.  Each hop is re-read from the prompt TAIL, so a
+    transition that silently failed is not mistaken for success.
+    """
+    deadline = time.monotonic() + MODE_PROMPT_TIMEOUT_S
+    seen = ""
+    nudges = 0
+    # a prompt is printed ONCE: the login read already consumed it, so ask
+    # the tty for a fresh one before deciding what mode it is in.
+    session.send_line("")
+    time.sleep(SETTLE_SHORT_S)
+    while time.monotonic() < deadline:
+        seen += session.drain(1.0)
+        mode = prompt_mode(seen)
+        if mode == want:
+            return seen
+        if mode is None:
+            nudges += 1
+            if nudges % 5 == 0:      # silent tty: nudge it again
+                session.send_line("")
+                time.sleep(SETTLE_SHORT_S)
+            continue
+        if mode == MODE_SHELL and want != MODE_SHELL:
+            # `cli` bridges shell -> operational; harmless if already there
+            session.send_line("cli")
+            time.sleep(SETTLE_SHORT_S)
+            nudges += 1
+        elif want == MODE_SHELL and mode in (MODE_CONFIG, MODE_OPERATIONAL):
+            session.send_line("exit")
+            time.sleep(SETTLE_SHORT_S)
+        elif mode == MODE_OPERATIONAL and want == MODE_CONFIG:
+            session.send_line("configure")
+            time.sleep(SETTLE_SHORT_S)
+        if nudges > 4:
+            break
+    raise ValueError(
+        f"console at {host}:{port} never reached {want} mode during "
+        f"{step} (last prompt seen: {prompt_mode(seen)!r}; tail: "
+        f"{_redact(seen[-160:])!r})"
+    )
+
 #: [Live 2026-12-10, runs 5f7bbcbe/558f420b] login-phase reads must ride
 #: the getty's own windows: a corpse tty can sit in "Login attempt timed
 #: out after 120 seconds" before it resets to a fresh prompt.
@@ -469,13 +552,17 @@ def _send(session: Any, line: str, *, long_line: bool = False) -> None:
 
 
 def _expect(session: Any, *, host: str, port: Any, step: str) -> str:
-    """Read to the configure prompt; a timeout/OSError is redacted first.
+    """Read to the CONFIGURATION prompt, decided from the prompt tail.
 
     ``step`` is required: the failure summary must name WHICH interaction
-    died (runs 5f7bbcbe/558f420b were undiagnosable without it).
+    died (runs 5f7bbcbe/558f420b were undiagnosable without it).  The
+    old implementation waited for the character ``#``, which the FreeBSD
+    shell prompt (``root@:~ #``) also satisfies — so a session that had
+    fallen back to the shell looked like a healthy configure session.
     """
     try:
-        return session.read_until(PROMPT_CONF, CONSOLE_READ_TIMEOUT_S)
+        return _enter_mode(session, MODE_CONFIG, host=host, port=port,
+                           step=step)
     except (TimeoutError, OSError) as exc:
         raise _console_failure(exc, host=host, port=port,
                                step=step) from None
@@ -667,10 +754,10 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             try:
                 return _open_session_once()
             except ValueError as exc:
-                # ONLY the silent-tty read is transient: a login refusal
-                # (bad credential, unreachable host) is a real answer and
-                # must fail fast, never burn the retry budget.
-                if "open:cli" not in str(exc):
+                # ONLY a console that never reached the prompt is transient:
+                # a login refusal (bad credential, unreachable host) is a
+                # real answer and must fail fast, never burn the retry budget.
+                if "open:" not in str(exc) or "rejected" in str(exc):
                     raise
                 last = exc
                 if attempt >= CONSOLE_OPEN_ATTEMPTS:
@@ -691,14 +778,13 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
             # sessions always crossed this bridge; the driver never did, and
             # every prior "success" had adopted a tty already inside the CLI.
             _send(sess, "cli")
-            try:
-                sess.read_until_any([PROMPT_SHELL, PROMPT_CONF],
-                                    CONSOLE_READ_TIMEOUT_S)
-            except (TimeoutError, OSError) as exc:
-                raise _console_failure(exc, host=host, port=port,
-                                       step="open:cli") from None
-            _send(sess, "configure")
-            _expect(sess, host=host, port=port, step="open:configure")
+            # [Live 2026-12-13, TST2/TST3] bridge shell -> CLI -> configure
+            # and DEMAND the configuration prompt before anything else is
+            # typed.  The previous code read until the character '#' and
+            # accepted the shell prompt "root@:~ #", so unconfigured boxes
+            # were pasted into bash for hours without a single error.
+            _enter_mode(sess, MODE_CONFIG, host=host, port=port,
+                        step="open:configure")
             return sess
         except BaseException:
             # never leak a socket per retry attempt
@@ -710,18 +796,43 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
 
     def _close_session(sess: Any) -> None:
         # exit configure (nothing uncommitted after a gated commit) and
-        # the CLI itself — never leave a dangling edit buffer.
-        for command in ("exit", "exit"):
+        # the CLI itself — never leave a dangling edit buffer.  Each hop
+        # is verified against the prompt it must land on: expecting the
+        # CONFIG prompt after an `exit` is how a close used to loop.
+        for want in (MODE_OPERATIONAL, MODE_SHELL):
             try:
-                _send(sess, command)
-                _expect(sess, host=host, port=port,
-                        step=f"close:{command}")
-            except (TimeoutError, OSError):
+                _send(sess, "exit")
+                _enter_mode(sess, want, host=host, port=port,
+                            step=f"close:exit->{want}")
+            except (TimeoutError, OSError, ValueError):
                 break
         try:
             sess.close()
         except Exception:  # pragma: no cover - best-effort
             pass
+
+    def _verify_committed(session: Any) -> str:
+        """Read the committed config back — a prompt is not evidence.
+
+        [Live 2026-12-13, TST2/TST3] every gate in this stage used to
+        accept a prompt as proof of a commit.  A box sitting in the
+        FreeBSD shell printed ``root@:~ #`` after each line, so the whole
+        preconfig "applied" into bash and the stage reported success while
+        the device held no configuration at all.  The stanza has to be
+        READ BACK from the committed configuration before anything else
+        is trusted.
+        """
+        _send(session, "show configuration system services outbound-ssh "
+                       "| display set | no-more")
+        out = _expect(session, host=host, port=port, step="readback")
+        if "outbound-ssh" not in out or "device-id" not in out:
+            raise ValueError(
+                "commit was reported OK but the box's committed "
+                "configuration carries no outbound-ssh client — the lines "
+                "never reached configuration mode (console tail: "
+                f"{_redact(_gate_reply(out))[-200:]!r})"
+            )
+        return out
 
     applied = 0
     secret_lines = 0
@@ -799,6 +910,12 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                 sessions.append({"session": "blob-long",
                                  "commands": 1, "committed": True})
             time.sleep(SETTLE_COMMIT_S)
+            # the commit must PROVE itself before the stage reports success
+            verifier = _open_session()
+            try:
+                _verify_committed(verifier)
+            finally:
+                _close_session(verifier)
             return {
                 "console": f"{host}:{port}",
                 "purged": len(PURGE_COMMANDS) + len(AUTOIMG_SILENCE_COMMANDS),
@@ -806,6 +923,7 @@ def _drive_console(ctx: BuildContext, host: str, port: int,
                 "blob_lines_applied": applied,
                 "secret_lines": secret_lines,
                 "committed": True,
+                "config_readback": True,
                 "sessions": sessions,
                 "note": ("blob line TEXTS never recorded — counts only "
                          "(per-generation secret); long lines ride their "
