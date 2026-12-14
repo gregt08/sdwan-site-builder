@@ -54,9 +54,12 @@ Dry run (zero calls, byte-identical across runs): writes
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from ..ctx import BuildContext
@@ -79,6 +82,92 @@ VEX_MODEL = "vJUNOS"
 #: Device id pattern for the top-level device PUT (PR #99: the org-scoped
 #: form 404s) — ``00000000-0000-0000-1000-<mac12>``.
 DEVICE_ID_PREFIX = "00000000-0000-0000-1000-"
+
+
+def _out_dir(io: Any) -> Path:
+    """Return the artifact directory, including for narrow test doubles."""
+    return Path(getattr(io, "out_dir", "."))
+
+
+def _generation_evidence(ctx: BuildContext, io: Any) -> dict[str, Any]:
+    from . import eve_lab
+
+    return eve_lab.vex_node_evidence(ctx, _out_dir(io))
+
+
+def _read_adoption_proof(ctx: BuildContext, io: Any,
+                         generation: dict[str, Any], *, site_id: str,
+                         mac: str) -> dict[str, Any] | None:
+    """Return a valid site proof, or ``None`` so the console can re-prove it."""
+    from .eve_lab import adoption_proof_path
+
+    path = adoption_proof_path(ctx, _out_dir(io))
+    try:
+        proof = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    expected = {
+        "site_id": site_id,
+        "mist_device_id": mac,
+        "node_id": generation["node_id"],
+        "node_uuid": generation["node_uuid"],
+        "node_firstmac": generation["node_firstmac"],
+    }
+    conflicts = {name: {"expected": value, "observed": proof.get(name)}
+                 for name, value in expected.items()
+                 if str(proof.get(name) or "").casefold()
+                 != str(value).casefold()}
+    if conflicts:
+        return None
+    return proof
+
+
+def _write_adoption_proof(ctx: BuildContext, io: Any,
+                          generation: dict[str, Any], *, site_id: str,
+                          mac: str) -> dict[str, Any]:
+    """Record the exact EVE generation and Mist identity just converged."""
+    from .eve_lab import adoption_proof_path
+
+    proof = {
+        "site": ctx.code,
+        "site_id": site_id,
+        "mist_device_id": mac,
+        "node_id": generation["node_id"],
+        "node_uuid": generation["node_uuid"],
+        "node_firstmac": generation["node_firstmac"],
+        "trunk_neighbours": generation["trunk_neighbours"],
+        "lab_source": generation["source"],
+        "lab_observed_at": generation["observed_at"],
+        "proved_at": datetime.now(timezone.utc).isoformat(),
+    }
+    path = adoption_proof_path(ctx, _out_dir(io))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+    return proof
+
+
+def _reprove_from_console(ctx: BuildContext, io: Any,
+                          generation: dict[str, Any], *, site_id: str,
+                          mac: str) -> dict[str, Any]:
+    """Read committed identity and recreate a missing/stale site proof."""
+    from . import eve_lab
+
+    try:
+        host, _user, _key = eve_lab._ssh_env()
+        observed = _drive_console(
+            ctx, host, _discover_port(ctx), None).get("device_id")
+    except Exception as exc:
+        raise ValueError(
+            "adoption-proof evidence refused: vEX console unreadable "
+            f"({type(exc).__name__}: {_redact(str(exc))[:160]}); zero writes"
+        ) from None
+    if not observed or observed.casefold() != mac.casefold():
+        raise ValueError(
+            "adoption-proof evidence refused: console device-id differs; "
+            f"expected {mac}, observed {observed or '<missing>'}; zero writes"
+        )
+    return _write_adoption_proof(
+        ctx, io, generation, site_id=site_id, mac=mac)
 
 # ----------------------------------------------------------- console model
 #: Live constants (ORO1 vEX, 2026-12-09): telnet on the EVE host, the
@@ -1113,6 +1202,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded)
     or :class:`ValueError` (legible refusal / loud failure diagnostics).
     """
+    # This is intentionally first: a stale/miswired lab generation refuses
+    # before provider reads, console work, and (most importantly) all writes.
+    generation = _generation_evidence(ctx, io)
     sites = _site_rows(io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
     site = _find_site(sites, ctx.name)
     if site is None or not site.get("id"):
@@ -1149,12 +1241,18 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             if probe["device_id"] != mac:
                 raise ValueError("assigned vEX differs from console identity")
         if _named_for(row, ctx) and _connected(row):
+            proof = _read_adoption_proof(
+                ctx, io, generation, site_id=site_id, mac=mac)
+            if proof is None:
+                proof = _reprove_from_console(
+                    ctx, io, generation, site_id=site_id, mac=mac)
             if _ensure_managed(io, ctx, site_id, mac):
                 return {
                     **base, "mode": "fast-path", "mac": mac,
                     "writes": ["managed"],
                     "vex": {"name": _row_name(row), "connected": True,
                             "site_id": str(row.get("site_id") or "")},
+                    "adoption_proof": proof,
                     "note": ("the row was named+connected but UNMANAGED "
                              "— the managed flag flipped (config push "
                              "begins)"),
@@ -1163,6 +1261,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 **base, "mode": "fast-path", "mac": mac,
                 "vex": {"name": _row_name(row), "connected": True,
                         "site_id": str(row.get("site_id") or "")},
+                "adoption_proof": proof,
                 "skip_reason": (
                     "vEX already assigned, named, connected AND managed "
                     "— zero writes (the normal re-run)"),
@@ -1194,6 +1293,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             detail["writes"].append("managed")
         detail["vex"] = {"name": _row_name(ready), "connected": True,
                          "site_id": str(ready.get("site_id") or "")}
+        detail["adoption_proof"] = _write_adoption_proof(
+            ctx, io, generation, site_id=site_id, mac=mac)
         # [2026-12-13] same root-auth gap as the fast path: a converged box
         # never visits _drive_console, so SSH/MCP login needs this ensure.
         try:
@@ -1277,6 +1378,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         detail["writes"].append("managed")
     detail["vex"] = {"name": _row_name(ready), "connected": True,
                      "site_id": str(ready.get("site_id") or "")}
+    detail["adoption_proof"] = _write_adoption_proof(
+        ctx, io, generation, site_id=site_id, mac=mac)
     return detail
 
 
@@ -1323,4 +1426,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(STAGE, False, artifacts,
                            f"{type(exc).__name__}: {exc}")
     artifacts.append(io.write_json("vex-adopt-execute.json", detail))
+    from .eve_lab import ADOPTION_PROOF_ARTIFACT
+    if (io.out_dir / ADOPTION_PROOF_ARTIFACT).is_file():
+        artifacts.append(ADOPTION_PROOF_ARTIFACT)
     return StageResult(STAGE, True, artifacts, _summary(detail))

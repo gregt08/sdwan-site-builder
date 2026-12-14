@@ -42,6 +42,9 @@ from pipeline import http as http_module
 from pipeline.ctx import BuildContext
 from pipeline.stages import StageIO
 from pipeline.stages import eve_lab, orch_deploy, orch_extras
+from pipeline.stages import vex_console_apply as vca
+from pipeline.eve_xml import parse_lab, write_lab
+from xml.etree.ElementTree import ElementTree
 
 #: Obviously-fake credentials — never real values, never printed.
 EVE_ENV: dict[str, str] = {
@@ -97,6 +100,192 @@ def _readable(path: Path) -> bool:
 pytestmark = pytest.mark.skipif(
     not _readable(SOURCE_LAB), reason="source lab fixture missing",
 )
+
+
+# ------------------------------------------------------ adoption proof (#214)
+def _render_generation(tmp_path: Path) -> tuple[BuildContext, StageIO]:
+    ctx = make_ctx()
+    io = StageIO(dry_run=True, out_dir=tmp_path)
+    result = eve_lab.run(ctx, io)
+    assert result.ok
+    return ctx, io
+
+
+def test_adoption_proof_records_exact_generation_and_mist_id(tmp_path: Path) -> None:
+    ctx, io = _render_generation(tmp_path)
+    generation = eve_lab.vex_node_evidence(ctx, tmp_path)
+    proof = vca._write_adoption_proof(
+        ctx, io, generation, site_id="site-214", mac="020004000214")
+    saved = json.loads(eve_lab.adoption_proof_path(ctx, tmp_path).read_text())
+    assert saved == proof
+    assert saved["mist_device_id"] == "020004000214"
+    assert saved["node_uuid"] == ctx.new_uuid(saved["node_id"])
+    assert set(saved["trunk_neighbours"]) == {"ge-0/0/0", "ge-0/0/1"}
+
+
+def test_stale_generation_refuses_before_any_provider_call(tmp_path: Path) -> None:
+    ctx, io = _render_generation(tmp_path)
+    generation = eve_lab.vex_node_evidence(ctx, tmp_path)
+    vca._write_adoption_proof(
+        ctx, io, generation, site_id="site-214", mac="020004000214")
+    tree = ElementTree(parse_lab(tmp_path / f"{ctx.code}.unl"))
+    vex = next(node for node in tree.getroot().iter("node")
+               if node.get("name") == ctx.vex_hostname)
+    vex.set("uuid", "stale-generation")
+    write_lab(tree, tmp_path / f"{ctx.code}.unl")
+
+    class NeverCall:
+        out_dir = tmp_path
+        calls = 0
+        def call(self, *args, **kwargs):
+            self.calls += 1
+            raise AssertionError("provider call must not happen")
+
+    never = NeverCall()
+    with pytest.raises(ValueError, match="stale lab generation.*expected uuid"):
+        vca._execute(ctx, never)
+    assert never.calls == 0
+    assert not eve_lab.adoption_proof_path(ctx, tmp_path).exists()
+    marker = json.loads(
+        eve_lab.adoption_proof_invalidated_path(ctx, tmp_path).read_text())
+    assert "uuid changed" in marker["reason"]
+
+
+def test_missing_adoption_proof_requests_console_reproof(tmp_path: Path) -> None:
+    ctx, io = _render_generation(tmp_path)
+    generation = eve_lab.vex_node_evidence(ctx, tmp_path)
+    assert vca._read_adoption_proof(
+        ctx, io, generation, site_id="site-214", mac="020004000214") is None
+
+
+def test_invalidation_helper_removes_proof_and_names_reason(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    proof = eve_lab.adoption_proof_path(ctx, tmp_path)
+    proof.parent.mkdir(parents=True)
+    proof.write_text("{}\n")
+    assert eve_lab.invalidate_adoption_proof(ctx, tmp_path, "generation changed")
+    assert not proof.exists()
+    invalidated = json.loads(
+        eve_lab.adoption_proof_invalidated_path(ctx, tmp_path).read_text())
+    assert invalidated["reason"] == "generation changed"
+
+
+def test_trunk_neighbour_cross_check_refuses_named_evidence(tmp_path: Path) -> None:
+    ctx, _io = _render_generation(tmp_path)
+    tree = ElementTree(parse_lab(tmp_path / f"{ctx.code}.unl"))
+    vex = next(node for node in tree.getroot().iter("node")
+               if node.get("name") == ctx.vex_hostname)
+    trunk = next(interface for interface in vex.iter("interface")
+                 if interface.get("name") == "ge-0/0/0")
+    trunk.set("network_id", "4")
+    write_lab(tree, tmp_path / f"{ctx.code}.unl")
+    with pytest.raises(ValueError, match="trunk-neighbour evidence refused.*ge-0/0/0"):
+        eve_lab.vex_node_evidence(ctx, tmp_path)
+
+
+class _FastPathIO:
+    def __init__(self, out_dir: Path, ctx: BuildContext,
+                 mac: str = "020004000214") -> None:
+        self.out_dir = out_dir
+        self.ctx = ctx
+        self.mac = mac
+        self.calls: list[tuple[str, str]] = []
+
+    def call(self, stage, provider, method, path, **kwargs):
+        self.calls.append((method, path))
+        if method != "GET":
+            raise AssertionError(f"unexpected inventory write: {method} {path}")
+        if path.endswith("/sites"):
+            return [{"name": self.ctx.name, "id": "site-214"}]
+        assert path.endswith("/inventory")
+        return [{"model": "VJUNOS", "mac": self.mac,
+                 "site_id": "site-214", "name": self.ctx.vex_hostname,
+                 "connected": True, "managed": True}]
+
+
+def _fast_path_seams(monkeypatch, observed="020004000214") -> None:
+    monkeypatch.setattr(vca, "_ensure_managed", lambda *args: False)
+    monkeypatch.setattr(vca, "_ensure_root_ssh",
+                        lambda *args: {"root_ssh": "already-enabled"})
+    monkeypatch.setattr(vca, "_discover_port", lambda ctx: 214)
+    monkeypatch.setattr(eve_lab, "_ssh_env", lambda: ("fake-eve", "root", "key"))
+    if isinstance(observed, Exception):
+        def drive(*args, **kwargs):
+            raise observed
+    else:
+        def drive(*args, **kwargs):
+            return {"device_id": observed}
+    monkeypatch.setattr(vca, "_drive_console", drive)
+
+
+def _expected_fast_reads(ctx: BuildContext) -> list[tuple[str, str]]:
+    return [
+        ("GET", vca._org_path(ctx, "/sites")),
+        ("GET", vca._org_path(ctx, "/inventory")),
+    ]
+
+
+def test_new_build_directory_uses_site_proof_zero_writes(
+        tmp_path: Path, monkeypatch) -> None:
+    first = tmp_path / "builds" / "build-one"
+    second = tmp_path / "builds" / "build-two"
+    ctx, first_io = _render_generation(first)
+    generation = eve_lab.vex_node_evidence(ctx, first)
+    vca._write_adoption_proof(
+        ctx, first_io, generation, site_id="site-214", mac="020004000214")
+    second_io = StageIO(dry_run=True, out_dir=second)
+    assert eve_lab.run(ctx, second_io).ok
+    _fast_path_seams(monkeypatch, AssertionError("console must not be read"))
+    io = _FastPathIO(second, ctx)
+
+    result = vca._execute(ctx, io)
+
+    assert result["mode"] == "fast-path"
+    assert result["writes"] == []
+    assert io.calls == _expected_fast_reads(ctx)
+    assert eve_lab.adoption_proof_path(ctx, first) == \
+        eve_lab.adoption_proof_path(ctx, second)
+
+
+def test_missing_proof_console_match_reproves_with_zero_writes(
+        tmp_path: Path, monkeypatch) -> None:
+    build = tmp_path / "builds" / "build-two"
+    ctx, _ = _render_generation(build)
+    _fast_path_seams(monkeypatch)
+    io = _FastPathIO(build, ctx)
+
+    result = vca._execute(ctx, io)
+
+    assert result["writes"] == []
+    assert io.calls == _expected_fast_reads(ctx)
+    saved = json.loads(eve_lab.adoption_proof_path(ctx, build).read_text())
+    assert saved["mist_device_id"] == "020004000214"
+
+
+def test_missing_proof_unreadable_console_refuses_with_zero_writes(
+        tmp_path: Path, monkeypatch) -> None:
+    build = tmp_path / "builds" / "build-two"
+    ctx, _ = _render_generation(build)
+    _fast_path_seams(monkeypatch, OSError("fake console unavailable"))
+    io = _FastPathIO(build, ctx)
+
+    with pytest.raises(ValueError, match="console unreadable.*zero writes"):
+        vca._execute(ctx, io)
+    assert io.calls == _expected_fast_reads(ctx)
+
+
+def test_missing_proof_different_console_id_names_expected_and_observed(
+        tmp_path: Path, monkeypatch) -> None:
+    build = tmp_path / "builds" / "build-two"
+    ctx, _ = _render_generation(build)
+    _fast_path_seams(monkeypatch, "020004999999")
+    io = _FastPathIO(build, ctx)
+
+    with pytest.raises(
+            ValueError,
+            match="expected 020004000214, observed 020004999999.*zero writes"):
+        vca._execute(ctx, io)
+    assert io.calls == _expected_fast_reads(ctx)
 
 
 # ------------------------------------------------------------- fixtures

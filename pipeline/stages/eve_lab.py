@@ -57,6 +57,7 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -78,6 +79,128 @@ LABS_DIR = "/opt/unetlab/labs/Lab"
 #: SSH transport env (execute block only; dry-run never touches env).
 #: ``EVE_SSH_KEY`` is a PATH — the key VALUE is never read into a record.
 EVE_ENV_VARS: tuple[str, ...] = ("EVE_HOST", "EVE_SSH_USER", "EVE_SSH_KEY")
+ADOPTION_PROOF_ARTIFACT = "adoption-proof.json"
+ADOPTION_PROOF_INVALIDATED_ARTIFACT = "adoption-proof-invalidated.json"
+
+
+def adoption_proof_path(ctx: BuildContext, out_dir: Path) -> Path:
+    """Return the site-scoped proof path shared by all of its builds."""
+    out_dir = Path(out_dir)
+    data_dir = out_dir.parent.parent if out_dir.parent.name == "builds" else out_dir
+    return data_dir / "proofs" / f"{ctx.code}.json"
+
+
+def adoption_proof_invalidated_path(ctx: BuildContext, out_dir: Path) -> Path:
+    proof = adoption_proof_path(ctx, out_dir)
+    return proof.with_name(f"{ctx.code}-invalidated.json")
+
+
+def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> bool:
+    """Explicitly invalidate a vEX proof after a lab identity change.
+
+    The proof is deliberately removed, rather than retained with a flag that
+    an older reader could overlook.  ``reason`` is persisted separately for
+    operator evidence and never contains a credential.
+    """
+    proof = adoption_proof_path(ctx, out_dir)
+    if not proof.exists():
+        return False
+    proof.unlink()
+    marker = adoption_proof_invalidated_path(ctx, out_dir)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(
+        json.dumps({
+            "invalidated_at": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return True
+
+
+def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
+    """Read and validate this generation's vEX identity from its lab file."""
+    lab_path = Path(out_dir) / f"{ctx.code}.unl"
+    if not lab_path.is_file():
+        raise ValueError(
+            f"missing lab-generation evidence for node {ctx.vex_hostname}: "
+            f"expected lab file {lab_path}, observed no file"
+        )
+    root = parse_lab(lab_path)
+    matches = [node for node in root.iter("node")
+               if (node.get("name") or "").casefold()
+               == ctx.vex_hostname.casefold()]
+    if len(matches) != 1:
+        raise ValueError(
+            f"missing lab-generation evidence for node {ctx.vex_hostname}: "
+            f"expected one node in {lab_path}, observed {len(matches)}"
+        )
+    node = matches[0]
+    node_id = str(node.get("id") or "")
+    found_uuid = str(node.get("uuid") or "")
+    expected_uuid = ctx.new_uuid(node_id)
+    if found_uuid != expected_uuid:
+        invalidate_adoption_proof(
+            ctx, out_dir,
+            f"node {node_id} uuid changed: expected {expected_uuid}, found {found_uuid}",
+        )
+        raise ValueError(
+            f"stale lab generation for node {node_id}: expected uuid "
+            f"{expected_uuid}, found {found_uuid}"
+        )
+    plan_row = next((row for row in ctx.identity_plan().get("nodes", [])
+                     if str(row.get("id") or "") == node_id), None)
+    expected_firstmac = str((plan_row or {}).get("new_firstmac") or "").lower()
+    found_firstmac = str(node.get("firstmac") or "").lower()
+    if not expected_firstmac or found_firstmac != expected_firstmac:
+        invalidate_adoption_proof(
+            ctx, out_dir,
+            f"node {node_id} firstmac changed: expected {expected_firstmac or '<missing>'}, "
+            f"found {found_firstmac or '<missing>'}",
+        )
+        raise ValueError(
+            f"stale lab generation for node {node_id}: expected firstmac "
+            f"{expected_firstmac or '<missing>'}, found "
+            f"{found_firstmac or '<missing>'}"
+        )
+    trunk_neighbours: dict[str, str] = {}
+    all_nodes = list(root.iter("node"))
+    for port, appliance in (("ge-0/0/0", "ec01"), ("ge-0/0/1", "ec02")):
+        interfaces = [interface for interface in node.iter("interface")
+                      if interface.get("name") == port]
+        network_id = str(interfaces[0].get("network_id") or "") \
+            if len(interfaces) == 1 else ""
+        marker = f"ecv{appliance[-2:]}"
+        expected_row = next(
+            (row for row in ctx.identity_plan().get("nodes", [])
+             if marker in str(row.get("new_name") or "").casefold()), None)
+        expected_name = str((expected_row or {}).get("new_name") or "")
+        neighbours = [candidate.get("name") or "" for candidate in all_nodes
+                      if candidate is not node
+                      and any(str(interface.get("network_id") or "") == network_id
+                              for interface in candidate.iter("interface"))]
+        if (not network_id or len(neighbours) != 1
+                or neighbours[0].casefold() != expected_name.casefold()):
+            invalidate_adoption_proof(
+                ctx, out_dir,
+                f"trunk {port} expected neighbour {expected_name}, found {neighbours}",
+            )
+            raise ValueError(
+                f"trunk-neighbour evidence refused for {port}: expected exactly "
+                f"{expected_name!r} on one shared network, observed "
+                f"network_id={network_id or '<missing>'!r}, neighbours={neighbours!r}"
+            )
+        trunk_neighbours[port] = neighbours[0]
+    observed = datetime.fromtimestamp(
+        lab_path.stat().st_mtime, timezone.utc).isoformat()
+    return {
+        "node_id": node_id,
+        "node_uuid": found_uuid,
+        "node_firstmac": found_firstmac,
+        "observed_at": observed,
+        "source": str(lab_path),
+        "trunk_neighbours": trunk_neighbours,
+    }
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
@@ -198,6 +321,26 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
 
     # ------------------------------------------------------------ output
     lab_artifact = f"{ctx.code}.unl"
+    proof_path = adoption_proof_path(ctx, io.out_dir)
+    if proof_path.is_file():
+        try:
+            proof = json.loads(proof_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            invalidate_adoption_proof(ctx, io.out_dir,
+                                      "lab re-render found an unreadable proof")
+        else:
+            vex_change = next((change for change in changes
+                               if change.get("new_name") == ctx.vex_hostname), None)
+            if vex_change is None or any((
+                    str(proof.get("node_id") or "") != str(vex_change.get("node_id") or ""),
+                    str(proof.get("node_uuid") or "") != str(vex_change.get("new_uuid") or ""),
+                    str(proof.get("node_firstmac") or "").lower()
+                    != str(vex_change.get("new_firstmac") or "").lower(),
+            )):
+                invalidate_adoption_proof(
+                    ctx, io.out_dir,
+                    "lab re-upload changed the vEX node id, uuid, or firstmac",
+                )
     write_lab(tree, io.out_dir / lab_artifact)
     identity_artifact = io.write_json("identity-map.json", {
         "site": ctx.name,
