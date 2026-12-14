@@ -12,8 +12,8 @@
 # Usage:
 #   scripts/independent_codex_review.sh --pr 236 --base <sha> --head <sha> \
 #       [--repo <path>] [--out-dir <path>] [--repo-slug owner/repo] \
-#       [--template <path>] [--codex-bin codex] [--model gpt-5.6-sol] \
-#       [--proxy-upstream <url>] [--keep-worktree] [--print-report]
+#       [--codex-bin codex] [--model gpt-5.6-sol] \
+#       [--keep-worktree] [--print-report]
 #
 # Exit codes: 0 review completed (PASS/FINDINGS), 2 blocked, 3 secret-scan block.
 
@@ -35,7 +35,6 @@ out_dir_arg=""
 template=""
 codex_bin="codex"
 model="${REVIEW_MODEL:-gpt-5.6-sol}"
-proxy_upstream="${REVIEW_PROXY_UPSTREAM:-https://chatgpt.com/backend-api/codex/responses}"
 keep_worktree=false
 print_report=false
 
@@ -59,18 +58,12 @@ while [ "$#" -gt 0 ]; do
     --out-dir)
       [ "$#" -ge 2 ] || { echo "missing value for --out-dir" >&2; usage >&2; exit 2; }
       out_dir_arg="$2"; shift 2 ;;
-    --template)
-      [ "$#" -ge 2 ] || { echo "missing value for --template" >&2; usage >&2; exit 2; }
-      template="$2"; shift 2 ;;
     --codex-bin)
       [ "$#" -ge 2 ] || { echo "missing value for --codex-bin" >&2; usage >&2; exit 2; }
       codex_bin="$2"; shift 2 ;;
     --model)
       [ "$#" -ge 2 ] || { echo "missing value for --model" >&2; usage >&2; exit 2; }
       model="$2"; shift 2 ;;
-    --proxy-upstream)
-      [ "$#" -ge 2 ] || { echo "missing value for --proxy-upstream" >&2; usage >&2; exit 2; }
-      proxy_upstream="$2"; shift 2 ;;
     --keep-worktree)
       keep_worktree=true; shift ;;
     --print-report)
@@ -376,6 +369,11 @@ diff_stat="$(git_safe -C "$repo" diff --stat "$base_sha" "$head_sha" | tail -n 1
 if [ ! -f "$template" ]; then
   block "review prompt template not found: $template"
 fi
+trusted_root="$(cd "${script_dir}/.." && pwd -P)"
+template_real="$(readlink -f "$template" 2>/dev/null || true)"
+if [ -z "$template_real" ] || [[ "$template_real" != "${trusted_root}/review/"* ]]; then
+  block "trusted review prompt must resolve inside the trusted workflow directory (${trusted_root}/review/)"
+fi
 scanner="${script_dir}/scan_review_report.py"
 proxy_script="${script_dir}/review_credential_proxy.py"
 if [ ! -f "$scanner" ]; then
@@ -464,8 +462,7 @@ python3 "$proxy_script" \
   --auth-file "$auth_file" \
   --server-info "$proxy_info" \
   --unix-socket "$proxy_sock" \
-  --capability "$proxy_capability" \
-  --upstream-url "$proxy_upstream" >"$proxy_log" 2>&1 &
+  --capability "$proxy_capability" >"$proxy_log" 2>&1 &
 proxy_pid=$!
 chmod 600 "$proxy_log" 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do

@@ -44,15 +44,19 @@ architectural decisions.
    `scripts/review_credential_proxy.py`, and
    `review/independent-codex-review-prompt.md` into a trusted location outside
    the repository under review. The launcher refuses to run when its own
-   directory is inside `--repo`, so a PR cannot supply its own launcher, prompt,
-   or scanner.
+   directory is inside `--repo`, and the prompt template must resolve inside the
+   trusted workflow's `review/` directory (no override); a PR cannot supply its
+   own launcher, prompt, or scanner.
 5. **Authentication stays outside the reviewer sandbox.** The sandbox contains
    no `auth.json` and no host `HOME`/`CODEX_HOME` config or lab files. Codex
-   receives only a dummy `REVIEW_PROXY_KEY` and a loopback URL for the
+   receives only a per-run capability key and a loopback relay URL for the
    host-side credential proxy (`scripts/review_credential_proxy.py`). The proxy
    runs outside the sandbox, reads `auth.json` on the host, and injects the real
    Authorization/account headers only for `POST /v1/responses`; it never logs or
-   returns the credential. The sandbox has its own network namespace
+   returns the credential. The proxy accepts only the allowlisted HTTPS
+   destination `https://chatgpt.com/backend-api/codex/responses` and validates
+   the destination before reading credentials; arbitrary or plain-HTTP upstreams
+   are rejected. The sandbox has its own network namespace
    (`--unshare-net`); the proxy is exposed there only through a bind-mounted
    Unix socket relayed by `socat` on loopback, and every proxy request must
    carry a per-run random capability token supplied only to Codex. There is no

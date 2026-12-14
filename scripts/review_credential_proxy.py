@@ -34,10 +34,27 @@ def load_auth(path: str) -> tuple[str, str]:
     return token, account
 
 
+ALLOWED_UPSTREAM_HOSTS = {"chatgpt.com"}
+ALLOWED_UPSTREAM_PATH = "/backend-api/codex/responses"
+
+
+def validate_upstream(url: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise ValueError("upstream must use https")
+    if parsed.username or parsed.password:
+        raise ValueError("upstream must not include userinfo")
+    if parsed.hostname not in ALLOWED_UPSTREAM_HOSTS:
+        raise ValueError("upstream host is not allowlisted")
+    if parsed.port not in (None, 443):
+        raise ValueError("upstream port is not allowlisted")
+    if parsed.path != ALLOWED_UPSTREAM_PATH or parsed.query or parsed.fragment:
+        raise ValueError("upstream path is not allowlisted")
+    return parsed
+
+
 def make_handler(token: str, account: str, upstream: str, capability: str):
-    parsed = urllib.parse.urlsplit(upstream)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("upstream must be an absolute http(s) URL")
+    parsed = validate_upstream(upstream)
     if not capability:
         raise ValueError("capability token is required")
 
@@ -94,12 +111,9 @@ def make_handler(token: str, account: str, upstream: str, capability: str):
             headers.setdefault("originator", "codex_cli_rs")
             headers["Host"] = parsed.netloc
 
-            if parsed.scheme == "https":
-                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                    host, port, timeout=300, context=ssl.create_default_context()
-                )
-            else:
-                conn = http.client.HTTPConnection(host, port, timeout=300)
+            conn: http.client.HTTPSConnection = http.client.HTTPSConnection(
+                host, port, timeout=300, context=ssl.create_default_context()
+            )
             try:
                 path = parsed.path or "/"
                 if parsed.query:
@@ -135,6 +149,8 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        # Validate the destination before reading any credential material.
+        validate_upstream(args.upstream_url)
         token, account = load_auth(args.auth_file)
         handler = make_handler(token, account, args.upstream_url, args.capability)
         if args.unix_socket:
