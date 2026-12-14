@@ -361,3 +361,116 @@ def test_api_confirmation_without_preview_is_refused(monkeypatch, tmp_path):
     response = client.post("/api/sites/TST1/decommission", json={"confirm_code": "TST1"})
     assert response.status_code == 409
     assert "preview" in response.json()["detail"]
+
+
+# --------------------------------------------------------------------------
+# [Card t_61afb1c0] ownership evidence comes from the BUILD RECORD
+# --------------------------------------------------------------------------
+def build_artifacts(tmp_path: Path, *, portal_identity: bool) -> Path:
+    """A build directory shaped like a REAL pipeline run (live lab, CYC5).
+
+    ``portal_identity=False`` reproduces the defective record verbatim:
+    ``ecv-register-execute.json`` carried only the orchestrator queue ids
+    (``approved_id: 97``) plus a convergence block carrying ``nePk`` — no
+    ``portalObjectId`` anywhere, so no recorded id could ever match a live
+    row and every group member looked foreign.
+    """
+    build = tmp_path / "builds" / "TST1-20260101T000000Z"
+    build.mkdir(parents=True)
+    (build / "identity-map.json").write_text(json.dumps({
+        "code": "TST1", "lab_uuid": "lab-u",
+        "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
+                     "new_name": "Test-EC01", "new_uuid": "node-u"}],
+    }))
+    (build / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"name": "Test-Taylor", "site_id": "mist-site"},
+        "inventory": {"site_id": "mist-site", "assigned": ["aabbccddee01"]},
+    }))
+    (build / "group-execute.json").write_text(json.dumps({
+        "lane": "preconfig_ztp",
+        "group": {"name": "Test", "parentId": "6.Network", "id": "22.Network"},
+    }))
+    entry = {"appliance": "ec01", "hostname": "Test-EC01", "tag": "Test-EC01",
+             "already_registered": True, "skip_reason": "tag present",
+             "discovery_id": None, "approved_id": 97,
+             "serial": "001BBC463399"}
+    convergence = {"appliance": "ec01", "hostname": "Test-EC01",
+                   "nePk": "22.NE", "staged_row_id": 90, "taskstatus": 2,
+                   "completionstatus": True}
+    if portal_identity:
+        entry.update({"nePk": "22.NE", "portalObjectId": "portal-1",
+                      "groupId": "22.Network"})
+        convergence.update({"portalObjectId": "portal-1",
+                            "groupId": "22.Network"})
+    (build / "ecv-register-execute.json").write_text(json.dumps({
+        "code": "TST1", "appliances": [entry],
+        "preconfig_convergence": {"appliances": [convergence]},
+    }))
+    return build
+
+
+def test_build_record_without_portal_identity_refuses_honestly(tmp_path):
+    """The defective record shape refuses for the RIGHT reason.
+
+    Before the fix the queue id (``97``) was treated as the appliance's
+    portal identity: it matched no live row, every group member looked
+    foreign, and the gate reported a phantom "shared group" instead of
+    naming the real gap.
+    """
+    build_artifacts(tmp_path, portal_identity=False)
+    service, log, *_ = make(tmp_path)
+    preview = service.preview("TST1")
+    reasons = [row["reason"] for row in preview["refusals"]]
+    assert "unproven ownership: portal object id or nePk is missing" in reasons
+    assert not any("shared group" in reason for reason in reasons)
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not any("delete" in entry or entry == "eve.kill" for entry in log)
+
+
+def test_recorded_portal_identity_makes_preview_readable_and_decommission_run(tmp_path):
+    """AC1/AC2/AC3: the artifact the pipeline now writes proves ownership.
+
+    Every plane reports readable, the target list is exactly the site's
+    appliance, and the run proceeds to completion.
+    """
+    build_artifacts(tmp_path, portal_identity=True)
+    service, log, *_ = make(tmp_path, orch=Orch([], drains=[1, 0]))
+    service.adapters.orchestrator.log = log
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert {name: plane["status"]
+            for name, plane in preview["planes"].items()} == {
+        "eve": "readable", "mist": "readable",
+        "orchestrator": "readable", "site_builder": "readable"}
+    assert preview["planes"]["orchestrator"]["appliances"] == [
+        {"name": "ec01", "nePk": "22.NE", "portal_object_id": "portal-1",
+         "group_id": "22.Network"}]
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    final = service.view(job["job_id"])
+    assert final["status"] == "done"
+    assert log.count("orch.delete-appliance") == 1
+    assert "app.delete" in log
+
+
+def test_shared_group_with_a_genuinely_foreign_appliance_still_refuses(tmp_path):
+    """AC3's negative half: the gate is not loosened.
+
+    A live appliance in the same group that the build record does not own
+    still refuses — the ownership property, not merely the match key.
+    """
+    build_artifacts(tmp_path, portal_identity=True)
+    service, log, *_ = make(tmp_path)
+    service.adapters.orchestrator.apps.append(
+        {"name": "Foreign-EC01", "nePk": "23.NE",
+         "portalObjectId": "portal-foreign", "groupId": "22.Network"})
+
+    preview = service.preview("TST1")
+    reasons = [row["reason"] for row in preview["refusals"]]
+    assert "shared group: live group contains appliances not recorded for this site" in reasons
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert not any("delete" in entry for entry in log)

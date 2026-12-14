@@ -362,14 +362,25 @@ class DecommissionService:
                 if not isinstance(row, dict):
                     continue
                 joined = convergence.get(str(row.get("appliance"))) or {}
-                normalized_apps.append({
-                    **row,
+                # [Card t_61afb1c0] Ownership identity is the portal object
+                # id a LIVE orchestrator row carries — never a discovery or
+                # approval queue id (97, 98, …), which can never match a
+                # live row and produced a permanent false "shared group"
+                # refusal.  Drop the queue ids so a record without a
+                # recorded portal identity refuses honestly instead of
+                # comparing the wrong number.
+                normalized = {key: value for key, value in row.items()
+                              if key not in ("approved_id", "discovery_id",
+                                             "id")}
+                normalized.update({
                     "nePk": row.get("nePk") or joined.get("nePk"),
                     "portal_object_id": (row.get("portalObjectId") or
                                          row.get("portal_object_id") or
-                                         row.get("approved_id") or
-                                         row.get("discovery_id") or row.get("id")),
+                                         joined.get("portalObjectId") or
+                                         joined.get("portal_object_id") or
+                                         ""),
                 })
+                normalized_apps.append(normalized)
             if grp:
                 evidence.setdefault("orchestrator", {
                     "group_id": grp.get("id"), "appliances": normalized_apps})
@@ -513,7 +524,10 @@ class DecommissionService:
         members = [r for r in appliances if self._group_id(r) == group_id]
         owned_ids = {r["portal_object_id"] for r in recorded_apps}
         foreign = [r for r in members if self._portal_id(r) not in owned_ids]
-        if foreign and "orchestrator" not in unreadable:
+        # An empty recorded set already refuses above ("recorded appliance
+        # ids are missing"); reporting every live member as foreign on top
+        # of that would bury the real gap (card t_61afb1c0).
+        if foreign and recorded_apps and "orchestrator" not in unreadable:
             refuse("orchestrator", group_id,
                    "shared group: live group contains appliances not recorded for this site")
 
