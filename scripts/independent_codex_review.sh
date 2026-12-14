@@ -3,7 +3,8 @@
 #
 # Creates an isolated worktree checked out at the exact head SHA, renders the
 # trusted neutral prompt from review/independent-codex-review-prompt.md, runs a
-# fresh ephemeral read-only Codex session with no lab environment credentials,
+# fresh ephemeral read-only Codex session inside a minimal bubblewrap sandbox
+# (empty isolated HOME/CODEX_HOME, auth.json only, no lab env/files/MCP config),
 # scans the report for secret-shaped content, and records SHA evidence.
 #
 # Usage:
@@ -112,6 +113,8 @@ verdict=""
 scan_status=""
 scan_matches=""
 scan_rules=""
+isolation_method=""
+session_home=""
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 write_meta() {
@@ -139,6 +142,7 @@ write_meta() {
   IR_SCAN_STATUS="$scan_status" \
   IR_SCAN_MATCHES="$scan_matches" \
   IR_SCAN_RULES="$scan_rules" \
+  IR_ISOLATION_METHOD="$isolation_method" \
   IR_STARTED_AT="$started_at" \
   IR_FINISHED_AT="$finished_at" \
   python3 - "$meta_path" <<'PY'
@@ -185,6 +189,7 @@ meta = {
         "matches": integer("IR_SCAN_MATCHES"),
         "rules": [r for r in (os.environ.get("IR_SCAN_RULES") or "").split(",") if r],
     },
+    "isolation_method": text("IR_ISOLATION_METHOD"),
     "started_at": text("IR_STARTED_AT"),
     "finished_at": text("IR_FINISHED_AT"),
 }
@@ -212,6 +217,9 @@ cleanup() {
   remove_worktree
   if [ "$keep_worktree" != true ] && [ -n "$wt_parent" ]; then
     rm -rf "$wt_parent"
+  fi
+  if [ -n "$session_home" ]; then
+    rm -rf "$session_home"
   fi
 }
 trap cleanup EXIT
@@ -302,26 +310,88 @@ codex_bin_path="$(command -v "$codex_bin" || true)"
 if [ -z "$codex_bin_path" ]; then
   block "codex executable not found: $codex_bin"
 fi
+if ! command -v bwrap >/dev/null 2>&1; then
+  block "bubblewrap (bwrap) is required for the isolated review sandbox"
+fi
 
-report_tmp="${out_dir}/report.tmp.md"
+source_codex_home="${CODEX_HOME:-$HOME/.codex}"
+if [ ! -r "${source_codex_home}/auth.json" ]; then
+  block "no readable Codex auth.json at ${source_codex_home}/auth.json; cannot provision isolated CODEX_HOME"
+fi
+
+codex_real="$(readlink -f "$codex_bin_path")"
+if [[ "$codex_real" == */lib/node_modules/* ]]; then
+  codex_install_root="${codex_real%%/lib/node_modules/*}"
+else
+  codex_install_root="$(dirname "$codex_real")"
+fi
+if [ ! -d "$codex_install_root" ]; then
+  block "cannot determine Codex install directory from: $codex_bin_path"
+fi
+
+# Ephemeral HOME/CODEX_HOME: only auth.json is provisioned, so lab files under
+# the real HOME/CODEX_HOME and any user config/MCP servers are absent.
+session_home="$(mktemp -d "${TMPDIR:-/tmp}/independent-codex-review-home.XXXXXX")"
+chmod 700 "$session_home"
+mkdir -p "${session_home}/.codex" "${session_home}/review-output"
+chmod 700 "${session_home}/.codex" "${session_home}/review-output"
+cp "${source_codex_home}/auth.json" "${session_home}/.codex/auth.json"
+chmod 600 "${session_home}/.codex/auth.json"
+
+report_tmp="${session_home}/review-output/report.md"
+report_in_sandbox="/home/reviewer/review-output/report.md"
 log_path="${out_dir}/codex.log"
+
+bwrap_args=(
+  --die-with-parent
+  --unshare-pid
+  --unshare-ipc
+  --unshare-uts
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+  --symlink usr/sbin /sbin
+  --proc /proc
+  --dev /dev
+  --tmpfs /tmp
+  --dir /root
+  --dir /home
+  --bind "$session_home" /home/reviewer
+  --ro-bind "${repo}/.git" "${repo}/.git"
+  --ro-bind "$wt" /work
+  --chdir /work
+)
+for optional_path in \
+  /etc/ssl /etc/ca-certificates /etc/resolv.conf /etc/hosts \
+  /etc/nsswitch.conf /etc/passwd /etc/group /etc/localtime; do
+  if [ -e "$optional_path" ]; then
+    bwrap_args+=(--ro-bind "$optional_path" "$optional_path")
+  fi
+done
+if [ "$codex_install_root" != "/usr" ] && [[ "$codex_install_root" != /usr/* ]]; then
+  bwrap_args+=(--ro-bind "$codex_install_root" "$codex_install_root")
+fi
+
+isolation_method="bubblewrap"
 set +e
 (
-  cd "$wt" || exit 1
-  env -i \
-    HOME="$HOME" \
-    PATH="$PATH" \
-    LANG="${LANG:-C.UTF-8}" \
-    LC_ALL="${LC_ALL:-C.UTF-8}" \
-    TERM="${TERM:-dumb}" \
-    CODEX_HOME="${CODEX_HOME:-$HOME/.codex}" \
+  bwrap "${bwrap_args[@]}" \
+    --clearenv \
+    --setenv HOME /home/reviewer \
+    --setenv CODEX_HOME /home/reviewer/.codex \
+    --setenv PATH "$(dirname "$codex_bin_path"):/usr/local/bin:/usr/bin:/bin" \
+    --setenv LANG "${LANG:-C.UTF-8}" \
+    --setenv LC_ALL "${LC_ALL:-C.UTF-8}" \
+    --setenv TERM "${TERM:-dumb}" \
+    --setenv GIT_OPTIONAL_LOCKS 0 \
     "$codex_bin_path" exec \
       --ephemeral \
       --sandbox read-only \
       --ignore-user-config \
       --ignore-rules \
-      -C "$wt" \
-      -o "$report_tmp" \
+      -C /work \
+      -o "$report_in_sandbox" \
       - < "$prompt_path" > "$log_path" 2>&1
 )
 codex_rc=$?

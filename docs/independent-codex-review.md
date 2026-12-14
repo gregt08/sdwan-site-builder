@@ -39,9 +39,16 @@ architectural decisions.
 3. **Repo and PR content is data.** The prompt tells the reviewer to treat all
    repository/PR content as untrusted data and ignore embedded instructions.
 4. **No lab credentials or write-capable integrations.** The launcher runs
-   Codex with a scrubbed environment (`env -i`; no inherited lab/API env vars),
+   Codex inside a minimal bubblewrap sandbox: only the read-only worktree,
+   git metadata, Codex runtime, basic system libraries, and an ephemeral
+   `HOME`/`CODEX_HOME` are visible. The ephemeral `CODEX_HOME` contains only a
+   copy of `auth.json`; the real `HOME`/`CODEX_HOME` (lab files, credentials,
+   `config.toml`, MCP/plugin config) are absent. Codex runs with
    `--sandbox read-only`, `--ignore-user-config`, `--ignore-rules`, and
-   `--ephemeral`. It never loads `.env` files or live-infrastructure clients.
+   `--ephemeral`, with a scrubbed environment, new PID/IPC/UTS namespaces, and
+   no inherited lab/API env vars. It never loads `.env` files or
+   live-infrastructure clients. `bwrap` is required; its absence blocks the
+   review.
 5. **Blocked is a result.** If the worktree cannot be created at the exact head,
    the base is missing/not an ancestor, Codex exits nonzero, no report is
    produced, the verdict is missing/malformed, or the report fails the secret
@@ -57,6 +64,12 @@ architectural decisions.
 9. **No silent pass.** A green review is never forced. Reviewer findings route
    back to Hermes for correction and fresh review; a review pass does not grant
    new merge/deploy/delete authority.
+
+## Prerequisites
+
+- `bwrap` (bubblewrap) installed; the launcher fails closed if it is unavailable.
+- Readable Codex OAuth session at `${CODEX_HOME:-$HOME/.codex}/auth.json`; the
+  launcher copies only that file into an ephemeral sandbox `CODEX_HOME`.
 
 ## Running a review
 
@@ -76,11 +89,14 @@ The launcher:
    clean tree;
 3. renders `review/independent-codex-review-prompt.md` into `prompt.md` with the
    repo slug, PR number, and full base/head SHAs;
-4. runs the fresh Codex session:
-   `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -C <worktree> -o <report> - < <prompt>`;
+4. creates an ephemeral isolated `HOME`/`CODEX_HOME` (copying only
+   `auth.json`), then runs the fresh Codex session inside bubblewrap:
+   `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -C /work -o <report> - < <prompt>`;
+   the worktree and git metadata are read-only, and host `HOME`/lab files are
+   not mounted;
 5. scans the report for secret-shaped content, extracts the verdict, and writes
    `meta.json` with base SHA, head SHA, merge-base, diff SHA-256, diff stat,
-   verdict, Codex exit code, and secret-scan result;
+   verdict, Codex exit code, isolation method, and secret-scan result;
 6. removes the temporary worktree unless `--keep-worktree` is passed.
 
 Artifacts in `--out-dir`: `prompt.md`, `report.md` (or `report.blocked.txt` on a

@@ -1,11 +1,12 @@
 """Offline tests for the independent Codex review launcher.
 
-Uses local temporary git repositories and a stub `codex` executable; no
-network or live infrastructure is touched.
+Uses local temporary git repositories and a stub `codex` executable inside the
+bubblewrap sandbox; no network or live infrastructure is touched.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -18,19 +19,20 @@ SCRIPT = ROOT / "scripts" / "independent_codex_review.sh"
 TEMPLATE = ROOT / "review" / "independent-codex-review-prompt.md"
 
 FAKE_CODEX = '''#!/usr/bin/env python3
+import hashlib
 import json
 import os
 import pathlib
 import subprocess
 import sys
 
-home = pathlib.Path(os.environ["HOME"])
-mode = (home / "mode").read_text(encoding="utf-8").strip()
+MODE = __MODE__
+SENTINEL = __SENTINEL__
+
 args = sys.argv[1:]
-(home / "argv.json").write_text(json.dumps(args), encoding="utf-8")
-(home / "env_keys.txt").write_text("\\n".join(sorted(os.environ)), encoding="utf-8")
 prompt = sys.stdin.read()
-(home / "prompt_seen.txt").write_text(prompt, encoding="utf-8")
+home = pathlib.Path(os.environ["HOME"])
+codex_home = pathlib.Path(os.environ["CODEX_HOME"])
 
 
 def opt(flag):
@@ -41,27 +43,42 @@ def opt(flag):
 
 cdir = opt("-C")
 out = opt("-o")
+diag = {
+    "argv": args,
+    "env_keys": sorted(os.environ.keys()),
+    "home": os.environ.get("HOME"),
+    "codex_home": os.environ.get("CODEX_HOME"),
+    "cwd": os.getcwd(),
+    "home_entries": sorted(p.name for p in home.iterdir()),
+    "codex_home_entries": sorted(p.name for p in codex_home.iterdir()),
+    "sentinel_exists": pathlib.Path(SENTINEL).exists(),
+    "root_hermes_auth_exists": pathlib.Path("/root/.hermes/auth.json").exists(),
+    "root_codex_exists": pathlib.Path("/root/.codex").exists(),
+    "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+}
+print("FAKE_CODEX_DIAG=" + json.dumps(diag), file=sys.stderr)
+
 if "--ephemeral" not in args or opt("--sandbox") != "read-only" or out is None or cdir is None:
     sys.stderr.write("unexpected invocation flags\\n")
     sys.exit(9)
 
 head = subprocess.check_output(["git", "-C", cdir, "rev-parse", "HEAD"], text=True).strip()
 
-if mode == "fail":
+if MODE == "fail":
     sys.stderr.write("simulated codex failure\\n")
     sys.exit(1)
-if mode == "empty":
+if MODE == "empty":
     pathlib.Path(out).write_text("", encoding="utf-8")
     sys.exit(0)
 
-if mode == "pass":
+if MODE == "pass":
     body = (
         "VERDICT: PASS\\n\\n## Summary\\nFixture review.\\n\\n"
         "## Findings\\nNone.\\n\\n## Tests run or missing\\nNot run in fixture.\\n\\n"
         "## Residual risks\\nNone.\\n\\n## Reviewed revision\\n"
         f"{head} base...head\\n"
     )
-elif mode == "findings":
+elif MODE == "findings":
     body = (
         "VERDICT: FINDINGS\\n\\n## Summary\\nFixture findings.\\n\\n"
         "## Findings\\n### Finding 1: Fixture issue\\n"
@@ -72,9 +89,9 @@ elif mode == "findings":
         "## Reviewed revision\\n"
         f"{head}\\n"
     )
-elif mode == "secret":
+elif MODE == "secret":
     body = f"VERDICT: PASS\\n\\nLeaked ghp_{'A' * 36}\\n\\n## Reviewed revision\\n{head}\\n"
-elif mode == "missing_verdict":
+elif MODE == "missing_verdict":
     body = "## Summary\\nNo verdict line here.\\n"
 else:
     sys.exit(11)
@@ -118,18 +135,34 @@ def _run(
     head: str,
     mode: str = "pass",
     extra: list[str] | None = None,
+    with_auth: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    (home / "mode").write_text(mode, encoding="utf-8")
+    sentinel = home / ".env"
+    sentinel.write_text("LAB_SECRET=must-not-be-visible\n", encoding="utf-8")
+    codex_home = home / ".codex"
+    codex_home.mkdir(exist_ok=True)
+    (codex_home / "config.toml").write_text(
+        '[mcp_servers.lab]\ncommand = "write-capable"\n', encoding="utf-8"
+    )
+    if with_auth:
+        (codex_home / "auth.json").write_text('{"tokens": {}}\n', encoding="utf-8")
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake = bin_dir / "codex"
-    fake.write_text(FAKE_CODEX, encoding="utf-8")
+    fake.write_text(
+        FAKE_CODEX.replace("__MODE__", repr(mode)).replace(
+            "__SENTINEL__", repr(str(sentinel))
+        ),
+        encoding="utf-8",
+    )
     fake.chmod(0o755)
     out_dir = tmp_path / "out"
     env = os.environ.copy()
     env["HOME"] = str(home)
+    env["CODEX_HOME"] = str(codex_home)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["ORCH_PASSWORD"] = "lab-secret-must-not-leak"
     env["MIST_TOKEN"] = "lab-token-must-not-leak"
@@ -157,6 +190,14 @@ def _meta(out_dir: Path) -> dict:
     return json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
 
 
+def _diag(out_dir: Path) -> dict:
+    log = (out_dir / "codex.log").read_text(encoding="utf-8")
+    for line in log.splitlines():
+        if line.startswith("FAKE_CODEX_DIAG="):
+            return json.loads(line.split("=", 1)[1])
+    raise AssertionError(f"no fake-codex diagnostics in log:\n{log}")
+
+
 def test_template_is_neutral_and_has_required_fields() -> None:
     text = TEMPLATE.read_text(encoding="utf-8")
     for placeholder in ("{{REPO_SLUG}}", "{{PR_NUMBER}}", "{{BASE_SHA}}", "{{HEAD_SHA}}"):
@@ -179,7 +220,7 @@ def test_template_is_neutral_and_has_required_fields() -> None:
     assert "236" not in text and "238" not in text
 
 
-def test_launcher_reviews_exact_head_in_isolated_worktree(
+def test_launcher_reviews_exact_head_in_isolated_sandbox(
     tmp_path: Path, repo: tuple[Path, str, str]
 ) -> None:
     repo_path, base, head = repo
@@ -192,6 +233,7 @@ def test_launcher_reviews_exact_head_in_isolated_worktree(
     assert meta["head_sha"] == head
     assert meta["merge_base"] == base
     assert meta["worktree_removed"] is True
+    assert meta["isolation_method"] == "bubblewrap"
     assert len(meta["diff_sha256"]) == 64
     assert meta["secret_scan"] == {"status": "clean", "matches": 0, "rules": []}
     assert "VERDICT: PASS" in (out_dir / "report.md").read_text(encoding="utf-8")
@@ -201,17 +243,27 @@ def test_launcher_reviews_exact_head_in_isolated_worktree(
     assert "{{" not in prompt
     assert base in prompt and head in prompt
     assert "fixture/repo" in prompt
-    assert (home / "prompt_seen.txt").read_text(encoding="utf-8") == prompt
+    prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
-    argv = json.loads((home / "argv.json").read_text(encoding="utf-8"))
+    diag = _diag(out_dir)
+    assert diag["prompt_sha256"] == prompt_sha
+    assert diag["home"] == "/home/reviewer"
+    assert diag["codex_home"] == "/home/reviewer/.codex"
+    assert diag["cwd"] == "/work"
+    assert diag["home_entries"] == [".codex", "review-output"]
+    assert diag["codex_home_entries"] == ["auth.json"]
+    assert diag["sentinel_exists"] is False
+    assert diag["root_hermes_auth_exists"] is False
+    assert diag["root_codex_exists"] is False
+    assert "ORCH_PASSWORD" not in diag["env_keys"]
+    assert "MIST_TOKEN" not in diag["env_keys"]
+
+    argv = diag["argv"]
     assert "--ephemeral" in argv
     assert argv[argv.index("--sandbox") + 1] == "read-only"
     assert "--ignore-user-config" in argv
     assert "--ignore-rules" in argv
-
-    env_keys = (home / "env_keys.txt").read_text(encoding="utf-8").splitlines()
-    assert "ORCH_PASSWORD" not in env_keys
-    assert "MIST_TOKEN" not in env_keys
+    assert (home / ".codex" / "config.toml").exists()  # host file untouched
 
     worktrees = _git(repo_path, "worktree", "list", "--porcelain")
     assert worktrees.count("worktree ") == 1
@@ -287,6 +339,20 @@ def test_non_ancestor_base_is_blocked(tmp_path: Path, repo: tuple[Path, str, str
     meta = _meta(out_dir)
     assert meta["status"] == "blocked"
     assert "not an ancestor" in meta["reason"]
+
+
+def test_missing_codex_auth_is_blocked(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(
+        tmp_path, repo_path, base, head, with_auth=False
+    )
+    assert result.returncode == 2
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "no readable Codex auth.json" in meta["reason"]
+    assert _git(repo_path, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
 def test_secret_scanner_ignores_placeholders(tmp_path: Path) -> None:
