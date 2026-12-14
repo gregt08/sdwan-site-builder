@@ -30,6 +30,13 @@ PROTECTED_GROUPS = frozenset({
     "0.Network",
 })
 PLANE_ORDER = ("eve", "orchestrator", "mist", "site_builder")
+#: Per-step absence flags for planes that prove absence STRAND by strand
+#: (the orchestrator carries no plane-level ``absence`` key).
+STEP_ABSENCE_FLAGS = {
+    "orch-appliances": "appliances_absence",
+    "orch-group": "group_absence",
+    "orch-preconfigs": "preconfigs_absence",
+}
 TEARDOWN_STEPS: tuple[dict[str, str], ...] = (
     {"id": "eve-processes", "order": "1", "plane": "eve", "step": "stop EVE node processes and verify zero survivors", "why": "running VMs can re-register after their runtime directory is removed"},
     {"id": "eve-mounts", "order": "2", "plane": "eve", "step": "unmount the runtime tree deepest-first", "why": "mounted runtime paths must be released before removal"},
@@ -1210,11 +1217,20 @@ class DecommissionService:
                 if self.now() >= deadline:
                     raise RuntimeError(f"discovered row {row_id} remained after deny")
                 self.sleep(self.discovery_poll_interval)
-            denied_rows = self._call(job, plane, "verify-denied-wall",
-                                     self.adapters.orchestrator.denied)
-            if not any(self._same_discovery_identity(row, denied)
+            # The denied wall is an ASYNC materialisation on the orchestrator's
+            # own poll cycle: settle the read instead of failing a deny that
+            # has already taken effect (a single-shot read here fails a run
+            # that is seconds from green).
+            while True:
+                denied_rows = self._call(job, plane, "verify-denied-wall",
+                                         self.adapters.orchestrator.denied)
+                if any(self._same_discovery_identity(row, denied)
                        for denied in denied_rows):
-                raise RuntimeError(f"denied wall was not observed for discovered row {row_id}")
+                    break
+                if self.now() >= deadline:
+                    raise RuntimeError(
+                        f"denied wall was not observed for discovered row {row_id}")
+                self.sleep(self.discovery_poll_interval)
             # Never delete a denied row: deletion discards the persistent wall
             # and permits the appliance to register into discovery again.
             denied_now.append(report)
@@ -1266,7 +1282,16 @@ class DecommissionService:
                         raise RuntimeError(f"{plane} post-condition was not observed")
                     for step in job.get("teardown_steps", []):
                         if step.get("plane") == plane and step.get("outcome") == "pending":
-                            self._step(job, str(step["id"]), "done")
+                            # A plane (or one of its strands) whose target was
+                            # proven absent never ran its steps: report that
+                            # honestly instead of claiming work the code did not do.
+                            target = job["preview"]["planes"][plane]
+                            absent = (target.get("absence") == ABSENT_VERIFIED or
+                                      target.get(STEP_ABSENCE_FLAGS.get(
+                                          str(step["id"]), "")) == ABSENT_VERIFIED)
+                            self._step(job, str(step["id"]),
+                                       "skipped: absent (verified live)" if absent
+                                       else "done")
                 except Exception as exc:  # noqa: BLE001 - persist and stop
                     state["state"], state["error"] = "failed", scrub(str(exc))
                     pending_step = next((step for step in job.get("teardown_steps", [])
@@ -1514,7 +1539,10 @@ class DecommissionService:
                 if self.now() >= deadline:
                     raise RuntimeError("orchestrator appliance delete queue did not drain")
                 self.sleep(self.orch_poll_interval)
-            self._step(job, "orch-appliances", "done")
+            self._step(job, "orch-appliances",
+                       "skipped: absent (verified live)"
+                       if target.get("appliances_absence") == ABSENT_VERIFIED
+                       else "done")
             self._discovery_quiet_window(job)
             self._step(job, "orch-quiet", "done")
 
@@ -1552,7 +1580,10 @@ class DecommissionService:
                 if any(str(row.get("id") or "") == actual_id for row in readback):
                     raise RuntimeError(f"preconfig {actual_id} remained after delete")
                 result["delete_outcome"] = "deleted_confirmed"
-            self._step(job, "orch-preconfigs", "done")
+            self._step(job, "orch-preconfigs",
+                       "skipped: absent (verified live)"
+                       if target.get("preconfigs_absence") == ABSENT_VERIFIED
+                       else "done")
             if target.get("preconfigs_absence") == ABSENT_VERIFIED:
                 preconfig_rows = self._call(job, plane,
                     "reverify-preconfigs-absence-before-write",
@@ -1587,7 +1618,10 @@ class DecommissionService:
             elif any(self._group_id(g) == target["group_id"] for g in groups):
                 self._call(job, plane, "delete-group", self.adapters.orchestrator.delete_group,
                            target["group_id"])
-            self._step(job, "orch-group", "done")
+            self._step(job, "orch-group",
+                       "skipped: absent (verified live)"
+                       if target.get("group_absence") == ABSENT_VERIFIED
+                       else "done")
         else:
             present = self._call(job, plane, "read-record-before",
                                  self.adapters.app.exists, code)

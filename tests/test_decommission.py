@@ -265,14 +265,36 @@ def discovery(row_id="disc-1", serial="SERIAL-1", tag="TST1-EC01"):
 
 
 def test_resurrecting_discovered_row_is_denied_not_deleted(tmp_path):
-    orch = Orch([])
+    """The portal re-pushes a deleted registration with a NEW id, same serial.
+
+    Live 2026-12-14 (ACC1/CYC7): ``DELETE /appliance/discovered/delete`` answers
+    200 and the row reappears minutes later with a new row id and the same
+    serial, so a delete loop can never converge.  The code must deny (the
+    persistent wall) and must never chase the resurrection with more deletes.
+    """
+
+    class ResurrectingOrch(Orch):
+        def __init__(self):
+            super().__init__([])
+            self.reappearances = 0
+
+        def delete_appliance(self, portal):
+            self.reappearances += 1
+            self.discovered_rows.append(discovery(f"resurrected-{self.reappearances}"))
+            return super().delete_appliance(portal)
+
+    orch = ResurrectingOrch()
     orch.discovered_rows = [discovery()]
     service, log, *_ = make(tmp_path, evidence=ownership(), orch=orch)
     orch.log = log
     job = run_confirmed(service)
     assert job["status"] == "done"
     assert "orch.deny:disc-1" in log
-    assert not any("discovered/delete" in entry for entry in log)
+    assert "orch.deny:resurrected-1" in log
+    # One delete for the recorded managed appliance; the resurrection is
+    # walled by a deny, never chased with another delete.
+    assert log.count("orch.delete-appliance") == 1
+    assert job["planes"]["orchestrator"]["verification_readback"]["discovered"] == []
 
 
 def test_deny_happens_before_managed_appliance_delete_and_is_verified(tmp_path):
@@ -320,7 +342,23 @@ def test_report_contains_ordered_teardown_steps(tmp_path):
     by_id = {step["id"]: step for step in steps}
     assert int(by_id["eve-processes"]["order"]) < int(by_id["eve-runtime"]["order"])
     assert int(by_id["orch-deny"]["order"]) < int(by_id["orch-appliances"]["order"])
-    assert all(step["outcome"] == "done" for step in steps)
+    # Every step reports an outcome; a step that ran is "done", a step whose
+    # target was proven absent says so instead of claiming work.
+    assert all(step["outcome"].startswith(("done", "skipped"))
+               for step in steps)
+    assert by_id["eve-processes"]["outcome"] == "done"
+    assert by_id["orch-deny"]["outcome"] == "done"
+
+
+def test_absent_plane_steps_are_reported_as_skipped(tmp_path):
+    """A proven-absent plane must not claim its teardown steps ran."""
+    service, log, _, _, _, _ = _partial_service(tmp_path)
+    job = run_confirmed(service)
+    outcomes = {step["id"]: step["outcome"] for step in job["teardown_steps"]}
+    for step_id in ("mist-unassign", "mist-inventory", "mist-site",
+                    "mist-templates", "orch-appliances", "orch-group"):
+        assert outcomes[step_id] == "skipped: absent (verified live)", step_id
+    assert outcomes["eve-processes"] == "done"      # EVE evidence exists
 
 
 def test_quiet_window_needs_a_full_window_without_new_rows(tmp_path):
