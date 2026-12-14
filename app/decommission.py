@@ -1,0 +1,736 @@
+"""Safe, evidence-gated, resumable site decommissioning.
+
+The service deliberately exposes a small adapter seam.  Production adapters
+talk to EVE/Mist/Orchestrator; tests provide in-memory fakes, so a test can
+never reach a live plane by accident.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from pipeline.http import CallLedger, ExecuteHttp, HttpError, scrub
+
+PROTECTED_NAMES = frozenset({
+    "Yoder-Taylor", "Pittsgrove-Taylor", "Orlando-Taylor",
+    "Towson-Sanford", "SE-WAN",
+})
+PROTECTED_GROUPS = frozenset({
+    "5.Network", "6.Network", "7.Network", "13.Network", "14.Network",
+    "0.Network",
+})
+PLANE_ORDER = ("eve", "mist", "orchestrator", "site_builder")
+STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
+PREVIEW_TTL_SECONDS = 600
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _jsonable(value: Any) -> Any:
+    """Secret-scrubbed, size-bounded audit representation."""
+    try:
+        raw = json.dumps(value, default=str)
+    except Exception:  # noqa: BLE001 - audit must survive odd SDK values
+        raw = repr(value)
+    clean = scrub(raw)
+    if len(clean) > 8000:
+        clean = clean[:8000] + "...[truncated]"
+    try:
+        return json.loads(clean)
+    except ValueError:
+        return clean
+
+
+class EveAdapter(Protocol):
+    def inspect(self, code: str) -> dict[str, Any] | None: ...
+    def kill_node_processes(self, lab_uuid: str, node_names: list[str]) -> Any: ...
+    def unmount_lab(self, lab_uuid: str) -> Any: ...
+    def remove_lab(self, code: str, lab_uuid: str) -> Any: ...
+
+
+class MistAdapter(Protocol):
+    def sites(self) -> list[dict[str, Any]]: ...
+    def inventory(self) -> list[dict[str, Any]]: ...
+    def unassign(self, site_id: str, macs: list[str]) -> Any: ...
+    def delete_site(self, site_id: str) -> Any: ...
+
+
+class OrchAdapter(Protocol):
+    def appliances(self) -> list[dict[str, Any]]: ...
+    def groups(self) -> list[dict[str, Any]]: ...
+    def delete_appliance(self, portal_object_id: str) -> Any: ...
+    def delete_group(self, group_id: str) -> Any: ...
+
+
+class AppAdapter(Protocol):
+    def exists(self, code: str) -> bool: ...
+    def delete(self, code: str) -> Any: ...
+
+
+@dataclass
+class Adapters:
+    eve: EveAdapter
+    mist: MistAdapter
+    orchestrator: OrchAdapter
+    app: AppAdapter
+
+
+class FileAppAdapter:
+    def __init__(self, sites_dir: Path):
+        self.sites_dir = sites_dir
+
+    def _path(self, code: str) -> Path:
+        return self.sites_dir / f"{code}.json"
+
+    def exists(self, code: str) -> bool:
+        return self._path(code).is_file()
+
+    def delete(self, code: str) -> dict[str, str]:
+        self._path(code).unlink(missing_ok=True)
+        return {"deleted": code}
+
+
+def _rows(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in keys:
+            if isinstance(payload.get(key), list):
+                return [row for row in payload[key] if isinstance(row, dict)]
+        # Orchestrator group trees are often nested.
+        out: list[dict[str, Any]] = []
+        if any(k in payload for k in ("id", "nePk", "name")):
+            out.append(payload)
+        for value in payload.values():
+            if isinstance(value, (dict, list)):
+                out.extend(_rows(value, keys))
+        return out
+    return []
+
+
+class HttpMistAdapter:
+    def __init__(self, http: ExecuteHttp, org: str):
+        self.http, self.org = http, org
+
+    def sites(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "mist", "GET",
+                    f"/orgs/{self.org}/sites"), ("sites", "data", "rows"))
+
+    def inventory(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "mist", "GET",
+                    f"/orgs/{self.org}/inventory"),
+                    ("inventory", "devices", "data", "rows"))
+
+    def unassign(self, site_id: str, macs: list[str]) -> Any:
+        return self.http.call("decommission", "mist", "PUT",
+            f"/orgs/{self.org}/inventory",
+            json={"op": "unassign", "site_id": site_id, "macs": macs})
+
+    def delete_site(self, site_id: str) -> Any:
+        try:
+            return self.http.call("decommission", "mist", "DELETE",
+                                  f"/sites/{site_id}")
+        except HttpError as exc:
+            if exc.status == 404:
+                return {"status": 404, "satisfied": "already absent"}
+            raise
+
+
+class HttpOrchAdapter:
+    def __init__(self, http: ExecuteHttp):
+        self.http = http
+
+    def appliances(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "orch", "GET",
+                    "/gms/appliance"), ("appliances", "data", "rows"))
+
+    def groups(self) -> list[dict[str, Any]]:
+        return _rows(self.http.call("decommission", "orch", "GET",
+                    "/gms/group"), ("groups", "data", "rows", "children"))
+
+    def delete_appliance(self, portal_object_id: str) -> Any:
+        try:
+            return self.http.call("decommission", "orch", "DELETE",
+                "/gms/appliance/discovered/delete",
+                params={"portalObjectId": portal_object_id})
+        except HttpError as exc:
+            if exc.status == 404:
+                return {"status": 404, "satisfied": "already absent"}
+            raise
+
+    def delete_group(self, group_id: str) -> Any:
+        try:
+            return self.http.call("decommission", "orch", "DELETE",
+                "/gms/group", params={"id": group_id})
+        except HttpError as exc:
+            if exc.status == 404:
+                return {"status": 404, "satisfied": "already absent"}
+            raise
+
+
+class SshEveAdapter:
+    """EVE teardown using exact /proc node-name matches (never pkill)."""
+    LABS = "/opt/unetlab/labs/Lab"
+    TMP = "/opt/unetlab/tmp/2"
+
+    def __init__(self) -> None:
+        from pipeline.stages.eve_lab import _ssh_env, ssh_connect
+        host, user, key = _ssh_env()
+        self.client = ssh_connect(host, user, key)
+
+    def _exec(self, command: str) -> str:
+        status, out, err = self.client.exec(command, timeout=120)
+        if status:
+            raise RuntimeError(f"EVE command exit {status}: {scrub(err or out)}")
+        return out
+
+    def inspect(self, code: str) -> dict[str, Any] | None:
+        path = f"{self.LABS}/{code}.unl"
+        status, out, _ = self.client.exec(
+            f"test -f {shlex.quote(path)} && sed -n '1,240p' {shlex.quote(path)}",
+            timeout=30)
+        if status:
+            return None
+        from defusedxml import ElementTree
+        root = ElementTree.fromstring(out)
+        return {"file": path, "lab_uuid": root.get("id"),
+                "nodes": [{"id": n.get("id"), "name": n.get("name"),
+                           "uuid": n.get("uuid")} for n in root.iter("node")]}
+
+    def kill_node_processes(self, lab_uuid: str, node_names: list[str]) -> Any:
+        # Read every cmdline and compare against recorded node names.  We kill
+        # the PID itself; there is deliberately no pkill/pgrep invocation.
+        quoted = " ".join(shlex.quote(n) for n in node_names)
+        script = (
+            "for p in /proc/[0-9]*/cmdline; do "
+            "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
+            "case \"$c\" in *qemu*) ;; *) continue;; esac; "
+            f"for n in {quoted}; do case \"$c\" in *\" $n \"*) "
+            "pid=${p#/proc/}; pid=${pid%/cmdline}; kill \"$pid\" 2>/dev/null || true;; esac; done; done"
+        )
+        return self._exec(script)
+
+    def unmount_lab(self, lab_uuid: str) -> Any:
+        root = f"{self.TMP}/{lab_uuid}"
+        # deepest-first is encoded by reverse version sort.
+        cmd = (f"findmnt -rn -o TARGET | awk '$0==\"{root}\" || "
+               f"index($0,\"{root}/\")==1' | sort -Vr | "
+               "while IFS= read -r m; do umount -l -- \"$m\"; done")
+        return self._exec(cmd)
+
+    def remove_lab(self, code: str, lab_uuid: str) -> Any:
+        if not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE identifier")
+        return self._exec(
+            f"rm -f -- {shlex.quote(f'{self.LABS}/{code}.unl')} && "
+            f"rm -rf -- {shlex.quote(f'{self.TMP}/{lab_uuid}')}"
+        )
+
+
+class _LazyAdapter:
+    """Construct a credentialed adapter only on its first actual call."""
+    def __init__(self, factory: Callable[[], Any]):
+        self.factory, self.instance = factory, None
+
+    def __getattr__(self, name: str) -> Any:
+        if self.instance is None:
+            self.instance = self.factory()
+        return getattr(self.instance, name)
+
+
+def live_adapters(data_root: Path) -> Adapters:
+    http: ExecuteHttp | None = None
+
+    def get_http() -> ExecuteHttp:
+        nonlocal http
+        if http is None:
+            http = ExecuteHttp.from_env(CallLedger())
+        return http
+
+    def mist() -> HttpMistAdapter:
+        org = os.environ.get("MIST_ORG_ID", "").strip()
+        if not org:
+            raise ValueError("MIST_ORG_ID is required")
+        return HttpMistAdapter(get_http(), org)
+
+    return Adapters(_LazyAdapter(SshEveAdapter), _LazyAdapter(mist),
+                    _LazyAdapter(lambda: HttpOrchAdapter(get_http())),
+                    FileAppAdapter(data_root / "sites"))
+
+
+class DecommissionService:
+    def __init__(self, data_root: Path, adapters: Adapters,
+                 *, now: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep,
+                 orch_poll_interval: float = 10.0,
+                 orch_poll_budget: float = 600.0):
+        self.data_root, self.adapters = Path(data_root), adapters
+        self.now, self.sleep = now, sleep
+        self.orch_poll_interval, self.orch_poll_budget = orch_poll_interval, orch_poll_budget
+        self._previews: dict[str, dict[str, Any]] = {}
+        self._locks: dict[str, threading.Lock] = {}
+
+    @property
+    def root(self) -> Path:
+        path = self.data_root / "decommissions"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _manifest(self, code: str) -> dict[str, Any]:
+        path = self.data_root / "sites" / f"{code}.json"
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise LookupError(f"site '{code}' not found") from exc
+        return value
+
+    def _latest_build_dir(self, code: str) -> Path | None:
+        dirs = [p for p in (self.data_root / "builds").glob(f"{code}-*") if p.is_dir()]
+        return max(dirs, key=lambda p: p.name) if dirs else None
+
+    def _latest_artifact(self, code: str, name: str) -> dict[str, Any]:
+        dirs = sorted((p for p in (self.data_root / "builds").glob(f"{code}-*")
+                       if p.is_dir()), key=lambda p: p.name, reverse=True)
+        for directory in dirs:
+            value = self._load(directory / name)
+            if value:
+                return value
+        return {}
+
+    @staticmethod
+    def _load(path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _evidence(self, code: str, manifest: dict[str, Any]) -> dict[str, Any]:
+        # Explicit evidence supports migrated records.  Normal builds source
+        # the same fields from immutable execute artifacts.
+        evidence = dict(manifest.get("decommission_ownership") or {})
+        build = self._latest_build_dir(code)
+        if build:
+            identity = self._latest_artifact(code, "identity-map.json")
+            mist = self._latest_artifact(code, "mist-site-execute.json")
+            group = self._latest_artifact(code, "group-execute.json")
+            register = self._latest_artifact(code, "ecv-register-execute.json")
+            verify = self._latest_artifact(code, "verify-execute.json")
+            if identity:
+                evidence.setdefault("eve", {
+                    "lab_uuid": identity.get("lab_uuid"),
+                    "nodes": [{"id": row.get("node_id"),
+                               "name": row.get("new_name"),
+                               "uuid": row.get("new_uuid")}
+                              for row in identity.get("changes", [])
+                              if row.get("node_id")],
+                })
+            site = mist.get("site") or {}
+            assignments = mist.get("inventory") or mist.get("assignments") or {}
+            macs = sorted({str(mac) for key in ("macs", "assigned", "unassigned",
+                                                "assigned_macs")
+                           for mac in (assignments.get(key) or []) if mac})
+            if site:
+                evidence.setdefault("mist", {"site_id": site.get("site_id"),
+                                             "macs": macs})
+            grp = group.get("group") or {}
+            apps = (register.get("appliances") or verify.get("appliances") or
+                    group.get("approvals") or [])
+            convergence = {str(row.get("appliance")): row for row in
+                           (register.get("preconfig_convergence") or {}).get("appliances", [])
+                           if isinstance(row, dict)}
+            normalized_apps = []
+            for row in apps:
+                if not isinstance(row, dict):
+                    continue
+                joined = convergence.get(str(row.get("appliance"))) or {}
+                normalized_apps.append({
+                    **row,
+                    "nePk": row.get("nePk") or joined.get("nePk"),
+                    "portal_object_id": (row.get("portalObjectId") or
+                                         row.get("portal_object_id") or
+                                         row.get("approved_id") or
+                                         row.get("discovery_id") or row.get("id")),
+                })
+            if grp:
+                evidence.setdefault("orchestrator", {
+                    "group_id": grp.get("id"), "appliances": normalized_apps})
+        return evidence
+
+    def protection_rules(self, code: str, manifest: dict[str, Any]) -> list[str]:
+        """Permanent rules discoverable without contacting any plane."""
+        rules: list[str] = []
+        name = self._site_name(manifest)
+        if name in PROTECTED_NAMES:
+            rules.append(f"protected site-name rule matched: {name}")
+        evidence = self._evidence(code, manifest)
+        group = self._group_id({"id": (evidence.get("orchestrator") or {}).get("group_id")})
+        if group in PROTECTED_GROUPS:
+            rules.append(f"protected orchestrator-group rule matched: {group}")
+        return rules
+
+    @staticmethod
+    def _site_name(manifest: dict[str, Any]) -> str:
+        return str((manifest.get("site") or {}).get("name") or "")
+
+    @staticmethod
+    def _group_id(row: dict[str, Any]) -> str:
+        # Appliance rows carry BOTH nePk (the appliance id) and groupId;
+        # groupId must win or 22.NE would be misread as 22.NE.Network.
+        value = row.get("groupId") or row.get("group_id") or row.get("id") or row.get("nePk") or ""
+        text = str(value)
+        return text if text.endswith(".Network") else (f"{text}.Network" if text else "")
+
+    @staticmethod
+    def _portal_id(row: dict[str, Any]) -> str:
+        return str(row.get("portalObjectId") or row.get("portal_object_id") or
+                   row.get("approved_id") or row.get("discovery_id") or
+                   row.get("id") or "")
+
+    @staticmethod
+    def _nepk(row: dict[str, Any]) -> str:
+        return str(row.get("nePk") or row.get("ne_pk") or "")
+
+    @staticmethod
+    def _mac(row: dict[str, Any]) -> str:
+        return re.sub(r"[^0-9a-f]", "", str(row.get("mac") or "").lower())
+
+    def preview(self, code: str, *, actor: str = "unknown") -> dict[str, Any]:
+        manifest = self._manifest(code)
+        evidence = self._evidence(code, manifest)
+        name = self._site_name(manifest)
+        refusals: list[dict[str, Any]] = []
+        if name in PROTECTED_NAMES:
+            refusals.append({"plane": "all", "resource": name,
+                "reason": f"protected site-name rule matched: {name}"})
+
+        def refuse(plane: str, resource: str, reason: str) -> None:
+            refusals.append({"plane": plane, "resource": resource, "reason": reason})
+
+        # Live reads only; preview never invokes a mutating adapter method.
+        live_eve = self.adapters.eve.inspect(code)
+        ev_eve = evidence.get("eve") or {}
+        if not ev_eve.get("lab_uuid"):
+            refuse("eve", code, "unproven ownership: recorded lab uuid is missing")
+        elif live_eve and str(live_eve.get("lab_uuid")) != str(ev_eve["lab_uuid"]):
+            refuse("eve", code, "unproven ownership: live lab uuid disagrees with the build record")
+        recorded_nodes = {str(n.get("id")): n for n in ev_eve.get("nodes", [])}
+        for node in (live_eve or {}).get("nodes", []):
+            expected = recorded_nodes.get(str(node.get("id")))
+            if (not expected or str(expected.get("name") or "") != str(node.get("name") or "")
+                    or (expected.get("uuid") and
+                        str(expected.get("uuid")) != str(node.get("uuid")))):
+                refuse("eve", str(node.get("name") or node.get("id")),
+                       "unproven ownership: node id/uuid is missing or mismatched")
+
+        sites, inventory = self.adapters.mist.sites(), self.adapters.mist.inventory()
+        ev_mist = evidence.get("mist") or {}
+        site_id = str(ev_mist.get("site_id") or "")
+        live_site = next((r for r in sites if str(r.get("id")) == site_id), None)
+        if not site_id:
+            refuse("mist", name, "unproven ownership: recorded Mist site id is missing")
+        elif live_site and str(live_site.get("name") or "") != name:
+            refuse("mist", site_id, "unproven ownership: live Mist site name disagrees")
+        elif site_id and live_site is None and any(
+                str(r.get("name") or "") == name for r in sites):
+            refuse("mist", name,
+                   "unproven ownership: live Mist site name exists under a different id")
+        macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower()) for m in ev_mist.get("macs", []) if m})
+        if not macs:
+            refuse("mist", site_id or name, "unproven ownership: recorded device MACs are missing")
+        for mac in macs:
+            row = next((r for r in inventory if self._mac(r) == mac), None)
+            if row and str(row.get("site_id") or "") not in ("", site_id):
+                refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
+
+        appliances, groups = self.adapters.orchestrator.appliances(), self.adapters.orchestrator.groups()
+        ev_orch = evidence.get("orchestrator") or {}
+        group_id = self._group_id({"id": ev_orch.get("group_id")})
+        if group_id in PROTECTED_GROUPS:
+            refuse("orchestrator", group_id,
+                   f"protected orchestrator-group rule matched: {group_id}")
+        if not group_id:
+            refuse("orchestrator", name, "unproven ownership: recorded group id is missing")
+        recorded_apps = []
+        for item in ev_orch.get("appliances", []):
+            if not isinstance(item, dict):
+                continue
+            portal = self._portal_id(item)
+            nepk = self._nepk(item)
+            if not portal or not nepk:
+                refuse("orchestrator", str(item.get("name") or "appliance"),
+                       "unproven ownership: portal object id or nePk is missing")
+                continue
+            live = next((r for r in appliances if self._portal_id(r) == portal), None)
+            if live and (self._nepk(live) != nepk or self._group_id(live) != group_id):
+                refuse("orchestrator", portal,
+                       "unproven ownership: live nePk/group disagrees with build record")
+            recorded_apps.append({"name": item.get("name") or item.get("appliance"),
+                                  "nePk": nepk, "portal_object_id": portal,
+                                  "group_id": group_id})
+        if not recorded_apps:
+            refuse("orchestrator", group_id or name,
+                   "unproven ownership: recorded appliance ids are missing")
+        members = [r for r in appliances if self._group_id(r) == group_id]
+        owned_ids = {r["portal_object_id"] for r in recorded_apps}
+        foreign = [r for r in members if self._portal_id(r) not in owned_ids]
+        if foreign:
+            refuse("orchestrator", group_id,
+                   "shared group: live group contains appliances not recorded for this site")
+
+        result = {
+            "code": code, "site_name": name, "generated_at": utcnow(),
+            "expires_in_seconds": PREVIEW_TTL_SECONDS,
+            "planes": {
+                "eve": {"lab_file": (live_eve or {}).get("file", f"/opt/unetlab/labs/Lab/{code}.unl"),
+                        "lab_uuid": ev_eve.get("lab_uuid"),
+                        "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
+                        "present": live_eve is not None},
+                "mist": {"site": live_site or {"id": site_id, "name": name},
+                         "macs": macs, "present": live_site is not None},
+                "orchestrator": {"group_id": group_id,
+                                 "group_present": any(self._group_id(r) == group_id for r in groups),
+                                 "appliances": recorded_apps},
+                "site_builder": {"code": code, "present": self.adapters.app.exists(code)},
+            },
+            "refusals": refusals,
+        }
+        self._previews[code] = {"at": self.now(), "preview": result, "actor": actor}
+        self._append_global({"event": "preview", "at": utcnow(), "actor": actor,
+                             "code": code, "preview": result})
+        return result
+
+    def _append_global(self, event: dict[str, Any]) -> None:
+        path = self.root / "history.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_jsonable(event), sort_keys=True) + "\n")
+
+    def _append(self, job: dict[str, Any], event: str, **detail: Any) -> None:
+        row = {"event": event, "at": utcnow(), **detail}
+        with (Path(job["audit_path"])).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_jsonable(row), sort_keys=True) + "\n")
+        job.setdefault("events", []).append(_jsonable(row))
+        self._save(job)
+
+    def _save(self, job: dict[str, Any]) -> None:
+        path = Path(job["job_dir"]) / "teardown.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def start(self, code: str, confirm_code: str, *, actor: str,
+              background: bool = True) -> dict[str, Any]:
+        if confirm_code != code:
+            raise PermissionError("confirm_code must exactly match the site code")
+        cached = self._previews.get(code)
+        if not cached or self.now() - float(cached["at"]) > PREVIEW_TTL_SECONDS:
+            raise PermissionError("a preview generated in this process within the last 10 minutes is required")
+        preview = cached["preview"]
+        if preview["refusals"]:
+            reasons = "; ".join(r["reason"] for r in preview["refusals"])
+            raise PermissionError(f"decommission refused: {reasons}")
+        existing = self._latest_job(code)
+        if existing and existing.get("status") != "done":
+            job = existing
+            job["resumed_at"] = utcnow()
+        else:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            job_id = f"{code}-{stamp}-{uuid.uuid4().hex[:8]}"
+            job_dir = self.root / job_id
+            job_dir.mkdir(parents=True, exist_ok=False)
+            job = {"job_id": job_id, "code": code, "site_name": preview["site_name"],
+                   "status": "running", "created_at": utcnow(), "updated_at": utcnow(),
+                   "actor": actor, "job_dir": str(job_dir),
+                   "audit_path": str(job_dir / "audit.jsonl"), "preview": preview,
+                   "planes": {p: {"state": "pending", "attempts": 0,
+                                   "before_count": None, "after_count": None}
+                              for p in PLANE_ORDER}, "events": []}
+            self._save(job)
+        # The job-local audit begins with the exact preview that authorized
+        # it.  Neither this record nor later call records is ever rewritten.
+        self._append(job, "preview", actor=cached.get("actor", "unknown"),
+                     preview=preview)
+        self._append(job, "confirmation", actor=actor, confirm_code=confirm_code)
+        if background:
+            thread = threading.Thread(target=self.run, args=(job["job_id"],), daemon=True)
+            thread.start()
+        return self.view(job["job_id"]) or job
+
+    def _latest_job(self, code: str) -> dict[str, Any] | None:
+        jobs = [self._load(p) for p in self.root.glob(f"{code}-*/teardown.json")]
+        jobs = [j for j in jobs if j]
+        return max(jobs, key=lambda j: str(j.get("created_at"))) if jobs else None
+
+    def view(self, job_id: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", job_id or ""):
+            return None
+        data = self._load(self.root / job_id / "teardown.json")
+        return data or None
+
+    def list(self) -> list[dict[str, Any]]:
+        jobs = [self._load(p) for p in self.root.glob("*/teardown.json")]
+        return sorted((j for j in jobs if j), key=lambda j: str(j.get("created_at")), reverse=True)
+
+    def _call(self, job: dict[str, Any], plane: str, operation: str,
+              fn: Callable[..., Any], *args: Any) -> Any:
+        started = utcnow()
+        try:
+            response = fn(*args)
+        except Exception as exc:
+            self._append(job, "call", plane=plane, operation=operation,
+                         started_at=started, ok=False, response=scrub(str(exc)))
+            raise
+        self._append(job, "call", plane=plane, operation=operation,
+                     started_at=started, ok=True, response=_jsonable(response))
+        return response
+
+    def run(self, job_id: str) -> None:
+        lock = self._locks.setdefault(job_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            job = self.view(job_id)
+            if not job:
+                return
+            for plane in PLANE_ORDER:
+                state = job["planes"][plane]
+                # Done is not trusted blindly: verify it again on resume.
+                if state["state"] == "done" and self._verify(job, plane):
+                    self._append(job, "reverify", plane=plane, satisfied=True)
+                    continue
+                state["state"], state["attempts"] = "running", state["attempts"] + 1
+                state["started_at"] = utcnow()
+                self._save(job)
+                try:
+                    self._execute_plane(job, plane)
+                    if not self._verify(job, plane):
+                        raise RuntimeError(f"{plane} post-condition was not observed")
+                except Exception as exc:  # noqa: BLE001 - persist and stop
+                    state["state"], state["error"] = "failed", scrub(str(exc))
+                    state["finished_at"] = utcnow()
+                    job["status"], job["updated_at"] = "failed", utcnow()
+                    self._append(job, "plane_failed", plane=plane, error=state["error"])
+                    return
+                state["state"], state["finished_at"] = "done", utcnow()
+                self._append(job, "plane_done", plane=plane,
+                             before_count=state.get("before_count"),
+                             after_count=state.get("after_count"))
+            job["status"], job["updated_at"], job["final_verification"] = "done", utcnow(), True
+            self._append(job, "final_verification", ok=True,
+                         planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
+        finally:
+            lock.release()
+
+    def _execute_plane(self, job: dict[str, Any], plane: str) -> None:
+        preview, state = job["preview"], job["planes"][plane]
+        code = job["code"]
+        if plane == "eve":
+            target = preview["planes"][plane]
+            if (not _SAFE_ID.fullmatch(code) or
+                    not _SAFE_ID.fullmatch(str(target.get("lab_uuid") or ""))):
+                raise ValueError("unsafe or missing recorded EVE identity")
+            live = self._call(job, plane, "read-lab-before",
+                              self.adapters.eve.inspect, code)
+            state["before_count"] = int(live is not None)
+            if live is None:
+                return
+            nodes = [str(n.get("name")) for n in target["nodes"] if n.get("name")]
+            self._call(job, plane, "kill-node-processes", self.adapters.eve.kill_node_processes,
+                       str(target["lab_uuid"]), nodes)
+            self._call(job, plane, "unmount-deepest-first", self.adapters.eve.unmount_lab,
+                       str(target["lab_uuid"]))
+            self._call(job, plane, "remove-lab-and-tmp", self.adapters.eve.remove_lab,
+                       code, str(target["lab_uuid"]))
+        elif plane == "mist":
+            target = preview["planes"][plane]
+            site_id, macs = str(target["site"].get("id") or ""), list(target["macs"])
+            sites = self._call(job, plane, "read-sites-before", self.adapters.mist.sites)
+            inv = self._call(job, plane, "read-inventory-before", self.adapters.mist.inventory)
+            bound = [r for r in inv if self._mac(r) in set(macs) and str(r.get("site_id") or "") == site_id]
+            state["before_count"] = len(bound) + sum(str(r.get("id")) == site_id for r in sites)
+            if bound:
+                self._call(job, plane, "inventory-unassign", self.adapters.mist.unassign, site_id, macs)
+                inv = self._call(job, plane, "verify-unassign", self.adapters.mist.inventory)
+                if any(self._mac(r) in set(macs) and str(r.get("site_id") or "") == site_id for r in inv):
+                    raise RuntimeError("Mist MACs still carry the site binding after unassign")
+            sites = self._call(job, plane, "read-sites-before-delete", self.adapters.mist.sites)
+            if any(str(r.get("id")) == site_id for r in sites):
+                self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)
+        elif plane == "orchestrator":
+            target = preview["planes"][plane]
+            ids = {a["portal_object_id"] for a in target["appliances"]}
+            rows = self._call(job, plane, "read-appliances-before",
+                              self.adapters.orchestrator.appliances)
+            present = [r for r in rows if self._portal_id(r) in ids]
+            groups = self._call(job, plane, "read-groups-before",
+                                self.adapters.orchestrator.groups)
+            state["before_count"] = len(present) + int(any(self._group_id(g) == target["group_id"] for g in groups))
+            for row in present:
+                self._call(job, plane, "delete-appliance", self.adapters.orchestrator.delete_appliance,
+                           self._portal_id(row))
+            deadline = self.now() + self.orch_poll_budget
+            while True:
+                rows = self._call(job, plane, "poll-appliances",
+                                  self.adapters.orchestrator.appliances)
+                remaining = [r for r in rows if self._portal_id(r) in ids]
+                self._append(job, "poll", plane=plane, operation="queue-drain",
+                             remaining=len(remaining))
+                if not remaining:
+                    break
+                if self.now() >= deadline:
+                    raise RuntimeError("orchestrator appliance delete queue did not drain")
+                self.sleep(self.orch_poll_interval)
+            groups = self._call(job, plane, "read-groups-before-delete",
+                                self.adapters.orchestrator.groups)
+            if any(self._group_id(g) == target["group_id"] for g in groups):
+                self._call(job, plane, "delete-group", self.adapters.orchestrator.delete_group,
+                           target["group_id"])
+        else:
+            present = self._call(job, plane, "read-record-before",
+                                 self.adapters.app.exists, code)
+            state["before_count"] = int(present)
+            if present:
+                self._call(job, plane, "delete-record", self.adapters.app.delete, code)
+
+    def _verify(self, job: dict[str, Any], plane: str) -> bool:
+        target, code = job["preview"]["planes"][plane], job["code"]
+        if plane == "eve":
+            ok = self._call(job, plane, "verify-lab-absent",
+                            self.adapters.eve.inspect, code) is None
+            count = int(not ok)
+        elif plane == "mist":
+            site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
+            sites = self._call(job, plane, "verify-site-absent", self.adapters.mist.sites)
+            inv = self._call(job, plane, "verify-macs-unbound", self.adapters.mist.inventory)
+            ok = (not any(str(r.get("id")) == site_id for r in sites) and
+                  not any(self._mac(r) in macs and str(r.get("site_id") or "") == site_id for r in inv))
+            count = sum(str(r.get("id")) == site_id for r in sites) + sum(
+                self._mac(r) in macs and str(r.get("site_id") or "") == site_id for r in inv)
+        elif plane == "orchestrator":
+            ids = {a["portal_object_id"] for a in target["appliances"]}
+            apps = self._call(job, plane, "verify-appliances-absent",
+                              self.adapters.orchestrator.appliances)
+            groups = self._call(job, plane, "verify-group-absent",
+                                self.adapters.orchestrator.groups)
+            count = sum(self._portal_id(r) in ids for r in apps) + sum(
+                self._group_id(g) == target["group_id"] for g in groups)
+            ok = count == 0
+        else:
+            present = self._call(job, plane, "verify-record-absent",
+                                 self.adapters.app.exists, code)
+            ok, count = not present, int(present)
+        job["planes"][plane]["after_count"] = count
+        self._append(job, "verification", plane=plane, ok=ok, after_count=count)
+        return ok

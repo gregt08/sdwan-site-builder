@@ -15,11 +15,12 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import builds, geocode, geocode
+from . import decommission
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
     DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
@@ -40,6 +41,21 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # reject requests over 2 MB
 #: Live option service (issues #16-#18).  Tests swap this module global for
 #: a service built from stub fetchers — the real adapters never run in CI.
 OPTIONS: OptionsService = SERVICE
+
+# Injectable service seam.  Production construction is lazy so importing the
+# app (including every unit test) never opens a live EVE/API connection.
+DECOMMISSION_SERVICE: decommission.DecommissionService | None = None
+_DECOMMISSION_DATA_ROOT: Path | None = None
+
+
+def _decommission_service() -> decommission.DecommissionService:
+    global DECOMMISSION_SERVICE, _DECOMMISSION_DATA_ROOT
+    root = data_dir()
+    if DECOMMISSION_SERVICE is None or _DECOMMISSION_DATA_ROOT != root:
+        DECOMMISSION_SERVICE = decommission.DecommissionService(
+            root, decommission.live_adapters(root))
+        _DECOMMISSION_DATA_ROOT = root
+    return DECOMMISSION_SERVICE
 
 
 def data_dir() -> Path:
@@ -427,7 +443,11 @@ def api_list_sites() -> dict[str, Any]:
         manifest = _read_manifest(path)
         if manifest is None:
             continue
-        rows.append(summarize(manifest))
+        row = summarize(manifest)
+        code = str(row.get("code") or "")
+        row["decommission_protection"] = (
+            _decommission_service().protection_rules(code, manifest))
+        rows.append(row)
     rows.sort(key=lambda r: str(r.get("code") or ""))
     return {"sites": rows}
 
@@ -451,6 +471,78 @@ def api_delete_site(code: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
     path.unlink()
     return {"deleted": code, "status": "removed"}
+
+
+# ------------------------------------------------------ safe decommissioning
+class DecommissionRequest(BaseModel):
+    """Explicit typed confirmation for a previously previewed site."""
+
+    confirm_code: str = Field(min_length=1, max_length=16)
+
+
+def _actor(request: Request) -> str:
+    """Best available audit identity without inventing authentication."""
+    header = (request.headers.get("x-authenticated-user") or
+              request.headers.get("x-forwarded-user") or "").strip()
+    if header:
+        return header[:200]
+    return request.client.host if request.client else "unknown"
+
+
+@app.get("/api/sites/{code}/decommission/preview")
+def api_decommission_preview(code: str, request: Request) -> Any:
+    """Read-only dependency/ownership preview; no plane is mutated."""
+    if not CODE_RE.fullmatch(code or ""):
+        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    try:
+        return _decommission_service().preview(code, actor=_actor(request))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except Exception as exc:  # config/upstream read failure is never absence
+        raise HTTPException(status_code=503,
+                            detail=builds.scrub(str(exc))) from None
+
+
+@app.post("/api/sites/{code}/decommission", status_code=202)
+def api_decommission_start(code: str, payload: DecommissionRequest,
+                           request: Request) -> Any:
+    """Start or resume the EVE→Mist→Orchestrator→record teardown."""
+    if not CODE_RE.fullmatch(code or ""):
+        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    try:
+        return _decommission_service().start(
+            code, payload.confirm_code, actor=_actor(request))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(status_code=503,
+                            detail=builds.scrub(str(exc))) from None
+
+
+@app.get("/api/decommissions")
+def api_decommission_list() -> dict[str, Any]:
+    """Retained, read-only audit job index (newest first)."""
+    try:
+        return {"jobs": _decommission_service().list()}
+    except Exception as exc:
+        raise HTTPException(status_code=503,
+                            detail=builds.scrub(str(exc))) from None
+
+
+@app.get("/api/decommission/{job_id}")
+def api_decommission_status(job_id: str) -> Any:
+    """Read-only resumable job state, events and final verification."""
+    try:
+        view = _decommission_service().view(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503,
+                            detail=builds.scrub(str(exc))) from None
+    if view is None:
+        raise HTTPException(status_code=404,
+                            detail=f"decommission job '{job_id}' not found")
+    return view
 
 
 # ------------------------------------------------------------- site builds (#31)
