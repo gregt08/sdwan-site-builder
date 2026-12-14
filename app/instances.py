@@ -65,11 +65,23 @@ def create_instance(data_root: Path | str, code: str, *,
 
 def ensure_instance(data_root: Path | str, code: str, *,
                     existing_manifest: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return the existing identity, or seed one from the prior manifest."""
+    """Return the existing identity, or seed one from the prior manifest.
+
+    For a pre-sidecar record the seed reuses the legacy fallback identity
+    (``legacy-utc:<prior generated_utc>``) rather than a fresh UUID, so
+    builds that already recorded that fallback keep matching this site
+    instance and their artifacts stay within the decommission boundary.
+    """
     current = read_instance(data_root, code)
     if current is not None:
         return current
     raw = (existing_manifest or {}).get("generated_utc")
+    legacy = legacy_instance_id(raw)
+    if legacy is not None:
+        return _write_instance(data_root, code, {
+            "instance_id": legacy,
+            "created_utc": str(raw),
+        })
     return create_instance(data_root, code,
                            created_utc=raw if isinstance(raw, str) else None)
 

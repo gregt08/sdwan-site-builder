@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import base64
+import time
 from pathlib import Path
 
 import pytest
@@ -2239,4 +2240,77 @@ def test_saved_site_edit_preserves_instance_and_recreation_excludes_old(
         assert recreated["planes"]["mist"]["macs"] == []
         assert any("live Mist site 'Riverbend' exists without build evidence"
                    in reason for reason in reasons), reasons
+    builds._BUILDS.clear()
+
+
+def test_presidecar_build_survives_first_edit(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch):
+    """A pre-sidecar site's legacy identity survives the first edit.
+
+    Regression for the Codex P2 finding on PR #243: a build started before
+    any save/edit seeds its registry record with the legacy fallback
+    identity (``legacy-utc:<generated_utc>``); the first subsequent edit
+    must seed the sidecar with that same identity, not a fresh UUID, or
+    the build's artifacts fall outside the instance boundary and the
+    live resources cannot be decommissioned.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app import builds, instances
+
+    class DummyThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(builds.threading, "Thread", DummyThread)
+    builds._BUILDS.clear()
+
+    with TestClient(main.app) as client:
+        assert client.post("/api/sites", json={
+            "sites": [_api_site_payload()]}).status_code == 200
+        # Simulate a pre-upgrade record: the manifest predates sidecars.
+        sidecar = tmp_path / "sites" / ".instances" / "RVB1.json"
+        assert sidecar.is_file()
+        sidecar.unlink()
+        manifest = json.loads(
+            (tmp_path / "sites" / "RVB1.json").read_text())
+        legacy_id = f"legacy-utc:{manifest['generated_utc']}"
+
+        first = client.post("/api/build", json={"code": "RVB1"})
+        assert first.status_code == 200, first.text
+        first_record = json.loads(
+            (tmp_path / "builds" / f"{first.json()['build_id']}.json").read_text())
+        assert first_record.get("site_instance_id") == legacy_id
+        assert instances.read_instance(tmp_path, "RVB1") is None
+
+        edit = client.put("/api/sites/RVB1", json={
+            "sites": [_api_site_payload(notes="first edit")]})
+        assert edit.status_code == 200, edit.text
+        seeded = instances.read_instance(tmp_path, "RVB1")
+        assert seeded is not None
+        assert seeded["instance_id"] == legacy_id
+
+        builds._BUILDS[first.json()["build_id"]]["status"] = "ok"
+        # Distinct second-precision out_dir stamps: a same-second second
+        # build would collide with the first build's directory.
+        time.sleep(1.2)
+        second = client.post("/api/build", json={"code": "RVB1"})
+        assert second.status_code == 200, second.text
+        second_record = json.loads(
+            (tmp_path / "builds" / f"{second.json()['build_id']}.json").read_text())
+        assert second_record.get("site_instance_id") == legacy_id
+
+        out_dir = Path(first_record["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "mist-site-execute.json").write_text(json.dumps({
+            "site": {"name": "Riverbend", "site_id": "mist-site"},
+            "inventory": {"site_id": "mist-site",
+                          "assigned_macs": ["aabbccddee01"]},
+        }))
+        service = _decommission_service_for(tmp_path, [])
+        after = service.preview("RVB1")
+        assert after["refusals"] == [], after["refusals"]
+        assert after["planes"]["mist"]["macs"] == ["aabbccddee01"]
     builds._BUILDS.clear()
