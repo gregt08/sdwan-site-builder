@@ -139,13 +139,8 @@ class HttpMistAdapter:
             json={"op": "unassign", "site_id": site_id, "macs": macs})
 
     def delete_site(self, site_id: str) -> Any:
-        try:
-            return self.http.call("decommission", "mist", "DELETE",
-                                  f"/sites/{site_id}")
-        except HttpError as exc:
-            if exc.status == 404:
-                return {"status": 404, "satisfied": "already absent"}
-            raise
+        return self.http.call("decommission", "mist", "DELETE",
+                              f"/sites/{site_id}")
 
 
 class HttpOrchAdapter:
@@ -154,7 +149,7 @@ class HttpOrchAdapter:
 
     def appliances(self) -> list[dict[str, Any]]:
         return _rows(self.http.call("decommission", "orch", "GET",
-                    "/gms/appliance"), ("appliances", "data", "rows"))
+                    "/appliance"), ("appliances", "data", "rows"))
 
     def groups(self) -> list[dict[str, Any]]:
         return _rows(self.http.call("decommission", "orch", "GET",
@@ -163,11 +158,14 @@ class HttpOrchAdapter:
     def delete_appliance(self, portal_object_id: str) -> Any:
         try:
             return self.http.call("decommission", "orch", "DELETE",
-                "/gms/appliance/discovered/delete",
+                "/appliance/discovered/delete",
                 params={"portalObjectId": portal_object_id})
         except HttpError as exc:
-            if exc.status == 404:
-                return {"status": 404, "satisfied": "already absent"}
+            # The correct route reports an already-absent discovered
+            # appliance as an application error. A status alone (especially
+            # a route-level 404) proves nothing and must remain a failure.
+            if "discovered appliance not found in the database" in exc.snippet.lower():
+                return {"status": exc.status, "satisfied": "already absent"}
             raise
 
     def delete_group(self, group_id: str) -> Any:
@@ -175,8 +173,16 @@ class HttpOrchAdapter:
             return self.http.call("decommission", "orch", "DELETE",
                 "/gms/group", params={"id": group_id})
         except HttpError as exc:
-            if exc.status == 404:
-                return {"status": 404, "satisfied": "already absent"}
+            # Match the application's resource-specific response, including
+            # the requested key. A bare route 404 is not absence evidence.
+            absent = re.search(
+                rf"gms group with key:\s*{re.escape(group_id)}\s+"
+                r"not found in database\.?\s*$",
+                exc.snippet,
+                flags=re.IGNORECASE,
+            )
+            if absent:
+                return {"status": exc.status, "satisfied": "already absent"}
             raise
 
 
@@ -419,10 +425,23 @@ class DecommissionService:
         def refuse(plane: str, resource: str, reason: str) -> None:
             refusals.append({"plane": plane, "resource": resource, "reason": reason})
 
+        unreadable: dict[str, str] = {}
+
+        def read(plane: str, resource: str, fn: Callable[..., Any], *args: Any) -> Any:
+            try:
+                return fn(*args)
+            except Exception as exc:  # noqa: BLE001 - preview degrades per plane
+                error = scrub(str(exc))
+                unreadable.setdefault(plane, error)
+                refuse(plane, resource, f"unreadable: {error}")
+                return None
+
         # Live reads only; preview never invokes a mutating adapter method.
-        live_eve = self.adapters.eve.inspect(code)
+        live_eve = read("eve", code, self.adapters.eve.inspect, code)
         ev_eve = evidence.get("eve") or {}
-        if not ev_eve.get("lab_uuid"):
+        if "eve" in unreadable:
+            pass
+        elif not ev_eve.get("lab_uuid"):
             refuse("eve", code, "unproven ownership: recorded lab uuid is missing")
         elif live_eve and str(live_eve.get("lab_uuid")) != str(ev_eve["lab_uuid"]):
             refuse("eve", code, "unproven ownership: live lab uuid disagrees with the build record")
@@ -435,11 +454,16 @@ class DecommissionService:
                 refuse("eve", str(node.get("name") or node.get("id")),
                        "unproven ownership: node id/uuid is missing or mismatched")
 
-        sites, inventory = self.adapters.mist.sites(), self.adapters.mist.inventory()
+        sites = read("mist", name, self.adapters.mist.sites)
+        inventory = read("mist", name, self.adapters.mist.inventory)
+        sites = sites if isinstance(sites, list) else []
+        inventory = inventory if isinstance(inventory, list) else []
         ev_mist = evidence.get("mist") or {}
         site_id = str(ev_mist.get("site_id") or "")
         live_site = next((r for r in sites if str(r.get("id")) == site_id), None)
-        if not site_id:
+        if "mist" in unreadable:
+            pass
+        elif not site_id:
             refuse("mist", name, "unproven ownership: recorded Mist site id is missing")
         elif live_site and str(live_site.get("name") or "") != name:
             refuse("mist", site_id, "unproven ownership: live Mist site name disagrees")
@@ -450,12 +474,15 @@ class DecommissionService:
         macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower()) for m in ev_mist.get("macs", []) if m})
         if not macs:
             refuse("mist", site_id or name, "unproven ownership: recorded device MACs are missing")
-        for mac in macs:
+        for mac in macs if "mist" not in unreadable else []:
             row = next((r for r in inventory if self._mac(r) == mac), None)
             if row and str(row.get("site_id") or "") not in ("", site_id):
                 refuse("mist", mac, "unproven ownership: inventory site binding disagrees")
 
-        appliances, groups = self.adapters.orchestrator.appliances(), self.adapters.orchestrator.groups()
+        appliances = read("orchestrator", name, self.adapters.orchestrator.appliances)
+        groups = read("orchestrator", name, self.adapters.orchestrator.groups)
+        appliances = appliances if isinstance(appliances, list) else []
+        groups = groups if isinstance(groups, list) else []
         ev_orch = evidence.get("orchestrator") or {}
         group_id = self._group_id({"id": ev_orch.get("group_id")})
         if group_id in PROTECTED_GROUPS:
@@ -486,9 +513,14 @@ class DecommissionService:
         members = [r for r in appliances if self._group_id(r) == group_id]
         owned_ids = {r["portal_object_id"] for r in recorded_apps}
         foreign = [r for r in members if self._portal_id(r) not in owned_ids]
-        if foreign:
+        if foreign and "orchestrator" not in unreadable:
             refuse("orchestrator", group_id,
                    "shared group: live group contains appliances not recorded for this site")
+
+        app_present = read("site_builder", code, self.adapters.app.exists, code)
+
+        def plane_status(plane: str) -> str:
+            return "unreadable" if plane in unreadable else "readable"
 
         result = {
             "code": code, "site_name": name, "generated_at": utcnow(),
@@ -497,13 +529,17 @@ class DecommissionService:
                 "eve": {"lab_file": (live_eve or {}).get("file", f"/opt/unetlab/labs/Lab/{code}.unl"),
                         "lab_uuid": ev_eve.get("lab_uuid"),
                         "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
-                        "present": live_eve is not None},
+                        "present": live_eve is not None,
+                        "status": plane_status("eve")},
                 "mist": {"site": live_site or {"id": site_id, "name": name},
-                         "macs": macs, "present": live_site is not None},
+                         "macs": macs, "present": live_site is not None,
+                         "status": plane_status("mist")},
                 "orchestrator": {"group_id": group_id,
                                  "group_present": any(self._group_id(r) == group_id for r in groups),
-                                 "appliances": recorded_apps},
-                "site_builder": {"code": code, "present": self.adapters.app.exists(code)},
+                                 "appliances": recorded_apps,
+                                 "status": plane_status("orchestrator")},
+                "site_builder": {"code": code, "present": bool(app_present),
+                                 "status": plane_status("site_builder")},
             },
             "refusals": refusals,
         }

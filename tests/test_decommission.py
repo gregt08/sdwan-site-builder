@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.decommission import Adapters, DecommissionService
+from app.decommission import Adapters, DecommissionService, HttpOrchAdapter
 from app import main
+from pipeline.http import HttpError, NotFound
 
 
 class Eve:
@@ -89,6 +90,21 @@ class App:
     def __init__(self, log): self.log, self.present = log, True
     def exists(self, code): self.log.append("app.read"); return self.present
     def delete(self, code): self.log.append("app.delete"); self.present = False; return {"ok": True}
+
+
+class RecordingHttp:
+    def __init__(self, *, error=None):
+        self.calls = []
+        self.error = error
+
+    def call(self, stage, provider, method, path, *, params=None, **kwargs):
+        query = ""
+        if params:
+            query = "?" + "&".join(f"{key}={value}" for key, value in params.items())
+        self.calls.append((method, path + query))
+        if self.error:
+            raise self.error
+        return []
 
 
 def ownership(group="22.Network"):
@@ -213,6 +229,96 @@ def test_preview_read_only_and_expiry_blocks_execution(tmp_path):
     now[0] += 601
     with pytest.raises(PermissionError, match="10 minutes"):
         service.start("TST1", "TST1", actor="tester", background=False)
+
+
+def test_orchestrator_adapter_uses_exact_appliance_and_group_paths():
+    http = RecordingHttp()
+    adapter = HttpOrchAdapter(http)
+
+    adapter.appliances()
+    adapter.delete_appliance("portal-1")
+    adapter.groups()
+    adapter.delete_group("22.Network")
+
+    assert http.calls == [
+        ("GET", "/appliance"),
+        ("DELETE", "/appliance/discovered/delete?portalObjectId=portal-1"),
+        ("GET", "/gms/group"),
+        ("DELETE", "/gms/group?id=22.Network"),
+    ]
+
+
+def test_orchestrator_delete_route_404_raises():
+    error = NotFound(404, "DELETE", "https://orch/gms/rest/bad-route", "HTTP 404 Not Found")
+    adapter = HttpOrchAdapter(RecordingHttp(error=error))
+
+    with pytest.raises(NotFound) as raised:
+        adapter.delete_appliance("portal-1")
+
+    assert raised.value.url == "https://orch/gms/rest/bad-route"
+
+
+def test_orchestrator_delete_explicit_application_not_found_is_satisfied():
+    error = HttpError(400, "DELETE", "https://orch/gms/rest/appliance/discovered/delete",
+                      "Discovered Appliance not found in the database.")
+    adapter = HttpOrchAdapter(RecordingHttp(error=error))
+
+    assert adapter.delete_appliance("portal-1") == {
+        "status": 400, "satisfied": "already absent",
+    }
+
+
+def test_orchestrator_group_delete_application_not_found_is_satisfied():
+    error = NotFound(404, "DELETE", "https://orch/gms/rest/gms/group?id=22.Network",
+                     "GMS Group with key: 22.Network not found in database.")
+    adapter = HttpOrchAdapter(RecordingHttp(error=error))
+
+    assert adapter.delete_group("22.Network") == {
+        "status": 404, "satisfied": "already absent",
+    }
+
+
+def test_orchestrator_group_delete_bare_route_404_raises():
+    error = NotFound(404, "DELETE", "https://orch/gms/rest/wrong-group-route",
+                     "HTTP 404 Not Found")
+    adapter = HttpOrchAdapter(RecordingHttp(error=error))
+
+    with pytest.raises(NotFound) as raised:
+        adapter.delete_group("22.Network")
+
+    assert raised.value.url == "https://orch/gms/rest/wrong-group-route"
+
+
+def test_api_preview_degrades_when_orchestrator_read_fails(monkeypatch, tmp_path):
+    service, log, *_ = make(tmp_path, evidence=ownership())
+
+    def fail_appliances():
+        log.append("orch.read-appliances")
+        raise RuntimeError("GET https://orch/gms/rest/appliance -> HTTP 503: unavailable")
+
+    service.adapters.orchestrator.appliances = fail_appliances
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+
+    response = TestClient(main.app).get("/api/sites/TST1/decommission/preview")
+
+    assert response.status_code == 200
+    preview = response.json()
+    assert preview["planes"]["orchestrator"]["status"] == "unreadable"
+    assert any(r["plane"] == "orchestrator" and "HTTP 503" in r["reason"]
+               for r in preview["refusals"])
+    assert not any("delete" in call or call in ("eve.kill", "eve.remove", "mist.unassign",
+                                                 "app.delete") for call in log)
+
+
+def test_happy_preview_has_zero_mutating_calls_on_all_planes(tmp_path):
+    service, log, *_ = make(tmp_path, evidence=ownership())
+
+    preview = service.preview("TST1")
+
+    assert preview["refusals"] == []
+    assert {plane["status"] for plane in preview["planes"].values()} == {"readable"}
+    assert not any("delete" in call or call in ("eve.kill", "eve.unmount", "eve.remove",
+                                                 "mist.unassign", "app.delete") for call in log)
 
 
 def test_confirmation_wrong_code_and_no_fresh_preview(tmp_path):
