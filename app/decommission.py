@@ -55,8 +55,9 @@ def _jsonable(value: Any) -> Any:
 
 class EveAdapter(Protocol):
     def inspect(self, code: str) -> dict[str, Any] | None: ...
-    def process_survivors(self, lab_stem: str) -> list[dict[str, Any]]: ...
-    def stop_node_process(self, node_name: str) -> Any: ...
+    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]: ...
+    def stop_node_process(self, pid: int) -> Any: ...
+    def mounts(self, lab_uuid: str) -> list[str]: ...
     def unmount_lab(self, lab_uuid: str) -> Any: ...
     def remove_lab(self, code: str, lab_uuid: str) -> Any: ...
     def remove_runtime(self, lab_uuid: str) -> Any: ...
@@ -235,45 +236,58 @@ class SshEveAdapter:
                 "nodes": [{"id": n.get("id"), "name": n.get("name"),
                            "uuid": n.get("uuid")} for n in root.iter("node")]}
 
-    def process_survivors(self, lab_stem: str) -> list[dict[str, Any]]:
-        if not _SAFE_ID.fullmatch(lab_stem):
-            raise ValueError("unsafe EVE lab stem")
+    def process_survivors(self, lab_stem: str, lab_uuid: str) -> list[dict[str, Any]]:
+        if not _SAFE_ID.fullmatch(lab_stem) or not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab identity")
+        root = f"{self.TMP}/{lab_uuid}"
         script = (
-            "for p in /proc/[0-9]*/cmdline; do "
+            "matched=' '; wrappers=' '; for p in /proc/[0-9]*/cmdline; do "
             "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
-            f"case \"$c\" in *qemu_wrapper*\" -t {lab_stem}-\"*) ;; *) continue;; esac; "
             "pid=${p#/proc/}; pid=${pid%/cmdline}; "
-            "set -- $c; n=; while [ $# -gt 1 ]; do [ \"$1\" = -t ] && { n=$2; break; }; shift; done; "
+            f"case \"$c\" in *qemu_wrapper*\" -t {lab_stem}-\"*) matched=\"$matched$pid \"; wrappers=\"$wrappers$pid \";; esac; "
+            "case \"$c\" in *qemu-system*|*'/qemu '*|qemu\\ *) cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; cwd=${cwd% (deleted)}; "
+            f"case \"$cwd\" in {root}|{root}/*) matched=\"$matched$pid \";; esac;; esac; done; "
+            "parents=$wrappers; while [ \"$parents\" != ' ' ]; do next=' '; for d in /proc/[0-9]*; do pid=${d#/proc/}; "
+            "ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; case \"$parents\" in *\" $ppid \"*) case \"$matched\" in *\" $pid \"*) ;; *) matched=\"$matched$pid \"; next=\"$next$pid \";; esac;; esac; done; parents=$next; done; "
+            "for pid in $matched; do c=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null) || continue; n=$(cat \"/proc/$pid/comm\" 2>/dev/null); "
+            "case \"$c\" in *qemu_wrapper*) set -- $c; while [ $# -gt 1 ]; do [ \"$1\" = -t ] && { n=$2; break; }; shift; done;; esac; "
             "printf '%s\\t%s\\n' \"$pid\" \"$n\"; done"
         )
-        rows = []
+        rows: list[dict[str, Any]] = []
         for line in self._exec(script).splitlines():
             pid, _, name = line.partition("\t")
             if pid.isdigit() and name:
                 rows.append({"pid": int(pid), "name": name})
         return rows
 
-    def stop_node_process(self, node_name: str) -> Any:
-        if not _SAFE_ID.fullmatch(node_name):
-            raise ValueError("unsafe EVE node name")
+    def stop_node_process(self, pid: int) -> Any:
+        if not isinstance(pid, int) or pid <= 1:
+            raise ValueError("unsafe EVE process id")
         script = (
-            "pids=; for p in /proc/[0-9]*/cmdline; do "
-            "c=$(tr '\\0' ' ' < \"$p\" 2>/dev/null) || continue; "
-            f"case \"$c\" in *qemu_wrapper*\" -t {node_name} \"*) "
-            "pid=${p#/proc/}; pids=\"$pids ${pid%/cmdline}\";; esac; done; "
-            "[ -z \"$pids\" ] && exit 0; kill -TERM $pids 2>/dev/null || true; "
-            "i=0; while [ $i -lt 20 ]; do alive=; for p in $pids; do kill -0 $p  2>/dev/null && alive=\"$alive $p\"; done; "
-            "[ -z \"$alive\" ] && exit 0; pids=$alive; i=$((i+1)); sleep 1; done; "
-            "kill -KILL $pids 2>/dev/null || true"
+            f"pid={pid}; kill -0 $pid 2>/dev/null || exit 0; kill -TERM $pid 2>/dev/null || true; i=0; "
+            "while kill -0 $pid 2>/dev/null && [ $i -lt 20 ]; do i=$((i+1)); sleep 1; done; "
+            "kill -0 $pid 2>/dev/null && kill -KILL $pid 2>/dev/null || true"
         )
         return self._exec(script)
 
-    def unmount_lab(self, lab_uuid: str) -> Any:
+    def mounts(self, lab_uuid: str) -> list[str]:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
         root = f"{self.TMP}/{lab_uuid}"
-        # deepest-first is encoded by reverse version sort.
         cmd = (f"findmnt -rn -o TARGET | awk '$0==\"{root}\" || "
-               f"index($0,\"{root}/\")==1' | sort -Vr | "
-               "while IFS= read -r m; do umount -l -- \"$m\"; done")
+               f"index($0,\"{root}/\")==1' | sort -Vr")
+        return [row for row in self._exec(cmd).splitlines() if row]
+
+    def unmount_lab(self, lab_uuid: str) -> Any:
+        if not _SAFE_ID.fullmatch(lab_uuid):
+            raise ValueError("unsafe EVE lab uuid")
+        root = f"{self.TMP}/{lab_uuid}"
+        select = (f"findmnt -rn -o TARGET | awk '$0==\"{root}\" || "
+                  f"index($0,\"{root}/\")==1' | sort -Vr")
+        cmd = (f"mounts=$({select}); while IFS= read -r m; do [ -z \"$m\" ] || "
+               "umount -- \"$m\" || exit 1; done <<EOF\n$mounts\nEOF\n"
+               f"remaining=$({select}); [ -z \"$remaining\" ] || "
+               "{ printf 'mounts remain: %s\\n' \"$remaining\" >&2; exit 1; }")
         return self._exec(cmd)
 
     def remove_lab(self, code: str, lab_uuid: str) -> Any:
@@ -771,35 +785,48 @@ class DecommissionService:
         code = job["code"]
         if plane == "eve":
             target = preview["planes"][plane]
+            lab_uuid = str(target.get("lab_uuid") or "")
             if (not _SAFE_ID.fullmatch(code) or
                     not _SAFE_ID.fullmatch(str(target.get("lab_uuid") or ""))):
                 raise ValueError("unsafe or missing recorded EVE identity")
             live = self._call(job, plane, "read-lab-before",
                               self.adapters.eve.inspect, code)
             state["before_count"] = int(live is not None)
-            if live is not None:
-                self._call(job, plane, "unmount-deepest-first", self.adapters.eve.unmount_lab,
-                           str(target["lab_uuid"]))
-                self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
-                           code, str(target["lab_uuid"]))
             survivors = self._call(job, plane, "read-process-survivors-before",
-                                   self.adapters.eve.process_survivors, code)
+                                   self.adapters.eve.process_survivors, code, lab_uuid)
             state["processes_before"] = survivors
+            state["process_count_before"] = len(survivors)
             state["before_count"] += len(survivors)
             for row in survivors:
                 self._call(job, plane, "stop-node-process",
-                           self.adapters.eve.stop_node_process, str(row["name"]))
+                           self.adapters.eve.stop_node_process, int(row["pid"]))
             after_stop = self._call(job, plane, "read-process-survivors-after-stop",
-                                    self.adapters.eve.process_survivors, code)
+                                    self.adapters.eve.process_survivors, code, lab_uuid)
             state["processes_after"] = after_stop
+            state["process_count_after"] = len(after_stop)
             if after_stop:
-                raise RuntimeError("EVE qemu_wrapper processes still alive after TERM/KILL: " +
+                raise RuntimeError("EVE qemu processes still alive after TERM/KILL: " +
                                    ", ".join(str(r.get("name") or r.get("pid"))
                                              for r in after_stop))
+            state["mounts_before"] = self._call(job, plane, "read-mounts-before",
+                                                 self.adapters.eve.mounts, lab_uuid)
+            state["mount_count_before"] = len(state["mounts_before"])
+            if state["mounts_before"]:
+                self._call(job, plane, "unmount-deepest-first", self.adapters.eve.unmount_lab,
+                           lab_uuid)
+            state["mounts_after"] = self._call(job, plane, "read-mounts-after",
+                                                self.adapters.eve.mounts, lab_uuid)
+            state["mount_count_after"] = len(state["mounts_after"])
+            if state["mounts_after"]:
+                raise RuntimeError("EVE mounts remain after unmount: " +
+                                   ", ".join(state["mounts_after"]))
+            if live is not None:
+                self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
+                           code, lab_uuid)
             if self._call(job, plane, "read-runtime-before",
-                          self.adapters.eve.runtime_exists, str(target["lab_uuid"])):
+                          self.adapters.eve.runtime_exists, lab_uuid):
                 self._call(job, plane, "remove-runtime", self.adapters.eve.remove_runtime,
-                           str(target["lab_uuid"]))
+                           lab_uuid)
         elif plane == "mist":
             target = preview["planes"][plane]
             site_id, macs = str(target["site"].get("id") or ""), list(target["macs"])
@@ -833,20 +860,50 @@ class DecommissionService:
             if any(str(r.get("id")) == site_id for r in sites):
                 self._call(job, plane, "delete-site", self.adapters.mist.delete_site, site_id)
             template_ids = {str(r["id"]) for r in target.get("templates", [])}
-            templates = self._call(job, plane, "read-templates-before-delete",
-                                   self.adapters.mist.templates)
+            template_results = []
             deleted = []
-            for row in templates:
-                template_id = str(row.get("id") or "")
-                if template_id in template_ids:
-                    if str(row.get("name") or "") == "Client-Site-Switch-Baseline":
-                        raise RuntimeError("protected shared switch template cannot be deleted")
-                    self._call(job, plane, "delete-template",
-                               self.adapters.mist.delete_template, template_id)
-                    deleted.append(template_id)
+            for recorded in target.get("templates", []):
+                template_id = str(recorded.get("id") or "")
+                recorded_name = str(recorded.get("name") or "")
+                live_sites = self._call(job, plane, "recheck-template-bindings",
+                                        self.adapters.mist.sites)
+                live_templates = self._call(job, plane, "recheck-template-identity",
+                                            self.adapters.mist.templates)
+                live = next((r for r in live_templates
+                             if str(r.get("id") or "") == template_id), None)
+                bindings = [str(r.get("id") or "") for r in live_sites
+                            if str(r.get("networktemplate_id") or "") == template_id]
+                result = {"id": template_id, "name": recorded_name,
+                          "binding_recheck": {"bound": bool(bindings),
+                                              "site_ids": bindings}}
+                template_results.append(result)
+                state["template_results"] = template_results
+                if live is None:
+                    result["delete_outcome"] = "already_absent_verified"
+                    continue
+                live_name = str(live.get("name") or "")
+                if live_name == "Client-Site-Switch-Baseline":
+                    result["delete_outcome"] = "refused_protected"
+                    raise RuntimeError("protected shared switch template cannot be deleted")
+                if live_name != recorded_name:
+                    result["delete_outcome"] = "refused_name_mismatch"
+                    raise RuntimeError("Mist template live name disagrees with recorded name")
+                if bindings:
+                    result["delete_outcome"] = "refused_live_binding"
+                    raise RuntimeError("Mist template is bound to a live site")
+                self._call(job, plane, "delete-template",
+                           self.adapters.mist.delete_template, template_id)
+                readback = self._call(job, plane, "verify-template-delete",
+                                      self.adapters.mist.templates)
+                if any(str(r.get("id") or "") == template_id for r in readback):
+                    result["delete_outcome"] = "delete_not_confirmed"
+                    raise RuntimeError("Mist site-owned template remains after delete")
+                result["delete_outcome"] = "deleted_confirmed"
+                deleted.append(template_id)
             template_readback = self._call(job, plane, "verify-templates-delete",
                                            self.adapters.mist.templates)
             state["deleted_template_ids"] = deleted
+            state["template_results"] = template_results
             state["template_readback"] = template_readback
             if any(str(r.get("id") or "") in template_ids for r in template_readback):
                 raise RuntimeError("Mist site-owned template remains after delete")
@@ -889,18 +946,22 @@ class DecommissionService:
     def _verify(self, job: dict[str, Any], plane: str) -> bool:
         target, code = job["preview"]["planes"][plane], job["code"]
         if plane == "eve":
+            lab_uuid = str(target.get("lab_uuid") or "")
             lab_absent = self._call(job, plane, "verify-lab-absent",
                                     self.adapters.eve.inspect, code) is None
             survivors = self._call(job, plane, "verify-processes-absent",
-                                   self.adapters.eve.process_survivors, code)
+                                   self.adapters.eve.process_survivors, code, lab_uuid)
             runtime_absent = not self._call(job, plane, "verify-runtime-absent",
                                             self.adapters.eve.runtime_exists,
-                                            str(target.get("lab_uuid") or ""))
-            ok = lab_absent and not survivors and runtime_absent
-            count = int(not lab_absent) + len(survivors) + int(not runtime_absent)
+                                            lab_uuid)
+            mounts = self._call(job, plane, "verify-mounts-absent",
+                                self.adapters.eve.mounts, lab_uuid)
+            ok = lab_absent and not survivors and runtime_absent and not mounts
+            count = (int(not lab_absent) + len(survivors) +
+                     int(not runtime_absent) + len(mounts))
             job["planes"][plane]["verification_readback"] = {
                 "lab_absent": lab_absent, "processes": survivors,
-                "runtime_absent": runtime_absent,
+                "runtime_absent": runtime_absent, "mounts": mounts,
             }
         elif plane == "mist":
             site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
