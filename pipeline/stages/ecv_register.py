@@ -1922,7 +1922,9 @@ def _is_transient_no_prompt(exc: BaseException) -> bool:
     return True
 
 
-def _console_login(host: str, port: int, appliance: Appliance):
+def _console_login(host: str, port: int, appliance: Appliance, *,
+                   ready_session: Any = None,
+                   ready_prompt: str | None = None):
     """R4 — cold-box console session at a shell prompt, admin/admin.
 
     Three failure KINDS, three budgets:
@@ -1968,17 +1970,25 @@ def _console_login(host: str, port: int, appliance: Appliance):
     transient = 0
     transient_started: float | None = None
     while True:
-        session = None
+        session = ready_session
         try:
-            session = open_console(host, port)
-            # [2026-12-08 live evidence] an idle getty prints its prompt
-            # ONCE — a session attaching after the prompt was printed
-            # sees silence until nudged.  A bare newline reprints
-            # whatever prompt the guest tty is at.
-            session.send_line("")
-            first = session.read_until_any(
-                [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
-                CONSOLE_READ_TIMEOUT_S)
+            if ready_prompt is not None:
+                # A caller may perform a longer appliance-boot wait and
+                # hand us the session plus the prompt it already consumed.
+                # Authentication below is otherwise exactly the same.
+                first = ready_prompt
+                ready_session = None
+                ready_prompt = None
+            else:
+                session = open_console(host, port)
+                # [2026-12-08 live evidence] an idle getty prints its prompt
+                # ONCE — a session attaching after the prompt was printed
+                # sees silence until nudged.  A bare newline reprints
+                # whatever prompt the guest tty is at.
+                session.send_line("")
+                first = session.read_until_any(
+                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
+                    CONSOLE_READ_TIMEOUT_S)
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
             # credential failure: settle-retry within the budget.

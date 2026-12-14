@@ -129,6 +129,13 @@ POOL_IFS: tuple[str, ...] = ("eth0", "eth1", "eth2", "eth3")
 REBOOT_WAIT_BUDGET_S = 300.0
 REBOOT_WAIT_INTERVAL_S = 10.0
 
+#: A newly started EC-V can report running in EVE for several minutes
+#: before its console reaches getty.  Keep each probe short; this is a
+#: wall-clock boot budget, separate from the deliberate 20 s cap on
+#: individual command replies.
+BOOT_WAIT_BUDGET_S = 600.0
+BOOT_POLL_READ_TIMEOUT_S = 5.0
+
 #: The reboot banner ECOS prints when ``reboot noconfirm`` is accepted
 #: (live: ``Rebooting - This may take some time...`` then ``System
 #: shutdown initiated -- logging off.``) — read once, then the port is
@@ -302,6 +309,45 @@ def _drain_prompt(session: Any, appliance: Appliance, port: int,
     _read(session, appliance, port, phase)
 
 
+def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
+                          ) -> tuple[Any, str]:
+    """Return a console session once a login or shell prompt is visible.
+
+    Every bounded poll starts with a bare newline because an idle getty
+    prints its prompt only once.  A prompt on the first read therefore uses
+    only the normal connect nudge and needs no extra polling nudges.
+    """
+    started = time.monotonic()
+    deadline = started + BOOT_WAIT_BUDGET_S
+    session = None
+    last = b""
+    prompts = [*READ_PROMPTS, LOGIN_PROMPT]
+    while True:
+        try:
+            if session is None:
+                session = ecv_register.open_console(host, port)
+            session.send_line("")
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                raise TimeoutError("boot budget expired")
+            text = session.read_until_any(
+                prompts, min(BOOT_POLL_READ_TIMEOUT_S, remaining))
+            return session, text
+        except (TimeoutError, OSError) as exc:
+            tail = _console_tail(exc)
+            if tail:
+                last = tail.encode("utf-8", errors="replace")
+            elapsed = time.monotonic() - started
+            if time.monotonic() >= deadline:
+                _close(session)
+                raise ValueError(
+                    f"mac_assign boot phase failed for {appliance} "
+                    f"(port {port}): appliance never reached a prompt "
+                    f"after {elapsed:.1f}s (last observed bytes: "
+                    f"{last!r})"
+                ) from exc
+
+
 def _read_show(session: Any, appliance: Appliance, port: int,
                phase: str) -> str:
     """ONE ``show interfaces`` read as a LOOP over prompt-bounded chunks.
@@ -435,8 +481,18 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
     phase = "set"
     session = None
     try:
-        session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance)
+        session, ready = _wait_for_boot_prompt(host, port, appliance)
+        try:
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance, ready_session=session,
+                ready_prompt=ready)
+        except Exception as exc:
+            tail = (_console_tail(exc)
+                    or f"{type(exc).__name__} (console output redacted)")
+            raise ValueError(
+                f"mac_assign {phase} phase failed for {appliance} "
+                f"(port {port}): prompt seen but login failed ({tail})"
+            ) from exc
         # a console already at ``#`` hands its RESIDUAL prompt to the
         # first read otherwise (live: 19-byte instant return).
         _drain_prompt(session, appliance, port, phase)
