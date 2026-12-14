@@ -291,13 +291,40 @@ def test_readback_distinguishes_pending_empty_and_error():
             vca._device_id(reply, "org")
 
 
-def test_exact_console_name(monkeypatch):
-    output = "-t OtherLab-vEX -C 1\n-t Lab-vEX -C 2\n"
+def test_duplicate_wrapper_processes_are_one_console(monkeypatch):
+    wrapper = "/opt/unetlab/wrappers/qemu_wrapper -C 56721 -D 5 -t Lab-vEX -F x"
+    output = "\n".join([
+        wrapper,
+        wrapper,
+        wrapper,
+        "sh -c -- TAG=T2D5- chroot . qemu-system-x86_64",
+        "/opt/qemu-5.2.0/bin/qemu-system-x86_64 -name Lab-vEX",
+    ])
     monkeypatch.setattr(vca, "ssh_exec", lambda cmd: (0, output, ""))
-    assert vca._discover_port(CTX) == 2
-    output += "-t Lab-vEX -C 3"
-    with pytest.raises(ValueError):
+    assert vca._discover_port(CTX) == 56721
+
+
+def test_distinct_ports_for_exact_console_name_are_refused(monkeypatch):
+    output = "-t Lab-vEX -C 56721\n-t Lab-vEX -C 56722\n"
+    monkeypatch.setattr(vca, "ssh_exec", lambda cmd: (0, output, ""))
+    with pytest.raises(ValueError) as exc:
         vca._discover_port(CTX)
+    assert "Lab-vEX" in str(exc.value)
+    assert "56721" in str(exc.value)
+    assert "56722" in str(exc.value)
+
+
+def test_no_exact_console_name_points_to_eve_start(monkeypatch):
+    monkeypatch.setattr(
+        vca, "ssh_exec", lambda cmd: (0, "-t OtherLab-vEX -C 56721\n", ""))
+    with pytest.raises(ValueError, match="not running: run eve_start first"):
+        vca._discover_port(CTX)
+
+
+def test_different_console_name_sharing_port_is_ignored(monkeypatch):
+    output = "-t OtherLab-vEX -C 56721\n-t Lab-vEX -C 56721\n"
+    monkeypatch.setattr(vca, "ssh_exec", lambda cmd: (0, output, ""))
+    assert vca._discover_port(CTX) == 56721
 
 
 class Inventory:

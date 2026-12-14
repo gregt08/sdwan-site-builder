@@ -761,7 +761,7 @@ def _discover_port(ctx: BuildContext) -> int:
             f"ps console-port probe failed (exit {status}) on the EVE host: "
             f"{_redact(err or out)}"
         )
-    ports = []
+    ports = set()
     for line in out.splitlines():
         name_match = _PS_NAME_RE.search(line)
         port_match = _PORT_RE.search(line)
@@ -769,11 +769,14 @@ def _discover_port(ctx: BuildContext) -> int:
             continue
         name = name_match.group(1)
         if name.casefold() == ctx.vex_hostname.casefold():
-            ports.append(int(port_match.group(1)))
+            ports.add(int(port_match.group(1)))
     if len(ports) == 1:
-        return ports[0]
+        return next(iter(ports))
     if ports:
-        raise ValueError("multiple running consoles for the exact vEX name")
+        raise ValueError(
+            f"multiple running consoles for the exact vEX name "
+            f"{ctx.vex_hostname!r}: distinct ports {sorted(ports)}"
+        )
     raise ValueError(
         f"no running qemu_wrapper console line matches the vEX node "
         f"({ctx.name}-vEX, site {ctx.name!r}) in ps — the node is not "
