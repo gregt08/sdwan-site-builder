@@ -225,3 +225,147 @@ def test_a_stopped_vpc_is_started_before_the_console_is_opened(
     result = vpc_e2e.run(make_ctx(), make_io(tmp_path))
     assert started == [3]
     assert result.ok, result.summary
+
+
+def test_console_refusal_is_retried_without_phantom_recovery(
+        monkeypatch, tmp_path) -> None:
+    ctx = make_ctx()
+    console = FakeConsole({
+        "ip dhcp": DORA,
+        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+    })
+    calls: list[int] = []
+
+    def connect(host, port, **kwargs):
+        calls.append(port)
+        if len(calls) < 3:
+            raise ConnectionRefusedError(111, "refused")
+        return console
+
+    monkeypatch.setattr(vpc_e2e, "eve_nodes", lambda ctx: _nodes())
+    monkeypatch.setattr(vpc_e2e, "open_console", connect)
+    monkeypatch.setattr(vpc_e2e.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(vpc_e2e, "wrapper_stop",
+                        lambda *args: pytest.fail("unexpected wrapper stop"))
+    monkeypatch.setattr(vpc_e2e, "start_node",
+                        lambda *args: pytest.fail("unexpected node start"))
+
+    io = make_io(tmp_path)
+    result = vpc_e2e.run(ctx, io)
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert result.ok, result.summary
+    assert calls == [42889, 42889, 42889]
+    assert detail["console_connect_attempts"] == 3
+    assert detail["phantom_recovery"] is False
+
+
+def test_phantom_vpc_is_reset_and_connects_on_the_new_port(
+        monkeypatch, tmp_path) -> None:
+    ctx = make_ctx()
+    fresh_port = 59006
+    reads = 0
+    stops: list[int] = []
+    starts: list[int] = []
+    ports: list[int] = []
+    console = FakeConsole({
+        "ip dhcp": DORA,
+        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+    })
+
+    def nodes(ctx):
+        nonlocal reads
+        reads += 1
+        return _nodes("telnet://192.168.1.151:59005" if reads == 1 else
+                      f"telnet://192.168.1.151:{fresh_port}")
+
+    def connect(host, port, **kwargs):
+        ports.append(port)
+        if port == 59005:
+            raise ConnectionRefusedError(111, "refused")
+        return console
+
+    monkeypatch.setattr(vpc_e2e, "CONSOLE_CONNECT_BUDGET_S", 0.0)
+    monkeypatch.setattr(vpc_e2e, "eve_nodes", nodes)
+    monkeypatch.setattr(vpc_e2e, "open_console", connect)
+    monkeypatch.setattr(vpc_e2e, "wrapper_stop",
+                        lambda ctx, node_id: stops.append(node_id))
+    monkeypatch.setattr(vpc_e2e, "start_node",
+                        lambda ctx, node_id: starts.append(node_id))
+
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert result.ok, result.summary
+    assert stops == [3]
+    assert starts == [3]
+    assert ports == [59005, fresh_port]
+    assert console.sent == ["ip dhcp", "ping 192.168.25.1", "ping 1.1.1.1"]
+    assert detail["initial_console_port"] == 59005
+    assert detail["console_port"] == fresh_port
+    assert detail["console_connect_attempts"] == 2
+    assert detail["phantom_recovery"] is True
+
+
+def test_started_vpc_refusal_recovers_once_then_fails_with_evidence(
+        monkeypatch, tmp_path) -> None:
+    starts: list[int] = []
+    stops: list[int] = []
+    reads = 0
+
+    def nodes(ctx):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {"3": {"id": 3, "name": "VPC", "template": "vpcs",
+                          "status": 0, "url": ""}}
+        port = 59005 if reads == 2 else 59006
+        return _nodes(f"telnet://192.168.1.151:{port}")
+
+    monkeypatch.setattr(vpc_e2e, "CONSOLE_CONNECT_BUDGET_S", 0.0)
+    monkeypatch.setattr(vpc_e2e, "eve_nodes", nodes)
+    monkeypatch.setattr(vpc_e2e, "start_node",
+                        lambda ctx, node_id: starts.append(node_id))
+    monkeypatch.setattr(vpc_e2e, "wrapper_stop",
+                        lambda ctx, node_id: stops.append(node_id))
+    monkeypatch.setattr(
+        vpc_e2e, "open_console",
+        lambda host, port, **kwargs: (_ for _ in ()).throw(
+            ConnectionRefusedError(111, "refused")))
+
+    result = vpc_e2e.run(make_ctx(), make_io(tmp_path))
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert not result.ok
+    assert starts == [3, 3]
+    assert stops == [3]
+    assert "port 59006" in result.summary
+    assert "2 connection attempt(s)" in result.summary
+    assert detail["present"] is True
+    assert detail["node_id"] == 3
+    assert detail["initial_console_port"] == 59005
+    assert detail["console_port"] == 59006
+    assert detail["console_connect_attempts"] == 2
+    assert detail["phantom_recovery"] is True
+    assert "port 59006" in detail["error"]
+
+
+def test_non_refused_console_error_fails_immediately_without_recovery(
+        monkeypatch, tmp_path) -> None:
+    attempts = 0
+
+    def connect(host, port, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise OSError(113, "no route to host")
+
+    monkeypatch.setattr(vpc_e2e, "eve_nodes", lambda ctx: _nodes())
+    monkeypatch.setattr(vpc_e2e, "open_console", connect)
+    monkeypatch.setattr(vpc_e2e, "wrapper_stop",
+                        lambda *args: pytest.fail("unexpected wrapper stop"))
+
+    result = vpc_e2e.run(make_ctx(), make_io(tmp_path))
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert not result.ok
+    assert attempts == 1
+    assert detail["console_connect_attempts"] == 1
+    assert detail["phantom_recovery"] is False

@@ -31,10 +31,16 @@ Seams (module-level, monkeypatched by the suite; the conftest socket fence
 stays untouched): :func:`eve_nodes` (the EVE node map — the only reliable
 way to bind a console port to a lab, since ``ps`` shows every site's VPC
 on one host) and :func:`open_console` (the in-repo telnet session).
+
+EVE can also report a VPC as running while retaining a stale console URL
+after its wrapper has disappeared.  Console connection is therefore bounded
+and retried; persistent refusal gets one host-level wrapper stop followed by
+a normal EVE start and a fresh node-map/console lookup.
 """
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import inspect
 import time
@@ -65,6 +71,10 @@ PING_READ_TIMEOUT_S = 45.0
 INTERNET_PROBE = "1.1.1.1"
 
 VPC_PROMPT = "VPCS>"
+
+#: A newly spawned VPCS wrapper may publish its URL before it accepts telnet.
+CONSOLE_CONNECT_BUDGET_S = 90.0
+CONSOLE_CONNECT_INTERVAL_S = 5.0
 
 
 # --------------------------------------------------------------------------
@@ -167,6 +177,20 @@ def open_console(host: str, port: int, *,
     from ..telnet_console import TelnetConsole
 
     return TelnetConsole(host, port, connect_timeout=connect_timeout)
+
+
+def wrapper_stop(ctx: BuildContext, node_id: Any) -> None:
+    """Reset one phantom VPC through ``eve_start``'s host-level helper."""
+    from . import eve_lab, eve_start
+
+    command = eve_start.wrapper_stop_command(
+        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node_id)
+    status, stdout, stderr = eve_start.ssh_exec(command)
+    if status != 0:
+        message = (stderr or stdout or "no output").strip()
+        raise ValueError(
+            f"host wrapper stop for VPC node {node_id} exited {status}: "
+            f"{message}")
 
 
 # --------------------------------------------------------------------------
@@ -286,6 +310,27 @@ def _ping(session: Any, target: str) -> tuple[int, int]:
     return parse_ping(_read_until_prompt(session, PING_READ_TIMEOUT_S))
 
 
+def _console_refused(exc: BaseException) -> bool:
+    return isinstance(exc, ConnectionRefusedError) or (
+        isinstance(exc, OSError) and exc.errno == errno.ECONNREFUSED)
+
+
+def _connect_console(host: str, port: int,
+                     detail: dict[str, Any]) -> Any | None:
+    """Try the console until its connect budget expires."""
+    started = time.monotonic()
+    while True:
+        detail["console_connect_attempts"] += 1
+        try:
+            return open_console(host, port)
+        except OSError as exc:
+            if not _console_refused(exc):
+                raise
+            if time.monotonic() - started >= CONSOLE_CONNECT_BUDGET_S:
+                return None
+            time.sleep(CONSOLE_CONNECT_INTERVAL_S)
+
+
 # --------------------------------------------------------------------------
 # plan / execute
 # --------------------------------------------------------------------------
@@ -298,7 +343,10 @@ def _plan(ctx: BuildContext) -> dict[str, Any]:
             "ping": [lan_gateway(ctx) or "<gateway>", INTERNET_PROBE],
             "min_replies": f"{PING_MIN_REPLIES}/{PING_COUNT}",
         },
-        "budgets": {"dhcp_s": DHCP_BUDGET_S, "dhcp_interval_s": DHCP_INTERVAL_S,
+        "budgets": {"console_connect_s": CONSOLE_CONNECT_BUDGET_S,
+                    "console_connect_interval_s": CONSOLE_CONNECT_INTERVAL_S,
+                    "dhcp_s": DHCP_BUDGET_S,
+                    "dhcp_interval_s": DHCP_INTERVAL_S,
                     "ping_read_s": PING_READ_TIMEOUT_S},
     }
 
@@ -313,6 +361,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     except Exception as exc:
         inherited = list(getattr(exc, "cleanup_errors", []))
         setattr(exc, "cleanup_errors", cleanup_errors + inherited)
+        setattr(exc, "detail", detail)
         raise
 
 
@@ -329,6 +378,10 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
                 "only one)"),
         })
         return detail
+    detail.update({"present": True, "node": node.get("name"),
+                   "node_id": node.get("id"),
+                   "console_connect_attempts": 0,
+                   "phantom_recovery": False})
     # a stopped node has no console url — start it and re-read the map.
     # (An absent status means "the map did not say", which is not evidence
     # of a stopped node: only an explicit non-running status or a missing
@@ -350,10 +403,40 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
             f"for it (url={node.get('url')!r}) — start it with eve_start "
             f"first")
     host, port = console
-    detail.update({"present": True, "node": node.get("name"),
-                   "node_id": node.get("id"), "console_port": port})
+    detail.update({"initial_console_port": port, "console_port": port})
 
-    session = open_console(host, port)
+    session = _connect_console(host, port, detail)
+    if session is None:
+        recovery = {"node_id": node.get("id"), "stale_port": port,
+                    "actions": ["host wrapper stop", "EVE node start",
+                                "node map refresh"]}
+        detail["phantom_recovery"] = True
+        detail["phantom_recovery_detail"] = recovery
+        try:
+            wrapper_stop(ctx, node.get("id"))
+            _call_with_cleanup(start_node, ctx, node.get("id"),
+                               cleanup_errors=cleanup_errors)
+            nodes = _call_with_cleanup(eve_nodes, ctx,
+                                       cleanup_errors=cleanup_errors)
+            node = vpc_node(nodes) or node
+            refreshed = parse_console_url(str(node.get("url") or ""))
+            if refreshed is None:
+                raise ValueError(
+                    "phantom recovery completed but EVE reported no fresh "
+                    f"telnet console (url={node.get('url')!r})")
+            host, port = refreshed
+            detail["console_port"] = port
+            recovery["new_port"] = port
+            session = _connect_console(host, port, detail)
+        except Exception as exc:
+            recovery["error"] = str(exc)
+            raise
+        if session is None:
+            error = (f"the VPC console on port {port} refused all "
+                     f"{detail['console_connect_attempts']} connection "
+                     "attempt(s), including after one phantom recovery")
+            recovery["error"] = error
+            raise ValueError(error)
     try:
         _read_until_prompt(session, 20.0)
         lease, elapsed, attempts = _await_lease(session)
@@ -439,8 +522,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     except (ValueError, OSError) as exc:
         # evidence first: the failure is only diagnosable with the detail
         cleanup_errors = list(getattr(exc, "cleanup_errors", []))
-        failure = {"present": True, "error": str(exc),
-                   "cleanup_errors": cleanup_errors}
+        failure = dict(getattr(exc, "detail", {}) or {})
+        failure.setdefault("present", True)
+        failure.update({"error": str(exc),
+                        "cleanup_errors": cleanup_errors})
         artifacts.append(io.write_json("vpc-e2e-execute.json", failure))
         return StageResult(STAGE, False, artifacts,
                            f"{type(exc).__name__}: {exc}")
