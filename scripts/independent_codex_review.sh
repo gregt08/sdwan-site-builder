@@ -328,6 +328,8 @@ fi
 if [ ! -d "$codex_install_root" ]; then
   block "cannot determine Codex install directory from: $codex_bin_path"
 fi
+codex_exec_path="$codex_real"
+sandbox_path="$(dirname "$codex_exec_path"):${codex_install_root}/bin:/usr/local/bin:/usr/bin:/bin"
 
 # Ephemeral HOME/CODEX_HOME: only auth.json is provisioned, so lab files under
 # the real HOME/CODEX_HOME and any user config/MCP servers are absent.
@@ -380,12 +382,12 @@ set +e
     --clearenv \
     --setenv HOME /home/reviewer \
     --setenv CODEX_HOME /home/reviewer/.codex \
-    --setenv PATH "$(dirname "$codex_bin_path"):/usr/local/bin:/usr/bin:/bin" \
+    --setenv PATH "$sandbox_path" \
     --setenv LANG "${LANG:-C.UTF-8}" \
     --setenv LC_ALL "${LC_ALL:-C.UTF-8}" \
     --setenv TERM "${TERM:-dumb}" \
     --setenv GIT_OPTIONAL_LOCKS 0 \
-    "$codex_bin_path" exec \
+    "$codex_exec_path" exec \
       --ephemeral \
       --sandbox read-only \
       --ignore-user-config \

@@ -151,7 +151,7 @@ def _run(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    fake = bin_dir / "codex"
+    fake = bin_dir / "real-codex"
     fake.write_text(
         FAKE_CODEX.replace("__MODE__", repr(mode)).replace(
             "__SENTINEL__", repr(str(sentinel))
@@ -159,6 +159,7 @@ def _run(
         encoding="utf-8",
     )
     fake.chmod(0o755)
+    (bin_dir / "codex").symlink_to(fake.name)
     out_dir = tmp_path / "out"
     env = os.environ.copy()
     env["HOME"] = str(home)
