@@ -9,7 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.decommission import (ABSENT_VERIFIED, Adapters, DecommissionService,
-                              HttpOrchAdapter, SshEveAdapter,
+                              HttpMistAdapter, HttpOrchAdapter,
+                              MistInventoryOperationError, SshEveAdapter,
                               _eve_process_survivors)
 from app import main
 from pipeline.http import HttpError, NotFound
@@ -141,6 +142,16 @@ class RecordingHttp:
         if self.error:
             raise self.error
         return []
+
+
+class MistOperationHttp:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def call(self, stage, provider, method, path, **kwargs):
+        self.calls.append({"method": method, "path": path, **kwargs})
+        return self.response
 
 
 def ownership(group="22.Network"):
@@ -314,6 +325,33 @@ def test_orchestrator_adapter_uses_exact_appliance_and_group_paths():
         ("GET", "/gms/group"),
         ("DELETE", "/gms/group?id=22.Network"),
     ]
+
+
+def test_mist_inventory_operations_send_one_array_entry_per_mac():
+    http = MistOperationHttp({"reason": ["accepted"]})
+    adapter = HttpMistAdapter(http, "org-1")
+
+    adapter.unassign("site-1", ["aabb", "ccdd"])
+    adapter.delete_inventory(["aabb", "ccdd"])
+
+    assert [call["json"] for call in http.calls] == [
+        [{"op": "unassign", "mac": "aabb"},
+         {"op": "unassign", "mac": "ccdd"}],
+        [{"op": "delete", "mac": "aabb"},
+         {"op": "delete", "mac": "ccdd"}],
+    ]
+
+
+def test_mist_inventory_all_empty_envelope_is_failure():
+    envelope = {key: [] for key in (
+        "added", "error", "duplicated", "inventory_added",
+        "inventory_duplicated", "reason")}
+    adapter = HttpMistAdapter(MistOperationHttp(envelope), "org-1")
+
+    with pytest.raises(MistInventoryOperationError) as raised:
+        adapter.unassign("site-1", ["aabb"])
+
+    assert raised.value.envelope == envelope
 
 
 def test_orchestrator_delete_route_404_raises():
@@ -613,6 +651,29 @@ def test_inventory_orphan_left_after_delete_is_failure(tmp_path):
 
     assert job["planes"]["mist"]["state"] == "failed"
     assert "remain after delete" in job["planes"]["mist"]["error"]
+
+
+def test_inventory_still_bound_after_unassign_escalates_to_delete(tmp_path):
+    service, log, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.unassign = lambda site_id, macs: {"ignored": True}
+
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert "mist.delete-inventory" in log
+    assert job["planes"]["mist"]["inventory_release_readback"] == []
+
+
+def test_inventory_release_refusal_names_mac_and_envelope(tmp_path):
+    service, _, _, mist, *_ = make(tmp_path, evidence=ownership())
+    mist.unassign = lambda site_id, macs: {"ignored": True}
+    mist.delete_inventory = lambda macs: {"ignored": True}
+
+    job = run_confirmed(service)
+
+    assert job["planes"]["mist"]["state"] == "failed"
+    assert "aabbccddee01" in job["planes"]["mist"]["error"]
+    assert 'envelope={"ignored": true}' in job["planes"]["mist"]["error"]
 
 
 def test_inventory_device_bound_elsewhere_refuses_in_preview(tmp_path):
