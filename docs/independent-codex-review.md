@@ -52,9 +52,13 @@ architectural decisions.
    host-side credential proxy (`scripts/review_credential_proxy.py`). The proxy
    runs outside the sandbox, reads `auth.json` on the host, and injects the real
    Authorization/account headers only for `POST /v1/responses`; it never logs or
-   returns the credential. Reviewer commands can neither read the auth file nor
-   inherit host lab/API env vars. `bwrap` is required; its absence blocks the
-   review.
+   returns the credential. The sandbox has its own network namespace
+   (`--unshare-net`); the proxy is exposed there only through a bind-mounted
+   Unix socket relayed by `socat` on loopback, and every proxy request must
+   carry a per-run random capability token supplied only to Codex. There is no
+   public `/shutdown` route; the launcher terminates the proxy by PID. Reviewer
+   commands can neither read the auth file, inherit host lab/API env vars, nor
+   reach external networks. `bwrap` is required; its absence blocks the review.
 6. **Sanitized checkout.** The launcher fetches the exact base/head objects into
    a fresh temporary repository with no remotes, source hooks, or user Git
    config, and checks out a detached worktree at the exact head. Source hooks,
@@ -73,7 +77,8 @@ architectural decisions.
    sections, findings with `file:line` evidence and reproduction steps, tests
    run or missing, residual risks, and the reviewed revision. The launcher
    validates the first-line canonical verdict, single verdict occurrence,
-   required sections, and reviewed head SHA.
+   exactly one of each required section heading, and that `## Reviewed revision`
+   itself contains the full expected base and head SHAs.
 10. **Post after checking for secrets.** Run the report and transcript through
     `scripts/scan_review_report.py`; only clean output may be posted in the
     Slack thread or attached. A hit quarantines the report/transcript and blocks
@@ -113,10 +118,11 @@ The launcher:
    cleanliness, and base ancestry;
 4. renders `review/independent-codex-review-prompt.md` into a private
    `prompt.md` with the repo slug, PR number, and full base/head SHAs;
-5. starts the host-side credential proxy on loopback (real auth read on the
-   host only) and runs the fresh Codex session inside bubblewrap with an
-   ephemeral empty `CODEX_HOME`, a dummy `REVIEW_PROXY_KEY`, and a provider
-   config pointing at the proxy:
+5. starts the host-side credential proxy on a private Unix socket (real auth
+   read on the host only) and runs the fresh Codex session inside bubblewrap
+   with an isolated network namespace, an ephemeral empty `CODEX_HOME`, a
+   per-run random `REVIEW_PROXY_KEY` capability, a `socat` loopback relay to the
+   Unix socket, and a provider config pointing at the relay:
    `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -C /work -m <model> -c model_provider="review-proxy" -c model_providers.review-proxy="{...}" -o <report> - < <prompt>`;
    the worktree and sanitized Git metadata are read-only, and host
    `HOME`/`CODEX_HOME`/auth are not mounted;
@@ -154,8 +160,9 @@ dotenv-style values.
 git repositories, a stub `codex` executable inside bubblewrap, and a local stub
 upstream for the host-side proxy. It covers trusted-launcher location refusal,
 fresh output directory enforcement, exact-head sanitized checkout, base
-ancestry, no sandbox-visible auth or lab sentinels, dummy-key-only sandbox env,
-proxy credential injection, private artifact permissions, strict verdict
-validation, secret-scan quarantine of report and transcript, missing-verdict
-and Codex-failure blocking, and scanner placeholder/JSON/dotenv coverage. No
-external network or live infrastructure is used.
+ancestry, no sandbox-visible auth or lab sentinels, per-run-capability-only
+sandbox env, denied external networking, unauthenticated proxy rejection,
+proxy credential injection, private artifact permissions, strict verdict and
+reviewed-revision validation, secret-scan quarantine of report and transcript,
+missing-verdict and Codex-failure blocking, and scanner placeholder/JSON/dotenv
+coverage. No external network or live infrastructure is used.

@@ -34,10 +34,12 @@ def load_auth(path: str) -> tuple[str, str]:
     return token, account
 
 
-def make_handler(token: str, account: str, upstream: str):
+def make_handler(token: str, account: str, upstream: str, capability: str):
     parsed = urllib.parse.urlsplit(upstream)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("upstream must be an absolute http(s) URL")
+    if not capability:
+        raise ValueError("capability token is required")
 
     host = parsed.hostname or ""
     port = parsed.port
@@ -60,16 +62,17 @@ def make_handler(token: str, account: str, upstream: str):
             return self.path.rstrip("/") == "/v1/responses"
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") == "/shutdown":
-                self._reply(200, b"shutting down\n", "text/plain")
-                import threading
-
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
-                return
             self._reply(403, b"forbidden\n", "text/plain")
+
+        def _authorized(self) -> bool:
+            incoming = self.headers.get("Authorization", "")
+            return incoming == "Bearer " + capability
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._is_allowed_path():
+                self._reply(403, b"forbidden\n", "text/plain")
+                return
+            if not self._authorized():
                 self._reply(403, b"forbidden\n", "text/plain")
                 return
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -127,16 +130,29 @@ def main() -> int:
         default="https://chatgpt.com/backend-api/codex/responses",
     )
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--unix-socket", default="")
+    parser.add_argument("--capability", required=True)
     args = parser.parse_args()
 
     try:
         token, account = load_auth(args.auth_file)
-        handler = make_handler(token, account, args.upstream_url)
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+        handler = make_handler(token, account, args.upstream_url, args.capability)
+        if args.unix_socket:
+            if os.path.exists(args.unix_socket):
+                os.unlink(args.unix_socket)
+            import socketserver
+
+            class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+
+            server = UnixHTTPServer(args.unix_socket, handler)
+            info = {"socket": args.unix_socket, "pid": os.getpid()}
+        else:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+            info = {"port": server.server_address[1], "pid": os.getpid()}
     except Exception as exc:  # do not echo credential contents
         sys.stderr.write(f"proxy startup failed: {type(exc).__name__}\n")
         return 2
-    info = {"port": server.server_address[1], "pid": os.getpid()}
     fd = os.open(args.server_info, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(info))

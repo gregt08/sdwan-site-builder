@@ -450,12 +450,18 @@ codex_exec_path="$codex_real"
 sandbox_path="$(dirname "$codex_exec_path"):${codex_install_root}/bin:/usr/local/bin:/usr/bin:/bin"
 
 # Host-side credential proxy: reads auth.json outside the sandbox and injects
-# the real Authorization header for POST /v1/responses only.
+# the real Authorization header for POST /v1/responses only. The sandbox has
+# its own network namespace; the proxy is exposed only as a Unix socket and
+# requires a per-run capability token.
 proxy_info="${wt_parent}/proxy-info.json"
 proxy_log="${out_dir}/proxy.log"
+proxy_sock="${wt_parent}/proxy.sock"
+proxy_capability="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 python3 "$proxy_script" \
   --auth-file "$auth_file" \
   --server-info "$proxy_info" \
+  --unix-socket "$proxy_sock" \
+  --capability "$proxy_capability" \
   --upstream-url "$proxy_upstream" >"$proxy_log" 2>&1 &
 proxy_pid=$!
 chmod 600 "$proxy_log" 2>/dev/null || true
@@ -464,21 +470,10 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
   kill -0 "$proxy_pid" 2>/dev/null || break
   sleep 0.1
 done
-if [ ! -s "$proxy_info" ]; then
+if [ ! -s "$proxy_info" ] || [ ! -S "$proxy_sock" ]; then
   block "host-side credential proxy failed to start"
 fi
-proxy_port="$(python3 - "$proxy_info" <<'PY'
-import json, sys
-try:
-    print(json.load(open(sys.argv[1], encoding="utf-8")).get("port", ""))
-except Exception:
-    print("")
-PY
-)"
-if ! [[ "$proxy_port" =~ ^[0-9]+$ ]]; then
-  block "host-side credential proxy returned an invalid port"
-fi
-proxy_url="http://127.0.0.1:${proxy_port}/v1"
+proxy_url="http://127.0.0.1:18080/v1"
 
 # Ephemeral sandbox HOME/CODEX_HOME: no auth.json, no host config, no lab files.
 session_home="$(mktemp -d "${TMPDIR:-/tmp}/independent-codex-review-home.XXXXXX")"
@@ -488,12 +483,24 @@ chmod 700 "${session_home}/.codex" "${session_home}/review-output"
 report_tmp="${session_home}/review-output/report.md"
 report_in_sandbox="/home/reviewer/review-output/report.md"
 log_path="${out_dir}/codex.log"
+wrapper_path="${session_home}/run-review.sh"
+printf '%s\n' \
+  '#!/bin/sh' \
+  'socat TCP4-LISTEN:18080,reuseaddr,fork,bind=127.0.0.1 UNIX-CONNECT:/run/review-proxy.sock >/dev/null 2>&1 &' \
+  'socat_pid=$!' \
+  '"$@"' \
+  'codex_rc=$?' \
+  'kill "$socat_pid" 2>/dev/null || true' \
+  'wait "$socat_pid" 2>/dev/null || true' \
+  'exit "$codex_rc"' > "$wrapper_path"
+chmod 700 "$wrapper_path"
 
 bwrap_args=(
   --die-with-parent
   --unshare-pid
   --unshare-ipc
   --unshare-uts
+  --unshare-net
   --ro-bind /usr /usr
   --symlink usr/bin /bin
   --symlink usr/lib /lib
@@ -504,7 +511,9 @@ bwrap_args=(
   --tmpfs /tmp
   --dir /root
   --dir /home
+  --dir /run
   --bind "$session_home" /home/reviewer
+  --bind "$proxy_sock" /run/review-proxy.sock
   --ro-bind "${sandbox_repo}/.git" "${sandbox_repo}/.git"
   --ro-bind "$wt" /work
   --chdir /work
@@ -534,7 +543,8 @@ set +e
     --setenv LC_ALL "${LC_ALL:-C.UTF-8}" \
     --setenv TERM "${TERM:-dumb}" \
     --setenv GIT_OPTIONAL_LOCKS 0 \
-    --setenv REVIEW_PROXY_KEY "review-proxy-dummy-key" \
+    --setenv REVIEW_PROXY_KEY "$proxy_capability" \
+    /bin/sh /home/reviewer/run-review.sh \
     "$codex_exec_path" exec \
       --ephemeral \
       --sandbox read-only \
@@ -544,6 +554,7 @@ set +e
       -m "$model" \
       -c 'model_provider="review-proxy"' \
       -c "$provider_cfg" \
+      -c 'shell_environment_policy.include_only=["PATH","HOME","LANG","LC_ALL","TERM"]' \
       -o "$report_in_sandbox" \
       - < "$prompt_path" > "$log_path" 2>&1
 )
@@ -603,7 +614,7 @@ chmod 600 "$report_path"
 
 # Strict verdict: canonical verdict on the first line, exactly one verdict line,
 # required sections present, and the reviewed head SHA referenced.
-verdict="$(python3 - "$report_path" "$head_sha" <<'PY'
+verdict="$(python3 - "$report_path" "$base_sha" "$head_sha" <<'PY'
 import re
 import sys
 
@@ -614,7 +625,8 @@ except (OSError, UnicodeError):
     print("")
     raise SystemExit(0)
 lines = text.splitlines()
-head = sys.argv[2]
+base = sys.argv[2]
+head = sys.argv[3]
 if not lines:
     print("")
     raise SystemExit(0)
@@ -628,10 +640,19 @@ if len(verdict_lines) != 1:
     print("")
     raise SystemExit(0)
 for section in ("## Summary", "## Findings", "## Tests run or missing", "## Residual risks", "## Reviewed revision"):
-    if section not in text:
+    if len(re.findall(r"(?m)^" + re.escape(section) + r"\s*$", text)) != 1:
         print("")
         raise SystemExit(0)
-if head not in text:
+rev_headers = re.findall(r"(?m)^## Reviewed revision\s*$", text)
+if len(rev_headers) != 1:
+    print("")
+    raise SystemExit(0)
+msec = re.search(r"(?ms)^## Reviewed revision\s*$\n(.*?)(?=^## |\Z)", text)
+if not msec:
+    print("")
+    raise SystemExit(0)
+section_text = msec.group(1)
+if head not in section_text or base not in section_text:
     print("")
     raise SystemExit(0)
 print(m.group(1))

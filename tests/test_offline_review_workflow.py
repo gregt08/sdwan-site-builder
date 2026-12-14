@@ -33,8 +33,11 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import socket
 import subprocess
 import sys
+import urllib.request
 
 MODE = __MODE__
 SENTINEL = __SENTINEL__
@@ -65,6 +68,31 @@ def token_visible():
     return None
 
 
+def external_network_ok():
+    try:
+        s = socket.create_connection(("1.1.1.1", 443), timeout=0.5)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def unauth_proxy_status():
+    cfg = next((a for a in args if "base_url" in a and "review-proxy" in a), "")
+    m = re.search(r'base_url\\s*=\\s*"([^"]+)"', cfg)
+    if not m:
+        return None
+    url = m.group(1).rstrip("/") + "/responses"
+    request = urllib.request.Request(url, data=b"{}", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except Exception as exc:
+        return type(exc).__name__
+
+
 cdir = opt("-C")
 out = opt("-o")
 diag = {
@@ -80,6 +108,8 @@ diag = {
     "root_codex_exists": pathlib.Path("/root/.codex").exists(),
     "token_visible": token_visible(),
     "proxy_key": os.environ.get("REVIEW_PROXY_KEY"),
+    "external_network_ok": external_network_ok(),
+    "unauth_proxy_status": unauth_proxy_status(),
     "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
 }
 print("FAKE_CODEX_DIAG=" + json.dumps(diag), file=sys.stderr)
@@ -92,6 +122,8 @@ if not any("review-proxy" in a and "base_url" in a for a in args):
     sys.exit(10)
 
 head = subprocess.check_output(["git", "-C", cdir, "rev-parse", "HEAD"], text=True).strip()
+mbase = re.search(r"Base SHA:\\s*([0-9a-f]{40})", prompt)
+base = mbase.group(1) if mbase else ""
 
 if MODE == "fail":
     sys.stderr.write("simulated codex failure\\n")
@@ -105,7 +137,7 @@ if MODE == "pass":
         "VERDICT: PASS\\n\\n## Summary\\nFixture review.\\n\\n"
         "## Findings\\nNone.\\n\\n## Tests run or missing\\nNot run in fixture.\\n\\n"
         "## Residual risks\\nNone.\\n\\n## Reviewed revision\\n"
-        f"{head} base...head\\n"
+        f"Head: {head}\\nDiff range: {base}..{head}\\n"
     )
 elif MODE == "findings":
     body = (
@@ -116,7 +148,7 @@ elif MODE == "findings":
         "- Impact: fixture impact\\n- Suggested correction: fixture correction\\n\\n"
         "## Tests run or missing\\nNone.\\n\\n## Residual risks\\nNone.\\n\\n"
         "## Reviewed revision\\n"
-        f"{head}\\n"
+        f"Head: {head}\\nDiff range: {base}..{head}\\n"
     )
 elif MODE == "secret":
     body = f"VERDICT: PASS\\n\\nLeaked ghp_{'A' * 36}\\n\\n## Reviewed revision\\n{head}\\n"
@@ -124,6 +156,13 @@ elif MODE == "missing_verdict":
     body = "## Summary\\nNo verdict line here.\\n"
 elif MODE == "lowercase_verdict":
     body = "VERDICT: pass\\n\\n## Summary\\nx\\n## Findings\\nNone.\\n## Tests run or missing\\nNone.\\n## Residual risks\\nNone.\\n"
+elif MODE == "wrong_revision":
+    body = (
+        "VERDICT: PASS\\n\\n## Summary\\nHead is " + head + "\\n\\n"
+        "## Findings\\nNone.\\n\\n## Tests run or missing\\nNone.\\n\\n"
+        "## Residual risks\\nNone.\\n\\n## Reviewed revision\\n"
+        "Head: " + ("0" * 40) + "\\nDiff range: " + ("0" * 40) + ".." + ("0" * 40) + "\\n"
+    )
 else:
     sys.exit(11)
 
@@ -316,13 +355,16 @@ def test_launcher_reviews_exact_head_in_isolated_sandbox(
     assert diag["home"] == "/home/reviewer"
     assert diag["codex_home"] == "/home/reviewer/.codex"
     assert diag["cwd"] == "/work"
-    assert diag["home_entries"] == [".codex", "review-output"]
+    assert diag["home_entries"] == [".codex", "review-output", "run-review.sh"]
     assert diag["codex_home_entries"] == []  # no auth.json inside sandbox
     assert diag["sentinel_exists"] is False
     assert diag["root_hermes_auth_exists"] is False
     assert diag["root_codex_exists"] is False
     assert diag["token_visible"] is None
-    assert diag["proxy_key"] == "review-proxy-dummy-key"
+    assert diag["proxy_key"] and diag["proxy_key"] != "review-proxy-dummy-key"
+    assert len(diag["proxy_key"]) >= 24
+    assert diag["external_network_ok"] is False
+    assert diag["unauth_proxy_status"] == 403
     assert "ORCH_PASSWORD" not in diag["env_keys"]
     assert "MIST_TOKEN" not in diag["env_keys"]
 
@@ -417,6 +459,17 @@ def test_lowercase_verdict_is_blocked(tmp_path: Path, repo: tuple[Path, str, str
     result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="lowercase_verdict")
     assert result.returncode == 2
     assert _meta(out_dir)["status"] == "blocked"
+
+
+def test_wrong_revision_in_section_is_blocked(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="wrong_revision")
+    assert result.returncode == 2
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "strict verdict/revision validation" in meta["reason"]
 
 
 def test_missing_base_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
@@ -548,19 +601,22 @@ srv.serve_forever()
     client_script.write_text(
         '''
 
-import sys, urllib.request
+import sys, urllib.error, urllib.request
 request = urllib.request.Request(
     sys.argv[1],
     data=b'{"model":"test"}',
     headers={
         "Content-Type": "application/json",
-        "Authorization": "Bearer review-proxy-dummy-key",
+        **({"Authorization": "Bearer " + sys.argv[2]} if len(sys.argv) > 2 else {}),
     },
     method="POST",
 )
-with urllib.request.urlopen(request, timeout=10) as response:
-    print(response.status)
-    sys.stdout.write(response.read().decode("utf-8"))
+try:
+    with urllib.request.urlopen(request, timeout=10) as response:
+        print(response.status)
+        sys.stdout.write(response.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    print(exc.code)
 '''
     )
     proxy_proc = None
@@ -580,6 +636,8 @@ with urllib.request.urlopen(request, timeout=10) as response:
                     str(auth_file),
                     "--server-info",
                     str(server_info),
+                    "--capability",
+                    "test-capability",
                     "--upstream-url",
                     f"http://127.0.0.1:{upstream_port}/backend/responses",
                 ],
@@ -593,7 +651,12 @@ with urllib.request.urlopen(request, timeout=10) as response:
         assert server_info.exists(), proxy_log.read_text(encoding="utf-8")
         port = json.loads(server_info.read_text(encoding="utf-8"))["port"]
         client = subprocess.run(
-            ["python3", str(client_script), f"http://127.0.0.1:{port}/v1/responses"],
+            [
+                "python3",
+                str(client_script),
+                f"http://127.0.0.1:{port}/v1/responses",
+                "test-capability",
+            ],
             text=True,
             capture_output=True,
             timeout=20,
@@ -601,6 +664,14 @@ with urllib.request.urlopen(request, timeout=10) as response:
         assert client.returncode == 0, client.stderr
         assert client.stdout.startswith("200")
         assert "response.completed" in client.stdout
+        unauth = subprocess.run(
+            ["python3", str(client_script), f"http://127.0.0.1:{port}/v1/responses"],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        assert unauth.returncode == 0, unauth.stderr
+        assert unauth.stdout.strip() == "403"
         captured = json.loads(captured_path.read_text(encoding="utf-8"))
         assert captured["path"] == "/backend/responses"
         assert captured["authorization"] == "Bearer " + SYNTHETIC_TOKEN
