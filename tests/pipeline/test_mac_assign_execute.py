@@ -88,6 +88,7 @@ TARGETS: list[str] = ["mgmt0", "lan0", "wan0", "wan1"]
 #: Production budgets captured at import (a test still pins them after
 #: the timeout test monkeypatches the module value).
 PRODUCTION_REBOOT_BUDGET_S = mac_assign.REBOOT_WAIT_BUDGET_S
+PRODUCTION_BOOT_BUDGET_S = mac_assign.BOOT_WAIT_BUDGET_S
 
 
 # ------------------------------------------------------------- fixtures
@@ -222,7 +223,7 @@ class FakeSession:
     loudly, and every read's TIMEOUT CAP is recorded so a test can pin
     which reads carry the 180 s ``show interfaces`` budget."""
 
-    def __init__(self, script: list[str]) -> None:
+    def __init__(self, script: list[Any]) -> None:
         self.script = list(script)
         self.sent: list[str] = []
         self.read_timeouts: list[float] = []
@@ -239,6 +240,8 @@ class FakeSession:
     def _pop(self, patterns: list[str]) -> str:
         assert self.script, "unexpected extra console read"
         text = self.script.pop(0)
+        if isinstance(text, BaseException):
+            raise text
         assert any(p in text for p in patterns), \
             f"no console landmark {patterns!r} scripted in {text!r}"
         return text
@@ -679,7 +682,65 @@ def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
     assert "build_time_nePks" not in plan
     # production budgets are pinned even after the timeout test patches them
     assert PRODUCTION_REBOOT_BUDGET_S == 300.0
+    assert PRODUCTION_BOOT_BUDGET_S == 600.0
     assert mac_assign.REBOOT_WAIT_INTERVAL_S == 10.0
+
+
+def test_boot_wait_survives_silence_then_stage_completes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold EC-V may be silent for multiple short polls before getty."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    delayed = [
+        TimeoutError("last output: 'booting one'"),
+        TimeoutError("last output: 'booting two'"),
+        *login_script("Spring-Taylor-ec01"),
+        drain_prompt("Spring-Taylor-ec01"),
+        show_interfaces("Spring-Taylor-ec01", macs_for(targets="assigned")),
+    ]
+    console = make_console({
+        "Spring-Taylor-ec01": [delayed],
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert console.sessions[0].sent[:5] == ["", "", "", "admin", "admin"]
+
+
+def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.0)
+    console = FakeConsole({51701: [[]]})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign boot phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "never reached a prompt" in result.summary
+    assert "after 0.0s" in result.summary
+    assert "last observed bytes" in result.summary
+
+
+def test_boot_prompt_on_first_read_needs_no_extra_nudge(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    console = make_console({
+        "Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert all(session.sent.count("") == 2 for session in console.sessions)
 
 
 # ------------------------------------------------------- the full flow
@@ -743,8 +804,9 @@ def test_execute_full_set_save_reboot_verify(
         # all at 20 s (13 reads total)
         assert len(session.read_timeouts) == 13
         assert 170.0 <= session.read_timeouts[5] <= 180.0
+        assert session.read_timeouts[0] == 5.0  # bounded boot probe
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i != 5] == [20.0] * 12
+                if i not in (0, 5)] == [20.0] * 11
     for session in console.sessions[1::3]:
         assert session.read_timeouts == [20.0]      # the login: probe
     for session in console.sessions[2::3]:
@@ -993,7 +1055,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert session.sent == ["", "", "show interfaces"]
         # 20 s on the login + drain reads, the show read carrying the
         # REMAINING 180 s budget (deadline minus now)
-        assert session.read_timeouts[:2] == [20.0, 20.0]
+        assert session.read_timeouts[:2] == [5.0, 20.0]
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
@@ -1050,8 +1112,9 @@ def test_show_read_skips_a_stale_prompt_chunk(
         assert len(session.read_timeouts) == 14
         assert all(170.0 <= t <= 180.0
                    for t in session.read_timeouts[5:7])
+        assert session.read_timeouts[0] == 5.0  # bounded boot probe
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (5, 6)] == [20.0] * 12
+                if i not in (0, 5, 6)] == [20.0] * 11
     for session in console.sessions[2::3]:
         assert len(session.read_timeouts) == 6
         assert 170.0 <= session.read_timeouts[5] <= 180.0
