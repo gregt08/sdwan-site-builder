@@ -843,6 +843,7 @@ def test_idempotent_discovery_precheck_zero_console_writes(
         # [Card t_61afb1c0] the recorded ownership identity lives in the
         # readback it came from, so the evidence is self-describing.
         "portalObjectId": "portal-19",
+        "serial": "001BBC463300",
     }
     for entry in detail["appliances"]:
         assert entry["already_registered"] is True

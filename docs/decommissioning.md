@@ -5,6 +5,22 @@ whose identity was recorded by the site's own successful build and whose live
 identity agrees with that record. Presence, a hostname, or a naming pattern is
 never ownership evidence.
 
+Teardown is deliberately ordered. EVE node processes are identified by their
+runtime-directory `cwd` or by a case-insensitive `qemu_wrapper -t` prefix using
+both the site code and site-name stem. Processes are stopped (TERM, verification,
+then KILL when necessary) and a fresh sweep must read zero survivors before
+mounts, the lab file, or the runtime directory are removed. EVE verification
+records zero survivors, runtime directories, and mounts plus an absent lab file;
+EVE has no per-lab database rows to query.
+
+The orchestrator first denies every matching discovery row by its own row `id`.
+The denied row is retained permanently: deleting it would discard the registration
+wall. After recorded managed appliances and their delete queue are drained, the
+service observes a 90-second quiet window. Any late matching registration is
+denied and restarts that clock, bounded by a five-minute polling budget. Only then
+are preconfigurations and the group removed. Mist unassignment, inventory, site,
+and template removal follow, and the builder record is removed last.
+
 ## Preconditions and ownership proof
 
 The site needs a saved manifest and immutable build artifacts. A fresh
@@ -15,7 +31,7 @@ The authorizing preview is retained in the job.
 EVE ownership is the recorded lab UUID and node ids, names, and UUIDs. Mist
 ownership is the site id, MACs, and each site-owned switch-template id and
 name. Orchestrator ownership is the group id and every appliance's recorded
-`portalObjectId` plus `nePk`; approval/discovery ids and live-only attributes
+`portalObjectId`, `nePk`, serial, and recorded tag; approval/discovery ids and live-only attributes
 are not substitutes. Every recorded identity must agree with live state.
 
 Preconfigurations staged by `preconfig_ztp` are site-owned resources: they are
