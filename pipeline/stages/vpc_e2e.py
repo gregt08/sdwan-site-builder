@@ -36,6 +36,7 @@ on one host) and :func:`open_console` (the in-repo telnet session).
 from __future__ import annotations
 
 import ipaddress
+import inspect
 import time
 from typing import Any
 
@@ -79,25 +80,39 @@ def _login(host: str, user: str, password: str) -> dict[str, str]:
     """
     from . import eve_start
 
-    status, _body, _names, jar = eve_start.api_call(
+    status, body, names, jar = eve_start.api_call(
         "POST", "/api/auth/login",
         {"username": user, "password": password, "html5": "-1"}, host=host)
-    if not 200 <= status < 300:
-        raise ValueError(f"EVE login answered HTTP {status}")
+    try:
+        eve_start.validate_login_response(status, body, names, jar, host=host)
+    except Exception as exc:
+        cleanup_errors: list[str] = []
+        if jar:
+            error = _logout(host, jar)
+            if error:
+                cleanup_errors.append(error)
+        setattr(exc, "cleanup_errors", cleanup_errors)
+        raise
     return jar
 
 
-def _logout(host: str, jar: dict[str, str]) -> None:
-    """Release the administrator slot (best-effort, never fatal)."""
+def _logout(host: str, jar: dict[str, str]) -> str | None:
+    """Release the administrator slot, returning a sanitized cleanup error."""
     from . import eve_start
 
     try:
-        eve_start.api_call("GET", "/api/auth/logout", host=host, cookies=jar)
-    except Exception:      # a leak is not worth failing an otherwise-good run
-        pass
+        status, body, _names, _jar = eve_start.api_call(
+            "GET", "/api/auth/logout", host=host, cookies=jar)
+        if not 200 <= status < 300:
+            raise ValueError(f"EVE logout answered HTTP {status}: "
+                             f"{eve_start._sanitized_auth_body(body)}")
+    except Exception as exc:  # cleanup cannot replace the stage outcome
+        return eve_start._sanitized_auth_body(str(exc))
+    return None
 
 
-def eve_nodes(ctx: BuildContext) -> dict[str, Any]:
+def eve_nodes(ctx: BuildContext, cleanup_errors: list[str] | None = None
+              ) -> dict[str, Any]:
     """The EVE node map for this site's lab, keyed by node id.
 
     Console ports are assigned per boot and every site's VPC shares one
@@ -115,12 +130,15 @@ def eve_nodes(ctx: BuildContext) -> dict[str, Any]:
         if not 200 <= st < 300 or not isinstance(payload, dict):
             raise ValueError(f"EVE node map answered HTTP {st}")
     finally:
-        _logout(host, jar)
+        error = _logout(host, jar)
+        if error and cleanup_errors is not None:
+            cleanup_errors.append(error)
     data = payload.get("data")
     return data if isinstance(data, dict) else {}
 
 
-def start_node(ctx: BuildContext, node_id: Any) -> None:
+def start_node(ctx: BuildContext, node_id: Any,
+               cleanup_errors: list[str] | None = None) -> None:
     """Start a node in this site's lab (the VPC may still be powered off).
 
     ``eve_start`` deliberately leaves endpoint nodes down (its docstring:
@@ -138,7 +156,9 @@ def start_node(ctx: BuildContext, node_id: Any) -> None:
         if not 200 <= st < 300:
             raise ValueError(f"starting the VPC node answered HTTP {st}")
     finally:
-        _logout(host, jar)
+        error = _logout(host, jar)
+        if error and cleanup_errors is not None:
+            cleanup_errors.append(error)
 
 
 def open_console(host: str, port: int, *,
@@ -284,14 +304,31 @@ def _plan(ctx: BuildContext) -> dict[str, Any]:
 
 
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
-    nodes = eve_nodes(ctx)
+    cleanup_errors: list[str] = []
+    detail: dict[str, Any] = {"cleanup_errors": cleanup_errors}
+    try:
+        nodes = _call_with_cleanup(eve_nodes, ctx,
+                                   cleanup_errors=cleanup_errors)
+        return _execute_authenticated_work(ctx, nodes, cleanup_errors, detail)
+    except Exception as exc:
+        inherited = list(getattr(exc, "cleanup_errors", []))
+        setattr(exc, "cleanup_errors", cleanup_errors + inherited)
+        raise
+
+
+def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
+                                cleanup_errors: list[str],
+                                detail: dict[str, Any]) -> dict[str, Any]:
     node = vpc_node(nodes)
     if node is None:
-        return {"present": False,
-                "skipped_reason": (
-                    "the lab carries no VPCS node, so there is no client to "
-                    "prove the LAN with (the source lab's VPC node is the "
-                    "only one)")}
+        detail.update({
+            "present": False,
+            "skipped_reason": (
+                "the lab carries no VPCS node, so there is no client to "
+                "prove the LAN with (the source lab's VPC node is the "
+                "only one)"),
+        })
+        return detail
     # a stopped node has no console url — start it and re-read the map.
     # (An absent status means "the map did not say", which is not evidence
     # of a stopped node: only an explicit non-running status or a missing
@@ -300,8 +337,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     needs_start = bool(not node.get("url")) or (
         status_value is not None and str(status_value) not in ("2", "2.0"))
     if needs_start:
-        start_node(ctx, node.get("id"))
-        nodes = eve_nodes(ctx)
+        _call_with_cleanup(start_node, ctx, node.get("id"),
+                           cleanup_errors=cleanup_errors)
+        nodes = _call_with_cleanup(eve_nodes, ctx,
+                                   cleanup_errors=cleanup_errors)
         node = vpc_node(nodes) or node
 
     console = parse_console_url(str(node.get("url") or ""))
@@ -311,9 +350,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             f"for it (url={node.get('url')!r}) — start it with eve_start "
             f"first")
     host, port = console
-    detail: dict[str, Any] = {"present": True, "node": node.get("name"),
-                              "node_id": node.get("id"),
-                              "console_port": port}
+    detail.update({"present": True, "node": node.get("name"),
+                   "node_id": node.get("id"), "console_port": port})
 
     session = open_console(host, port)
     try:
@@ -360,6 +398,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     return detail
 
 
+def _call_with_cleanup(function: Any, *args: Any,
+                       cleanup_errors: list[str]) -> Any:
+    """Pass cleanup collection through while retaining simple test seams."""
+    if "cleanup_errors" in inspect.signature(function).parameters:
+        return function(*args, cleanup_errors=cleanup_errors)
+    return function(*args)
+
+
 def _in_net(address: str, net: ipaddress.IPv4Network) -> bool:
     try:
         return ipaddress.ip_interface(address).ip in net
@@ -392,8 +438,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         detail = _execute(ctx, io)
     except (ValueError, OSError) as exc:
         # evidence first: the failure is only diagnosable with the detail
-        io.write_json("vpc-e2e-execute.json",
-                      {"present": True, "error": str(exc)})
+        cleanup_errors = list(getattr(exc, "cleanup_errors", []))
+        failure = {"present": True, "error": str(exc),
+                   "cleanup_errors": cleanup_errors}
+        artifacts.append(io.write_json("vpc-e2e-execute.json", failure))
         return StageResult(STAGE, False, artifacts,
                            f"{type(exc).__name__}: {exc}")
     artifacts.append(io.write_json("vpc-e2e-execute.json", detail))
