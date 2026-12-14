@@ -142,6 +142,11 @@
   .build-arts code{background:#fff;padding:1px 5px;border-radius:4px;margin-right:4px}
   .st-live{color:var(--accent);font-weight:650}
   .st-skip{color:var(--muted)}
+  .decom-table td:first-child{font-weight:650;white-space:nowrap}
+  .decom-refusals{background:#fdeaea;color:var(--bad);border-radius:6px;padding:8px 10px;margin:10px 0}
+  .decom-confirm{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+  .decom-confirm input{max-width:220px;margin:6px 8px 6px 0}
+  .decom-rule{font-size:11px;color:var(--bad);white-space:normal;margin-top:3px;max-width:330px}
   footer{max-width:1500px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
   @media (max-width:760px){
     .grid2{grid-template-columns:1fr}
@@ -1891,6 +1896,88 @@ async function doEdit(code){
   window.scrollTo(0, 0);
 }
 
+/* ------------------------------------------------ safe site decommission */
+let decommissionTimer = null;
+function stopDecommissionPolling(){
+  if (decommissionTimer !== null) clearTimeout(decommissionTimer);
+  decommissionTimer = null;
+}
+function planeDetails(name, p){
+  if (name === "eve") return `${p.lab_file || ""}; ${(p.nodes || []).length} node(s); uuid ${p.lab_uuid || "missing"}`;
+  if (name === "mist") return `site ${(p.site || {}).name || ""} (${(p.site || {}).id || "missing"}); ${(p.macs || []).length} MAC(s)`;
+  if (name === "orchestrator") return `group ${p.group_id || "missing"}; ${(p.appliances || []).length} appliance(s)`;
+  return `record ${p.code || ""}`;
+}
+function decommissionPreviewHTML(code, preview){
+  const names = [["eve","EVE"],["mist","Mist"],["orchestrator","Orchestrator"],["site_builder","Site Builder"]];
+  const rows = names.map(([key,label]) => `<tr><td>${label}</td><td>${esc(planeDetails(key, preview.planes[key] || {}))}</td><td>pending</td></tr>`).join("");
+  const refusals = (preview.refusals || []).length
+    ? `<div class="decom-refusals"><strong>Will not be touched</strong><ul>${preview.refusals.map(r => `<li>${esc(r.plane)} — ${esc(r.resource)}: ${esc(r.reason)}</li>`).join("")}</ul></div>`
+    : `<div class="run-summary st-pass">Ownership checks passed. No protected, shared, or unproven resources found.</div>`;
+  const blocked = (preview.refusals || []).length > 0;
+  return `<p>This removal runs in the verified order below. Each plane must be observed absent before the next begins.</p>
+    <table class="decom-table"><thead><tr><th>Plane</th><th>Dependency preview</th><th>State</th></tr></thead><tbody>${rows}</tbody></table>
+    ${refusals}
+    <div class="decom-confirm"><label for="decomCode">Type <code>${esc(code)}</code> to confirm</label><br>
+      <input id="decomCode" type="text" autocomplete="off" ${blocked ? "disabled" : ""}>
+      <button id="decomConfirm" type="button" class="danger" disabled>Decommission Site</button>
+      <div id="decomMessage" class="check-details">${blocked ? "Execution is permanently blocked by the refusal(s) above." : "Confirmation is enabled only after this preview is rendered."}</div>
+    </div>`;
+}
+async function openDecommission(code){
+  stopBuildPolling(); stopDecommissionPolling();
+  showBody("Decommission " + code, `<div class="run-pending">Loading read-only dependency preview…</div>`);
+  let res, preview;
+  try {
+    res = await fetch("/api/sites/" + encodeURIComponent(code) + "/decommission/preview");
+    preview = await res.json();
+  } catch (e) {
+    showBody("Decommission " + code, `<div class="decom-refusals">Preview could not be loaded.</div>`); return;
+  }
+  if (!res.ok){
+    showBody("Decommission " + code, `<div class="decom-refusals">${esc(preview.detail || "Preview failed")}</div>`); return;
+  }
+  showBody("Decommission " + code, decommissionPreviewHTML(code, preview));
+  const input = document.getElementById("decomCode"), button = document.getElementById("decomConfirm");
+  if (!input || input.disabled) return;
+  input.addEventListener("input", () => { button.disabled = input.value !== code; });
+  button.addEventListener("click", () => confirmDecommission(code, input.value, button));
+}
+async function confirmDecommission(code, typed, button){
+  button.disabled = true;
+  const message = document.getElementById("decomMessage");
+  message.textContent = "Starting verified teardown…";
+  const result = await postJSON("/api/sites/" + encodeURIComponent(code) + "/decommission", {confirm_code: typed});
+  if (!result.ok){
+    message.textContent = String(result.data.detail || "Decommission refused");
+    message.className = "decom-refusals"; return;
+  }
+  renderDecommissionJob(result.data);
+  pollDecommission(String(result.data.job_id));
+}
+function renderDecommissionJob(job){
+  const labels = {eve:"EVE",mist:"Mist",orchestrator:"Orchestrator",site_builder:"Site Builder"};
+  const rows = ["eve","mist","orchestrator","site_builder"].map(key => {
+    const p = (job.planes || {})[key] || {};
+    const klass = p.state === "done" ? "st-pass" : (p.state === "failed" ? "st-fail" : "st-live");
+    return `<tr><td>${labels[key]}</td><td>${esc(planeDetails(key, (job.preview.planes || {})[key] || {}))}</td><td class="${klass}">${esc(p.state || "pending")}</td><td>${esc(p.error || "")}</td></tr>`;
+  }).join("");
+  const final = job.status === "done"
+    ? `<div class="run-summary st-pass">Final verification passed: all four resources were re-read and observed absent.</div>`
+    : (job.status === "failed" ? `<div class="decom-refusals">Stopped on failed post-condition. Re-preview and confirm to resume safely.</div>` : `<div class="run-summary st-live">Teardown running…</div>`);
+  showBody("Decommission " + job.code, `<table class="decom-table"><thead><tr><th>Plane</th><th>Target</th><th>State</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>${final}
+    <div class="check-details">Job <code>${esc(job.job_id)}</code><br>Audit path: <code>${esc(job.audit_path || "")}</code></div>`);
+}
+async function pollDecommission(jobId){
+  let res, job;
+  try { res = await fetch("/api/decommission/" + encodeURIComponent(jobId)); job = await res.json(); }
+  catch (e) { decommissionTimer = setTimeout(() => pollDecommission(jobId), 1500); return; }
+  if (!res.ok) return;
+  renderDecommissionJob(job);
+  if (job.status === "running") decommissionTimer = setTimeout(() => pollDecommission(jobId), 1500);
+  else { stopDecommissionPolling(); refreshSaved(); }
+}
+
 /* ----------------------------------------------------------- saved-sites UI */
 function pill(text, on){
   return `<span class="pill ${on === undefined ? "" : (on ? "on" : "off")}">${esc(text)}</span>`;
@@ -1909,6 +1996,14 @@ function savedTagLine(r){
     .map(k => `${k}: ${esc(t[k])}`);
   if (!parts.length) return "";
   return `<div style="font-size:11px;color:var(--muted)">portal tags — ${parts.join(" &middot; ")}</div>`;
+}
+function decommissionAction(r){
+  const rules = Array.isArray(r.decommission_protection) ? r.decommission_protection : [];
+  if (rules.length){
+    return `<button type="button" class="danger" disabled>Decommission Site</button>` +
+      `<div class="decom-rule">${rules.map(esc).join("<br>")}</div>`;
+  }
+  return `<button type="button" data-act="decommission" data-code="${esc(r.code)}" class="danger">Decommission Site</button>`;
 }
 async function refreshSaved(){
   const body = document.getElementById("savedBody");
@@ -1944,6 +2039,7 @@ async function refreshSaved(){
         <button type="button" data-act="status" data-code="${esc(r.code)}">View status</button>
         <button type="button" data-act="view" data-code="${esc(r.code)}">View manifest</button>
         <button type="button" data-act="dl" data-code="${esc(r.code)}">JSON</button>
+        ${decommissionAction(r)}
         <button type="button" data-act="del" data-code="${esc(r.code)}" class="danger">Delete</button>
       </td>
     </tr>`).join("");
@@ -1972,6 +2068,8 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not download manifest for " + code, "bad"); return; }
     downloadBlob(await res.blob(), code + "_manifest.json");
+  } else if (act === "decommission"){
+    openDecommission(code);
   } else if (act === "del"){
     if (!window.confirm("Delete saved site " + code + "?")) return;
     const res = await fetch("/api/sites/" + encodeURIComponent(code), { method: "DELETE" });
@@ -1981,11 +2079,13 @@ document.getElementById("savedBody").addEventListener("click", async e => {
 });
 document.getElementById("modalClose").addEventListener("click", () => {
   stopBuildPolling();
+  stopDecommissionPolling();
   document.getElementById("modal").classList.add("hidden");
 });
 document.getElementById("modal").addEventListener("click", e => {
   if (e.target.id === "modal"){
     stopBuildPolling();
+    stopDecommissionPolling();
     document.getElementById("modal").classList.add("hidden");
   }
 });
