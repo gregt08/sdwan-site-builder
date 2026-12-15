@@ -77,38 +77,62 @@ IP_LABELS = {
 }
 
 
-def load_seed(data_dir: Path) -> dict[str, Any]:
-    """Hardcoded seed, extended by ``$DATA_DIR/seed.json`` when it exists."""
-    subnets: list[dict[str, str]] = [dict(s) for s in SEED_SUBNETS]
-    codes: list[str] = list(SEED_TAKEN_CODES)
+def load_seed(
+    data_dir: Path, *, diagnostics: list[str] | None = None,
+) -> dict[str, Any]:
+    """Extend the built-in seed with valid entries from the optional seed file."""
+    if diagnostics is None:
+        diagnostics = []
+    subnets = [dict(s) for s in SEED_SUBNETS]
+    codes = list(SEED_TAKEN_CODES)
+    seed = {"subnets": subnets, "taken_codes": codes}
 
     path = Path(data_dir) / "seed.json"
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        if isinstance(raw, dict):
-            seen = {s["cidr"] for s in subnets}
-            for entry in raw.get("subnets", []) or []:
-                cidr = str(entry.get("cidr", "")).strip()
-                if cidr and cidr not in seen:
-                    seen.add(cidr)
-                    subnets.append(
-                        {"cidr": cidr, "label": str(entry.get("label", ""))}
-                    )
-            seen_codes = set(codes)
-            for code in raw.get("taken_codes", []) or []:
-                code = str(code).strip()
-                if code and code not in seen_codes:
-                    seen_codes.add(code)
-                    codes.append(code)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return seed
+    except OSError:
+        diagnostics.append("seed.json is unreadable")
+        return seed
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        diagnostics.append("seed.json is unreadable or invalid JSON")
+        return seed
+    if not isinstance(raw, dict):
+        diagnostics.append("seed.json is not an object")
+        return seed
 
-    return {"subnets": subnets, "taken_codes": codes}
+    rows = raw.get("subnets", [])
+    if not isinstance(rows, list):
+        diagnostics.append("seed.json has a malformed subnets list")
+        rows = []
+    seen = {s["cidr"] for s in subnets}
+    for index, entry in enumerate(rows):
+        cidr = entry.get("cidr") if isinstance(entry, dict) else None
+        normalized, invalid = _normalize_claim_cidr(cidr)
+        if normalized is None or invalid:
+            diagnostics.append(f"seed.json subnet at index {index} has no valid IPv4 CIDR")
+            continue
+        cidr = cidr.strip()
+        if cidr not in seen:
+            seen.add(cidr)
+            subnets.append({"cidr": cidr, "label": str(entry.get("label", ""))})
+    taken_codes = raw.get("taken_codes", [])
+    if not isinstance(taken_codes, list):
+        diagnostics.append("seed.json has a malformed taken_codes list")
+        taken_codes = []
+    for value in taken_codes:
+        code = str(value).strip()
+        if code and code not in codes:
+            codes.append(code)
+
+    return seed
 
 
 def _normalize_claim_cidr(raw: Any) -> tuple[str | None, bool]:
-    """Normalize one saved-manifest CIDR.
+    """Normalize one IPv4 subnet claim.
 
     Returns ``(cidr, invalid)`` where *cidr* is the canonical network string
     (gateway-form input such as ``192.168.40.1/24`` becomes
@@ -170,9 +194,9 @@ def load_saved_index(
             continue
         site = manifest.get("site")
         code = site.get("code") if isinstance(site, dict) else None
-        identified = isinstance(code, str) and bool(code.strip())
+        identified = code == path.stem and CODE_RE.fullmatch(path.stem) is not None
         if not identified:
-            diagnostics.append(f"saved manifest {path.name} has no valid site code")
+            diagnostics.append(f"saved manifest {path.name} has an invalid site code or a code that does not match its filename")
             code = path.stem
         lan = manifest.get("lan", {})
         if not isinstance(lan, dict):
@@ -190,11 +214,14 @@ def load_saved_index(
             diagnostics.append(f"saved manifest {path.name} has a malformed interfaces list")
         if isinstance(interfaces, list):
             for index, iface in enumerate(interfaces):
-                if not isinstance(iface, dict) or not isinstance(iface.get("role"), str):
+                if not isinstance(iface, dict):
                     diagnostics.append(f"saved manifest {path.name} has a malformed interface at index {index}")
                     continue
-                if iface.get("role") != "lan":
+                role = iface.get("role")
+                if role == "wan":
                     continue
+                if role != "lan":
+                    diagnostics.append(f"saved manifest {path.name} has an unknown interface role at index {index}")
                 name = str(iface.get("name") or "").strip()
                 prov: dict[str, Any] = {
                     "field": "interfaces",
@@ -229,7 +256,9 @@ def load_saved_index(
     return out
 
 
-def reserved_entries(data_dir: Path) -> list[dict[str, Any]]:
+def reserved_entries(
+    data_dir: Path | None, *, diagnostics: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Every reserved/seeded subnet as an occupied entry.
 
     ``$DATA_DIR/seed.json`` labels win over the built-in
@@ -240,7 +269,10 @@ def reserved_entries(data_dir: Path) -> list[dict[str, Any]]:
     """
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for group in (load_seed(Path(data_dir))["subnets"], RESERVED_SUBNETS):
+    seed_subnets = (
+        SEED_SUBNETS if data_dir is None else load_seed(data_dir, diagnostics=diagnostics)["subnets"]
+    )
+    for group in (seed_subnets, RESERVED_SUBNETS):
         for item in group:
             raw = str((item or {}).get("cidr") or "").strip()
             if not raw:

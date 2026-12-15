@@ -438,3 +438,112 @@ def test_delete_waits_for_put_and_removes_original_instance(
     assert removed == [original_instance]
     assert not manifest.exists()
     assert instances.read_instance(tmp_path, "RVB1") is None
+
+
+@pytest.mark.parametrize("inventory, identifiers", [
+    ({"1.NE": {}, "broken": {"nePk": "2.NE"}}, {"1.NE", "2.NE"}),
+    ({"data": {}, "1.NE": {}}, {"1.NE"}),
+    ({"data": {"1.NE": {}, "broken": None}, "rows": [{"id": "1.NE"}, None]},
+     {"1.NE"}),
+    ({"data": [{"nePk": "1.NE", "id": "2.NE"}, {}]}, {"1.NE", "2.NE"}),
+    ({"1.NE": {}, "data": {"nePk": "2.NE"}}, {"1.NE", "2.NE"}),
+])
+def test_raw_orchestrator_mixed_inventory(
+    client, tmp_path, monkeypatch, live_options, inventory, identifiers,
+):
+    deployments = {
+        ne_pk: {"modeIfs": [{"applianceIPs": [
+            {"ip": f"192.168.{59 + int(ne_pk.split('.')[0])}.1", "mask": 24,
+             "lanSide": True},
+        ]}]}
+        for ne_pk in identifiers
+    }
+    calls = stub_orchestrator(monkeypatch, inventory, deployments)
+    live_options(fetchers={"orchestrator": options.fetch_orchestrator})
+    snapshot = client.get("/api/options").json()
+    assert sorted(calls) == sorted(identifiers)
+    assert snapshot["next_free"] == []
+    assert snapshot["availability"]["reasons"]
+    assert_rejected(client, tmp_path, 60, "Orchestrator")
+    if "2.NE" in identifiers:
+        assert_rejected(client, tmp_path, 61, "Orchestrator")
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+
+
+@pytest.mark.parametrize("filename, embedded", [("BAD1", "OWN1"), ("bad1", "bad1")])
+def test_unverified_manifest_identity_cannot_exclude_claims(
+    client, tmp_path, live_options, filename, embedded,
+):
+    live_options()
+    sites = tmp_path / "sites"
+    sites.mkdir(exist_ok=True)
+    (sites / "OWN1.json").write_text(json.dumps({
+        "site": {"code": "OWN1"}, "lan": {"cidr": lan(60, 1)},
+    }))
+    (sites / f"{filename}.json").write_text(json.dumps({
+        "site": {"code": embedded}, "lan": {"cidr": lan(61, 1)},
+    }))
+    snapshot = client.get("/api/options", params={"exclude": "OWN1"}).json()
+    assert snapshot["next_free"] == []
+    assert any(f"{filename}.json" in reason for reason in snapshot["availability"]["reasons"])
+    assert {row["cidr"] for row in snapshot["occupied"] if row["source"] == "saved"} == {lan(61)}
+    assert manual(client, lan(61), exclude="OWN1")["conflicts"]
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+
+
+@pytest.mark.parametrize("role", ["LAN", "lna", "", None])
+def test_unknown_saved_roles_retain_subnet_claims(client, tmp_path, live_options, role):
+    live_options()
+    sites = tmp_path / "sites"
+    sites.mkdir(exist_ok=True)
+    (sites / "OWN1.json").write_text(json.dumps({
+        "site": {"code": "OWN1"}, "lan": {"cidr": lan(60, 1)},
+        "interfaces": [
+            {"name": "lan1", "role": role, "cidr": lan(61, 1)},
+            {"name": "wan0", "role": "wan", "cidr": lan(62, 1)},
+        ],
+    }))
+    snapshot = client.get("/api/options").json()
+    assert any("unknown interface role" in reason for reason in snapshot["availability"]["reasons"])
+    assert {row["cidr"] for row in snapshot["occupied"] if row["source"] == "saved"} == {
+        lan(60), lan(61),
+    }
+    assert_rejected(client, tmp_path, 61, "saved site OWN1")
+    assert_rejected(client, tmp_path, 62, "UNKNOWN")
+
+
+@pytest.mark.parametrize("bad_seed", ["{", {"cidr": "192.168.255.1/bad"}, None])
+def test_damaged_seed_fails_closed_and_recovers(client, tmp_path, live_options, bad_seed):
+    live_options()
+    seed_path = tmp_path / "seed.json"
+    reservation = {"cidr": lan(60, 1), "label": "test hold"}
+    seed_path.write_text(bad_seed if isinstance(bad_seed, str) else json.dumps({
+        "subnets": [bad_seed, reservation],
+    }))
+    snapshot = client.get("/api/options").json()
+    assert snapshot["next_free"] == []
+    assert any("seed.json" in reason for reason in snapshot["availability"]["reasons"])
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+    if not isinstance(bad_seed, str):
+        assert_rejected(client, tmp_path, 60, "test hold")
+    seed_path.write_text(json.dumps({"subnets": [reservation]}))
+    snapshot = client.get("/api/options").json()
+    assert snapshot["availability"]["complete"]
+    assert snapshot["next_free"][0] == lan(255)
+    assert_rejected(client, tmp_path, 60, "test hold")
+    assert client.post("/api/sites", json=payload(255)).status_code == 200
+
+
+def test_availability_exception_fallback_preserves_builtin_holds(
+    client, monkeypatch, live_options,
+):
+    from app import validate
+
+    live_options()
+
+    def fail_seed(*args, **kwargs):
+        raise OSError("fixture seed loader failure")
+
+    monkeypatch.setattr(validate, "load_seed", fail_seed)
+    assert manual(client, lan(255))["unknown"]
+    assert manual(client, lan(248))["conflicts"]

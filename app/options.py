@@ -298,44 +298,52 @@ def _extract_orch_appliance_rows(
     payload: Any, failed: list[str],
 ) -> list[dict[str, Any]]:
     """Normalize appliance inventory while retaining conflicting identifiers."""
+    rows: list[dict[str, Any]] = []
     if isinstance(payload, dict):
-        for key in _ORCH_ROWS_ENVELOPES:
-            inner = payload.get(key)
-            if isinstance(inner, list):
-                return _extract_orch_appliance_rows(inner, failed)
-            if isinstance(inner, dict) and all(_NE_PK_RE.fullmatch(k) for k in inner):
-                if not inner:
-                    return []
-                return _extract_orch_appliance_rows(inner, failed)
-        rows = []
+        if any(isinstance(payload.get(field), str) for field in ("nePk", "id")):
+            failed.append("appliance (unexpected inventory object)")
+            rows.extend(_normalize_orch_appliance_row(payload, failed))
         for key, row in payload.items():
-            if not _NE_PK_RE.fullmatch(str(key)):
-                continue
-            if not isinstance(row, dict):
-                failed.append(f"appliance:{key}")
-                rows.append({"nePk": key})
-                continue
-            rows.append(dict(row, nePk=key))
-            if "nePk" in row and row["nePk"] != key:
-                failed.append(f"appliance:{key} (conflicting nePk)")
-                embedded = row["nePk"]
-                if isinstance(embedded, str) and _NE_PK_RE.fullmatch(embedded.strip()):
-                    rows.append({"nePk": embedded.strip()})
-        if rows:
-            return rows
-    if isinstance(payload, list):
-        if any(not isinstance(row, dict) for row in payload):
-            failed.append("deployed_lans")
-        return [row for row in payload if isinstance(row, dict)]
-    raise ValueError("GET /appliance payload is not a readable appliance list")
+            if key in _ORCH_ROWS_ENVELOPES and isinstance(row, (dict, list)):
+                if len(payload) != 1:
+                    failed.append(f"appliance:{key} (ambiguous envelope)")
+                if row:
+                    rows.extend(_extract_orch_appliance_rows(row, failed))
+            else:
+                rows.extend(_normalize_orch_appliance_row(row, failed, key))
+        if not payload:
+            failed.append("appliance (empty object)")
+    elif isinstance(payload, list):
+        for row in payload:
+            rows.extend(_normalize_orch_appliance_row(row, failed))
+    else:
+        failed.append("appliance (unreadable inventory)")
+    return rows
 
 
-def _orch_row_ne_pk(row: dict[str, Any]) -> str | None:
-    for key in ("nePk", "id"):
-        value = row.get(key)
-        if isinstance(value, str) and _NE_PK_RE.match(value.strip()):
-            return value.strip()
-    return None
+def _normalize_orch_appliance_row(
+    row: Any, failed: list[str], key: str | None = None,
+) -> list[dict[str, Any]]:
+    identifiers: set[str] = set()
+    keyed = key is not None and _NE_PK_RE.fullmatch(key) is not None
+    if keyed:
+        identifiers.add(key)
+    if isinstance(row, dict):
+        for field in ("nePk", "id"):
+            value = row.get(field)
+            if isinstance(value, str) and _NE_PK_RE.fullmatch(value.strip()):
+                identifiers.add(value.strip())
+        if "nePk" in row and (
+            not isinstance(row["nePk"], str)
+            or not _NE_PK_RE.fullmatch(row["nePk"].strip())
+        ):
+            failed.append(f"appliance:{key or 'row'} (invalid nePk)")
+    if len(identifiers) > 1:
+        failed.append(f"appliance:{key or 'row'} (conflicting nePk)")
+    if not isinstance(row, dict) or not identifiers or (key is not None and not keyed):
+        failed.append(f"appliance:{key or 'row'} (malformed entry)")
+    details = row if isinstance(row, dict) else {}
+    return [dict(details, nePk=identifier) for identifier in sorted(identifiers)]
 
 
 def _orch_row_identity(row: dict[str, Any], ne_pk: str) -> str:
@@ -551,10 +559,7 @@ def fetch_orchestrator() -> dict[str, Any]:
         rows = []
     appliances: dict[str, str] = {}
     for row in rows:
-        ne_pk = _orch_row_ne_pk(row)
-        if ne_pk is None:
-            failed.append("deployed_lans")
-            continue
+        ne_pk = row["nePk"]
         identity = _orch_row_identity(row, ne_pk)
         if ne_pk not in appliances or appliances[ne_pk] == ne_pk:
             appliances[ne_pk] = identity
@@ -841,11 +846,9 @@ class OptionsService:
         """
         data_root = Path(data_dir)
         excluded = {str(code).upper() for code in (exclude_codes or ())}
-        entries: list[dict[str, Any]] = [
-            dict(e) for e in reserved_entries(data_root)
-        ]
-        unresolved: list[dict[str, Any]] = []
         reasons: list[str] = []
+        entries = reserved_entries(data_root, diagnostics=reasons)
+        unresolved: list[dict[str, Any]] = []
         states, statuses = self._source_states(refresh=refresh)
 
         for source in SOURCES:

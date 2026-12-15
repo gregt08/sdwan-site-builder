@@ -272,7 +272,7 @@ def _availability(
         return OPTIONS.availability(data_dir(), exclude_codes=exclude_codes, refresh=refresh)
     except Exception as exc:  # noqa: BLE001 - never 500, never fail open
         return {
-            "occupied": reserved_entries(data_dir()),
+            "occupied": reserved_entries(None),
             "complete": False,
             "unknown": True,
             "reasons": [
