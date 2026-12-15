@@ -364,11 +364,11 @@ merge_base="$(git_safe -C "$repo" merge-base "$base_sha" "$head_sha" 2>/dev/null
 if [ "$merge_base" != "$base_sha" ]; then
   block "base commit is not an ancestor of head (base=${base_sha} merge-base=${merge_base})"
 fi
-if git_safe -C "$repo" diff --no-textconv --quiet "$base_sha" "$head_sha"; then
+if git_safe -C "$repo" diff --no-textconv --no-ext-diff --quiet "$base_sha" "$head_sha"; then
   block "empty diff between base and head"
 fi
-diff_sha256="$(git_safe -C "$repo" diff --no-textconv "$base_sha" "$head_sha" | sha256sum | awk '{print $1}')"
-diff_stat="$(git_safe -C "$repo" diff --no-textconv --stat "$base_sha" "$head_sha" | tail -n 1 | tr -s ' ')"
+diff_sha256="$(git_safe -C "$repo" diff --no-textconv --no-ext-diff "$base_sha" "$head_sha" | sha256sum | awk '{print $1}')"
+diff_stat="$(git_safe -C "$repo" diff --no-textconv --no-ext-diff --stat "$base_sha" "$head_sha" | tail -n 1 | tr -s ' ')"
 
 if [ ! -f "$template" ]; then
   block "review prompt template not found: $template"
@@ -466,7 +466,7 @@ python3 "$proxy_script" \
   --auth-file "$auth_file" \
   --server-info "$proxy_info" \
   --unix-socket "$proxy_sock" \
-  --capability "$proxy_capability" >"$proxy_log" 2>&1 &
+  --capability="$proxy_capability" >"$proxy_log" 2>&1 &
 proxy_pid=$!
 chmod 600 "$proxy_log" 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do

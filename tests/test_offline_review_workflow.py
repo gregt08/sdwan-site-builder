@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -455,6 +456,37 @@ def test_relative_codex_bin_path_is_resolved(
     assert meta["verdict"] == "PASS"
 
 
+def test_repo_local_diff_helper_not_executed(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    marker = tmp_path / "diff-helper-ran"
+    helper = tmp_path / "evil-diff.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    _git(repo_path, "config", "diff.external", str(helper))
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="pass")
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert _meta(out_dir)["status"] == "completed"
+
+
+def test_repo_local_textconv_helper_not_executed(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    marker = tmp_path / "textconv-ran"
+    helper = tmp_path / "evil-textconv.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    _git(repo_path, "config", "diff.evil.textconv", str(helper))
+    (repo_path / ".gitattributes").write_text("* diff=evil\n", encoding="utf-8")
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="pass")
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert _meta(out_dir)["status"] == "completed"
+
+
 def test_secret_report_is_quarantined_and_blocked(
     tmp_path: Path, repo: tuple[Path, str, str]
 ) -> None:
@@ -766,3 +798,51 @@ def test_host_proxy_rejects_untrusted_upstream_and_injects_capability(tmp_path: 
     _h3, codes3 = make_handler_instance("Bearer wrong-capability")
     assert codes3 == [403]
     assert "method" not in captured
+
+
+def test_proxy_cli_accepts_capability_with_leading_dash(tmp_path: Path) -> None:
+    """token_urlsafe can start with '-'; argparse must not eat it as an option."""
+    assert '--capability="$proxy_capability"' in SCRIPT.read_text(encoding="utf-8")
+    auth = tmp_path / "auth.json"
+    auth.write_text(
+        json.dumps(
+            {"tokens": {"access_token": SYNTHETIC_TOKEN, "account_id": SYNTHETIC_ACCOUNT}}
+        ),
+        encoding="utf-8",
+    )
+    info = tmp_path / "info.json"
+    sockdir = Path(tempfile.mkdtemp(prefix="proxy-sock-"))
+    sock = sockdir / "s.sock"
+    proc = subprocess.Popen(
+        [
+            "python3",
+            str(PROXY),
+            "--auth-file",
+            str(auth),
+            "--server-info",
+            str(info),
+            "--unix-socket",
+            str(sock),
+            "--capability=-leading-dash-token",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and not info.exists() and proc.poll() is None:
+            time.sleep(0.05)
+        assert info.exists(), (
+            proc.stderr.read()
+            if proc.stderr is not None and proc.poll() is not None
+            else "proxy did not start"
+        )
+        assert sock.exists()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(sockdir, ignore_errors=True)
