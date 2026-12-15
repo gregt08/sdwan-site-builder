@@ -76,7 +76,7 @@ def networks(payload: Any) -> list[dict]:
             require(vlans and row.get("purpose") in (None, "vlan-only"))
         network = {"name": name, "vlan_id": next(iter(vlans), None),
                    "ip_subnet": addresses[0] if addresses else None}
-        if not addresses and row.get("purpose") != "vlan-only":
+        if not addresses:
             network["needs_cidr"] = True
         result.append(network)
     require(result)

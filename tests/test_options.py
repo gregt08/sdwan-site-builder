@@ -816,17 +816,63 @@ def test_unresolved_vlan_keeps_known_conflicts(client, monkeypatch):
 
 
 @pytest.mark.parametrize("purpose", [None, "vlan-only"])
-def test_resolved_or_explicit_l2_vlan(client, monkeypatch, purpose):
-    row = {"vlan": "40"}
-    address = dict(ADDRESS)
+@pytest.mark.parametrize("source", ["unifi", "orchestrator"])
+def test_matching_vlan_cannot_resolve_missing_cidr(client, monkeypatch, source, purpose):
+    row = {"name": "Mystery", "vlan": "40"}
     if purpose:
         row["purpose"] = purpose
+    networks = [row]
+    address = dict(ADDRESS)
+    if source == "unifi":
+        networks.append({**NETWORK, "vlan": 40})
     else:
         address["vlan"] = 40
-    inventory_service(monkeypatch, unifi=[NETWORK, row], deployment={"modeIfs": [
+    inventory_service(monkeypatch, unifi=networks, deployment={"modeIfs": [
         {**INTERFACE, "applianceIPs": [address]}]})
-    assert lan(client, 255)["verdict"] == lan(client, 40)["verdict"] == "FREE"
+    picker = client.get("/api/options").json()
+    assert not picker["lan_complete"] and not picker["next_free"]
+    for octet in (40, 255):
+        check = lan(client, octet)
+        assert check["verdict"] == "UNKNOWN" and not check["next_free"]
     assert lan(client, 78)["verdict"] == "OCCUPIED"
+    for endpoint in ("/api/validate", "/api/sites"):
+        result = client.post(endpoint, json={"sites": [site()]})
+        errors = result.json()["errors"]["0"]
+        assert "Mystery" in errors["vlan"][0]
+        assert "UNKNOWN" in " ".join(errors["lan_cidr"])
+        free_vlan = site(lan_cidr="192.168.255.0/24", vlan=255)
+        blocked = client.post(endpoint, json={"sites": [free_vlan]})
+        assert "lan_cidr" in blocked.json()["errors"]["0"]
+        if endpoint == "/api/sites":
+            assert blocked.status_code == 400
+
+
+@pytest.mark.parametrize("interfaces", [False, True])
+def test_orchestrator_vlan_excludes_only_own_deployment(client, monkeypatch, interfaces):
+    payload = {"sites": [site()]}
+    if interfaces:
+        payload["sites"][0]["interfaces"] = [
+            {"role": "lan", "cidr": "192.168.40.0/24", "vlan": 40, "vrrp": True},
+            {"role": "wan", "cidr": "192.168.92.0/24", "vlan": 92, "label": "LOCAL_INET"}]
+    assert client.post("/api/sites", json=payload).status_code == 200
+    own, other = appliance_tree()
+    other.update(hostName="Other-EC02", applianceInfo={"site": "OTH1"})
+    responses = {
+        "/appliance": [own],
+        "/deployment?nePk=19.NE": {"modeIfs": [{**INTERFACE, "applianceIPs": [
+            {"ip": "192.168.40.2", "mask": 24, "vlan": 40}]}]},
+        "/deployment?nePk=20.NE": {"modeIfs": [{**INTERFACE, "applianceIPs": [
+            {**ADDRESS, "vlan": 40}]}]},
+    }
+    stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    endpoint = "/api/validate?exclude=RVB1"
+    assert client.post(endpoint, json=payload).json()["valid"]
+    responses["/appliance"].append(other)
+    stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    errors = client.post(endpoint, json=payload).json()["errors"]["0"]
+    messages = errors["interfaces" if interfaces else "vlan"]
+    assert any("VLAN 40 already used by Orchestrator appliance Other-EC02" in m for m in messages)
+    assert client.put("/api/sites/RVB1", json=payload).status_code == 400
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -843,8 +889,18 @@ def test_renamed_site_retains_only_verified_devices(client, monkeypatch, tmp_pat
         payload["sites"][0]["name"] = name
         assert client.post("/api/validate?exclude=RVB1", json=payload).json()["valid"]
         assert client.put("/api/sites/RVB1", json=payload).status_code == 200
+    for index, device in enumerate(tree, 1):
+        device["hostName"] = f"Hillcrest-EC0{index}"
+    stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    assert client.post("/api/validate?exclude=RVB1", json=payload).json()["valid"]
+    assert client.put("/api/sites/RVB1", json=payload).status_code == 200
     assert tree[1]["serial"] not in client.get("/api/options").text
     assert tree[1]["serial"] not in client.get("/api/validate/lan?cidr=192.168.78.0/24").text
+    tree[1]["nePk"] = "21.NE"
+    responses["/deployment?nePk=21.NE"] = DEPLOYMENT
+    stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    assert client.put("/api/sites/RVB1", json=payload).status_code == 400
+    tree[1]["nePk"] = "20.NE"
     tree[1]["serial"] = "AABBCCDDEEFF"
     for host in ("Riverbend-EC02", "Hillcrest-EC02"):
         tree[1]["hostName"] = host

@@ -514,12 +514,12 @@ class OptionsService:
         if states is None:
             states = {key: self._state_for(key) for key in ("unifi", "lans")}
         unifi, lans = states["unifi"], states["lans"]
-        needs_cidr = set()
+        needs_cidr = False
         if unifi["status"] == "live":
             for net in unifi["data"]["networks"]:
                 entry = {"source": "unifi", "label": net["name"], "cidr": net["ip_subnet"] or ""}
                 if net.get("needs_cidr"):
-                    needs_cidr.add(net["vlan_id"])
+                    needs_cidr = True
                 if net["vlan_id"] is not None:
                     entry["vlan"] = net["vlan_id"]
                 entries.append(entry)
@@ -548,12 +548,14 @@ class OptionsService:
                 entry = dict(claim)
                 registration = entry.pop("registration", None)
                 code = entry.get("site_code")
-                if registration and code in verified and registration in verified[code][1]:
+                # A redeploy can change the hostname. The site, nePk and
+                # serial must still match the pinned registration.
+                if registration and code in verified and any(
+                    isinstance(device, list) and device[:2] == registration[:2]
+                    for device in verified[code][1]
+                ):
                     entry["owner_code"] = code
                 entries.append(entry)
-        # Only an explicit live VLAN/CIDR pair resolves an ambiguous UniFi row.
-        needs_cidr.difference_update(e.get("vlan") for e in entries
-                                     if e["source"] in ("unifi", "orchestrator") and e["cidr"])
         for row in saved:
             if row.get("cidr"):
                 entries.append({
