@@ -554,10 +554,10 @@ function freeSubnetOptsHTML(cur){
  */
 function lanField(s){
   const cur = String(s.lan || "").trim();
-  const free = freeSubnetOptions(cur);
+  const free = OPT.next_free || [];
   const options = freeSubnetOptsHTML(cur);
   const hint = OPT.loaded
-    ? `${free.length} free /24${free.length === 1 ? "" : "s"} from the live occupied set`
+    ? OPT.lan_complete === false ? "LAN availability unknown" : `${free.length} free /24${free.length === 1 ? "" : "s"} from the live occupied set`
     : "loading free-subnet list&hellip;";
   return `
     <div class="field span2 single-lan" data-f="lan_cidr">
@@ -1228,6 +1228,7 @@ function validateLan(i){
         return;
       }
       if (Array.isArray(data.occupied)) OPT.occupied = data.occupied;
+      OPT.lan_complete = data.lan_complete;
       if (Array.isArray(data.next_free)) OPT.next_free = data.next_free;
       if (data.valid){
         delete s.errors.lan_cidr;
@@ -1303,6 +1304,7 @@ async function loadOptions(){
   OPT.options = data.options || {};
   OPT.static = data.static || {};
   OPT.occupied = data.occupied || [];
+  OPT.lan_complete = data.lan_complete;
   OPT.next_free = data.next_free || [];
   OPT.loaded = true;
   renderBadges();

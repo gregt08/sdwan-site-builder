@@ -1,0 +1,145 @@
+"""Closed inventory schemas. Only named paths below may contain collections.
+
+Lists are nonempty arrays of objects, bare or under data/the resource name.
+Optional total/count (also inside meta) must match the entire array. Classic
+UniFi meta.rc must be "ok" when supplied. No pagination or extra metadata.
+A shape error invalidates the source, never an implicit empty collection.
+"""
+import ipaddress
+import re
+from typing import Any
+
+from .validate import CODE_RE
+
+
+def require(condition: Any) -> None:
+    if not condition:
+        raise ValueError("incomplete or unsupported inventory response")
+
+
+def fields(row: dict, allowed: str) -> None:
+    require(isinstance(row, dict) and row.keys() <= set(allowed.split()))
+
+
+def rows(value: Any) -> list[dict]:
+    require(isinstance(value, list) and value and all(isinstance(r, dict) for r in value))
+    return value
+
+
+def collection(payload: Any, resource: str) -> list[dict]:
+    if isinstance(payload, list):
+        return rows(payload)
+    fields(payload, f"data {resource} total count meta")
+    require(("data" in payload) != (resource in payload))
+    result = rows(payload.get("data", payload.get(resource)))
+    meta = payload.get("meta", {})
+    fields(meta, "rc total count")
+    require(("meta" not in payload or meta) and meta.get("rc", "ok") == "ok")
+    for container in (payload, meta):
+        for key in ("count", "total"):
+            if key in container:
+                require(type(container[key]) is int and container[key] == len(result))
+    return result
+
+
+def text(value: Any) -> str:
+    require(isinstance(value, str))
+    return value.strip()
+
+
+def networks(payload: Any) -> list[dict]:
+    """UniFi flat networkconf rows. Gateway CIDRs or VLAN-only ownership.
+    A WAN with neither consumes nothing. Never derive an IP from a VLAN.
+    """
+    result = []
+    for row in collection(payload, "networks"):
+        fields(row, "_id site_id name purpose enabled vlan_enabled vlan vlan_id ip_subnet subnet")
+        for key in ("_id", "site_id", "purpose"):
+            text(row.get(key, ""))
+        for key in ("enabled", "vlan_enabled"):
+            require(isinstance(row.get(key, True), bool))
+        name = text(row.get("name", ""))
+        vlans = set()
+        for key in ("vlan", "vlan_id"):
+            value = row.get(key)
+            if value is not None:
+                require(re.fullmatch(r"[0-9]{1,4}", str(value)) and 1 <= int(value) <= 4094)
+                vlans.add(int(value))
+        require(len(vlans) <= 1)
+        addresses = [text(row[k]) for k in ("ip_subnet", "subnet") if row.get(k) is not None]
+        if addresses:
+            require(all("/" in a for a in addresses))
+            require(len({ipaddress.IPv4Interface(a) for a in addresses}) == 1)
+        elif not vlans and row.get("purpose") == "wan":
+            continue
+        else:
+            require(vlans and row.get("purpose") in (None, "vlan-only"))
+        result.append({"name": name, "vlan_id": next(iter(vlans), None),
+                       "ip_subnet": addresses[0] if addresses else None})
+    require(result)
+    return result
+
+
+def mist_sites(payload: Any) -> list[dict]:
+    """Flat Mist sites with a name and/or code. All Site code notes must agree."""
+    result = []
+    for row in collection(payload, "sites"):
+        fields(row, "id org_id name notes code")
+        for key in ("id", "org_id"):
+            text(row.get(key, ""))
+        name = text(row.get("name", ""))
+        code = text(row.get("code", "")).upper()
+        notes = text(row.get("notes", ""))
+        codes = {code} if code else set()
+        for match in re.finditer(r"site code:", notes, re.I):
+            token = re.match(r"[ \t]*([a-zA-Z0-9]+)(?=\s|$|[,;.])", notes[match.end():])
+            require(token)
+            codes.add(token[1].upper())
+        require(len(codes) <= 1 and all(CODE_RE.fullmatch(c) for c in codes))
+        require(name or codes)
+        result.append({"name": name, "code": next(iter(codes), "")})
+    return result
+
+
+def address(row: dict) -> str:
+    ip = ipaddress.IPv4Address(text(row.get("ip")))
+    mask = row.get("mask")
+    require(re.fullmatch(r"[0-9]{1,2}", str(mask)) and not ip.is_unspecified)
+    return str(ipaddress.IPv4Network((ip, int(mask)), strict=False))
+
+
+def deployment(payload: Any, label: str) -> list[dict]:
+    """Direct modeIfs[].applianceIPs[] (ip + mask), optional mgmtIfData.mgmtN.
+    Side flags take precedence for HA links on WAN ports. Without flags the
+    interface name determines the side. Only LAN and management count.
+    """
+    fields(payload, "modeIfs mgmtIfData")
+    claims = []
+    for interface in rows(payload.get("modeIfs")):
+        fields(interface, "ifName devNum applianceIPs")
+        name = text(interface.get("ifName"))
+        require(re.fullmatch(r"(lan|wan|mgmt)[0-9]+", name))
+        text(interface.get("devNum", ""))
+        for item in rows(interface.get("applianceIPs")):
+            fields(item, "ip mask lanSide wanSide vlan dhcp")
+            lan = item.get("lanSide", not name.startswith("wan"))
+            require(isinstance(lan, bool) and item.get("wanSide", not lan) is (not lan))
+            require(lan or name.startswith("wan"))
+            require(isinstance(item.get("dhcp", False), bool))
+            if "vlan" in item:
+                require(re.fullmatch(r"[0-9]{1,4}", str(item["vlan"])) and int(item["vlan"]) <= 4094)
+            cidr = address(item)
+            if lan:
+                claims.append(cidr)
+    if "mgmtIfData" in payload:
+        mgmt = payload["mgmtIfData"]
+        require(isinstance(mgmt, dict) and mgmt)
+        for name, item in mgmt.items():
+            require(re.fullmatch(r"mgmt[0-9]+", name))
+            fields(item, "ip mask dhcp nexthop")
+            require(isinstance(item.get("dhcp", False), bool))
+            if "nexthop" in item:
+                ipaddress.IPv4Address(text(item["nexthop"]))
+            claims.append(address(item))
+    require(claims)
+    return [{"source": "orchestrator", "label": label, "cidr": c} for c in claims]
