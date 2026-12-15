@@ -10,7 +10,7 @@ import os
 import threading
 import time
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import builds, geocode, geocode
-from . import decommission
+from . import decommission, storage
 from . import instances as site_instances
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
@@ -350,6 +350,11 @@ def _resolve_site_locations(
         site.lng = float(resolved["lng"])
 
 
+@app.exception_handler(storage.SiteConflict)
+async def site_conflict(request: Request, exc: storage.SiteConflict) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.post("/api/sites")
 def api_save(submission: SiteSubmission) -> Any:
     """Validate the batch, then persist each site to $DATA_DIR/sites/<code>.json.
@@ -375,26 +380,30 @@ def api_save(submission: SiteSubmission) -> Any:
             content={"valid": False, "errors": errors, "warnings": warnings},
         )
     saved: list[dict[str, Any]] = []
-    for index, site in enumerate(submission.sites):
-        path = _manifest_path(site.code)
-        if path is None:  # single choke point — validation should never let this happen
-            raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
-        existed = path.is_file()
-        manifest = build_manifest(site)
-        if existed:
-            # A re-save over an existing record is an update, not recreation.
-            site_instances.ensure_instance(
-                data_dir(), site.code,
-                existing_manifest=_read_manifest(path))
-        else:
-            # No saved record means a genuine creation (or recreation after
-            # delete): bind a fresh immutable site-instance identity.
-            site_instances.create_instance(
-                data_dir(), site.code, created_utc=manifest.get("generated_utc"))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)  # atomic-ish: readers never see a half-written file
-        saved.append({"index": index, "code": site.code, "status": "saved"})
+    with ExitStack() as locks:
+        # Check every reservation before writing the first site in a batch.
+        for code in sorted({site.code for site in submission.sites}):
+            locks.enter_context(storage.guard(data_dir(), code))
+        for index, site in enumerate(submission.sites):
+            path = _manifest_path(site.code)
+            if path is None:
+                raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
+            existed = path.is_file()
+            manifest = build_manifest(site)
+            if existed:
+                # A re-save over an existing record is an update, not recreation.
+                site_instances.ensure_instance(
+                    data_dir(), site.code,
+                    existing_manifest=_read_manifest(path))
+            else:
+                # No saved record means a genuine creation (or recreation after
+                # delete): bind a fresh immutable site-instance identity.
+                site_instances.create_instance(
+                    data_dir(), site.code, created_utc=manifest.get("generated_utc"))
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)  # atomic-ish: readers never see a half-written file
+            saved.append({"index": index, "code": site.code, "status": "saved"})
     return {"valid": True, "saved": saved, "warnings": warnings}
 
 
@@ -416,6 +425,8 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
     path = _manifest_path(code)
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    with storage.guard(data_dir(), code):
+        prior = storage.Snapshot.read(path, code)
     if len(submission.sites) != 1:
         raise HTTPException(
             status_code=400, detail="an edit updates exactly one site at a time"
@@ -441,14 +452,16 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
             status_code=400,
             content={"valid": False, "errors": errors, "warnings": warnings},
         )
-    # Preserve the immutable site-instance identity across edits (seeding one
-    # from the existing manifest for a legacy record with no sidecar).
-    site_instances.ensure_instance(
-        data_dir(), code, existing_manifest=_read_manifest(path))
-    manifest = build_manifest(site)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)  # atomic-ish: readers never see a half-written file
+    with storage.guard(data_dir(), code):
+        prior.validate()
+        # Preserve the immutable site-instance identity across edits (seeding one
+        # from the existing manifest for a legacy record with no sidecar).
+        site_instances.ensure_instance(
+            data_dir(), code, existing_manifest=_read_manifest(path))
+        manifest = build_manifest(site)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)  # atomic-ish: readers never see a half-written file
     return {"valid": True, "updated": code, "warnings": warnings}
 
 
@@ -485,8 +498,11 @@ def api_delete_site(code: str) -> dict[str, Any]:
     path = _manifest_path(code)
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
-    path.unlink()
-    site_instances.remove_instance(data_dir(), code)
+    with storage.guard(data_dir(), code):
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+        path.unlink()
+        site_instances.remove_instance(data_dir(), code)
     return {"deleted": code, "status": "removed"}
 
 
@@ -735,9 +751,13 @@ def api_start_build(payload: BuildRequest) -> Any:
             )
     else:
         raise HTTPException(status_code=422, detail="code or index is required")
-    manifest = _read_manifest(path)
-    if manifest is None:
-        raise HTTPException(status_code=500, detail="stored manifest is unreadable")
+    with storage.guard(data_dir(), code):
+        if path != _manifest_path(code):
+            raise storage.SiteConflict("site filename does not match code")
+        expected = storage.Snapshot.read(path, code)
+        manifest = _read_manifest(path)
+        if manifest is None:
+            raise HTTPException(status_code=500, detail="stored manifest is unreadable")
     # lane: explicit request wins; otherwise the manifest's own value
     # (absent -> preconfig_ztp — [Greg 2026-12-10] "All should use the
     # same lane": the zero-touch lane is the default everywhere; the
@@ -753,7 +773,7 @@ def api_start_build(payload: BuildRequest) -> Any:
         _execute_tags_check(manifest)
     try:
         return builds.start_build(code=code, lane=lane,
-                                  execute=payload.execute)
+                                  execute=payload.execute, expected=expected)
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

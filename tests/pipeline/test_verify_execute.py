@@ -36,6 +36,8 @@ No env VALUE is ever printed; fake tokens are obvious placeholders.
 """
 from __future__ import annotations
 
+from app.storage import Snapshot
+
 import base64
 
 import yaml
@@ -979,6 +981,7 @@ def test_first_build_writeback_makes_ecv_check_run(
     del ctx.manifest["appliance_macs"]
     ctx.manifest_path = write_manifest(tmp_path, ctx.manifest)
 
+    ctx.writeback_snapshot = Snapshot.read(ctx.manifest_path, ctx.code)
     writeback = mist_site._persist_device_ids(
         ctx, {"ec01": MAC01, "ec02": MAC02})
     assert writeback["verified"] is True

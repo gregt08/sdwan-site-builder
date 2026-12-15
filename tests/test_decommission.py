@@ -2314,3 +2314,22 @@ def test_presidecar_build_survives_first_edit(tmp_path: Path,
         assert after["refusals"] == [], after["refusals"]
         assert after["planes"]["mist"]["macs"] == ["aabbccddee01"]
     builds._BUILDS.clear()
+
+
+def test_teardown_and_build_share_admission_and_durable_reservation(tmp_path):
+    from app import storage
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    assert not service.preview("TST1")["refusals"]
+    with storage.guard(tmp_path, "TST1", lifecycle=True):
+        with pytest.raises(PermissionError, match="already running"):
+            service.start("TST1", "TST1", actor="tester", background=False)
+    assert not service.list()
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    with pytest.raises(storage.SiteConflict, match="decommission active"):
+        with storage.guard(tmp_path, "TST1"):
+            pytest.fail("reserved site admitted a writer")
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    with storage.guard(tmp_path, "TST1"):
+        pass

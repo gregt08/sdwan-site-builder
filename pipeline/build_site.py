@@ -44,11 +44,14 @@ replays of already-built sites (e.g. SPR1) pass ``--seed none``.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import ipaddress
 import json
 import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from app import storage
 
 from .ctx import BuildContext
 from .manifest import LANES, ManifestError, load_manifest
@@ -175,6 +178,7 @@ def run_build(
     on_stage: Callable[[StageResult], None] | None = None,
     stop_on_failure: bool = False,
     echo: bool = True,
+    expected: storage.Snapshot | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -211,7 +215,19 @@ def run_build(
     * ``report.json`` is re-written after EVERY stage, so a hard crash
       mid-site still leaves an exact record of the calls that landed.
     """
-    manifest = load_manifest(manifest_path)
+    path = Path(manifest_path).resolve()
+    root = storage.site_root(path)
+    # Saved sites are keyed by filename. Standalone exports need a schema
+    # read to discover their code before taking the corresponding lock.
+    code = (path.stem if path.parent.name == "sites"
+            else load_manifest(path)["site"]["code"])
+    with storage.guard(root, code):
+        manifest = load_manifest(path)
+        if manifest["site"]["code"] != code:
+            raise storage.SiteConflict("manifest site code changed or mismatched")
+        snapshot = storage.Snapshot.read(path, code)
+        if expected is not None and expected != snapshot:
+            raise storage.SiteConflict(f"site {code} changed before build")
 
     seed_problems = _seed_errors(manifest, seed_path)
     if seed_problems:
@@ -227,7 +243,8 @@ def run_build(
     manifest["deployment_lane"] = effective_lane
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
-                                     manifest_path=manifest_path)
+                                     manifest_path=path)
+    ctx.writeback_snapshot = snapshot
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,
     # up front, from env — stages never read env themselves.  Missing
@@ -288,31 +305,35 @@ def run_build(
         io.write_json("report.json", report)
         return report
 
-    for name in _select_stages(stages, ctx.lane):
-        if stopped:
-            # stop_on_failure: remaining stages are reported, never executed
-            skipped.append(name)
-        else:
-            calls_before = len(io.calls)
-            try:
-                module = load_stage(name)
-                result = module.run(ctx, io)
-            except Exception as exc:  # stage bugs must not abort the report
-                result = StageResult(name, False, [],
-                                     f"{type(exc).__name__}: {exc}")
-            if not result.calls:
-                # Attribute this stage's calls to its result (execute mode;
-                # in dry-run io.calls never grows, so this is always []).
-                result.calls = io.calls[calls_before:]
-            results.append(result)
-            if echo:
-                status = "ok" if result.ok else "FAILED"
-                print(f"[{status}] {result.name}: {result.summary}")
-            if on_stage is not None:
-                on_stage(result)
-            if not result.ok and stop_on_failure:
-                stopped = True
-        _write_report()
+    with ExitStack() as lease:
+        with storage.guard(root, code):
+            snapshot.validate()
+            lease.enter_context(storage.guard(root, code, lifecycle=True))
+        for name in _select_stages(stages, ctx.lane):
+            if stopped:
+                # stop_on_failure: remaining stages are reported, never executed
+                skipped.append(name)
+            else:
+                calls_before = len(io.calls)
+                try:
+                    module = load_stage(name)
+                    result = module.run(ctx, io)
+                except Exception as exc:  # stage bugs must not abort the report
+                    result = StageResult(name, False, [],
+                                         f"{type(exc).__name__}: {exc}")
+                if not result.calls:
+                    # Attribute this stage's calls to its result (execute mode;
+                    # in dry-run io.calls never grows, so this is always []).
+                    result.calls = io.calls[calls_before:]
+                results.append(result)
+                if echo:
+                    status = "ok" if result.ok else "FAILED"
+                    print(f"[{status}] {result.name}: {result.summary}")
+                if on_stage is not None:
+                    on_stage(result)
+                if not result.ok and stop_on_failure:
+                    stopped = True
+            _write_report()
 
     report = _write_report()
     return (0 if report["ok"] else 1), report

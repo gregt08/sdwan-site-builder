@@ -87,7 +87,10 @@ import os
 import re
 import tempfile
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from app import storage
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
@@ -760,26 +763,34 @@ def _persist_device_ids(ctx: BuildContext,
     if not updates:
         detail["skipped"] = "saved manifest already carries every live deviceId"
         return detail
+    snapshot = getattr(ctx, "writeback_snapshot", None)
+    if snapshot is None or snapshot.path != path:
+        return {**detail, "skipped": "missing manifest guard snapshot"}
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(stored, dict):
-            raise ValueError("manifest is not a JSON object")
-    except (OSError, ValueError) as exc:
-        detail["skipped"] = f"manifest unreadable: {type(exc).__name__}"
-        return detail
-    merged = dict(stored.get(_APPLIANCE_MACS_KEY) or {})
-    merged.update(updates)
-    stored[_APPLIANCE_MACS_KEY] = merged
-    try:
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent),
-                                   prefix=f".{path.name}.", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(stored, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp, path)
+        with storage.guard(snapshot.root, snapshot.code):
+            snapshot.validate()
+            stored = json.loads(snapshot.manifest)
+            if not isinstance(stored, dict):
+                raise ValueError("manifest is not a JSON object")
+            merged = dict(stored.get(_APPLIANCE_MACS_KEY) or {})
+            merged.update(updates)
+            stored[_APPLIANCE_MACS_KEY] = merged
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                       prefix=f".{path.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(stored, handle, indent=2)
+                    handle.write("\n")
+                os.replace(tmp, path)
+            except Exception:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+    except storage.SiteConflict as exc:
+        return {**detail, "skipped": str(exc)}
+    except (ValueError, TypeError) as exc:
+        return {**detail, "skipped": f"manifest unreadable: {type(exc).__name__}"}
     except OSError as exc:
-        detail["skipped"] = f"manifest not writable: {type(exc).__name__}"
-        return detail
+        return {**detail, "skipped": f"manifest not writable: {type(exc).__name__}"}
     # Keep the build snapshot in lockstep with the site record just written.
     # Downstream stages in this same build (notably verify) must consume the
     # persisted MACs, rather than the snapshot from BuildContext creation.

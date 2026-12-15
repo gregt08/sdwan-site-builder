@@ -14,12 +14,14 @@ import shlex
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from pipeline.http import CallLedger, ExecuteHttp, HttpError, scrub
+from . import storage
 from . import instances as site_instances
 
 PROTECTED_NAMES = frozenset({
@@ -503,7 +505,6 @@ class DecommissionService:
         self.discovery_poll_interval = discovery_poll_interval
         self.discovery_poll_budget = discovery_poll_budget
         self._previews: dict[str, dict[str, Any]] = {}
-        self._locks: dict[str, threading.Lock] = {}
 
     @property
     def root(self) -> Path:
@@ -1204,7 +1205,9 @@ class DecommissionService:
         return any(a and b and a.lower() == b.lower() for a, b in pairs)
 
     def preview(self, code: str, *, actor: str = "unknown") -> dict[str, Any]:
-        manifest = self._manifest(code)
+        with storage.guard(self.data_root, code, teardown=True):
+            manifest = self._manifest(code)
+            snapshot = storage.Snapshot.read(self.data_root / "sites" / f"{code}.json", code)
         evidence = self._evidence(code, manifest)
         name = self._site_name(manifest)
         refusals: list[dict[str, Any]] = []
@@ -1552,7 +1555,8 @@ class DecommissionService:
             },
             "refusals": refusals,
         }
-        self._previews[code] = {"at": self.now(), "preview": result, "actor": actor}
+        self._previews[code] = {"at": self.now(), "preview": result, "actor": actor,
+                                "snapshot": snapshot}
         self._append_global({"event": "preview", "at": utcnow(), "actor": actor,
                              "code": code, "preview": result})
         return result
@@ -1577,6 +1581,17 @@ class DecommissionService:
 
     def start(self, code: str, confirm_code: str, *, actor: str,
               background: bool = True) -> dict[str, Any]:
+        try:
+            with storage.guard(self.data_root, code, lifecycle=True), \
+                    storage.guard(self.data_root, code, teardown=True):
+                job = self._reserve(code, confirm_code, actor)
+        except storage.SiteConflict as exc:
+            raise PermissionError(str(exc)) from None
+        if background:
+            threading.Thread(target=self.run, args=(job["job_id"],), daemon=True).start()
+        return self.view(job["job_id"]) or job
+
+    def _reserve(self, code: str, confirm_code: str, actor: str) -> dict[str, Any]:
         if confirm_code != code:
             raise PermissionError("confirm_code must exactly match the site code")
         cached = self._previews.get(code)
@@ -1586,6 +1601,7 @@ class DecommissionService:
         if preview["refusals"]:
             reasons = "; ".join(r["reason"] for r in preview["refusals"])
             raise PermissionError(f"decommission refused: {reasons}")
+        cached["snapshot"].validate()
         existing = self._latest_job(code)
         if existing and existing.get("status") != "done":
             authorized = self._authorization(existing.get("preview") or {})
@@ -1618,10 +1634,7 @@ class DecommissionService:
         self._append(job, "preview", actor=cached.get("actor", "unknown"),
                      preview=preview)
         self._append(job, "confirmation", actor=actor, confirm_code=confirm_code)
-        if background:
-            thread = threading.Thread(target=self.run, args=(job["job_id"],), daemon=True)
-            thread.start()
-        return self.view(job["job_id"]) or job
+        return job
 
     def _latest_job(self, code: str) -> dict[str, Any] | None:
         jobs = [self._load(p) for p in self.root.glob(f"{code}-*/teardown.json")]
@@ -1730,12 +1743,17 @@ class DecommissionService:
             self.sleep(self.discovery_poll_interval)
 
     def run(self, job_id: str) -> None:
-        lock = self._locks.setdefault(job_id, threading.Lock())
-        if not lock.acquire(blocking=False):
+        current = self.view(job_id)
+        if not current:
             return
-        try:
+        with ExitStack() as lease:
+            try:
+                lease.enter_context(storage.guard(
+                    self.data_root, current["code"], lifecycle=True))
+            except storage.SiteConflict:
+                return
             job = self.view(job_id)
-            if not job:
+            if not job or job["status"] == "done":
                 return
             for plane in PLANE_ORDER:
                 state = job["planes"][plane]
@@ -1784,8 +1802,6 @@ class DecommissionService:
             job["status"], job["updated_at"], job["final_verification"] = "done", utcnow(), True
             self._append(job, "final_verification", ok=True,
                          planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
-        finally:
-            lock.release()
 
     def _execute_plane(self, job: dict[str, Any], plane: str) -> None:
         preview, state = job["preview"], job["planes"][plane]
@@ -2159,7 +2175,9 @@ class DecommissionService:
                                  self.adapters.app.exists, code)
             state["before_count"] = int(present)
             if present:
-                self._call(job, plane, "delete-record", self.adapters.app.delete, code)
+                with storage.guard(self.data_root, code, teardown=True):
+                    self._call(job, plane, "delete-record", self.adapters.app.delete, code)
+                    site_instances.remove_instance(self.data_root, code)
 
     def _verify(self, job: dict[str, Any], plane: str) -> bool:
         target, code = job["preview"]["planes"][plane], job["code"]
