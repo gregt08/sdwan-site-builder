@@ -79,3 +79,25 @@ def _offline_geocoder(monkeypatch: pytest.MonkeyPatch,
                 "addresstype": "house_number"}
 
     monkeypatch.setattr(geocode_mod, "geocode", fake)
+
+
+@pytest.fixture(autouse=True)
+def offline_inventory(monkeypatch):
+    """Supply complete, non-conflicting evidence for offline API tests."""
+    from app import main
+    from app.options import OptionsService
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE"}]
+        assert path == "/deployment?nePk=1.NE"
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "10.0.0.1", "mask": 24}]}]}
+
+    service = OptionsService(fetchers={
+        "unifi": lambda: [{"ip_subnet": "10.1.0.1/24"}],
+        "mist": lambda: [{"name": "Fixture"}],
+        "lans": lambda: read,
+    })
+    monkeypatch.setattr(main, "OPTIONS", service)
+    return service

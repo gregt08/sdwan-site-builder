@@ -108,7 +108,7 @@ def load_seed(data_dir: Path) -> dict[str, Any]:
 
 
 def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
-    """Index of persisted sites: ``[{code, cidr, vlan}, ...]``."""
+    """Index persisted LANs and the appliance hostnames rendered by BuildContext."""
     out: list[dict[str, Any]] = []
     sites_dir = Path(data_dir) / "sites"
     if not sites_dir.is_dir():
@@ -127,7 +127,16 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
         code = site.get("code")
         if not code:
             continue
-        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan")})
+        name = site.get("name")
+        hosts = []
+        if isinstance(name, str) and name.strip():
+            hosts.append(f"{name.strip()}-EC01".lower())
+            if manifest.get("deployment_type") in ("edge_ha", "traditional_ha") or (
+                "deployment_type" not in manifest and manifest.get("edge_ha") is True
+            ):
+                hosts.append(f"{name.strip()}-EC02".lower())
+        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan"),
+                    "hosts": hosts, "generated_utc": manifest.get("generated_utc")})
     return out
 
 
@@ -276,7 +285,7 @@ def _validate_interfaces(
     reserved_nets: list[tuple[Any, dict[str, Any]]],
     saved: list[dict[str, Any]],
     extra_nets: list[tuple[Any, dict[str, Any]]],
-    occupied: list[dict[str, Any]],
+    live_vlan_owners: dict[int, str],
     lan_counts: dict[str, int],
     vlan_sites: dict[int, set[int]],
     options: dict[str, Any] | None,
@@ -473,22 +482,10 @@ def _validate_interfaces(
                             f"{where}: VLAN {vlan} already used by saved site "
                             f"{saved_owner['code']}"
                         )
-                    else:
-                        unifi_owner = next(
-                            (
-                                entry
-                                for entry in occupied
-                                if entry.get("source") == "unifi"
-                                and entry.get("vlan") == vlan
-                            ),
-                            None,
+                    elif vlan in live_vlan_owners:
+                        msgs.append(
+                            f"{where}: VLAN {vlan} already used by {live_vlan_owners[vlan]}"
                         )
-                        if unifi_owner is not None:
-                            unifi_label = unifi_owner.get("label") or "unnamed"
-                            msgs.append(
-                                f"{where}: VLAN {vlan} already used by UniFi "
-                                f"network {unifi_label}"
-                            )
 
         # --------------------------------------------------------- addresses
         # Appliance IPs are derived (:func:`interface_addresses`); only a LAN
@@ -560,10 +557,10 @@ def validate_submission(
     no conflict is ever reported twice.
 
     ``exclude_codes`` (issue #35) removes saved sites from the saved-site
-    union AND from the Mist code collision check — the edit endpoint passes
-    the code being edited so re-saving a site is never reported as a
-    conflict with itself (own LAN/VLAN/code all stay legal).  Every other
-    saved site, reserved range and live network still is.
+    union, their verified deployments and the Mist code collision check.
+    The edit endpoint passes the code being edited so its own LAN, VLAN
+    and code remain legal. Other saved sites, reserved ranges and live
+    networks still count as conflicts.
     """
     excluded = {str(code).upper() for code in exclude_codes}
     seed = load_seed(data_dir)
@@ -579,12 +576,22 @@ def validate_submission(
     ]
     #: live extras (UniFi / Orchestrator) — never reserved or saved, those
     #: are already reported by their own loops with their historic wording.
-    extra_nets = [
-        (ipaddress.ip_network(entry["cidr"], strict=False), entry)
+    live_entries = [
+        entry
         for entry in (occupied or [])
         if str(entry.get("source") or "") not in ("reserved", "saved")
-        and _valid_cidr(entry.get("cidr"))
+        and not (entry.get("source") == "orchestrator" and entry.get("owner_code") in excluded)
     ]
+    extra_nets = [
+        (ipaddress.ip_network(entry["cidr"], strict=False), entry)
+        for entry in live_entries if _valid_cidr(entry.get("cidr"))
+    ]
+    live_vlan_owners: dict[int, str] = {}
+    sources = {"unifi": "UniFi network", "orchestrator": "Orchestrator appliance"}
+    for entry in live_entries:
+        source = sources.get(entry.get("source"))
+        if source and entry.get("vlan") is not None:
+            live_vlan_owners.setdefault(entry["vlan"], f"{source} {entry.get('label') or 'unnamed'}")
     # Issue #35: a site being edited already carries its own code in Mist —
     # excluding it from the collision set keeps the edit savable (the code
     # itself cannot change, so the site still owns that Mist entry).
@@ -776,7 +783,7 @@ def validate_submission(
                 reserved_nets=reserved_nets,
                 saved=saved,
                 extra_nets=extra_nets,
-                occupied=occupied or [],
+                live_vlan_owners=live_vlan_owners,
                 lan_counts=lan_counts,
                 vlan_sites=vlan_sites,
                 options=options,
@@ -839,21 +846,9 @@ def validate_submission(
                         ]
                         break
                 else:
-                    # PR #21 review: UniFi networks own VLAN ids too — the
-                    # occupied union carries vlan on unifi entries.
-                    unifi_owner = next(
-                        (
-                            entry
-                            for entry in (occupied or [])
-                            if entry.get("source") == "unifi"
-                            and entry.get("vlan") == vlan
-                        ),
-                        None,
-                    )
-                    if unifi_owner is not None:
-                        label = unifi_owner.get("label") or "unnamed"
+                    if vlan in live_vlan_owners:
                         errs["vlan"] = [
-                            f"VLAN {vlan} already used by UniFi network {label}"
+                            f"VLAN {vlan} already used by {live_vlan_owners[vlan]}"
                         ]
 
             # --------------------------------------------------------- appliance IPs
