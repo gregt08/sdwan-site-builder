@@ -242,6 +242,7 @@ def _run(
     extra: list[str] | None = None,
     with_auth: bool = True,
     trusted: Path | None = None,
+    cwd: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     trusted = trusted or _trusted_copy(tmp_path)
     home = tmp_path / "home"
@@ -301,7 +302,7 @@ def _run(
         "fixture/repo",
         *(extra or []),
     ]
-    result = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    result = subprocess.run(cmd, text=True, capture_output=True, env=env, cwd=cwd)
     return result, out_dir, home
 
 
@@ -433,6 +434,25 @@ def test_findings_verdict_is_completed(tmp_path: Path, repo: tuple[Path, str, st
     result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="findings")
     assert result.returncode == 0, result.stderr
     assert _meta(out_dir)["verdict"] == "FINDINGS"
+
+
+def test_relative_codex_bin_path_is_resolved(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(
+        tmp_path,
+        repo_path,
+        base,
+        head,
+        mode="pass",
+        extra=["--codex-bin", "bin/codex"],
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    meta = _meta(out_dir)
+    assert meta["status"] == "completed"
+    assert meta["verdict"] == "PASS"
 
 
 def test_secret_report_is_quarantined_and_blocked(
