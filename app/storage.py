@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,4 +81,9 @@ def site_root(path: Path) -> Path:
     if path.parent.name == "sites":
         return path.parent.parent
     # Standalone CLI manifests can also target a site in the configured volume.
-    return Path(os.environ.get("DATA_DIR", "/data" if Path("/data").exists() else path.parent))
+    if "DATA_DIR" in os.environ or Path("/data").exists():
+        return Path(os.environ.get("DATA_DIR", "/data"))
+    # Coordinate standalone builds across output directories without writing
+    # to the input mount. Preserve the original per-source-directory scope.
+    source = hashlib.sha256(os.fsencode(path.parent.resolve())).hexdigest()
+    return Path(tempfile.gettempdir()) / f"site-builder-{os.getuid()}" / source

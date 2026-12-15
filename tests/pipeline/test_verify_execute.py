@@ -974,19 +974,27 @@ def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
     assert vex["status"] == "pass"
 
 
+@pytest.mark.parametrize("edited", [False, True])
 def test_first_build_writeback_makes_ecv_check_run(
-        tmp_path: Path) -> None:
+        tmp_path: Path, edited: bool) -> None:
     """mist_site's first-build persistence is visible to verify immediately."""
     ctx = make_ctx()
     del ctx.manifest["appliance_macs"]
     ctx.manifest_path = write_manifest(tmp_path, ctx.manifest)
 
     ctx.writeback_snapshot = Snapshot.read(ctx.manifest_path, ctx.code)
+    if edited:
+        edit = {**ctx.manifest, "notes": "operator edit"}
+        ctx.manifest_path.write_text(json.dumps(edit))
     writeback = mist_site._persist_device_ids(
         ctx, {"ec01": MAC01, "ec02": MAC02})
-    assert writeback["verified"] is True
-    assert json.loads(ctx.manifest_path.read_text(encoding="utf-8"))[
-        "appliance_macs"] == ctx.manifest["appliance_macs"]
+    saved = json.loads(ctx.manifest_path.read_bytes())
+    if edited:
+        assert "changed" in writeback["skipped"]
+        assert saved == edit
+    else:
+        assert writeback["verified"] is True
+        assert saved["appliance_macs"] == ctx.manifest["appliance_macs"]
 
     fake = FakeTransport().add(*verify_outcomes(ctx))
     result = verify.run(ctx, make_io(tmp_path, fake))

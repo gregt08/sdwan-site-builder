@@ -1434,3 +1434,21 @@ def test_queued_build_rechecks_instance_before_dispatch(client, tmp_path, monkey
     final = wait_build(client, response.json()["build_id"])
     assert final["status"] == "failed" and "changed" in final["error"]
     assert not loaded
+
+
+def test_standalone_build_keeps_locks_off_input_mount(client, tmp_path, monkeypatch):
+    from pipeline import build_site
+
+    save(client, site())
+    source = tmp_path / "readonly"
+    source.mkdir()
+    path = source / "export.json"
+    shutil.copyfile(tmp_path / "sites/RVB1.json", path)
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p != Path("/data") and exists(p))
+    install_stages(monkeypatch)
+    status, _ = build_site.run_build(path, tmp_path / "output", stages="eve_lab",
+                                     dry_run=True, seed_path=None)
+    assert status == 0
+    assert list(source.iterdir()) == [path]

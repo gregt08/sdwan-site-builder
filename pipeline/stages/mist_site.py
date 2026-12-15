@@ -763,6 +763,8 @@ def _persist_device_ids(ctx: BuildContext,
     if not updates:
         detail["skipped"] = "saved manifest already carries every live deviceId"
         return detail
+    # Verify needs the live identities even if the disk write is rejected.
+    ctx.manifest[_APPLIANCE_MACS_KEY] = {**stored_macs, **updates}
     snapshot = getattr(ctx, "writeback_snapshot", None)
     if snapshot is None or snapshot.path != path:
         return {**detail, "skipped": "missing manifest guard snapshot"}
@@ -791,10 +793,6 @@ def _persist_device_ids(ctx: BuildContext,
         return {**detail, "skipped": f"manifest unreadable: {type(exc).__name__}"}
     except OSError as exc:
         return {**detail, "skipped": f"manifest not writable: {type(exc).__name__}"}
-    # Keep the build snapshot in lockstep with the site record just written.
-    # Downstream stages in this same build (notably verify) must consume the
-    # persisted MACs, rather than the snapshot from BuildContext creation.
-    ctx.manifest[_APPLIANCE_MACS_KEY] = dict(merged)
     detail["verified"] = True
     return detail
 

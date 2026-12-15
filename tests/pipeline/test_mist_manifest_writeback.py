@@ -120,7 +120,7 @@ def test_write_failure_is_a_recorded_skip_never_a_raise(
     assert path.read_bytes() == before
 
 
-def test_missing_guard_and_failed_replace_preserve_both_snapshots(tmp_path, monkeypatch):
+def test_missing_guard_and_failed_replace_preserve_disk_snapshot(tmp_path, monkeypatch):
     path = _write(tmp_path)
     before = path.read_bytes()
     ctx = _ctx(path)
@@ -135,5 +135,5 @@ def test_missing_guard_and_failed_replace_preserve_both_snapshots(tmp_path, monk
     monkeypatch.setattr(mist_site.os, "replace", fail)
     assert "not writable" in mist_site._persist_device_ids(ctx, updates)["skipped"]
     assert path.read_bytes() == before
-    assert ctx.manifest == json.loads(before)
+    assert ctx.manifest["appliance_macs"]["ec01"] == updates["ec01"]
     assert not list(tmp_path.glob("*.tmp"))
