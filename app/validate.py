@@ -108,7 +108,7 @@ def load_seed(data_dir: Path) -> dict[str, Any]:
 
 
 def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
-    """Index of persisted sites: ``[{code, cidr, vlan}, ...]``."""
+    """Index persisted LANs and the appliance hostnames rendered by BuildContext."""
     out: list[dict[str, Any]] = []
     sites_dir = Path(data_dir) / "sites"
     if not sites_dir.is_dir():
@@ -127,7 +127,16 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
         code = site.get("code")
         if not code:
             continue
-        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan")})
+        name = site.get("name")
+        hosts = []
+        if isinstance(name, str) and name.strip():
+            hosts.append(f"{name.strip()}-EC01".lower())
+            if manifest.get("deployment_type") in ("edge_ha", "traditional_ha") or (
+                "deployment_type" not in manifest and manifest.get("edge_ha") is True
+            ):
+                hosts.append(f"{name.strip()}-EC02".lower())
+        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan"),
+                    "hosts": hosts})
     return out
 
 
@@ -560,10 +569,10 @@ def validate_submission(
     no conflict is ever reported twice.
 
     ``exclude_codes`` (issue #35) removes saved sites from the saved-site
-    union AND from the Mist code collision check — the edit endpoint passes
-    the code being edited so re-saving a site is never reported as a
-    conflict with itself (own LAN/VLAN/code all stay legal).  Every other
-    saved site, reserved range and live network still is.
+    union, their verified deployments and the Mist code collision check.
+    The edit endpoint passes the code being edited so its own LAN, VLAN
+    and code remain legal. Other saved sites, reserved ranges and live
+    networks still count as conflicts.
     """
     excluded = {str(code).upper() for code in exclude_codes}
     seed = load_seed(data_dir)
@@ -583,6 +592,7 @@ def validate_submission(
         (ipaddress.ip_network(entry["cidr"], strict=False), entry)
         for entry in (occupied or [])
         if str(entry.get("source") or "") not in ("reserved", "saved")
+        and not (entry.get("source") == "orchestrator" and entry.get("owner_code") in excluded)
         and _valid_cidr(entry.get("cidr"))
     ]
     # Issue #35: a site being edited already carries its own code in Mist —

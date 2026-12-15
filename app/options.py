@@ -229,7 +229,13 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
     complete = True
     seen = set()
     for row in inventory.collection(read("/appliance"), "appliances"):
-        inventory.fields(row, "nePk hostName name")
+        inventory.fields(row, "nePk hostName name ip portalObjectId groupId serial applianceInfo")
+        for key in ("ip", "portalObjectId", "groupId"):
+            inventory.text(row.get(key, ""))
+        info = row.get("applianceInfo", {})
+        inventory.fields(info, "site")
+        site = inventory.text(info.get("site", "")).upper()
+        serial = inventory.text(row.get("serial", ""))
         pk = inventory.text(row.get("nePk"))
         inventory.require(re.fullmatch(r"[0-9]+[.]NE", pk) and pk not in seen)
         seen.add(pk)
@@ -237,7 +243,13 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
         name = inventory.text(row.get("name", ""))
         try:
             body = read(f"/deployment?nePk={pk}")
-            claims.extend(inventory.deployment(body, host or name or pk))
+            deployed = inventory.deployment(body, host or name or pk)
+            # Registration corroborates site + rendered hostname + nonzero serial.
+            # Never promote the display-name/nePk fallback to a hostname.
+            if site and host and serial.strip("0:-"):
+                for claim in deployed:
+                    claim["site_code"] = site
+            claims.extend(deployed)
         except Exception:  # A separate, clean deployment still proves occupancy.
             complete = False
     return {"claims": claims, "complete": complete}
@@ -507,9 +519,17 @@ class OptionsService:
                 if net["vlan_id"] is not None:
                     entry["vlan"] = net["vlan_id"]
                 entries.append(entry)
+        saved = load_saved_index(Path(data_dir))
         if lans["status"] == "live":
-            entries.extend(lans["data"]["claims"])
-        for row in load_saved_index(Path(data_dir)):
+            owners = {(str(row["code"]).upper(), host) for row in saved for host in row["hosts"]}
+            for claim in lans["data"]["claims"]:
+                # Match against the persisted identity, never the submitted name.
+                # Keep the cached inventory independent of the saved manifests.
+                code = claim.get("site_code")
+                if (code, claim["label"].lower()) in owners:
+                    claim = {**claim, "owner_code": code}
+                entries.append(claim)
+        for row in saved:
             if row.get("cidr"):
                 entries.append({
                     "cidr": str(row["cidr"]),

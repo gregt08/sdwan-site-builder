@@ -199,9 +199,8 @@ def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
     picker can never send anything the manifest gate would reject later.
 
     ``exclude`` (issue #35) names one saved site to drop from the occupied
-    union — the edit card passes its own code so keeping the site's saved
-    LAN is not reported as a conflict with itself.  Reserved and live
-    UniFi/Orchestrator networks are never excluded.
+    union. The edit card passes its own code to exclude the saved LAN
+    and verified appliance deployments for that site.
     """
     net, err = parse_lan(cidr)
     if err:
@@ -213,6 +212,7 @@ def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
     if CODE_RE.fullmatch(exclude or ""):
         occupied = [
             entry for entry in occupied
+            if not (entry.get("source") == "orchestrator" and entry.get("owner_code") == exclude)
             if not (entry.get("source") == "saved"
                     and str(entry.get("label") or "") == exclude)
         ]

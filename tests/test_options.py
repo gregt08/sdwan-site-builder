@@ -742,3 +742,49 @@ def test_separate_clean_deployment_still_proves_conflict(client, monkeypatch):
     stub_service(monkeypatch, {"lans": lambda: read})
     assert lan(client, 78)["verdict"] == "OCCUPIED"
     assert lan(client, 41)["verdict"] == "UNKNOWN"
+
+
+def appliance_tree():
+    # /appliance tree shape from ecv_register_execute.gate_world().
+    return [
+        {"nePk": f"{19+i}.NE", "hostName": f"Riverbend-EC0{i+1}",
+         "ip": f"10.10.10.{11+i}", "portalObjectId": f"portal-{19+i}",
+         "groupId": "19.Network", "serial": f"001BBC4633{i:02d}",
+         "applianceInfo": {"site": "RVB1"}}
+        for i in range(2)
+    ]
+
+
+def test_fetch_lans_registration_tree():
+    from app.options import fetch_lans
+
+    responses = {"/appliance": appliance_tree(), "/deployment?nePk=19.NE": DEPLOYMENT,
+                 "/deployment?nePk=20.NE": DEPLOYMENT}
+    result = fetch_lans(responses.pop)
+    assert result["complete"] and not responses
+    assert [(c["label"], c["site_code"], c["cidr"]) for c in result["claims"]] == [
+        (host, "RVB1", cidr) for host in ("Riverbend-EC01", "Riverbend-EC02")
+        for cidr in ("192.168.78.0/24", "192.168.79.0/24")
+    ]
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"applianceInfo": {"site": "OTH1"}}, {"hostName": "Other-EC02"},
+    {"applianceInfo": {}}, {"serial": "000000000000"},
+])
+def test_deployed_edit_excludes_only_verified_appliances(client, monkeypatch, override):
+    payload = {"sites": [site(lan_cidr="192.168.78.0/24")]}
+    assert client.post("/api/sites", json=payload).status_code == 200
+    tree = appliance_tree()
+    tree[1].update(override)
+    responses = {"/appliance": tree, "/deployment?nePk=19.NE": DEPLOYMENT,
+                 "/deployment?nePk=20.NE": DEPLOYMENT}
+    stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    assert lan(client, 78)["verdict"] == "OCCUPIED"
+    check = client.get("/api/validate/lan?cidr=192.168.78.0/24&exclude=RVB1").json()
+    assert check["verdict"] == ("OCCUPIED" if override else "FREE")
+    assert len(check["conflicts"]) == int(bool(override))
+    payload["sites"][0]["notes"] = "updated"
+    assert client.post("/api/validate?exclude=RVB1", json=payload).json()["valid"] == (not override)
+    result = client.put("/api/sites/RVB1", json=payload)
+    assert result.status_code == (400 if override else 200), result.text
