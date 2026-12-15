@@ -1,8 +1,8 @@
-"""Closed inventory schemas. Only named paths below may contain collections.
+"""Strict collection envelopes with extensible inventory rows.
 
 Lists are nonempty arrays of objects, bare or under data/the resource name.
 Optional total/count (also inside meta) must match the entire array. Classic
-UniFi meta.rc must be "ok" when supplied. No pagination or extra metadata.
+UniFi meta.rc must be "ok" when supplied. No pagination or extra envelope metadata.
 A shape error invalidates the source, never an implicit empty collection.
 """
 import ipaddress
@@ -19,6 +19,21 @@ def require(condition: Any) -> None:
 
 def fields(row: dict, allowed: str) -> None:
     require(isinstance(row, dict) and row.keys() <= set(allowed.split()))
+
+
+def metadata(value: Any) -> None:
+    """Allow vendor metadata without silently swallowing nested inventory."""
+    if isinstance(value, dict):
+        require(value.keys().isdisjoint({
+            "networks", "sites", "appliances", "modeIfs", "applianceIPs",
+            "mgmtIfData", "ip_subnet", "subnet", "cidr", "vlan", "vlan_id",
+            "nePk", "code", "codes",
+        }))
+        for child in value.values():
+            metadata(child)
+    elif isinstance(value, list):
+        for child in value:
+            metadata(child)
 
 
 def rows(value: Any) -> list[dict]:
@@ -53,7 +68,7 @@ def networks(payload: Any) -> list[dict]:
     """
     result = []
     for row in collection(payload, "networks"):
-        fields(row, "_id site_id name purpose enabled vlan_enabled vlan vlan_id ip_subnet subnet")
+        metadata({k: v for k, v in row.items() if k not in ("ip_subnet", "subnet", "vlan", "vlan_id")})
         for key in ("_id", "site_id", "purpose"):
             text(row.get(key, ""))
         for key in ("enabled", "vlan_enabled"):
@@ -73,10 +88,10 @@ def networks(payload: Any) -> list[dict]:
         elif not vlans and row.get("purpose") == "wan":
             continue
         else:
-            require(vlans and row.get("purpose") in (None, "vlan-only"))
+            require(vlans)
         network = {"name": name, "vlan_id": next(iter(vlans), None),
                    "ip_subnet": addresses[0] if addresses else None}
-        if not addresses:
+        if not addresses and row.get("purpose") != "vlan-only":
             network["needs_cidr"] = True
         result.append(network)
     require(result)
@@ -87,7 +102,7 @@ def mist_sites(payload: Any) -> list[dict]:
     """Flat Mist sites with a name and/or code. All Site code notes must agree."""
     result = []
     for row in collection(payload, "sites"):
-        fields(row, "id org_id name notes code address country_code timezone latlng")
+        metadata({k: v for k, v in row.items() if k != "code"})
         if "latlng" in row:
             fields(row["latlng"], "lat lng")
         for key in ("id", "org_id", "address", "country_code", "timezone"):
@@ -106,10 +121,14 @@ def mist_sites(payload: Any) -> list[dict]:
     return result
 
 
-def address(row: dict, *, unassigned_wan: bool = False) -> str:
-    ip = ipaddress.IPv4Address(text(row.get("ip")))
-    mask = row.get("mask")
-    require(re.fullmatch(r"[0-9]{1,2}", str(mask)) and (unassigned_wan or not ip.is_unspecified))
+def address(row: dict, *, dhcp: bool = False) -> str | None:
+    raw = text(row.get("ip", ""))
+    mask = row.get("mask", "")
+    if dhcp and raw in ("", "0.0.0.0"):
+        require(mask == "" or (re.fullmatch(r"[0-9]{1,2}", str(mask)) and int(mask) <= 32))
+        return None
+    ip = ipaddress.IPv4Address(raw)
+    require(re.fullmatch(r"[0-9]{1,2}", str(mask)) and not ip.is_unspecified)
     return str(ipaddress.IPv4Network((ip, int(mask)), strict=False))
 
 
@@ -143,7 +162,7 @@ def deployment(payload: Any, label: str) -> list[dict]:
             if "vlan" in item:
                 require(re.fullmatch(r"[0-9]{1,4}", str(item["vlan"])) and int(item["vlan"]) <= 4094)
             dhcp_wan = not lan and item.get("dhcp") is True and item.get("intf_mode") == "dhcpv4"
-            cidr = address(item, unassigned_wan=dhcp_wan)
+            cidr = address(item, dhcp=dhcp_wan)
             if "dhcpd" in item:
                 config = item["dhcpd"]
                 fields(config, "type server relay")
@@ -163,7 +182,11 @@ def deployment(payload: Any, label: str) -> list[dict]:
             fields(item, "ip mask dhcp nexthop")
             require(isinstance(item.get("dhcp", False), bool))
             if "nexthop" in item:
-                ipaddress.IPv4Address(text(item["nexthop"]))
-            claims.append({"source": "orchestrator", "label": label, "cidr": address(item)})
+                hop = text(item["nexthop"])
+                if hop:
+                    ipaddress.IPv4Address(hop)
+            cidr = address(item, dhcp=item.get("dhcp", False))
+            if cidr is not None:
+                claims.append({"source": "orchestrator", "label": label, "cidr": cidr})
     require(claims)
     return claims

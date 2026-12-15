@@ -607,6 +607,8 @@ def inventory_service(monkeypatch, **changes):
             return responses["appliance"]
         if path == "/deployment?nePk=19.NE":
             return responses["deployment"]
+        if responses.get("dropdowns"):
+            return [{"name": "Example"}]
         raise RuntimeError("dropdown unavailable")
 
     from app import options
@@ -619,6 +621,60 @@ def inventory_service(monkeypatch, **changes):
 
 def lan(client, octet):
     return client.get("/api/validate/lan", params={"cidr": f"192.168.{octet}.0/24"}).json()
+
+
+def test_live_inventory_shapes(client, monkeypatch):
+    from app.options import fetch_lans
+
+    networks = [{**NETWORK, "attr_hidden_id": "lan", "dhcpd_enabled": True,
+                 "ipv6_interface_type": "none", "wan_dns": []},
+                {"name": "Uplink", "purpose": "wan", "wan_type": "dhcp"}]
+    networks.extend({"name": f"Bridge-{v}", "purpose": "vlan-only", "vlan": v}
+                    for v in (10, 11, 252, 253))
+    codes = ["YOD1", "PITT1", "ORL1", "TOW1"]
+    sites = [{"name": f"Test {code}", "notes": f"Site code: {code}",
+              "created_time": 1, "modified_time": 2, "tzoffset": 0,
+              "networktemplate_id": "example", "sitegroup_ids": ["group"], "vars": {}}
+             for code in codes]
+    tree = [{"nePk": "19.NE", "hostName": "Test-EC01", "site": "YOD1",
+             "serial": "TEST001", "softwareVersion": "1.0", "model": "virtual",
+             "platform": "example", "state": "up", "id": 19}]
+    wan = {"ifName": "wan0", "applianceIPs": [
+        {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}
+    body = {"modeIfs": [INTERFACE, wan], "mgmtIfData": {
+        "mgmt0": {"dhcp": True, "ip": "", "mask": "", "nexthop": ""}}}
+    result = fetch_lans({"/appliance": tree, "/deployment?nePk=19.NE": body}.__getitem__)
+    assert result == {"complete": True, "claims": [{
+        "source": "orchestrator", "label": "Test-EC01", "cidr": "192.168.78.0/24",
+        "site_code": "YOD1", "registration": ["19.NE", "TEST001", "test-ec01"]}]}
+
+    inventory_service(monkeypatch, unifi={"data": networks, "meta": {"rc": "ok"}},
+                      mist=sites, appliance=tree, deployment=body, dropdowns=True)
+    picker = client.get("/api/options").json()
+    assert all(source["status"] == "live" for source in picker["sources"].values())
+    assert set(picker["options"]["mist"]["codes"]) == set(codes)
+    assert picker["identity_complete"] and picker["lan_complete"] and picker["next_free"]
+    assert {e["vlan"] for e in picker["occupied"] if e["source"] == "unifi"
+            and not e["cidr"]} == {10, 11, 252, 253}
+    assert lan(client, 252)["verdict"] == "FREE"
+    assert lan(client, 77)["verdict"] == lan(client, 78)["verdict"] == "OCCUPIED"
+    payload = {"sites": [site(lan_cidr="192.168.252.0/24", vlan=252)]}
+    errors = client.post("/api/validate", json=payload).json()["errors"]["0"]
+    assert "Bridge-252" in " ".join(errors["vlan"])
+
+
+@pytest.mark.parametrize("item", [
+    {"dhcp": False, "ip": "", "mask": ""},
+    {"dhcp": "true", "ip": "", "mask": ""},
+    {"dhcp": True, "ip": "bad", "mask": 24},
+    {"dhcp": True, "ip": "", "mask": 33},
+    {"dhcp": True, "ip": "", "mask": "", "nexthop": "bad"},
+])
+def test_invalid_management(item):
+    from app.inventory import deployment
+
+    with pytest.raises(ValueError):
+        deployment({"modeIfs": [INTERFACE], "mgmtIfData": {"mgmt0": item}}, "test")
 
 
 def test_supported_inventory_independent_of_dropdowns(client, monkeypatch):
@@ -675,6 +731,7 @@ def test_incomplete_inventory_error_on_visible_interfaces(client, monkeypatch):
     ("unifi", [{**NETWORK, "extra": {"networks": [NETWORK]}}]),
     ("appliance", {"data": [{"nePk": "19.NE"}], "count": True}),
     ("appliance", [{"nePk": "19.NE"}, {}]),
+    ("appliance", [{"nePk": "19.NE", "site": "RVB1", "applianceInfo": {"site": "OTH1"}}]),
     ("deployment", {"data": DEPLOYMENT}),
     ("deployment", {**DEPLOYMENT, "vifs": {"bondedIfs": [INTERFACE]}}),
     ("deployment", {**DEPLOYMENT, "extra": {"modeIfs": [INTERFACE]}}),
@@ -815,7 +872,7 @@ def test_unresolved_vlan_keeps_known_conflicts(client, monkeypatch):
     assert "lan_cidr" in errors and "Mystery" in errors["vlan"][0]
 
 
-@pytest.mark.parametrize("purpose", [None, "vlan-only"])
+@pytest.mark.parametrize("purpose", [None, "corporate"])
 @pytest.mark.parametrize("source", ["unifi", "orchestrator"])
 def test_matching_vlan_cannot_resolve_missing_cidr(client, monkeypatch, source, purpose):
     row = {"name": "Mystery", "vlan": "40"}

@@ -229,12 +229,14 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
     complete = True
     seen = set()
     for row in inventory.collection(read("/appliance"), "appliances"):
-        inventory.fields(row, "nePk hostName name ip portalObjectId groupId serial applianceInfo")
+        inventory.metadata({k: v for k, v in row.items() if k != "nePk"})
         for key in ("ip", "portalObjectId", "groupId"):
             inventory.text(row.get(key, ""))
         info = row.get("applianceInfo", {})
-        inventory.fields(info, "site")
-        site = inventory.text(info.get("site", "")).upper()
+        inventory.require(isinstance(info, dict))
+        sites = {inventory.text(item["site"]).upper() for item in (row, info) if "site" in item}
+        inventory.require(len(sites) <= 1)
+        site = next(iter(sites), "")
         serial = inventory.text(row.get("serial", ""))
         pk = inventory.text(row.get("nePk"))
         inventory.require(re.fullmatch(r"[0-9]+[.]NE", pk) and pk not in seen)
