@@ -2336,7 +2336,8 @@ def test_teardown_and_build_share_admission_and_durable_reservation(tmp_path):
 
 
 @pytest.mark.parametrize("fresh", [False, True])
-def test_resume_after_record_unlink(tmp_path, fresh):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_after_record_unlink(tmp_path, fresh, legacy):
     from app import instances
     from app.decommission import FileAppAdapter
 
@@ -2349,7 +2350,17 @@ def test_resume_after_record_unlink(tmp_path, fresh):
             raise RuntimeError("interrupted after unlink")
 
     service.adapters.app = InterruptedDelete(tmp_path / "sites")
+    if legacy:
+        service.preview("TST1")
+        job = service.start("TST1", "TST1", actor="tester", background=False)
+        digest = job.pop("instance_digest")
+        service._save(job)
     first = run_confirmed(service)
+    assert not (tmp_path / "sites/TST1.json").exists()
+    assert instances.read_instance(tmp_path, "TST1") is not None
+    if legacy:
+        assert first["job_id"] == job["job_id"]
+        assert first["instance_digest"] == digest
     assert first["planes"]["site_builder"]["state"] == "failed"
     if fresh:
         service._previews.clear()

@@ -1633,7 +1633,8 @@ class DecommissionService:
         digest = (hashlib.sha256(snapshot.instance or snapshot.manifest).hexdigest()
                   if snapshot else None)
         path = self.data_root / "sites" / f"{code}.json"
-        if path.exists():
+        manifest_present = path.exists()
+        if manifest_present:
             if snapshot is None:
                 raise storage.SiteConflict(f"site {code} changed")
             snapshot.validate()
@@ -1654,6 +1655,9 @@ class DecommissionService:
             if (digest and "instance_digest" in existing
                     and existing["instance_digest"] != digest):
                 raise storage.SiteConflict(f"site {code} changed")
+            if manifest_present:
+                # Bind pre-guard jobs before deletion can leave just the sidecar.
+                existing.setdefault("instance_digest", digest)
             job = existing
             job["resumed_at"] = utcnow()
         else:
