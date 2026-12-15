@@ -273,6 +273,8 @@ def _availability(
     except Exception as exc:  # noqa: BLE001 - never 500, never fail open
         return {
             "occupied": reserved_entries(None),
+            "seed_codes": [],
+            "saved": [],
             "complete": False,
             "unknown": True,
             "reasons": [

@@ -64,7 +64,7 @@ from .schemas import (
     VRRP_SIDES,
 )
 from .validate import (
-    SUPERNET, _normalize_claim_cidr, find_conflicts, load_saved_index, reserved_entries,
+    SUPERNET, _normalize_claim_cidr, disk_evidence, find_conflicts,
 )
 
 #: Cache window for every source (issue #17: "a few minutes").
@@ -307,13 +307,14 @@ def _extract_orch_appliance_rows(
             if key in _ORCH_ROWS_ENVELOPES and isinstance(row, (dict, list)):
                 if len(payload) != 1:
                     failed.append(f"appliance:{key} (ambiguous envelope)")
-                if row:
-                    rows.extend(_extract_orch_appliance_rows(row, failed))
+                rows.extend(_extract_orch_appliance_rows(row, failed))
             else:
                 rows.extend(_normalize_orch_appliance_row(row, failed, key))
         if not payload:
             failed.append("appliance (empty object)")
     elif isinstance(payload, list):
+        if not payload:
+            failed.append("appliance (empty list)")
         for row in payload:
             rows.extend(_normalize_orch_appliance_row(row, failed))
     else:
@@ -365,12 +366,14 @@ def _extract_deployment_body(payload: Any) -> dict[str, Any]:
     if isinstance(payload, list) and len(payload) == 1:
         return _extract_deployment_body(payload[0])
     if isinstance(payload, dict):
-        if isinstance(payload.get("modeIfs"), list):
+        wrappers = [key for key in _DEPLOYMENT_ENVELOPES if key in payload]
+        if wrappers:
+            if len(wrappers) != 1 or "modeIfs" in payload or "mgmtIfData" in payload:
+                raise ValueError("competing deployment bodies")
+            payload = payload[wrappers[0]]
+        if (isinstance(payload, dict) and isinstance(payload.get("modeIfs"), list)
+                and not any(key in payload for key in _DEPLOYMENT_ENVELOPES)):
             return payload
-        for key in _DEPLOYMENT_ENVELOPES:
-            inner = payload.get(key)
-            if isinstance(inner, dict) and isinstance(inner.get("modeIfs"), list):
-                return inner
     raise ValueError("deployment payload lacks a readable modeIfs list")
 
 
@@ -847,9 +850,10 @@ class OptionsService:
         data_root = Path(data_dir)
         excluded = {str(code).upper() for code in (exclude_codes or ())}
         reasons: list[str] = []
-        entries = reserved_entries(data_root, diagnostics=reasons)
         unresolved: list[dict[str, Any]] = []
         states, statuses = self._source_states(refresh=refresh)
+        # Reservations may change during a slow forced deployment refresh.
+        entries, seed_codes, saved = disk_evidence(data_root, excluded, diagnostics=reasons)
 
         for source in SOURCES:
             state = states.get(source) or {}
@@ -926,16 +930,16 @@ class OptionsService:
                         reasons.append(f"UniFi network {label!r} has an invalid VLAN")
                 add_claim(entry, raw_cidr)
 
-        for row in load_saved_index(data_root, diagnostics=reasons):
-            code = str(row["code"])
-            if row.get("unidentified") or code.upper() not in excluded:
-                entry = {key: value for key, value in row.items() if key != "invalid"}
-                add_claim(dict(entry, source="saved", label=code), row["cidr"])
+        for row in saved:
+            entry = {key: value for key, value in row.items() if key != "invalid"}
+            add_claim(dict(entry, source="saved", label=row["code"]), row["cidr"])
 
         complete = not reasons and not unresolved
         next_free = free_subnets(entries, limit=limit) if complete else []
         return {
             "occupied": entries,
+            "seed_codes": seed_codes,
+            "saved": saved,
             "complete": complete,
             "unknown": not complete,
             "reasons": reasons,

@@ -268,6 +268,7 @@ def test_raw_unifi_partial_malformed_inventory(client, tmp_path, monkeypatch, li
 
 
 @pytest.mark.parametrize("broken", ["{", "[]", '{"lan":{"cidr":"192.168.61.1/24"}}',
+                                    pytest.param("[" * 10000 + "]" * 10000, id="deep-json"),
                                     '{"site":{"code":"BAD1"},"interfaces":[null]}'])
 def test_invalid_saved_manifest_blocks_availability(client, tmp_path, live_options, broken):
     live_options()
@@ -325,7 +326,8 @@ def stub_orchestrator(monkeypatch, inventory, deployments):
             calls.append(ne_pk)
             return deployments[ne_pk]
         assert path in options.ORCH_ENDPOINTS.values()
-        return [{"name": "fixture"}]
+        names = [site()["region"]] if path == "/regions" else site()["template_groups"]
+        return [{"name": name} for name in names]
 
     monkeypatch.setenv("ORCH_HOST", "orch.invalid")
     monkeypatch.setenv("ORCH_API_KEY", "fixture")
@@ -547,3 +549,97 @@ def test_availability_exception_fallback_preserves_builtin_holds(
     monkeypatch.setattr(validate, "load_seed", fail_seed)
     assert manual(client, lan(255))["unknown"]
     assert manual(client, lan(248))["conflicts"]
+
+
+@pytest.mark.parametrize("inventory, deployment", [
+    ({}, None),
+    ({"data": {}}, None),
+    ([], None),
+    ({"data": {"rows": []}}, None),
+    ({"rows": {"data": {"items": {}}}}, None),
+    ({"1.NE": {}}, {"modeIfs": [], "deployment": {"modeIfs": [
+        {"applianceIPs": [{"ip": "192.168.40.1", "mask": 24, "lanSide": True}]},
+    ]}}),
+    ({"1.NE": {}}, {"data": {"modeIfs": []}, "result": {"modeIfs": []}}),
+    ({"1.NE": {}}, {"modeIfs": None, "deployment": {"modeIfs": []}}),
+    ({"1.NE": {}}, {"body": {"modeIfs": [], "config": {"modeIfs": []}}}),
+    ({"1.NE": {}}, {"modeIfs": [], "deployment": {}}),
+])
+def test_ambiguous_inventory_blocks_free_until_recovery(
+    client, tmp_path, monkeypatch, live_options, inventory, deployment,
+):
+    live_options()
+    assert client.post("/api/sites", json=payload(41, "EDIT1")).status_code == 200
+    clock = FakeClock()
+    stub_orchestrator(monkeypatch, inventory, {"1.NE": deployment})
+    live_options(fetchers={"orchestrator": options.fetch_orchestrator}, clock=clock, ttl=10)
+    snapshot = client.get("/api/options").json()
+    assert snapshot["sources"]["orchestrator"]["detail"]
+    assert not snapshot["availability"]["complete"]
+    assert snapshot["next_free"] == []
+    assert_rejected(client, tmp_path, 40, "UNKNOWN")
+    before = tree(tmp_path)
+    edit = client.put("/api/sites/EDIT1", json=payload(40, "EDIT1"))
+    assert edit.status_code == 400
+    assert "UNKNOWN" in edit.json()["errors"]["0"]["lan_cidr"][0]
+    assert tree(tmp_path) == before
+
+    stub_orchestrator(monkeypatch, {"data": {"rows": [{"nePk": "1.NE"}]}},
+                      {"1.NE": {"deployment": {"modeIfs": []}}})
+    clock.advance(10)
+    snapshot = client.get("/api/options").json()
+    assert snapshot["availability"]["complete"]
+    assert snapshot["next_free"]
+    assert manual(client, lan(40))["valid"]
+    assert client.post("/api/validate", json=payload(40)).json()["valid"]
+    assert client.post("/api/sites", json=payload(40)).status_code == 200
+
+
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("reservation", ["subnet", "code", "both"])
+def test_final_refresh_precedes_single_seed_read(
+    client, tmp_path, monkeypatch, live_options, edit, reservation,
+):
+    from app import validate
+
+    seed = {}
+    if reservation != "code":
+        seed["subnets"] = [{"cidr": lan(40, 1), "label": "late hold"}]
+    if reservation != "subnet":
+        seed["taken_codes"] = ["RVB1"]
+    seed_path = tmp_path / "seed.json"
+    events = []
+    load_seed = validate.load_seed
+
+    def read_seed(*args, **kwargs):
+        events.append("read")
+        return load_seed(*args, **kwargs)
+
+    def unifi():
+        if armed:
+            events.append("refresh")
+            seed_path.write_text(json.dumps(seed))
+        return {"networks": []}
+
+    armed = False
+    live_options(fetchers={"unifi": unifi})
+    if edit:
+        assert client.post("/api/sites", json=payload(41)).status_code == 200
+    # Prime the cache so only the forced refresh changes the operator's seed.
+    assert manual(client, lan(40))["valid"]
+    before = tree(tmp_path)
+    monkeypatch.setattr(validate, "load_seed", read_seed)
+    armed = True
+    if edit:
+        response = client.put("/api/sites/RVB1", json=payload(40))
+    else:
+        response = client.post("/api/sites", json=payload(40))
+    assert events == ["read", "refresh", "read"]
+    assert response.status_code == 400
+    errors = response.json()["errors"]["0"]
+    if "subnets" in seed:
+        assert "late hold" in errors["lan_cidr"][0]
+    if "taken_codes" in seed:
+        assert "already taken" in errors["code"][0]
+    before[seed_path.relative_to(tmp_path)] = json.dumps(seed).encode()
+    assert tree(tmp_path) == before

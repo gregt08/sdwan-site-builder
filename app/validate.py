@@ -186,7 +186,7 @@ def load_saved_index(
             continue
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             diagnostics.append(f"saved manifest {path.name} is unreadable or invalid JSON")
             continue
         if not isinstance(manifest, dict):
@@ -267,11 +267,15 @@ def reserved_entries(
     ``GET /api/validate/lan`` can never disagree.  Entries are shaped
     ``{"cidr", "label", "source": "reserved"}`` with a normalized CIDR.
     """
-    entries: list[dict[str, Any]] = []
-    seen: set[str] = set()
     seed_subnets = (
         SEED_SUBNETS if data_dir is None else load_seed(data_dir, diagnostics=diagnostics)["subnets"]
     )
+    return _reserved_entries(seed_subnets)
+
+
+def _reserved_entries(seed_subnets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for group in (seed_subnets, RESERVED_SUBNETS):
         for item in group:
             raw = str((item or {}).get("cidr") or "").strip()
@@ -291,6 +295,18 @@ def reserved_entries(
                 {"cidr": key, "label": str(item.get("label") or ""), "source": "reserved"}
             )
     return entries
+
+
+def disk_evidence(
+    data_dir: Path, excluded: set[str], *, diagnostics: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    """Read each disk source once for subnet, VLAN and code checks."""
+    seed = load_seed(data_dir, diagnostics=diagnostics)
+    saved = [
+        entry for entry in load_saved_index(data_dir, diagnostics=diagnostics)
+        if entry.get("unidentified") or str(entry.get("code") or "").upper() not in excluded
+    ]
+    return _reserved_entries(seed["subnets"]), seed["taken_codes"], saved
 
 
 def conflict_message(entry: dict[str, Any], cidr: str) -> str:
@@ -687,13 +703,9 @@ def validate_submission(
 
     Returns ``(errors, warnings)`` both shaped ``{site_index: {field: [msgs]}}``.
 
-    ``options`` carries the live option lists from ``app.options`` (regions,
-    license tiers, IDS modes, template groups, WAN labels, Mist codes/names);
-    each key falls back to the static list when the source is not answering,
-    so an offline Orchestrator never blocks a save.  ``occupied`` is the live
-    occupied union (UniFi networks + saved-site LANs + reserved ranges) —
-    entries already covered by the reserved/saved loops below are skipped so
-    no conflict is ever reported twice.
+    When supplied, availability already includes the edit exclusions and
+    all disk evidence. Reuse it for every check, including codes and VLANs.
+    Legacy callers passing only occupied get disk evidence here.
 
     ``exclude_codes`` (issue #35) removes saved sites from the saved-site
     union AND from the Mist code collision check — the edit endpoint passes
@@ -702,21 +714,18 @@ def validate_submission(
     saved site, reserved range and live network still is.
     """
     excluded = {str(code).upper() for code in exclude_codes}
-    seed = load_seed(data_dir)
-    saved = [
-        entry for entry in load_saved_index(data_dir)
-        if entry.get("unidentified") or str(entry.get("code") or "").upper() not in excluded
-    ]
-    seed_codes = set(seed["taken_codes"])
-    saved_codes = {entry["code"] for entry in saved}
     if availability is None:
+        reserved, seed_codes, saved = disk_evidence(data_dir, excluded)
         lan_claims = [
-            *reserved_entries(data_dir),
+            *reserved,
             *(dict(row, source="saved", label=row["code"]) for row in saved),
             *(row for row in (occupied or []) if row.get("source") not in ("reserved", "saved")),
         ]
     else:
+        seed_codes = availability["seed_codes"]
+        saved = availability["saved"]
         lan_claims = availability["occupied"]
+    saved_codes = {entry["code"] for entry in saved}
     wan_claims = [row for row in lan_claims if row.get("source") != "reserved"]
     # Issue #35: a site being edited already carries its own code in Mist —
     # excluding it from the collision set keeps the edit savable (the code
