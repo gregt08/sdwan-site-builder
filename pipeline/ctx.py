@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import uuid
+from app.storage import Snapshot
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -266,6 +267,7 @@ class BuildContext:
     #: appliance deviceIds) persists the correction here, so the site record
     #: stops lying and the next run needs no rescue.
     manifest_path: Path | None = None
+    writeback_snapshot: Snapshot | None = None
 
     # ---------------------------------------------------------- derived
     @property

@@ -1286,3 +1286,195 @@ def test_index_served_no_cache(client: TestClient) -> None:
     res = client.get("/")
     assert res.status_code == 200
     assert res.headers["cache-control"] == "no-cache"
+
+
+def _cli_args(root):
+    return ["--manifest", str(root / "sites/RVB1.json"), "--seed", "none",
+            "--out", str(root / "cli"), "--stages", "eve_lab"]
+
+
+@pytest.mark.parametrize("status", ["running", "failed"])
+def test_unfinished_decommission_blocks_builds_and_delete(
+        client, tmp_path, monkeypatch, status):
+    from pipeline import build_site
+
+    save(client, site())
+    loaded = install_stages(monkeypatch)
+    job = tmp_path / "decommissions/RVB1-old/teardown.json"
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps({"status": status}))
+    for payload in ({"code": "RVB1", "execute": True}, {"index": 0}):
+        assert client.post("/api/build", json=payload).status_code == 409
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
+    assert not loaded and not builds._BUILDS
+    assert not (tmp_path / "cli").exists()
+
+
+def test_delete_blocked_until_cli_build_releases_lease(client, tmp_path, monkeypatch):
+    from pipeline import build_site
+    from pipeline.stages import StageResult
+
+    save(client, site())
+    manifest = tmp_path / "sites/RVB1.json"
+    instance = tmp_path / "sites/.instances/RVB1.json"
+    before = manifest.read_bytes(), instance.read_bytes()
+    responses = []
+
+    def stage(ctx, io):
+        responses.append(client.delete("/api/sites/RVB1"))
+        return StageResult("eve_lab", True, [], "ok")
+
+    install_stages(monkeypatch, {"eve_lab": stage})
+    assert build_site.main(_cli_args(tmp_path)) == 0
+    assert [response.status_code for response in responses] == [409]
+    assert (manifest.read_bytes(), instance.read_bytes()) == before
+
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200
+    assert response.json() == {"deleted": "RVB1", "status": "removed"}
+    assert not manifest.exists()
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize("via_api", [True, False])
+def test_build_excludes_other_worker_during_stage(
+        client, tmp_path, monkeypatch, via_api):
+    import sys
+    from pipeline import build_site
+    from pipeline.stages import StageResult, mist_site
+
+    save(client, site())
+    checked = []
+
+    def stage(ctx, io):
+        # A fresh interpreter opens the same volume, without inherited locks.
+        result = subprocess.run([sys.executable, "-c", """
+from app import storage
+from pathlib import Path
+import os
+try:
+    with storage.guard(Path(os.environ["DATA_DIR"]), "RVB1", lifecycle=True):
+        raise SystemExit(1)
+except storage.SiteConflict:
+    pass
+"""], timeout=10)
+        assert result.returncode == 0
+        checked.append(mist_site._persist_device_ids(ctx, {"ec01": "020001c82da2"}))
+        return StageResult("eve_lab", True, [], "ok")
+
+    install_stages(monkeypatch, {"eve_lab": stage})
+    if via_api:
+        response = client.post("/api/build", json={"code": "RVB1"})
+        assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    else:
+        assert build_site.main(_cli_args(tmp_path)) == 0
+    assert checked[0]["verified"]
+    assert json.loads((tmp_path / "sites/RVB1.json").read_bytes())[
+        "appliance_macs"]["ec01"] == "020001c82da2"
+
+
+@pytest.mark.parametrize("change", ["delete", "edit", "recreate", "decommission"])
+def test_cli_stale_writeback(client, tmp_path, monkeypatch, change):
+    from pipeline import build_site
+    from pipeline.stages import StageResult, mist_site
+
+    save(client, site())
+    path = tmp_path / "sites/RVB1.json"
+    contexts = []
+
+    def capture(ctx, io):
+        contexts.append(ctx)
+        return StageResult("eve_lab", True, [], "ok")
+
+    install_stages(monkeypatch, {"eve_lab": capture})
+    assert build_site.main(_cli_args(tmp_path)) == 0
+    original = path.read_bytes()
+    if change in ("delete", "recreate"):
+        assert client.delete("/api/sites/RVB1").status_code == 200
+        if change == "recreate":
+            save(client, site())
+            path.write_bytes(original)  # only the instance differs
+    elif change == "edit":
+        assert client.put("/api/sites/RVB1", json={
+            "sites": [site(name="Updated")]}).status_code == 200
+    else:
+        job = tmp_path / "decommissions/RVB1-old/teardown.json"
+        job.parent.mkdir(parents=True)
+        job.write_text('{"status":"running"}')
+    before = path.read_bytes() if path.exists() else None
+    result = mist_site._persist_device_ids(contexts[0], {"ec01": "020001c82da2"})
+    assert "skipped" in result and "verified" not in result
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+def test_cli_writeback_holds_mutation_lock_through_replace(
+        client, tmp_path, monkeypatch):
+    import sys
+    from pipeline import build_site
+    from pipeline.stages import StageResult, mist_site
+
+    save(client, site())
+    path = tmp_path / "sites/RVB1.json"
+    replace = os.replace
+    probes = []
+
+    def check_replace(src, dst):
+        if Path(dst) == path:
+            # The competing worker probes the same inode as API DELETE.
+            probe = subprocess.run([sys.executable, "-c", """
+import fcntl, sys
+with open(sys.argv[1], 'a') as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(0)
+    raise SystemExit(1)
+""", str(tmp_path / ".locks/RVB1.write")], timeout=10)
+            probes.append(probe.returncode)
+        return replace(src, dst)
+
+    def stage(ctx, io):
+        detail = mist_site._persist_device_ids(ctx, {"ec01": "020001c82da2"})
+        return StageResult("eve_lab", detail.get("verified", False), [], "writeback")
+
+    monkeypatch.setattr(os, "replace", check_replace)
+    install_stages(monkeypatch, {"eve_lab": stage})
+    assert build_site.main(_cli_args(tmp_path)) == 0
+    assert probes == [0]
+
+
+def test_queued_build_rechecks_instance_before_dispatch(client, tmp_path, monkeypatch):
+    from app import instances
+
+    save(client, site())
+    loaded = install_stages(monkeypatch)
+    run = builds._run_build
+
+    def replace_instance(*args):
+        instances.create_instance(tmp_path, "RVB1")
+        run(*args)
+
+    monkeypatch.setattr(builds, "_run_build", replace_instance)
+    response = client.post("/api/build", json={"code": "RVB1"})
+    final = wait_build(client, response.json()["build_id"])
+    assert final["status"] == "failed" and "changed" in final["error"]
+    assert not loaded
+
+
+def test_standalone_build_keeps_locks_off_input_mount(client, tmp_path, monkeypatch):
+    from pipeline import build_site
+
+    save(client, site())
+    source = tmp_path / "readonly"
+    source.mkdir()
+    path = source / "export.json"
+    shutil.copyfile(tmp_path / "sites/RVB1.json", path)
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p != Path("/data") and exists(p))
+    install_stages(monkeypatch)
+    status, _ = build_site.run_build(path, tmp_path / "output", stages="eve_lab",
+                                     dry_run=True, seed_path=None)
+    assert status == 0
+    assert list(source.iterdir()) == [path]

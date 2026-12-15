@@ -38,6 +38,7 @@ from typing import Any, Callable
 from pipeline import build_site
 from pipeline.manifest import ManifestError
 from pipeline.stages import StageResult, stages_for_lane
+from . import storage
 from . import instances as site_instances
 
 #: Env vars the deployed CT sets for live option polling — their VALUES
@@ -317,7 +318,19 @@ def _site_instance_id(code: str) -> str | None:
     return site_instances.legacy_instance_id(manifest.get("generated_utc"))
 
 
-def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any]:
+def start_build(code: str, lane: str, *, execute: bool = False,
+                expected: storage.Snapshot | None = None) -> dict[str, Any]:
+    root = data_dir()
+    # The worker takes the mutation lock first too, so cannot race the
+    # release of this admission lease. It revalidates before dispatch.
+    with storage.guard(root, code), storage.guard(root, code, lifecycle=True):
+        expected = expected or storage.Snapshot.read(sites_dir() / f"{code}.json", code)
+        expected.validate()
+        return _register(code, lane, execute, expected)
+
+
+def _register(code: str, lane: str, execute: bool,
+              expected: storage.Snapshot) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
 
     ``execute=False`` (the default) is the dry run — artifacts only, no
@@ -370,7 +383,7 @@ def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any
         snapshot = public_view(record)
     threading.Thread(
         target=_run_build,
-        args=(build_id,),
+        args=(build_id, expected),
         daemon=True,
         name=f"site-build-{code}-{build_id[:8]}",
     ).start()
@@ -378,7 +391,7 @@ def start_build(code: str, lane: str, *, execute: bool = False) -> dict[str, Any
 
 
 # --------------------------------------------------------------- running
-def _run_build(build_id: str) -> None:
+def _run_build(build_id: str, expected: storage.Snapshot) -> None:
     """Thread target: run the pipeline in-process, recording every stage."""
     with _lock:
         record = _BUILDS.get(build_id)
@@ -428,6 +441,7 @@ def _run_build(build_id: str) -> None:
             on_stage=on_stage,
             stop_on_failure=True,
             echo=False,
+            expected=expected,
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:

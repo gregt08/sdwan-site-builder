@@ -10,6 +10,8 @@ and without touching any other field — and a build never fails over it.
 """
 from __future__ import annotations
 
+from app.storage import Snapshot
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +37,8 @@ def _write(tmp_path: Path, data: dict[str, Any] | None = None) -> Path:
 
 def _ctx(path: Path | None, manifest: dict[str, Any] | None = None) -> Any:
     return SimpleNamespace(manifest=manifest if manifest is not None else dict(SAVED),
-                           manifest_path=path)
+                           manifest_path=path,
+                           writeback_snapshot=Snapshot.read(path, "ORO1") if path else None)
 
 
 def test_drifted_macs_are_written_back_and_other_fields_survive(
@@ -58,7 +61,7 @@ def test_drifted_macs_are_written_back_and_other_fields_survive(
     assert stored["lan"] == SAVED["lan"]
     assert stored["unrelated"] == {"keep": "me"}
     # no temp file left behind
-    assert [p.name for p in tmp_path.iterdir()] == ["ORO1.json"]
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_matching_macs_never_touch_the_file(tmp_path: Path) -> None:
@@ -115,3 +118,22 @@ def test_write_failure_is_a_recorded_skip_never_a_raise(
     assert "not writable" in detail["skipped"]
     assert "verified" not in detail
     assert path.read_bytes() == before
+
+
+def test_missing_guard_and_failed_replace_preserve_disk_snapshot(tmp_path, monkeypatch):
+    path = _write(tmp_path)
+    before = path.read_bytes()
+    ctx = _ctx(path)
+    updates = {"ec01": "020001c82da2"}
+    del ctx.writeback_snapshot
+    assert "guard" in mist_site._persist_device_ids(ctx, updates)["skipped"]
+    ctx = _ctx(path)
+
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(mist_site.os, "replace", fail)
+    assert "not writable" in mist_site._persist_device_ids(ctx, updates)["skipped"]
+    assert path.read_bytes() == before
+    assert ctx.manifest["appliance_macs"]["ec01"] == updates["ec01"]
+    assert not list(tmp_path.glob("*.tmp"))

@@ -2314,3 +2314,83 @@ def test_presidecar_build_survives_first_edit(tmp_path: Path,
         assert after["refusals"] == [], after["refusals"]
         assert after["planes"]["mist"]["macs"] == ["aabbccddee01"]
     builds._BUILDS.clear()
+
+
+def test_teardown_and_build_share_admission_and_durable_reservation(tmp_path):
+    from app import storage
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    assert not service.preview("TST1")["refusals"]
+    with storage.guard(tmp_path, "TST1", lifecycle=True):
+        with pytest.raises(PermissionError, match="already running"):
+            service.start("TST1", "TST1", actor="tester", background=False)
+    assert not service.list()
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    with pytest.raises(storage.SiteConflict, match="decommission active"):
+        with storage.guard(tmp_path, "TST1"):
+            pytest.fail("reserved site admitted a writer")
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    with storage.guard(tmp_path, "TST1"):
+        pass
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_after_record_unlink(tmp_path, fresh, legacy):
+    from app import instances
+    from app.decommission import FileAppAdapter
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    instances.create_instance(tmp_path, "TST1")
+
+    class InterruptedDelete(FileAppAdapter):
+        def delete(self, code):
+            super().delete(code)
+            raise RuntimeError("interrupted after unlink")
+
+    service.adapters.app = InterruptedDelete(tmp_path / "sites")
+    if legacy:
+        service.preview("TST1")
+        job = service.start("TST1", "TST1", actor="tester", background=False)
+        digest = job.pop("instance_digest")
+        service._save(job)
+    first = run_confirmed(service)
+    assert not (tmp_path / "sites/TST1.json").exists()
+    assert instances.read_instance(tmp_path, "TST1") is not None
+    if legacy:
+        assert first["job_id"] == job["job_id"]
+        assert first["instance_digest"] == digest
+    assert first["planes"]["site_builder"]["state"] == "failed"
+    if fresh:
+        service._previews.clear()
+        assert not service.preview("TST1")["planes"]["site_builder"]["present"]
+    resumed = service.start("TST1", "TST1", actor="tester", background=False)
+    assert resumed["job_id"] == first["job_id"]
+    service.run(resumed["job_id"])
+    assert service.view(first["job_id"])["status"] == "done"
+    assert instances.read_instance(tmp_path, "TST1") is None
+
+
+def test_teardown_resume_rejects_replacement_instance(tmp_path):
+    from app import instances
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    instances.create_instance(tmp_path, "TST1")
+    service.preview("TST1")
+    service.start("TST1", "TST1", actor="tester", background=False)
+    instances.create_instance(tmp_path, "TST1")
+    service.preview("TST1")
+    with pytest.raises(PermissionError, match="changed"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+
+def test_deleted_manifest_cannot_authorize_new_teardown(tmp_path):
+    service, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    (tmp_path / "sites/TST1.json").unlink()
+    with pytest.raises(PermissionError, match="deleted"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    with pytest.raises(LookupError):
+        service.preview("TST1")
+    assert not service.list()
