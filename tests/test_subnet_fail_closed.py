@@ -265,3 +265,176 @@ def test_raw_unifi_partial_malformed_inventory(client, tmp_path, monkeypatch, li
     assert_rejected(client, tmp_path, 61, "UniFi network known")
     assert_rejected(client, tmp_path, 62, "UNKNOWN")
     assert client.get("/api/options").json()["next_free"] == []
+
+
+@pytest.mark.parametrize("broken", ["{", "[]", '{"lan":{"cidr":"192.168.61.1/24"}}',
+                                    '{"site":{"code":"BAD1"},"interfaces":[null]}'])
+def test_invalid_saved_manifest_blocks_availability(client, tmp_path, live_options, broken):
+    live_options()
+    sites = tmp_path / "sites"
+    (sites / "GOOD1.json").write_text(json.dumps({
+        "site": {"code": "GOOD1"}, "lan": {"cidr": lan(60, 1)},
+    }))
+    damaged = sites / "BAD1.json"
+    damaged.write_text(broken)
+    snapshot = client.get("/api/options", params={"exclude": "BAD1"}).json()
+    assert snapshot["next_free"] == []
+    assert any("BAD1.json" in reason for reason in snapshot["availability"]["reasons"])
+    assert_rejected(client, tmp_path, 60, "saved site GOOD1")
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+    damaged.unlink()
+    assert client.post("/api/sites", json=payload(255)).status_code == 200
+
+
+@pytest.mark.parametrize("partial", [
+    {"modeIfs": [{}]},
+    {"modeIfs": [{"applianceIPs": None}]},
+    {"mgmtIfData": {"mgmt0": {"ip": "192.168.255.1"}}},
+    {"mgmtIfData": {"mgmt0": []}},
+    {"mgmtIfData": []},
+    {},
+])
+def test_raw_orchestrator_partial_deployment(
+    client, tmp_path, monkeypatch, live_options, partial,
+):
+    body = {"modeIfs": [{"applianceIPs": []}], **partial}
+    body["modeIfs"].append({"applianceIPs": [
+        {"ip": "192.168.60.1", "mask": 24, "lanSide": True},
+    ]})
+    calls = stub_orchestrator(monkeypatch, {"1.NE": {}}, {"1.NE": body})
+    live_options(fetchers={"orchestrator": options.fetch_orchestrator})
+    snapshot = client.get("/api/options").json()
+    assert calls == ["1.NE"]
+    assert snapshot["availability"]["complete"] == (not partial)
+    assert_rejected(client, tmp_path, 60, "Orchestrator")
+    if partial:
+        assert snapshot["next_free"] == []
+        assert_rejected(client, tmp_path, 255, "UNKNOWN")
+
+
+def stub_orchestrator(monkeypatch, inventory, deployments):
+    calls = []
+
+    def request(self, method, url, **kwargs):
+        assert method == "GET"
+        path = url.split("/gms/rest", 1)[1]
+        if path == "/appliance":
+            return inventory
+        if path.startswith("/deployment?nePk="):
+            ne_pk = path.split("=", 1)[1]
+            calls.append(ne_pk)
+            return deployments[ne_pk]
+        assert path in options.ORCH_ENDPOINTS.values()
+        return [{"name": "fixture"}]
+
+    monkeypatch.setenv("ORCH_HOST", "orch.invalid")
+    monkeypatch.setenv("ORCH_API_KEY", "fixture")
+    monkeypatch.setattr(options.HttpShim, "request", request)
+    return calls
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_conflicting_appliance_ids_are_each_queried_once(
+    client, tmp_path, monkeypatch, live_options, wrapped,
+):
+    inventory = {"1.NE": {"nePk": "2.NE"}, "2.NE": {}, "3.NE": {"nePk": "4.NE"}}
+    deployments = {
+        f"{number}.NE": {"modeIfs": [{"applianceIPs": [
+            {"ip": f"192.168.{59 + number}.1", "mask": 24, "lanSide": True},
+        ]}]}
+        for number in range(1, 5)
+    }
+    calls = stub_orchestrator(monkeypatch, {"data": inventory} if wrapped else inventory,
+                             deployments)
+    live_options(fetchers={"orchestrator": options.fetch_orchestrator})
+    snapshot = client.get("/api/options").json()
+    assert sorted(calls) == sorted(deployments)
+    assert snapshot["next_free"] == []
+    assert any("conflicting nePk" in reason for reason in snapshot["availability"]["reasons"])
+    for octet in range(60, 64):
+        assert_rejected(client, tmp_path, octet, "Orchestrator")
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+
+
+@pytest.mark.parametrize("source", ["saved", "unifi"])
+def test_prefixless_claim_is_unresolved_but_explicit_host_route_is_valid(
+    client, tmp_path, live_options, source,
+):
+    def install(cidr):
+        if source == "saved":
+            (tmp_path / "sites" / "OWN1.json").write_text(json.dumps({
+                "site": {"code": "OWN1"}, "lan": {"cidr": cidr},
+            }))
+            live_options()
+        else:
+            live_options(unifi_networks=[{"name": "host", "ip_subnet": cidr}])
+
+    install("192.168.60.1")
+    snapshot = client.get("/api/options").json()
+    assert snapshot["next_free"] == []
+    assert snapshot["availability"]["unresolved"][0]["cidr"] == "192.168.60.1"
+    assert_rejected(client, tmp_path, 255, "UNKNOWN")
+    install("192.168.60.1/32")
+    snapshot = client.get("/api/options").json()
+    assert snapshot["availability"]["complete"]
+    assert any(row["cidr"] == "192.168.60.1/32" for row in snapshot["occupied"])
+    assert not manual(client, lan(60))["valid"]
+
+
+def test_delete_waits_for_put_and_removes_original_instance(
+    client, tmp_path, monkeypatch, live_options,
+):
+    from threading import Event
+
+    from app import instances, main
+
+    live_options()
+    assert client.post("/api/sites", json=payload(40)).status_code == 200
+    manifest = tmp_path / "sites" / "RVB1.json"
+    original_instance = instances.read_instance(tmp_path, "RVB1")
+    assert original_instance is not None
+
+    refreshing, resume, delete_waiting = Event(), Event(), Event()
+    availability = main._availability
+    remove_instance = instances.remove_instance
+    lock = main._SAVE_LOCK
+    removed = []
+
+    class ObservedLock:
+        def __enter__(self):
+            if lock.locked():
+                delete_waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    def pause_refresh(*args, **kwargs):
+        if kwargs.get("refresh"):
+            refreshing.set()
+            assert resume.wait(timeout=5)
+        return availability(*args, **kwargs)
+
+    def record_removal(root, code):
+        removed.append(instances.read_instance(root, code))
+        remove_instance(root, code)
+
+    monkeypatch.setattr(main, "_SAVE_LOCK", ObservedLock())
+    monkeypatch.setattr(main, "_availability", pause_refresh)
+    monkeypatch.setattr(instances, "remove_instance", record_removal)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        put = pool.submit(client.put, "/api/sites/RVB1", json=payload(41))
+        try:
+            assert refreshing.wait(timeout=5)
+            delete = pool.submit(client.delete, "/api/sites/RVB1")
+            assert delete_waiting.wait(timeout=5)
+            assert json.loads(manifest.read_text())["lan"]["cidr"] == lan(40)
+            assert instances.read_instance(tmp_path, "RVB1") == original_instance
+        finally:
+            resume.set()
+        assert put.result(timeout=5).status_code == 200
+        assert delete.result(timeout=5).status_code == 200
+
+    assert removed == [original_instance]
+    assert not manifest.exists()
+    assert instances.read_instance(tmp_path, "RVB1") is None

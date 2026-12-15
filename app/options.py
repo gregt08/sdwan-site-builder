@@ -294,40 +294,39 @@ def _ip_mask_network(ip: Any, mask: Any) -> ipaddress.IPv4Network:
     return iface.network
 
 
-def _extract_orch_appliance_rows(payload: Any) -> list[dict[str, Any]]:
-    """Normalize ``GET /appliance`` into row dicts; malformed shape raises."""
-    if isinstance(payload, list):
-        if not all(isinstance(row, dict) for row in payload):
-            raise ValueError("GET /appliance list contains a non-object row")
-        return list(payload)
+def _extract_orch_appliance_rows(
+    payload: Any, failed: list[str],
+) -> list[dict[str, Any]]:
+    """Normalize appliance inventory while retaining conflicting identifiers."""
     if isinstance(payload, dict):
         for key in _ORCH_ROWS_ENVELOPES:
-            if key not in payload:
-                continue
-            inner = payload[key]
+            inner = payload.get(key)
             if isinstance(inner, list):
-                if not all(isinstance(row, dict) for row in inner):
-                    raise ValueError(f"GET /appliance {key} contains a non-object row")
-                return list(inner)
-            if isinstance(inner, dict) and all(
-                _NE_PK_RE.fullmatch(str(k)) and isinstance(row, dict)
-                for k, row in inner.items()
-            ):
-                return [
-                    dict(row, nePk=row.get("nePk") or k)
-                    for k, row in inner.items()
-                    if isinstance(row, dict)
-                ]
-        rows = [
-            dict(row, nePk=row.get("nePk") or k)
-            for k, row in payload.items()
-            if isinstance(row, dict) and _NE_PK_RE.match(str(k))
-        ]
-        if rows and all(
-            isinstance(row, dict) for key, row in payload.items()
-            if _NE_PK_RE.fullmatch(str(key))
-        ):
+                return _extract_orch_appliance_rows(inner, failed)
+            if isinstance(inner, dict) and all(_NE_PK_RE.fullmatch(k) for k in inner):
+                if not inner:
+                    return []
+                return _extract_orch_appliance_rows(inner, failed)
+        rows = []
+        for key, row in payload.items():
+            if not _NE_PK_RE.fullmatch(str(key)):
+                continue
+            if not isinstance(row, dict):
+                failed.append(f"appliance:{key}")
+                rows.append({"nePk": key})
+                continue
+            rows.append(dict(row, nePk=key))
+            if "nePk" in row and row["nePk"] != key:
+                failed.append(f"appliance:{key} (conflicting nePk)")
+                embedded = row["nePk"]
+                if isinstance(embedded, str) and _NE_PK_RE.fullmatch(embedded.strip()):
+                    rows.append({"nePk": embedded.strip()})
+        if rows:
             return rows
+    if isinstance(payload, list):
+        if any(not isinstance(row, dict) for row in payload):
+            failed.append("deployed_lans")
+        return [row for row in payload if isinstance(row, dict)]
     raise ValueError("GET /appliance payload is not a readable appliance list")
 
 
@@ -378,8 +377,6 @@ def _deployment_claims(
             continue
         if_name = str(iface.get("ifName") or iface.get("devNum") or "").strip()
         addresses = iface.get("applianceIPs")
-        if addresses is None:
-            addresses = []
         if not isinstance(addresses, list):
             failed.append(f"deployment:{ne_pk}")
             continue
@@ -423,14 +420,15 @@ def _deployment_claims(
                 },
             }
     mgmt = body.get("mgmtIfData")
+    if "mgmtIfData" in body and not isinstance(mgmt, dict):
+        failed.append(f"deployment:{ne_pk}")
     if isinstance(mgmt, dict):
         for name, row in mgmt.items():
             if not isinstance(row, dict):
+                failed.append(f"deployment:{ne_pk}")
                 continue
             ip = row.get("ip")
             mask = row.get("mask")
-            if ip in (None, "") or mask in (None, ""):
-                continue
             try:
                 net = _ip_mask_network(ip, mask)
             except ValueError:
@@ -547,16 +545,20 @@ def fetch_orchestrator() -> dict[str, Any]:
         appliance_payload = shim.request(
             "GET", base + "/appliance", headers=headers, timeout=ORCH_TIMEOUT
         )
-        rows = _extract_orch_appliance_rows(appliance_payload)
+        rows = _extract_orch_appliance_rows(appliance_payload, failed)
     except Exception:  # noqa: BLE001 - missing LAN evidence fails closed
         failed.append("deployed_lans")
         rows = []
+    appliances: dict[str, str] = {}
     for row in rows:
         ne_pk = _orch_row_ne_pk(row)
         if ne_pk is None:
             failed.append("deployed_lans")
             continue
         identity = _orch_row_identity(row, ne_pk)
+        if ne_pk not in appliances or appliances[ne_pk] == ne_pk:
+            appliances[ne_pk] = identity
+    for ne_pk, identity in appliances.items():
         try:
             deployment_payload = shim.request(
                 "GET", f"{base}/deployment?nePk={ne_pk}",
@@ -921,9 +923,9 @@ class OptionsService:
                         reasons.append(f"UniFi network {label!r} has an invalid VLAN")
                 add_claim(entry, raw_cidr)
 
-        for row in load_saved_index(data_root):
+        for row in load_saved_index(data_root, diagnostics=reasons):
             code = str(row["code"])
-            if code.upper() not in excluded:
+            if row.get("unidentified") or code.upper() not in excluded:
                 entry = {key: value for key, value in row.items() if key != "invalid"}
                 add_claim(dict(entry, source="saved", label=code), row["cidr"])
 

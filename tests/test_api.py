@@ -659,14 +659,17 @@ def test_submission_over_ten_sites_rejected(client: TestClient):
 
 def test_corrupt_manifest_files_never_break_endpoints(client: TestClient, tmp_path: Path):
     """A wrong-shape or non-UTF-8 file in sites/ must not 500 list/validate/export."""
+    assert save(client, site()).status_code == 200
     sites_dir = tmp_path / "sites"
-    sites_dir.mkdir(parents=True, exist_ok=True)
     (sites_dir / "JUNK1.json").write_text("[1, 2, 3]", encoding="utf-8")
     (sites_dir / "JUNK2.json").write_bytes(b"\xff\xfe\x00bad utf8")
-    save(client, site())  # one real site
     assert client.get("/api/sites").status_code == 200
-    assert client.post("/api/validate", json={"sites": [site(code="ZZZ9",
-            lan_cidr="192.168.90.0/24", vlan=90)]}).status_code == 200
+    validation = client.post("/api/validate", json={"sites": [site(
+        code="ZZZ9", lan_cidr="192.168.90.0/24", vlan=90,
+    )]})
+    assert validation.status_code == 200
+    assert not validation.json()["valid"]
+    assert "UNKNOWN" in validation.json()["errors"]["0"]["lan_cidr"][0]
     resp = client.get("/api/export")
     assert resp.status_code == 200
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:

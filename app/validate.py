@@ -113,11 +113,14 @@ def _normalize_claim_cidr(raw: Any) -> tuple[str | None, bool]:
     Returns ``(cidr, invalid)`` where *cidr* is the canonical network string
     (gateway-form input such as ``192.168.40.1/24`` becomes
     ``192.168.40.0/24``) and *invalid* marks non-empty text that does not
-    parse as an IPv4 network.  Blank input is simply an absent claim.
+    specify an IPv4 network with an explicit prefix or netmask. Blank input
+    is simply an absent claim.
     """
     text = "" if raw is None else str(raw).strip()
     if not text:
         return None, False
+    if "/" not in text:
+        return text, True
     try:
         net = ipaddress.ip_network(text, strict=False)
     except ValueError:
@@ -127,7 +130,9 @@ def _normalize_claim_cidr(raw: Any) -> tuple[str | None, bool]:
     return str(net), False
 
 
-def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
+def load_saved_index(
+    data_dir: Path, *, diagnostics: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Index every persisted LAN claim: ``[{code, cidr, vlan, provenance}]``.
 
     Both the primary legacy ``manifest.lan`` block and every LAN row in
@@ -137,30 +142,42 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
     ``provenance``.  Gateway-form CIDRs are normalized with ``strict=False``;
     invalid non-empty CIDRs are carried with ``invalid: True`` so the
     availability evaluator can fail closed rather than silently dropping a
-    corrupted saved claim.
+    corrupted saved claim. Structural and read errors are appended to
+    *diagnostics* when supplied.
     """
     out: list[dict[str, Any]] = []
-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_key: dict[tuple[str, str, bool], dict[str, Any]] = {}
     sites_dir = Path(data_dir) / "sites"
-    if not sites_dir.is_dir():
+    if diagnostics is None:
+        diagnostics = []
+    try:
+        paths = sorted(sites_dir.iterdir())
+    except FileNotFoundError:
         return out
-    for path in sorted(sites_dir.glob("*.json")):
+    except OSError:
+        diagnostics.append("saved manifest directory is unreadable")
+        return out
+    for path in paths:
+        if path.suffix != ".json":
+            continue
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # incl. JSONDecodeError, UnicodeDecodeError
+        except (OSError, ValueError):
+            diagnostics.append(f"saved manifest {path.name} is unreadable or invalid JSON")
             continue
         if not isinstance(manifest, dict):
-            continue  # corrupt/foreign file must never break validation
-        site = manifest.get("site") or {}
-        lan = manifest.get("lan")
+            diagnostics.append(f"saved manifest {path.name} is not an object")
+            continue
+        site = manifest.get("site")
+        code = site.get("code") if isinstance(site, dict) else None
+        identified = isinstance(code, str) and bool(code.strip())
+        if not identified:
+            diagnostics.append(f"saved manifest {path.name} has no valid site code")
+            code = path.stem
+        lan = manifest.get("lan", {})
         if not isinstance(lan, dict):
+            diagnostics.append(f"saved manifest {path.name} has a malformed lan block")
             lan = {}
-        if not isinstance(site, dict):
-            continue
-        code = site.get("code")
-        if not code:
-            continue
-        code = str(code)
         rows: list[tuple[Any, Any, dict[str, Any]]] = [
             (
                 lan.get("cidr"),
@@ -168,10 +185,15 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
                 {"field": "lan", "vlan": lan.get("vlan")},
             )
         ]
-        interfaces = manifest.get("interfaces")
+        interfaces = manifest.get("interfaces", [])
+        if not isinstance(interfaces, list):
+            diagnostics.append(f"saved manifest {path.name} has a malformed interfaces list")
         if isinstance(interfaces, list):
             for index, iface in enumerate(interfaces):
-                if not isinstance(iface, dict) or iface.get("role") != "lan":
+                if not isinstance(iface, dict) or not isinstance(iface.get("role"), str):
+                    diagnostics.append(f"saved manifest {path.name} has a malformed interface at index {index}")
+                    continue
+                if iface.get("role") != "lan":
                     continue
                 name = str(iface.get("name") or "").strip()
                 prov: dict[str, Any] = {
@@ -185,7 +207,7 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
             cidr, invalid = _normalize_claim_cidr(raw_cidr)
             if cidr is None and provenance["field"] == "lan" and len(rows) > 1:
                 continue
-            key = (code, cidr or "")
+            key = (code, cidr or "", identified)
             existing = by_key.get(key)
             if existing is not None:
                 existing["provenance"].append(dict(provenance))
@@ -198,6 +220,8 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
                 "vlan": vlan,
                 "provenance": [dict(provenance)],
             }
+            if not identified:
+                entry["unidentified"] = True
             if invalid:
                 entry["invalid"] = True
             by_key[key] = entry
@@ -649,7 +673,7 @@ def validate_submission(
     seed = load_seed(data_dir)
     saved = [
         entry for entry in load_saved_index(data_dir)
-        if str(entry.get("code") or "").upper() not in excluded
+        if entry.get("unidentified") or str(entry.get("code") or "").upper() not in excluded
     ]
     seed_codes = set(seed["taken_codes"])
     saved_codes = {entry["code"] for entry in saved}

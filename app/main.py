@@ -539,12 +539,13 @@ def api_site_manifest(code: str) -> Any:
 
 @app.delete("/api/sites/{code}")
 def api_delete_site(code: str) -> dict[str, Any]:
-    path = _manifest_path(code)
-    if path is None or not path.is_file():
-        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
-    path.unlink()
-    site_instances.remove_instance(data_dir(), code)
-    return {"deleted": code, "status": "removed"}
+    with _SAVE_LOCK:
+        path = _manifest_path(code)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+        path.unlink()
+        site_instances.remove_instance(data_dir(), code)
+        return {"deleted": code, "status": "removed"}
 
 
 # ------------------------------------------------------ safe decommissioning
