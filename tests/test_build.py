@@ -1311,6 +1311,32 @@ def test_unfinished_decommission_blocks_builds_and_delete(
     assert not (tmp_path / "cli").exists()
 
 
+def test_delete_blocked_until_cli_build_releases_lease(client, tmp_path, monkeypatch):
+    from pipeline import build_site
+    from pipeline.stages import StageResult
+
+    save(client, site())
+    manifest = tmp_path / "sites/RVB1.json"
+    instance = tmp_path / "sites/.instances/RVB1.json"
+    before = manifest.read_bytes(), instance.read_bytes()
+    responses = []
+
+    def stage(ctx, io):
+        responses.append(client.delete("/api/sites/RVB1"))
+        return StageResult("eve_lab", True, [], "ok")
+
+    install_stages(monkeypatch, {"eve_lab": stage})
+    assert build_site.main(_cli_args(tmp_path)) == 0
+    assert [response.status_code for response in responses] == [409]
+    assert (manifest.read_bytes(), instance.read_bytes()) == before
+
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200
+    assert response.json() == {"deleted": "RVB1", "status": "removed"}
+    assert not manifest.exists()
+    assert not instance.exists()
+
+
 @pytest.mark.parametrize("via_api", [True, False])
 def test_build_excludes_other_worker_during_stage(
         client, tmp_path, monkeypatch, via_api):

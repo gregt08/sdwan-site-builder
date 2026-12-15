@@ -498,11 +498,12 @@ def api_delete_site(code: str) -> dict[str, Any]:
     path = _manifest_path(code)
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail=f"site '{code}' not found")
-    with storage.guard(data_dir(), code):
+    root = data_dir()
+    with storage.guard(root, code), storage.guard(root, code, lifecycle=True):
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"site '{code}' not found")
         path.unlink()
-        site_instances.remove_instance(data_dir(), code)
+        site_instances.remove_instance(root, code)
     return {"deleted": code, "status": "removed"}
 
 
