@@ -22,22 +22,26 @@ from pydantic import BaseModel, Field
 from . import builds, geocode, geocode
 from . import decommission
 from . import instances as site_instances
-from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
+from .options import SERVICE, SOURCES, OptionsService
 from .schemas import (
     DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
 )
 from . import validate as validate_mod
 from .validate import (
     CODE_RE,
-    conflict_message,
+    classify_lan,
     load_seed,
     parse_lan,
+    reserved_entries,
     validate_submission,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 2 * 1024 * 1024  # reject requests over 2 MB
+#: Serializes validation + geocode + write for POST/PUT saves (process-wide,
+#: in-memory only — no lock file or extra mutation in DATA_DIR).
+_SAVE_LOCK = threading.Lock()
 
 #: Live option service (issues #16-#18).  Tests swap this module global for
 #: a service built from stub fetchers — the real adapters never run in CI.
@@ -79,7 +83,7 @@ def _manifest_path(code: str) -> Path | None:
     """Resolve ``<code>.json`` safely (rejects traversal / bad codes)."""
     if not CODE_RE.fullmatch(code or ""):
         return None
-    return sites_dir() / f"{code}.json"
+    return data_dir() / "sites" / f"{code}.json"
 
 
 def _read_manifest(path: Path) -> dict[str, Any] | None:
@@ -152,7 +156,7 @@ def api_seed() -> dict[str, Any]:
 
 # ------------------------------------------------------- live options (#17)
 @app.get("/api/options")
-def api_options() -> dict[str, Any]:
+def api_options(exclude: str = "") -> dict[str, Any]:
     """All three sources + per-source status, occupied union, free /24s.
 
     Never raises: a dead or unconfigured upstream just shows up as
@@ -160,7 +164,7 @@ def api_options() -> dict[str, Any]:
     fetches this after render) always gets a usable answer.
     """
     try:
-        return OPTIONS.snapshot(data_dir())
+        return OPTIONS.snapshot(data_dir(), exclude_codes=_excluded_code(exclude))
     except Exception:  # noqa: BLE001 - options must never 500 the form
         return {
             "generated_utc": None,
@@ -173,6 +177,11 @@ def api_options() -> dict[str, Any]:
             "static": {},
             "occupied": [],
             "next_free": [],
+            "availability": {
+                "complete": False,
+                "reasons": ["options unavailable"],
+                "unresolved": [],
+            },
         }
 
 
@@ -205,22 +214,26 @@ def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
     if err:
         raise HTTPException(status_code=422, detail=err)
     assert net is not None
-    occupied = OPTIONS.occupied(data_dir())
-    if CODE_RE.fullmatch(exclude or ""):
-        occupied = [
-            entry for entry in occupied
-            if not (entry.get("source") == "saved"
-                    and str(entry.get("label") or "") == exclude)
-        ]
-    conflicts = find_conflicts(net, occupied)
+    exclude_codes = _excluded_code(exclude)
+    availability = _availability(exclude_codes)
+    occupied = availability["occupied"]
+    conflicts, messages = classify_lan(net, occupied, availability)
+    unknown = bool(messages and not conflicts)
     return {
         "cidr": str(net),
-        "valid": not conflicts,
+        "valid": not conflicts and not unknown,
         "conflicts": conflicts,
         # ready-made messages, same wording the save gate uses
-        "messages": [conflict_message(c, str(net)) for c in conflicts],
+        "messages": messages,
         "occupied": occupied,
-        "next_free": free_subnets(occupied),
+        "next_free": availability["next_free"],
+        "unknown": unknown,
+        "evidence_complete": availability["complete"],
+        "availability": {
+            "complete": availability["complete"],
+            "reasons": availability["reasons"],
+            "unresolved": availability["unresolved"],
+        },
     }
 
 
@@ -236,29 +249,39 @@ def api_validate(submission: SiteSubmission, exclude: str = "") -> dict[str, Any
     saved-site union — the edit card passes its own code so the Validate
     button does not report the site as conflicting with itself.
     """
-    exclude_codes = {exclude} if CODE_RE.fullmatch(exclude or "") else set()
+    exclude_codes = _excluded_code(exclude)
+    availability = _availability(exclude_codes)
     errors, warnings = validate_submission(
         submission.sites, data_dir(),
-        options=_live_options(), occupied=_occupied(),
-        exclude_codes=exclude_codes,
+        options=availability.get("live_lists"), occupied=availability["occupied"],
+        exclude_codes=exclude_codes, availability=availability,
     )
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
-def _live_options() -> dict[str, Any]:
-    """Live option lists only (static fallbacks live inside validate)."""
-    try:
-        return OPTIONS.live_lists()
-    except Exception:  # noqa: BLE001 - a dead source must not block validation
-        return {}
+def _excluded_code(code: str) -> set[str]:
+    return {code} if CODE_RE.fullmatch(code or "") else set()
 
 
-def _occupied() -> list[dict[str, Any]]:
-    """Reserved + UniFi + saved-site union (issue #18), never raises."""
+def _availability(
+    exclude_codes: set[str] | frozenset[str] = frozenset(),
+    *, refresh: bool = False,
+) -> dict[str, Any]:
+    """Shared fail-closed availability snapshot; errors degrade to UNKNOWN."""
     try:
-        return OPTIONS.occupied(data_dir())
-    except Exception:  # noqa: BLE001 - worst case: static reserved set only
-        return []
+        return OPTIONS.availability(data_dir(), exclude_codes=exclude_codes, refresh=refresh)
+    except Exception as exc:  # noqa: BLE001 - never 500, never fail open
+        return {
+            "occupied": reserved_entries(data_dir()),
+            "complete": False,
+            "unknown": True,
+            "reasons": [
+                f"availability evidence unavailable: {type(exc).__name__}"
+            ],
+            "unresolved": [],
+            "sources": {},
+            "next_free": [],
+        }
 
 
 class GeocodeRequest(BaseModel):
@@ -322,7 +345,7 @@ def _resolve_site_locations(
             continue
         query = validate_mod.address_query(site)
         try:
-            resolved = geocode.geocode(query)
+            resolved = geocode.geocode(query, cache_result=False)
         except Exception:  # noqa: BLE001 - surfaced as a save error below
             resolved = None
         if resolved is None:
@@ -359,42 +382,60 @@ def api_save(submission: SiteSubmission) -> Any:
     the owning source named — the client-side picker check is convenience
     only, this is the enforcement point.
     """
-    errors, warnings = validate_submission(
-        submission.sites, data_dir(),
-        options=_live_options(), occupied=_occupied(),
-    )
-    if errors:
-        return JSONResponse(
-            status_code=400,
-            content={"valid": False, "errors": errors, "warnings": warnings},
+    with _SAVE_LOCK:
+        availability = _availability()
+        errors, warnings = validate_submission(
+            submission.sites, data_dir(),
+            options=availability.get("live_lists"), occupied=availability["occupied"],
+            availability=availability,
         )
-    _resolve_site_locations(submission.sites, errors)
-    if errors:
-        return JSONResponse(
-            status_code=400,
-            content={"valid": False, "errors": errors, "warnings": warnings},
+        if errors:
+            return JSONResponse(
+                status_code=400,
+                content={"valid": False, "errors": errors, "warnings": warnings},
+            )
+        _resolve_site_locations(submission.sites, errors)
+        if errors:
+            return JSONResponse(
+                status_code=400,
+                content={"valid": False, "errors": errors, "warnings": warnings},
+            )
+        # Fresh recheck immediately before writing: current disk state and
+        # current availability evidence must still agree.  Any UNKNOWN or
+        # conflict here returns 400 with ZERO mutations below.
+        availability = _availability(refresh=True)
+        errors, warnings = validate_submission(
+            submission.sites, data_dir(),
+            options=availability.get("live_lists"), occupied=availability["occupied"],
+            availability=availability,
         )
-    saved: list[dict[str, Any]] = []
-    for index, site in enumerate(submission.sites):
-        path = _manifest_path(site.code)
-        if path is None:  # single choke point — validation should never let this happen
-            raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
-        existed = path.is_file()
-        manifest = build_manifest(site)
-        if existed:
-            # A re-save over an existing record is an update, not recreation.
-            site_instances.ensure_instance(
-                data_dir(), site.code,
-                existing_manifest=_read_manifest(path))
-        else:
-            # No saved record means a genuine creation (or recreation after
-            # delete): bind a fresh immutable site-instance identity.
-            site_instances.create_instance(
-                data_dir(), site.code, created_utc=manifest.get("generated_utc"))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)  # atomic-ish: readers never see a half-written file
-        saved.append({"index": index, "code": site.code, "status": "saved"})
+        if errors:
+            return JSONResponse(
+                status_code=400,
+                content={"valid": False, "errors": errors, "warnings": warnings},
+            )
+        saved: list[dict[str, Any]] = []
+        for index, site in enumerate(submission.sites):
+            path = _manifest_path(site.code)
+            if path is None:  # single choke point — validation should never let this happen
+                raise HTTPException(status_code=400, detail=f"invalid site code '{site.code}'")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existed = path.is_file()
+            manifest = build_manifest(site)
+            if existed:
+                # A re-save over an existing record is an update, not recreation.
+                site_instances.ensure_instance(
+                    data_dir(), site.code,
+                    existing_manifest=_read_manifest(path))
+            else:
+                # No saved record means a genuine creation (or recreation after
+                # delete): bind a fresh immutable site-instance identity.
+                site_instances.create_instance(
+                    data_dir(), site.code, created_utc=manifest.get("generated_utc"))
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)  # atomic-ish: readers never see a half-written file
+            saved.append({"index": index, "code": site.code, "status": "saved"})
     return {"valid": True, "saved": saved, "warnings": warnings}
 
 
@@ -413,42 +454,58 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
     rewritten atomically at the same path (same tmp+replace dance as the
     save endpoint, so readers never see a half-written file).
     """
-    path = _manifest_path(code)
-    if path is None or not path.is_file():
-        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
-    if len(submission.sites) != 1:
-        raise HTTPException(
-            status_code=400, detail="an edit updates exactly one site at a time"
+    with _SAVE_LOCK:
+        path = _manifest_path(code)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+        if len(submission.sites) != 1:
+            raise HTTPException(
+                status_code=400, detail="an edit updates exactly one site at a time"
+            )
+        site = submission.sites[0]
+        if site.code != code:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"site code cannot be changed when editing "
+                    f"('{site.code}' does not match '{code}')"
+                ),
+            )
+        exclude_codes = {code}
+        availability = _availability(exclude_codes)
+        errors, warnings = validate_submission(
+            [site], data_dir(),
+            options=availability.get("live_lists"), occupied=availability["occupied"],
+            exclude_codes=exclude_codes, availability=availability,
         )
-    site = submission.sites[0]
-    if site.code != code:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"site code cannot be changed when editing "
-                f"('{site.code}' does not match '{code}')"
-            ),
+        if not errors:
+            _resolve_site_locations([site], errors)
+        if errors:
+            return JSONResponse(
+                status_code=400,
+                content={"valid": False, "errors": errors, "warnings": warnings},
+            )
+        # Fresh recheck immediately before writing (own saved claims excluded
+        # only for this code; UNKNOWN/conflict returns 400, zero mutations).
+        availability = _availability(exclude_codes, refresh=True)
+        errors, warnings = validate_submission(
+            [site], data_dir(),
+            options=availability.get("live_lists"), occupied=availability["occupied"],
+            exclude_codes=exclude_codes, availability=availability,
         )
-    errors, warnings = validate_submission(
-        [site], data_dir(),
-        options=_live_options(), occupied=_occupied(),
-        exclude_codes={code},
-    )
-    if not errors:
-        _resolve_site_locations([site], errors)
-    if errors:
-        return JSONResponse(
-            status_code=400,
-            content={"valid": False, "errors": errors, "warnings": warnings},
-        )
-    # Preserve the immutable site-instance identity across edits (seeding one
-    # from the existing manifest for a legacy record with no sidecar).
-    site_instances.ensure_instance(
-        data_dir(), code, existing_manifest=_read_manifest(path))
-    manifest = build_manifest(site)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)  # atomic-ish: readers never see a half-written file
+        if errors:
+            return JSONResponse(
+                status_code=400,
+                content={"valid": False, "errors": errors, "warnings": warnings},
+            )
+        # Preserve the immutable site-instance identity across edits (seeding one
+        # from the existing manifest for a legacy record with no sidecar).
+        site_instances.ensure_instance(
+            data_dir(), code, existing_manifest=_read_manifest(path))
+        manifest = build_manifest(site)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)  # atomic-ish: readers never see a half-written file
     return {"valid": True, "updated": code, "warnings": warnings}
 
 

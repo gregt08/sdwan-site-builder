@@ -67,16 +67,29 @@ class FakeClock:
         self.t += seconds
 
 
-def stub_service(monkeypatch: pytest.MonkeyPatch, fetchers=None, ttl: float = 300.0,
+def stub_service(live_options, fetchers=None, ttl: float = 300.0,
                  clock: FakeClock | None = None):
-    """Install an OptionsService built from stub fetchers as app.main.OPTIONS."""
-    from app import main as main_module
-    from app.options import OptionsService
+    """Install an OptionsService built from stub fetchers as app.main.OPTIONS.
 
-    service = OptionsService(fetchers=fetchers or {}, ttl=ttl,
-                             clock=clock or FakeClock())
-    monkeypatch.setattr(main_module, "OPTIONS", service)
-    return service
+    Missing sources are filled with the shared live stub defaults so tests
+    that target one source still provide complete fresh evidence; tests
+    exercising offline/cached/malformed behaviour override the fetcher they
+    care about (or build ``OptionsService`` directly).
+    """
+    merged = {}
+    if fetchers:
+        for source, fetcher in fetchers.items():
+            if source == "orchestrator":
+                def _augmented_orch(inner=fetcher):
+                    result = inner()
+                    if isinstance(result, dict) and "deployed_lans" not in result:
+                        result = dict(result)
+                        result["deployed_lans"] = []
+                    return result
+                merged[source] = _augmented_orch
+            else:
+                merged[source] = fetcher
+    return live_options(fetchers=merged, ttl=ttl, clock=clock or FakeClock())
 
 
 def site(**overrides) -> dict:
@@ -170,7 +183,7 @@ def test_fetch_orchestrator_full_url_host_never_doubles_scheme(
 
 
 # ------------------------------------------------- polling / cache / status
-def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch):
+def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch, live_options):
     """First call fetches, the TTL window does not, expiry refetches, and a
     failed refetch keeps the last-good payload with status 'cached'."""
     clock = FakeClock()
@@ -182,7 +195,7 @@ def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch
             raise RuntimeError("orchestrator unreachable")
         return {"regions": ["NorthAmerica", "EMEA"]}
 
-    service = stub_service(monkeypatch, {"orchestrator": flaky}, clock=clock)
+    service = stub_service(live_options, {"orchestrator": flaky}, clock=clock)
 
     first = service.status("orchestrator")
     assert first["status"] == "live" and calls["n"] == 1
@@ -211,13 +224,13 @@ def test_options_polling_ttl_cache_and_last_good(monkeypatch: pytest.MonkeyPatch
     assert service.options("orchestrator")["regions"] == ["NorthAmerica", "EMEA"]
 
 
-def test_offline_source_serves_static_fallback(monkeypatch: pytest.MonkeyPatch):
+def test_offline_source_serves_static_fallback(monkeypatch: pytest.MonkeyPatch, live_options):
     """Never-answering source -> offline + static options, no exception."""
 
     def dead() -> dict:
         raise RuntimeError("no route to host")
 
-    service = stub_service(monkeypatch, {"mist": dead})
+    service = stub_service(live_options, {"mist": dead})
     status = service.status("mist")
     assert status["status"] == "offline"
     assert "no route" in (status["error"] or "")
@@ -241,7 +254,7 @@ def test_unconfigured_source_makes_no_network_call(client: TestClient,
 
 
 def test_option_secrets_never_reach_a_response(client: TestClient,
-                                               monkeypatch: pytest.MonkeyPatch):
+                                               monkeypatch: pytest.MonkeyPatch, live_options):
     """A credential that leaks into an upstream error is scrubbed to ***."""
     secret = "super-secret-token-abc123"
     monkeypatch.setenv("ORCH_API_KEY", secret)
@@ -249,7 +262,7 @@ def test_option_secrets_never_reach_a_response(client: TestClient,
     def leaky() -> dict:
         raise RuntimeError(f"401 for token {secret}")
 
-    stub_service(monkeypatch, {"orchestrator": leaky})
+    stub_service(live_options, {"orchestrator": leaky})
     for url in ("/api/options", "/api/options/orchestrator"):
         resp = client.get(url)
         assert resp.status_code == 200, resp.text
@@ -258,8 +271,8 @@ def test_option_secrets_never_reach_a_response(client: TestClient,
 
 
 def test_single_source_endpoint_and_unknown_source(client: TestClient,
-                                                   monkeypatch: pytest.MonkeyPatch):
-    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+                                                   monkeypatch: pytest.MonkeyPatch, live_options):
+    stub_service(live_options, {"unifi": unifi_fetcher(
         [{"name": "LAB", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
 
     resp = client.get("/api/options/unifi")
@@ -275,9 +288,9 @@ def test_single_source_endpoint_and_unknown_source(client: TestClient,
 
 # ------------------------------------------------------- occupied union (#18)
 def test_validate_lan_names_the_owning_source(client: TestClient,
-                                              monkeypatch: pytest.MonkeyPatch):
+                                              monkeypatch: pytest.MonkeyPatch, live_options):
     """reserved / unifi / saved are all detected, each named in the reply."""
-    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+    stub_service(live_options, {"unifi": unifi_fetcher(
         [{"name": "LAB-VLAN77", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
 
     # saved source: persist one site first
@@ -325,9 +338,9 @@ def test_validate_lan_422_on_malformed_cidr(client: TestClient):
 
 
 def test_save_rejects_lan_overlapping_unifi_network(client: TestClient,
-                                                    monkeypatch: pytest.MonkeyPatch):
+                                                    monkeypatch: pytest.MonkeyPatch, live_options):
     """The live union gates BOTH validate and save; nothing is persisted."""
-    stub_service(monkeypatch, {"unifi": unifi_fetcher(
+    stub_service(live_options, {"unifi": unifi_fetcher(
         [{"name": "LAB-VLAN77", "vlan_id": 77, "ip_subnet": "192.168.77.0/24"}])})
 
     payload = {"sites": [site(code="UFO1", lan_cidr="192.168.77.0/24", vlan=77)]}
@@ -345,8 +358,10 @@ def test_save_rejects_lan_overlapping_unifi_network(client: TestClient,
     assert list(Path(os.environ["DATA_DIR"]).joinpath("sites").glob("*.json")) == []
 
 
-def test_save_rejects_overlap_with_saved_and_reserved(client: TestClient):
+def test_save_rejects_overlap_with_saved_and_reserved(client: TestClient,
+                                                      monkeypatch: pytest.MonkeyPatch, live_options):
     """Pre-existing gates still hold alongside the live union."""
+    stub_service(live_options, {})
     assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
 
     saved = client.post("/api/sites", json={"sites": [
@@ -362,9 +377,11 @@ def test_save_rejects_overlap_with_saved_and_reserved(client: TestClient):
                for m in reserved.json()["errors"]["0"]["lan_cidr"])
 
 
-def test_save_rejects_unifi_teleport_subnet(client: TestClient):
+def test_save_rejects_unifi_teleport_subnet(client: TestClient,
+                                            monkeypatch: pytest.MonkeyPatch, live_options):
     """Issue #24: 192.168.2.0/24 is consumed by UniFi Teleport (never
     surfaced by the UniFi API) — the save gate must refuse it."""
+    stub_service(live_options, {})
     resp = client.post("/api/sites", json={"sites": [
         site(code="TLT1", lan_cidr="192.168.2.0/24", vlan=2)]})
     assert resp.status_code == 400
@@ -389,9 +406,9 @@ def test_next_free_scans_top_down():
 
 # ------------------------------------------------------ pick-lists (#16/#17)
 def test_template_groups_round_trip_as_a_multi_select(client: TestClient,
-                                                      monkeypatch: pytest.MonkeyPatch):
+                                                      monkeypatch: pytest.MonkeyPatch, live_options):
     """Array-valued template groups survive schema -> validation -> manifest."""
-    stub_service(monkeypatch, {"orchestrator": lambda: {
+    stub_service(live_options, {"orchestrator": lambda: {
         "regions": ["NorthAmerica", "EMEA"],
         "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
         "wan_labels": ["LOCAL_INET", "LOCAL_INET2"],
@@ -417,8 +434,8 @@ def test_template_groups_round_trip_as_a_multi_select(client: TestClient,
 
 
 def test_live_region_and_tier_lists_replace_the_static_ones(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch):
-    stub_service(monkeypatch, {"orchestrator": lambda: {
+        client: TestClient, monkeypatch: pytest.MonkeyPatch, live_options):
+    stub_service(live_options, {"orchestrator": lambda: {
         "regions": ["NorthAmerica"], "license_tiers": ["Unlimited"]}})
 
     ok = client.post("/api/validate", json={"sites": [
@@ -435,8 +452,8 @@ def test_live_region_and_tier_lists_replace_the_static_ones(
 
 
 def test_mist_code_collision_is_reported(client: TestClient,
-                                         monkeypatch: pytest.MonkeyPatch):
-    stub_service(monkeypatch, {"mist": lambda: {
+                                         monkeypatch: pytest.MonkeyPatch, live_options):
+    stub_service(live_options, {"mist": lambda: {
         "sites": [{"name": "Spring-Taylor", "code": "SPR9"}],
         "names": ["Spring-Taylor"], "codes": ["SPR9"]}})
 
@@ -496,11 +513,11 @@ def test_frontend_is_dropdown_only_for_sourced_fields():
 
 # --------------------------------------------------- PR #21 review regressions
 def test_ids_mode_gated_by_the_live_list(client: TestClient,
-                                         monkeypatch: pytest.MonkeyPatch):
+                                         monkeypatch: pytest.MonkeyPatch, live_options):
     """Review MAJOR: ids_mode must validate against the LIVE list (the
     card dropdown feeds from the same list; static-only gating made the
     field unsavable when the lists diverged)."""
-    stub_service(monkeypatch, {"orchestrator": lambda: {
+    stub_service(live_options, {"orchestrator": lambda: {
         "ids_modes": ["off", "ips_lookaside"]}})
 
     ok = client.post("/api/validate", json={"sites": [
@@ -515,11 +532,11 @@ def test_ids_mode_gated_by_the_live_list(client: TestClient,
 
 
 def test_unifi_vlan_collision_rejected(client: TestClient,
-                                       monkeypatch: pytest.MonkeyPatch):
+                                       monkeypatch: pytest.MonkeyPatch, live_options):
     """Review MINOR: UniFi networks own VLAN ids too — a site reusing a
     live UniFi VLAN is rejected naming the network, even with a free
     LAN subnet."""
-    stub_service(monkeypatch, {"unifi": lambda: {"networks": [
+    stub_service(live_options, {"unifi": lambda: {"networks": [
         {"name": "LAB-VLAN77", "vlan_id": 77,
          "ip_subnet": "192.168.77.0/24"}]}})
 
@@ -535,10 +552,10 @@ def test_unifi_vlan_collision_rejected(client: TestClient,
 
 
 def test_malformed_fetcher_result_degrades_not_500s(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch):
+        client: TestClient, monkeypatch: pytest.MonkeyPatch, live_options):
     """Review MINOR: a fetcher returning a non-dict degrades to
     offline/cached — /api/options/{source} never answers 500."""
-    stub_service(monkeypatch, {"orchestrator": lambda: ["not", "a", "dict"]})
+    stub_service(live_options, {"orchestrator": lambda: ["not", "a", "dict"]})
     resp = client.get("/api/options/orchestrator")
     assert resp.status_code == 200
     assert resp.json()["status"] in ("offline", "cached")
@@ -558,10 +575,10 @@ def test_unifi_mapper_real_controller_shape():
         {"name": "Xfinity", "ip_subnet": None, "vlan": None,
          "purpose": "wan"},         # owns nothing — dropped
         {"name": "BAD", "ip_subnet": "fd00::/64",
-         "vlan": 9, "purpose": "corporate"},  # IPv6 — dropped
+         "vlan": 9, "purpose": "corporate"},  # retained for evidence validation
     ]
     out = _networks(rows)
-    assert [r["name"] for r in out] == ["LAB-CORE", "LAB-YOD1"]
+    assert [r["name"] for r in out] == ["LAB-CORE", "LAB-YOD1", "BAD"]
     assert out[0]["vlan_id"] == 254 and out[0]["ip_subnet"] == "192.168.254.1/24"
     assert out[1]["vlan_id"] == 253 and out[1]["ip_subnet"] is None
 

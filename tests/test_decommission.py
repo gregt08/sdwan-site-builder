@@ -2161,7 +2161,8 @@ def _decommission_service_for(tmp_path, log):
 
 
 def test_saved_site_edit_preserves_instance_and_recreation_excludes_old(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_options):
+    live_options()
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     from app import builds
 
@@ -2244,7 +2245,7 @@ def test_saved_site_edit_preserves_instance_and_recreation_excludes_old(
 
 
 def test_presidecar_build_survives_first_edit(tmp_path: Path,
-                                              monkeypatch: pytest.MonkeyPatch):
+                                              monkeypatch: pytest.MonkeyPatch, live_options):
     """A pre-sidecar site's legacy identity survives the first edit.
 
     Regression for the Codex P2 finding on PR #243: a build started before
@@ -2254,6 +2255,7 @@ def test_presidecar_build_survives_first_edit(tmp_path: Path,
     the build's artifacts fall outside the instance boundary and the
     live resources cannot be decommissioned.
     """
+    live_options()
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     from app import builds, instances
 

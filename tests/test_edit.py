@@ -16,11 +16,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture()
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+           live_options):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     seed_src = PROJECT_ROOT / "data" / "seed.json"
     if seed_src.is_file():
         shutil.copy(seed_src, tmp_path / "seed.json")
+    live_options()
     from app.main import app
 
     with TestClient(app) as test_client:

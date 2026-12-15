@@ -119,7 +119,7 @@ def _fetch(address: str) -> dict[str, Any] | None:
     }
 
 
-def geocode(address: str) -> dict[str, Any] | None:
+def geocode(address: str, *, cache_result: bool = True) -> dict[str, Any] | None:
     """Geocode an address via Nominatim.
 
     Returns ``{lat, lng, display_name, provenance}`` on success and ``None``
@@ -148,7 +148,8 @@ def geocode(address: str) -> dict[str, Any] | None:
     result = _fetch(address)
     if result is None:
         return None
-    cache = _read_cache()
-    cache[key] = result
-    _write_cache(cache)
+    if cache_result:
+        cache = _read_cache()
+        cache[key] = result
+        _write_cache(cache)
     return result

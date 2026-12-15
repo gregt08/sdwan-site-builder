@@ -57,7 +57,8 @@ ZTP_STAGES = [
 
 
 @pytest.fixture()
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+           live_options):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     seed_src = PROJECT_ROOT / "data" / "seed.json"
     if seed_src.is_file():
@@ -65,6 +66,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from app import builds
     from app.main import app
 
+    live_options()
     builds._BUILDS.clear()  # module-global registry: never leak between tests
     with TestClient(app) as test_client:
         yield test_client

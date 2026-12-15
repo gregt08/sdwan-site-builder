@@ -107,9 +107,40 @@ def load_seed(data_dir: Path) -> dict[str, Any]:
     return {"subnets": subnets, "taken_codes": codes}
 
 
+def _normalize_claim_cidr(raw: Any) -> tuple[str | None, bool]:
+    """Normalize one saved-manifest CIDR.
+
+    Returns ``(cidr, invalid)`` where *cidr* is the canonical network string
+    (gateway-form input such as ``192.168.40.1/24`` becomes
+    ``192.168.40.0/24``) and *invalid* marks non-empty text that does not
+    parse as an IPv4 network.  Blank input is simply an absent claim.
+    """
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return None, False
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return text, True
+    if net.version != 4:
+        return text, True
+    return str(net), False
+
+
 def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
-    """Index of persisted sites: ``[{code, cidr, vlan}, ...]``."""
+    """Index every persisted LAN claim: ``[{code, cidr, vlan, provenance}]``.
+
+    Both the primary legacy ``manifest.lan`` block and every LAN row in
+    ``manifest.interfaces[]`` (``role == "lan"``) are returned.  Duplicate
+    rows for the same site + normalized CIDR are collapsed into one logical
+    claim while preserving every contributing field/interface in
+    ``provenance``.  Gateway-form CIDRs are normalized with ``strict=False``;
+    invalid non-empty CIDRs are carried with ``invalid: True`` so the
+    availability evaluator can fail closed rather than silently dropping a
+    corrupted saved claim.
+    """
     out: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
     sites_dir = Path(data_dir) / "sites"
     if not sites_dir.is_dir():
         return out
@@ -121,13 +152,56 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
         if not isinstance(manifest, dict):
             continue  # corrupt/foreign file must never break validation
         site = manifest.get("site") or {}
-        lan = manifest.get("lan") or {}
-        if not isinstance(site, dict) or not isinstance(lan, dict):
+        lan = manifest.get("lan")
+        if not isinstance(lan, dict):
+            lan = {}
+        if not isinstance(site, dict):
             continue
         code = site.get("code")
         if not code:
             continue
-        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan")})
+        code = str(code)
+        rows: list[tuple[Any, Any, dict[str, Any]]] = [
+            (
+                lan.get("cidr"),
+                lan.get("vlan"),
+                {"field": "lan", "vlan": lan.get("vlan")},
+            )
+        ]
+        interfaces = manifest.get("interfaces")
+        if isinstance(interfaces, list):
+            for index, iface in enumerate(interfaces):
+                if not isinstance(iface, dict) or iface.get("role") != "lan":
+                    continue
+                name = str(iface.get("name") or "").strip()
+                prov: dict[str, Any] = {
+                    "field": "interfaces",
+                    "interface": name or f"lan{index}",
+                    "vlan": iface.get("vlan"),
+                }
+                rows.append((iface.get("cidr"), iface.get("vlan"), prov))
+
+        for raw_cidr, vlan, provenance in rows:
+            cidr, invalid = _normalize_claim_cidr(raw_cidr)
+            if cidr is None and provenance["field"] == "lan" and len(rows) > 1:
+                continue
+            key = (code, cidr or "")
+            existing = by_key.get(key)
+            if existing is not None:
+                existing["provenance"].append(dict(provenance))
+                if existing.get("vlan") is None and vlan is not None:
+                    existing["vlan"] = vlan
+                continue
+            entry: dict[str, Any] = {
+                "code": code,
+                "cidr": cidr,
+                "vlan": vlan,
+                "provenance": [dict(provenance)],
+            }
+            if invalid:
+                entry["invalid"] = True
+            by_key[key] = entry
+            out.append(entry)
     return out
 
 
@@ -176,14 +250,6 @@ def conflict_message(entry: dict[str, Any], cidr: str) -> str:
         return f"LAN {cidr} overlaps Orchestrator LAN {label} ({where})"
     suffix = f" ({label})" if label else ""
     return f"LAN {cidr} overlaps reserved subnet {where}{suffix}"
-
-
-def _valid_cidr(value: Any) -> bool:
-    """True when *value* parses as an IPv4 network (strict=False)."""
-    try:
-        return ipaddress.ip_network(str(value), strict=False).version == 4
-    except (ValueError, TypeError):
-        return False
 
 
 def live_list(options: dict[str, Any] | None, key: str, fallback: list[str]) -> list[str]:
@@ -269,18 +335,60 @@ def _vrrp_lan_cidr(site: SiteInput) -> str:
     return str(site.lan_cidr)
 
 
+def availability_unknown_message(
+    cidr: Any, availability: dict[str, Any] | None
+) -> str:
+    """Clear fail-closed reason used when evidence cannot prove a LAN free."""
+    reasons = []
+    if isinstance(availability, dict):
+        reasons = [str(r) for r in (availability.get("reasons") or []) if r]
+    detail = "; ".join(reasons) if reasons else "availability evidence is incomplete"
+    return (
+        f"LAN {cidr} availability is UNKNOWN — cannot confirm it is free "
+        f"({detail})"
+    )
+
+
+def find_conflicts(
+    net: ipaddress.IPv4Network, occupied: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    conflicts = []
+    for entry in occupied:
+        cidr, invalid = _normalize_claim_cidr(entry.get("cidr"))
+        if cidr and not invalid and net.overlaps(ipaddress.IPv4Network(cidr)):
+            conflicts.append({
+                "source": entry.get("source") or "reserved",
+                "cidr": cidr,
+                "label": str(entry.get("label") or ""),
+            })
+    return conflicts
+
+
+def classify_lan(
+    net: ipaddress.IPv4Network,
+    occupied: list[dict[str, Any]],
+    availability: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    conflicts = find_conflicts(net, occupied)
+    messages = [conflict_message(conflict, str(net)) for conflict in conflicts]
+    if not conflicts and availability is not None and not availability["complete"]:
+        messages.append(availability_unknown_message(net, availability))
+    return conflicts, messages
+
+
 def _validate_interfaces(
     site: SiteInput,
     rows: list[tuple[InterfaceInput, ipaddress.IPv4Network | None, str | None]],
     *,
-    reserved_nets: list[tuple[Any, dict[str, Any]]],
+    lan_claims: list[dict[str, Any]],
+    wan_claims: list[dict[str, Any]],
     saved: list[dict[str, Any]],
-    extra_nets: list[tuple[Any, dict[str, Any]]],
     occupied: list[dict[str, Any]],
     lan_counts: dict[str, int],
     vlan_sites: dict[int, set[int]],
     options: dict[str, Any] | None,
     standalone: bool,
+    availability: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     """Interface-mode rules (issue #15) — replaces the legacy LAN/VLAN/IP blocks.
 
@@ -399,46 +507,17 @@ def _validate_interfaces(
         if net is not None:
             # (a DHCP WAN with no subnet has nothing to conflict with)
             cidr = str(net)
-            if iface.role == "lan":
-                for reserved_net, meta in reserved_nets:
-                    if net.overlaps(reserved_net):
-                        msgs.append(
-                            f"{where}: {conflict_message(meta, cidr)}"
-                        )
-                if lan_counts.get(cidr, 0) > 1:
-                    msgs.append(
-                        f"{where}: LAN {cidr} is used by more than one site "
-                        "in this submission"
-                    )
-            for entry in saved:
-                if not entry.get("cidr"):
-                    continue
-                try:
-                    saved_net = ipaddress.ip_network(
-                        entry["cidr"], strict=False
-                    )
-                except ValueError:
-                    continue
-                if net.overlaps(saved_net):
-                    msgs.append(
-                        f"{where}: "
-                        + conflict_message(
-                            {
-                                "source": "saved",
-                                "label": entry["code"],
-                                "cidr": str(saved_net),
-                            },
-                            cidr,
-                        )
-                    )
-            # live occupied union (issue #18): UniFi / Orchestrator
-            # networks — reserved entries are already reported by the
-            # loop above (LAN only).
-            for extra_net, meta in extra_nets:
-                if net.overlaps(extra_net):
-                    msgs.append(
-                        f"{where}: {conflict_message(meta, cidr)}"
-                    )
+            is_lan = iface.role == "lan"
+            _, messages = classify_lan(
+                net, lan_claims if is_lan else wan_claims,
+                availability if is_lan else None,
+            )
+            msgs.extend(f"{where}: {message}" for message in messages)
+            if is_lan and lan_counts.get(cidr, 0) > 1:
+                msgs.append(
+                    f"{where}: LAN {cidr} is used by more than one site "
+                    "in this submission"
+                )
 
         # ------------------------------------------------------------- VLAN
         vlan = iface.vlan
@@ -546,6 +625,7 @@ def validate_submission(
     options: dict[str, Any] | None = None,
     occupied: list[dict[str, Any]] | None = None,
     exclude_codes: set[str] | frozenset[str] = frozenset(),
+    availability: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
     """Validate a whole batch.
 
@@ -573,18 +653,15 @@ def validate_submission(
     ]
     seed_codes = set(seed["taken_codes"])
     saved_codes = {entry["code"] for entry in saved}
-    reserved_nets = [
-        (ipaddress.ip_network(entry["cidr"], strict=False), entry)
-        for entry in reserved_entries(data_dir)
-    ]
-    #: live extras (UniFi / Orchestrator) — never reserved or saved, those
-    #: are already reported by their own loops with their historic wording.
-    extra_nets = [
-        (ipaddress.ip_network(entry["cidr"], strict=False), entry)
-        for entry in (occupied or [])
-        if str(entry.get("source") or "") not in ("reserved", "saved")
-        and _valid_cidr(entry.get("cidr"))
-    ]
+    if availability is None:
+        lan_claims = [
+            *reserved_entries(data_dir),
+            *(dict(row, source="saved", label=row["code"]) for row in saved),
+            *(row for row in (occupied or []) if row.get("source") not in ("reserved", "saved")),
+        ]
+    else:
+        lan_claims = availability["occupied"]
+    wan_claims = [row for row in lan_claims if row.get("source") != "reserved"]
     # Issue #35: a site being edited already carries its own code in Mist —
     # excluding it from the collision set keeps the edit savable (the code
     # itself cannot change, so the site still owns that Mist entry).
@@ -773,14 +850,14 @@ def validate_submission(
             for field, messages in _validate_interfaces(
                 site,
                 parsed_ifaces[i],
-                reserved_nets=reserved_nets,
+                lan_claims=lan_claims, wan_claims=wan_claims,
                 saved=saved,
-                extra_nets=extra_nets,
                 occupied=occupied or [],
                 lan_counts=lan_counts,
                 vlan_sites=vlan_sites,
                 options=options,
                 standalone=site.deployment_type == "standalone",
+                availability=availability,
             ).items():
                 errs.setdefault(field, []).extend(messages)
         else:
@@ -789,35 +866,12 @@ def validate_submission(
             if net is None:
                 errs["lan_cidr"] = [lan_msgs[i] or "invalid LAN subnet"]
             else:
-                lan_msgs_out: list[str] = []
+                _, lan_msgs_out = classify_lan(net, lan_claims, availability)
                 cidr = str(net)
-                for reserved_net, meta in reserved_nets:
-                    if net.overlaps(reserved_net):
-                        lan_msgs_out.append(conflict_message(meta, cidr))
                 if lan_counts[cidr] > 1:
                     lan_msgs_out.append(
                         f"LAN {cidr} is used by more than one site in this submission"
                     )
-                for entry in saved:
-                    if not entry.get("cidr"):
-                        continue
-                    try:
-                        saved_net = ipaddress.ip_network(entry["cidr"], strict=False)
-                    except ValueError:
-                        continue
-                    if net.overlaps(saved_net):
-                        lan_msgs_out.append(
-                            conflict_message(
-                                {"source": "saved", "label": entry["code"],
-                                 "cidr": str(saved_net)},
-                                cidr,
-                            )
-                        )
-                # live occupied union (issue #18): UniFi networks and any other
-                # source that is not already reported above.
-                for extra_net, meta in extra_nets:
-                    if net.overlaps(extra_net):
-                        lan_msgs_out.append(conflict_message(meta, cidr))
                 if lan_msgs_out:
                     errs["lan_cidr"] = lan_msgs_out
 
