@@ -53,6 +53,8 @@ from pipeline.ctx import MIST_BASE, WAN_LABEL_IDS
 from pipeline.stages import HttpShim
 from pipeline.stages.orch_extras import OVERLAY_IDS
 
+from . import instances, inventory
+from .inventory import networks as _networks
 from .schemas import (
     COUNTRIES,
     DEFAULT_TEMPLATE_GROUPS,
@@ -63,7 +65,7 @@ from .schemas import (
     TIER_DISPLAYS,
     VRRP_SIDES,
 )
-from .validate import SUPERNET, load_saved_index, reserved_entries
+from .validate import CODE_RE, SUPERNET, load_saved_index, reserved_entries
 
 #: Cache window for every source (issue #17: "a few minutes").
 TTL_SECONDS: float = 300.0
@@ -94,14 +96,7 @@ ORCH_ENDPOINTS: dict[str, str] = {
     "template_groups": "/template/templateGroups",
 }
 
-#: UniFi network list.
-#:
-#: VERIFY-AT-DEPLOY: ``GET /proxy/network/v2/api/site/default/networks``
-#: with ``includeUnadopted=false`` — brief-flagged as possibly wrong on this
-#: controller (shape 404s).  The adapter degrades cleanly: a 404/shape miss
-#: raises, the source goes ``cached``/``offline``, and the LAN picker keeps
-#: offering subnets computed from the remaining occupied sources.
-#: Site is the SHORT NAME ``default``: UUID site ids do NOT work here.
+#: Classic networkconf uses the short site name.
 UNIFI_SITE = "default"
 
 #: Fields consulted, in order, when turning an upstream row into a label.
@@ -116,10 +111,6 @@ LIST_KEYS: tuple[str, ...] = (
     "regions", "overlays", "templateGroups", "labels", "tiers", "modes",
     "networks", "objects",
 )
-
-#: Mist site code is not a first-class field: the pipeline writes
-#: ``Site code: SPR1`` into ``notes`` (pipeline/ctx.py site_notes).
-MIST_CODE_RE = re.compile(r"Site code:\s*([A-Z0-9]{3,6})", re.I)
 
 #: Option lists with no live source among the three adapters.  Served from
 #: the backend through ``/api/options`` so the frontend carries no authored
@@ -193,52 +184,6 @@ def _option_values(payload: Any) -> list[str]:
     return out
 
 
-def _networks(payload: Any) -> list[dict[str, Any]]:
-    """UniFi rows -> ``[{name, vlan_id, ip_subnet}]``; bad subnets dropped.
-
-    Subnet-less rows (vlan-only networks like LAB-YOD1) are KEPT — they
-    own a VLAN id even without an IP range, and the save gate checks
-    VLAN collisions against them."""
-    out: list[dict[str, Any]] = []
-    for row in _as_list(payload):
-        if not isinstance(row, dict):
-            continue
-        subnet = str(row.get("ip_subnet") or row.get("subnet") or "").strip()
-        if subnet:
-            try:
-                parsed = ipaddress.ip_network(subnet, strict=False)
-            except ValueError:
-                continue  # a foreign row must never poison the occupied union
-            if parsed.version != 4:
-                continue  # downstream conflict math is IPv4-only
-        vlan = row.get("vlan")
-        if not subnet and vlan in (None, ""):
-            continue  # nothing owned (e.g. WAN uplink rows)
-        out.append({
-            "name": str(row.get("name") or "").strip(),
-            "vlan_id": vlan,
-            "ip_subnet": subnet or None,
-        })
-    return out
-
-
-def _mist_sites(payload: Any) -> list[dict[str, str]]:
-    """Mist org sites -> ``[{name, code}]`` (code parsed out of notes)."""
-    out: list[dict[str, str]] = []
-    for row in _as_list(payload):
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("name") or "").strip()
-        code = str(row.get("code") or "").strip().upper()
-        if not code:
-            match = MIST_CODE_RE.search(str(row.get("notes") or ""))
-            if match:
-                code = match.group(1).upper()
-        if name or code:
-            out.append({"name": name, "code": code})
-    return out
-
-
 def _scrub(text: str, secrets: list[str]) -> str:
     """Replace any configured secret that leaked into an error string."""
     for secret in secrets:
@@ -256,14 +201,7 @@ def _secret_values() -> list[str]:
 
 
 # ----------------------------------------------------------------- adapters
-def fetch_orchestrator() -> dict[str, Any]:
-    """Poll every Orchestrator read endpoint in :data:`ORCH_ENDPOINTS`.
-
-    Returns ``{<option key>: [label, ...]}`` plus ``_degraded`` (names of
-    endpoints that failed) when *some* calls succeeded; raises when none did.
-    Partial success is success: one missing endpoint only costs one key its
-    static fallback.
-    """
+def _orch_reader() -> Callable[[str], Any]:
     host = os.environ.get("ORCH_HOST", "").strip()
     key = os.environ.get("ORCH_API_KEY", "").strip()
     if not host or not key:
@@ -278,6 +216,49 @@ def fetch_orchestrator() -> dict[str, Any]:
     # pipeline kept working).
     base = (host if "://" in host else f"https://{host}") \
         .rstrip("/") + ORCH_BASE_PATH
+
+    def read(path: str) -> Any:
+        return shim.request("GET", base + path, headers=headers, timeout=ORCH_TIMEOUT)
+
+    return read
+
+
+def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
+    """Independent of dropdown health. One direct deployment per unique nePk."""
+    claims = []
+    complete = True
+    seen = set()
+    for row in inventory.collection(read("/appliance"), "appliances"):
+        inventory.fields(row, "nePk hostName name ip portalObjectId groupId serial applianceInfo")
+        for key in ("ip", "portalObjectId", "groupId"):
+            inventory.text(row.get(key, ""))
+        info = row.get("applianceInfo", {})
+        inventory.fields(info, "site")
+        site = inventory.text(info.get("site", "")).upper()
+        serial = inventory.text(row.get("serial", ""))
+        pk = inventory.text(row.get("nePk"))
+        inventory.require(re.fullmatch(r"[0-9]+[.]NE", pk) and pk not in seen)
+        seen.add(pk)
+        host = inventory.text(row.get("hostName", ""))
+        name = inventory.text(row.get("name", ""))
+        try:
+            body = read(f"/deployment?nePk={pk}")
+            deployed = inventory.deployment(body, host or name or pk)
+            # Registration corroborates site + rendered hostname + nonzero serial.
+            # Never promote the display-name/nePk fallback to a hostname.
+            if site and host and serial.strip("0:-"):
+                for claim in deployed:
+                    claim["site_code"] = site
+                    claim["registration"] = [pk, serial, host.lower()]
+            claims.extend(deployed)
+        except Exception:  # A separate, clean deployment still proves occupancy.
+            complete = False
+    return {"claims": claims, "complete": complete}
+
+
+def fetch_orchestrator() -> dict[str, Any]:
+    """Dropdowns only. Failures here use static fallbacks."""
+    read = _orch_reader()
     out: dict[str, Any] = {}
     failed: list[str] = []
     connection_dead = False
@@ -287,9 +268,7 @@ def fetch_orchestrator() -> dict[str, Any]:
             failed.append(name)
             continue
         try:
-            payload = shim.request(
-                "GET", base + path, headers=headers, timeout=ORCH_TIMEOUT
-            )
+            payload = read(path)
         except Exception:  # noqa: BLE001 - transport error -> this key only
             failed.append(name)
             # PR #21 review: ANY transport failure aborts the remaining
@@ -309,8 +288,8 @@ def fetch_orchestrator() -> dict[str, Any]:
     return out
 
 
-def fetch_mist() -> dict[str, Any]:
-    """GET the Mist org site list -> names + codes for collision feedback."""
+def fetch_mist() -> Any:
+    """Read the raw Mist org list. The cache validates it before publication."""
     token = os.environ.get("MIST_TOKEN", "").strip()
     org = os.environ.get("MIST_ORG_ID", "").strip()
     if not token or not org:
@@ -318,23 +297,14 @@ def fetch_mist() -> dict[str, Any]:
 
     shim = HttpShim(dry_run=False)  # reuse the pipeline's HTTP client
     url = f"{MIST_BASE}/orgs/{org}/sites"
-    payload = shim.request(
+    return shim.request(
         "GET", url,
         headers={"Authorization": f"Token {token}", "Accept": "application/json"},
         timeout=MIST_TIMEOUT,
     )
-    sites = _mist_sites(payload)
-    if not sites:
-        raise RuntimeError("mist: org site list came back empty/unreadable")
-    return {
-        "sites": sites,
-        "names": [s["name"] for s in sites if s["name"]],
-        "codes": [s["code"] for s in sites if s["code"]],
-    }
 
-
-def fetch_unifi() -> dict[str, Any]:
-    """GET the UniFi network list -> ``[{name, vlan_id, ip_subnet}]``."""
+def fetch_unifi() -> Any:
+    """Read the raw networkconf response for strict inventory validation."""
     key = os.environ.get("UNIFI_API_KEY", "").strip()
     if not key:
         raise NotConfigured("UNIFI_API_KEY not set")
@@ -359,14 +329,11 @@ def fetch_unifi() -> dict[str, Any]:
         with urllib.request.urlopen(  # noqa: S310
             request, timeout=UNIFI_TIMEOUT, context=context
         ) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    networks = _networks(payload)
-    if not networks:
-        raise RuntimeError("unifi: network list came back empty/unreadable")
-    return {"networks": networks}
+            return json.loads(response.read().decode("utf-8"))
 
 
-DEFAULT_FETCHERS: dict[str, Callable[[], dict[str, Any]]] = {
+DEFAULT_FETCHERS: dict[str, Callable[[], Any]] = {
+    "lans": _orch_reader,
     "orchestrator": fetch_orchestrator,
     "mist": fetch_mist,
     "unifi": fetch_unifi,
@@ -383,7 +350,7 @@ class OptionsService:
 
     def __init__(
         self,
-        fetchers: dict[str, Callable[[], dict[str, Any]]] | None = None,
+        fetchers: dict[str, Callable[[], Any]] | None = None,
         ttl: float = TTL_SECONDS,
         clock: Callable[[], float] | None = None,
     ) -> None:
@@ -392,7 +359,7 @@ class OptionsService:
         self._clock = clock or time.monotonic
         # PR #21 review: per-source locks — one slow upstream refresh must
         # never block reads of the other sources or concurrent saves.
-        self._locks = {name: threading.Lock() for name in SOURCES}
+        self._locks = {name: threading.Lock() for name in (*SOURCES, "lans")}
         self._state: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------- refresh
@@ -410,6 +377,17 @@ class OptionsService:
             return state
         try:
             result = fetcher()
+            if source == "lans":
+                result = fetch_lans(result)
+            elif source == "unifi":
+                result = {"networks": _networks(result)}
+            elif source == "mist":
+                sites = inventory.mist_sites(result)
+                result = {
+                    "sites": sites,
+                    "names": [s["name"] for s in sites if s["name"]],
+                    "codes": [s["code"] for s in sites if s["code"]],
+                }
         except NotConfigured as exc:
             # No credentials: no I/O at all.  fetched_at stays None so a
             # later env change is picked up immediately.
@@ -455,7 +433,7 @@ class OptionsService:
 
     def _state_for(self, source: str) -> dict[str, Any]:
         """Current state, refreshing first when the TTL has expired."""
-        if source not in SOURCES:
+        if source not in self._locks:
             raise KeyError(f"unknown option source: {source!r}")
         with self._locks[source]:
             state = self._state.get(source)
@@ -473,13 +451,16 @@ class OptionsService:
     # ----------------------------------------------------------- accessors
     def options(self, source: str) -> dict[str, Any]:
         """Merged options for *source*: live values over static fallback."""
-        state = self._state_for(source)
+        return self._options(source, self._state_for(source))
+
+    @staticmethod
+    def _options(source: str, state: dict) -> dict[str, Any]:
         merged = dict(STATIC_SOURCE_OPTIONS.get(source, {}))
         if isinstance(state.get("data"), dict):
             merged.update(state["data"])
         return merged
 
-    def live_lists(self) -> dict[str, list[Any]]:
+    def live_lists(self, states: dict | None = None) -> dict[str, list[Any]]:
         """Raw LIVE option lists only (no static merge) for validation.
 
         A key is present only when its source actually answered with a
@@ -487,14 +468,16 @@ class OptionsService:
         list" apart from "source is down, use the static fallback".
         """
         out: dict[str, list[Any]] = {}
-        orch = self._state_for("orchestrator").get("data")
+        if states is None:
+            states = {key: self._state_for(key) for key in ("orchestrator", "mist")}
+        orch = states["orchestrator"]["data"]
         if isinstance(orch, dict):
             for key in ("regions", "license_tiers", "ids_modes",
                         "template_groups", "wan_labels"):
                 value = orch.get(key)
                 if isinstance(value, list) and value:
                     out[key] = [str(v) for v in value]
-        mist = self._state_for("mist").get("data")
+        mist = states["mist"]["data"]
         if isinstance(mist, dict):
             codes = [str(c) for c in mist.get("codes", []) if str(c).strip()]
             names = [str(n) for n in mist.get("names", []) if str(n).strip()]
@@ -506,7 +489,10 @@ class OptionsService:
 
     def status(self, source: str) -> dict[str, Any]:
         """``{source, status, updated_utc, error, detail}`` (no option data)."""
-        state = self._state_for(source)
+        return self._status(source, self._state_for(source))
+
+    @staticmethod
+    def _status(source: str, state: dict) -> dict[str, Any]:
         return {
             "source": source,
             "status": state["status"],
@@ -522,58 +508,85 @@ class OptionsService:
         return payload
 
     # ---------------------------------------------------- occupied union
-    def occupied(self, data_dir: Path | str) -> list[dict[str, Any]]:
-        """Occupied subnets = reserved ranges + UniFi networks + saved sites.
-
-        Each entry is ``{cidr, source, label}`` where source is one of
-        ``reserved`` / ``unifi`` / ``saved`` — the same key the conflict
-        messages and the validate endpoint name.
-        """
-        entries: list[dict[str, Any]] = [dict(e) for e in reserved_entries(Path(data_dir))]
-        try:
-            networks = self.options("unifi").get("networks") or []
-        except Exception:  # noqa: BLE001 - a broken source never breaks a save
-            networks = []
-        for net in networks:
-            if not isinstance(net, dict):
-                continue
-            if not (net.get("ip_subnet") or net.get("vlan_id") is not None):
-                continue  # nothing owned
-            entry: dict[str, Any] = {
-                "cidr": str(net.get("ip_subnet") or ""),
-                "source": "unifi",
-                "label": str(net.get("name") or ""),
-            }
-            # PR #21 review: VLAN collisions matter as much as subnet
-            # overlaps — carry the UniFi vlan id for the save gate.
-            if net.get("vlan_id") is not None:
-                try:
-                    entry["vlan"] = int(net["vlan_id"])
-                except (TypeError, ValueError):
-                    pass
-            entries.append(entry)
-        for row in load_saved_index(Path(data_dir)):
+    def lan_evidence(self, data_dir: Path | str, states: dict | None = None) -> dict[str, Any]:
+        """Only fresh, successfully parsed sources can establish absence."""
+        entries = [dict(e) for e in reserved_entries(Path(data_dir))]
+        if states is None:
+            states = {key: self._state_for(key) for key in ("unifi", "lans")}
+        unifi, lans = states["unifi"], states["lans"]
+        needs_cidr = False
+        if unifi["status"] == "live":
+            for net in unifi["data"]["networks"]:
+                entry = {"source": "unifi", "label": net["name"], "cidr": net["ip_subnet"] or ""}
+                if net.get("needs_cidr"):
+                    needs_cidr = True
+                if net["vlan_id"] is not None:
+                    entry["vlan"] = net["vlan_id"]
+                entries.append(entry)
+        saved = load_saved_index(Path(data_dir))
+        verified = {}
+        if lans["status"] == "live":
+            claims = lans["data"]["claims"]
+            for row in saved:
+                code = str(row["code"])
+                if not CODE_RE.fullmatch(code):
+                    continue
+                instance = instances.read_instance(data_dir, code) or {}
+                instance_id = instance.get("instance_id") or instances.legacy_instance_id(row["generated_utc"])
+                if not instance_id:
+                    continue
+                # Bootstrap only from registration plus the saved deployment's
+                # hostname and LAN. Once pinned, edits cannot add new owners.
+                devices = instance.get("deployed_devices")
+                if devices is None:
+                    devices = [c["registration"] for c in claims
+                               if c.get("site_code") == code and c["label"].lower() in row["hosts"]
+                               and c["cidr"] == row["cidr"]]
+                if isinstance(devices, list) and devices:
+                    verified[code] = (instance_id, devices)
+            for claim in claims:
+                entry = dict(claim)
+                registration = entry.pop("registration", None)
+                code = entry.get("site_code")
+                # A redeploy can change the hostname. The site, nePk and
+                # serial must still match the pinned registration.
+                if registration and code in verified and any(
+                    isinstance(device, list) and device[:2] == registration[:2]
+                    for device in verified[code][1]
+                ):
+                    entry["owner_code"] = code
+                entries.append(entry)
+        for row in saved:
             if row.get("cidr"):
                 entries.append({
                     "cidr": str(row["cidr"]),
                     "source": "saved",
                     "label": str(row.get("code") or ""),
                 })
-        return entries
+        complete = (unifi["status"] == lans["status"] == "live"
+                    and lans["data"]["complete"] and not needs_cidr)
+        return {"occupied": entries, "lan_complete": complete, "verified": verified}
 
-    def snapshot(self, data_dir: Path | str) -> dict[str, Any]:
-        """``GET /api/options`` body: statuses, options, occupied, next-free."""
-        sources = {name: self.status(name) for name in SOURCES}
-        options = {name: self.options(name) for name in SOURCES}
-        occupied = self.occupied(data_dir)
+    def occupied(self, data_dir: Path | str) -> list[dict[str, Any]]:
+        """Known claims only. Use lan_evidence to establish availability."""
+        return self.lan_evidence(data_dir)["occupied"]
+
+    def snapshot(self, data_dir: Path | str, *, validation: bool = False) -> dict[str, Any]:
+        """Capture each cache state once, including across a TTL boundary."""
+        states = {name: self._state_for(name) for name in self._locks}
+        evidence = self.lan_evidence(data_dir, states)
+        evidence["identity_complete"] = states["mist"]["status"] == "live"
+        if validation:
+            return {**evidence, "options": self.live_lists(states)}
+        evidence.pop("verified")
         return {
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "ttl_seconds": self.ttl,
-            "sources": sources,
-            "options": options,
+            "sources": {name: self._status(name, states[name]) for name in SOURCES},
+            "options": {name: self._options(name, states[name]) for name in SOURCES},
             "static": STATIC_OPTIONS,
-            "occupied": occupied,
-            "next_free": free_subnets(occupied),
+            **evidence,
+            "next_free": free_subnets(evidence["occupied"]) if evidence["lan_complete"] else [],
         }
 
 

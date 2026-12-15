@@ -24,7 +24,7 @@ from . import decommission
 from . import instances as site_instances
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
-    DEPLOYMENT_TYPES, SiteSubmission, build_manifest, summarize,
+    DEPLOYMENT_TYPES, SiteInput, SiteSubmission, build_manifest, summarize,
 )
 from . import validate as validate_mod
 from .validate import (
@@ -171,6 +171,8 @@ def api_options() -> dict[str, Any]:
                         for name in SOURCES},
             "options": {name: {} for name in SOURCES},
             "static": {},
+            "lan_complete": False,
+            "identity_complete": False,
             "occupied": [],
             "next_free": [],
         }
@@ -197,30 +199,38 @@ def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
     picker can never send anything the manifest gate would reject later.
 
     ``exclude`` (issue #35) names one saved site to drop from the occupied
-    union — the edit card passes its own code so keeping the site's saved
-    LAN is not reported as a conflict with itself.  Reserved and live
-    UniFi/Orchestrator networks are never excluded.
+    union. The edit card passes its own code to exclude the saved LAN
+    and verified appliance deployments for that site.
     """
     net, err = parse_lan(cidr)
     if err:
         raise HTTPException(status_code=422, detail=err)
     assert net is not None
-    occupied = OPTIONS.occupied(data_dir())
+    evidence = OPTIONS.lan_evidence(data_dir())
+    occupied = evidence["occupied"]
+    complete = evidence["lan_complete"]
     if CODE_RE.fullmatch(exclude or ""):
         occupied = [
             entry for entry in occupied
+            if not (entry.get("source") == "orchestrator" and entry.get("owner_code") == exclude)
             if not (entry.get("source") == "saved"
                     and str(entry.get("label") or "") == exclude)
         ]
     conflicts = find_conflicts(net, occupied)
+    verdict = "OCCUPIED" if conflicts else "FREE" if complete else "UNKNOWN"
+    messages = [conflict_message(c, str(net)) for c in conflicts]
+    if verdict == "UNKNOWN":
+        messages.append(LAN_UNKNOWN)
     return {
         "cidr": str(net),
-        "valid": not conflicts,
+        "valid": verdict == "FREE",
+        "verdict": verdict,
+        "lan_complete": complete,
         "conflicts": conflicts,
         # ready-made messages, same wording the save gate uses
-        "messages": [conflict_message(c, str(net)) for c in conflicts],
+        "messages": messages,
         "occupied": occupied,
-        "next_free": free_subnets(occupied),
+        "next_free": free_subnets(occupied) if complete else [],
     }
 
 
@@ -228,37 +238,37 @@ def api_validate_lan(cidr: str = "", exclude: str = "") -> Any:
 def api_validate(submission: SiteSubmission, exclude: str = "") -> dict[str, Any]:
     """Server-side validation -> {valid, errors, warnings} (per-site, per-field).
 
-    Runs against the LIVE option lists (Orchestrator/Mist) and the live
-    occupied union; both degrade to the static/reserved sets when a source is
-    down, so validation is never blocked by an unreachable upstream.
+    Dropdowns have static fallbacks. Inventory checks require fresh evidence.
 
     ``exclude`` (issue #35) names one saved site to leave out of the
     saved-site union — the edit card passes its own code so the Validate
     button does not report the site as conflicting with itself.
     """
     exclude_codes = {exclude} if CODE_RE.fullmatch(exclude or "") else set()
-    errors, warnings = validate_submission(
-        submission.sites, data_dir(),
-        options=_live_options(), occupied=_occupied(),
-        exclude_codes=exclude_codes,
-    )
+    errors, warnings, _ = _validate_sites(submission.sites, exclude_codes)
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
-def _live_options() -> dict[str, Any]:
-    """Live option lists only (static fallbacks live inside validate)."""
-    try:
-        return OPTIONS.live_lists()
-    except Exception:  # noqa: BLE001 - a dead source must not block validation
-        return {}
+LAN_UNKNOWN = "LAN availability UNKNOWN because inventory is incomplete"
 
 
-def _occupied() -> list[dict[str, Any]]:
-    """Reserved + UniFi + saved-site union (issue #18), never raises."""
-    try:
-        return OPTIONS.occupied(data_dir())
-    except Exception:  # noqa: BLE001 - worst case: static reserved set only
-        return []
+def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = None):
+    """One inventory snapshot for validate, create and edit, before any writes."""
+    root = data_dir()
+    evidence = OPTIONS.snapshot(root, validation=True)
+    errors, warnings = validate_submission(
+        sites, root, options=evidence["options"], occupied=evidence["occupied"],
+        exclude_codes=exclude_codes or set(),
+    )
+    for index, site in enumerate(sites):
+        if not evidence["lan_complete"]:
+            field = "interfaces" if site.interfaces is not None else "lan_cidr"
+            errors.setdefault(str(index), {}).setdefault(field, []).append(LAN_UNKNOWN)
+        if not evidence["identity_complete"]:
+            errors.setdefault(str(index), {}).setdefault("code", []).append(
+                "Cannot verify site identity because Mist inventory is incomplete"
+            )
+    return errors, warnings, evidence["verified"]
 
 
 class GeocodeRequest(BaseModel):
@@ -359,10 +369,7 @@ def api_save(submission: SiteSubmission) -> Any:
     the owning source named — the client-side picker check is convenience
     only, this is the enforcement point.
     """
-    errors, warnings = validate_submission(
-        submission.sites, data_dir(),
-        options=_live_options(), occupied=_occupied(),
-    )
+    errors, warnings, _ = _validate_sites(submission.sites)
     if errors:
         return JSONResponse(
             status_code=400,
@@ -429,11 +436,7 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
                 f"('{site.code}' does not match '{code}')"
             ),
         )
-    errors, warnings = validate_submission(
-        [site], data_dir(),
-        options=_live_options(), occupied=_occupied(),
-        exclude_codes={code},
-    )
+    errors, warnings, verified = _validate_sites([site], {code})
     if not errors:
         _resolve_site_locations([site], errors)
     if errors:
@@ -445,6 +448,8 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
     # from the existing manifest for a legacy record with no sidecar).
     site_instances.ensure_instance(
         data_dir(), code, existing_manifest=_read_manifest(path))
+    if code in verified:
+        site_instances.remember_devices(data_dir(), code, *verified[code])
     manifest = build_manifest(site)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
