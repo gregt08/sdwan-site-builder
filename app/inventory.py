@@ -74,8 +74,11 @@ def networks(payload: Any) -> list[dict]:
             continue
         else:
             require(vlans and row.get("purpose") in (None, "vlan-only"))
-        result.append({"name": name, "vlan_id": next(iter(vlans), None),
-                       "ip_subnet": addresses[0] if addresses else None})
+        network = {"name": name, "vlan_id": next(iter(vlans), None),
+                   "ip_subnet": addresses[0] if addresses else None}
+        if not addresses and row.get("purpose") != "vlan-only":
+            network["needs_cidr"] = True
+        result.append(network)
     require(result)
     return result
 
@@ -103,10 +106,10 @@ def mist_sites(payload: Any) -> list[dict]:
     return result
 
 
-def address(row: dict) -> str:
+def address(row: dict, *, unassigned_wan: bool = False) -> str:
     ip = ipaddress.IPv4Address(text(row.get("ip")))
     mask = row.get("mask")
-    require(re.fullmatch(r"[0-9]{1,2}", str(mask)) and not ip.is_unspecified)
+    require(re.fullmatch(r"[0-9]{1,2}", str(mask)) and (unassigned_wan or not ip.is_unspecified))
     return str(ipaddress.IPv4Network((ip, int(mask)), strict=False))
 
 
@@ -139,7 +142,8 @@ def deployment(payload: Any, label: str) -> list[dict]:
             require(isinstance(item.get("dhcp", False), bool))
             if "vlan" in item:
                 require(re.fullmatch(r"[0-9]{1,4}", str(item["vlan"])) and int(item["vlan"]) <= 4094)
-            cidr = address(item)
+            dhcp_wan = not lan and item.get("dhcp") is True and item.get("intf_mode") == "dhcpv4"
+            cidr = address(item, unassigned_wan=dhcp_wan)
             if "dhcpd" in item:
                 config = item["dhcpd"]
                 fields(config, "type server relay")
@@ -147,7 +151,10 @@ def deployment(payload: Any, label: str) -> list[dict]:
                 require(lan and config.get("type") == "server" and isinstance(server, dict))
                 require(server.get("prefix") == cidr)
             if lan:
-                claims.append(cidr)
+                claim = {"source": "orchestrator", "label": label, "cidr": cidr}
+                if int(item.get("vlan", 0)):
+                    claim["vlan"] = int(item["vlan"])
+                claims.append(claim)
     if "mgmtIfData" in payload:
         mgmt = payload["mgmtIfData"]
         require(isinstance(mgmt, dict) and mgmt)
@@ -157,6 +164,6 @@ def deployment(payload: Any, label: str) -> list[dict]:
             require(isinstance(item.get("dhcp", False), bool))
             if "nexthop" in item:
                 ipaddress.IPv4Address(text(item["nexthop"]))
-            claims.append(address(item))
+            claims.append({"source": "orchestrator", "label": label, "cidr": address(item)})
     require(claims)
-    return [{"source": "orchestrator", "label": label, "cidr": c} for c in claims]
+    return claims

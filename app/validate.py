@@ -136,7 +136,7 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
             ):
                 hosts.append(f"{name.strip()}-EC02".lower())
         out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan"),
-                    "hosts": hosts})
+                    "hosts": hosts, "generated_utc": manifest.get("generated_utc")})
     return out
 
 

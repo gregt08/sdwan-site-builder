@@ -92,3 +92,11 @@ def remove_instance(data_root: Path | str, code: str) -> None:
         _instance_path(data_root, code).unlink()
     except OSError:
         pass
+
+
+def remember_devices(data_root: Path | str, code: str, instance_id: str,
+                     devices: list[list[str]]) -> None:
+    """Pin registrations from the edit's validation snapshot to that instance."""
+    current = read_instance(data_root, code)
+    if current and current["instance_id"] == instance_id and "deployed_devices" not in current:
+        _write_instance(data_root, code, {**current, "deployed_devices": devices})

@@ -788,3 +788,65 @@ def test_deployed_edit_excludes_only_verified_appliances(client, monkeypatch, ov
     assert client.post("/api/validate?exclude=RVB1", json=payload).json()["valid"] == (not override)
     result = client.put("/api/sites/RVB1", json=payload)
     assert result.status_code == (400 if override else 200), result.text
+
+
+@pytest.mark.parametrize("changes", [{}, {"lanSide": True}, {"dhcp": False},
+                                      {"intf_mode": "static"}, {"mask": 33}])
+def test_unassigned_dhcp_wan(client, monkeypatch, changes):
+    wan = {"ip": "0.0.0.0", "mask": 24, "dhcp": True, "intf_mode": "dhcpv4", **changes}
+    inventory_service(monkeypatch, deployment={"modeIfs": [
+        INTERFACE, {"ifName": "wan0", "applianceIPs": [wan]}]})
+    assert lan(client, 255)["verdict"] == ("UNKNOWN" if changes else "FREE")
+    if not changes:
+        assert lan(client, 78)["verdict"] == "OCCUPIED"
+        assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
+
+
+def test_unresolved_vlan_keeps_known_conflicts(client, monkeypatch):
+    inventory_service(monkeypatch, unifi=[NETWORK, {"name": "Mystery", "vlan": 40}])
+    picker = client.get("/api/options").json()
+    assert not picker["lan_complete"] and not picker["next_free"]
+    assert lan(client, 255)["verdict"] == lan(client, 40)["verdict"] == "UNKNOWN"
+    for octet in (77, 78):
+        assert lan(client, octet)["verdict"] == "OCCUPIED"
+    result = client.post("/api/sites", json={"sites": [site()]})
+    assert result.status_code == 400
+    errors = result.json()["errors"]["0"]
+    assert "lan_cidr" in errors and "Mystery" in errors["vlan"][0]
+
+
+@pytest.mark.parametrize("purpose", [None, "vlan-only"])
+def test_resolved_or_explicit_l2_vlan(client, monkeypatch, purpose):
+    row = {"vlan": "40"}
+    address = dict(ADDRESS)
+    if purpose:
+        row["purpose"] = purpose
+    else:
+        address["vlan"] = 40
+    inventory_service(monkeypatch, unifi=[NETWORK, row], deployment={"modeIfs": [
+        {**INTERFACE, "applianceIPs": [address]}]})
+    assert lan(client, 255)["verdict"] == lan(client, 40)["verdict"] == "FREE"
+    assert lan(client, 78)["verdict"] == "OCCUPIED"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_renamed_site_retains_only_verified_devices(client, monkeypatch, tmp_path, legacy):
+    payload = {"sites": [site(lan_cidr="192.168.78.0/24")]}
+    assert client.post("/api/sites", json=payload).status_code == 200
+    tree = appliance_tree()
+    responses = {"/appliance": tree, "/deployment?nePk=19.NE": DEPLOYMENT,
+                 "/deployment?nePk=20.NE": DEPLOYMENT}
+    if legacy:
+        (tmp_path / "sites" / ".instances" / "RVB1.json").unlink()
+    for name in ("Newtown", "Hillcrest"):
+        stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+        payload["sites"][0]["name"] = name
+        assert client.post("/api/validate?exclude=RVB1", json=payload).json()["valid"]
+        assert client.put("/api/sites/RVB1", json=payload).status_code == 200
+    assert tree[1]["serial"] not in client.get("/api/options").text
+    assert tree[1]["serial"] not in client.get("/api/validate/lan?cidr=192.168.78.0/24").text
+    tree[1]["serial"] = "AABBCCDDEEFF"
+    for host in ("Riverbend-EC02", "Hillcrest-EC02"):
+        tree[1]["hostName"] = host
+        stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+        assert client.put("/api/sites/RVB1", json=payload).status_code == 400

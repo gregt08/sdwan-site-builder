@@ -245,7 +245,7 @@ def api_validate(submission: SiteSubmission, exclude: str = "") -> dict[str, Any
     button does not report the site as conflicting with itself.
     """
     exclude_codes = {exclude} if CODE_RE.fullmatch(exclude or "") else set()
-    errors, warnings = _validate_sites(submission.sites, exclude_codes)
+    errors, warnings, _ = _validate_sites(submission.sites, exclude_codes)
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
@@ -268,7 +268,7 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
             errors.setdefault(str(index), {}).setdefault("code", []).append(
                 "Cannot verify site identity because Mist inventory is incomplete"
             )
-    return errors, warnings
+    return errors, warnings, evidence["verified"]
 
 
 class GeocodeRequest(BaseModel):
@@ -369,7 +369,7 @@ def api_save(submission: SiteSubmission) -> Any:
     the owning source named — the client-side picker check is convenience
     only, this is the enforcement point.
     """
-    errors, warnings = _validate_sites(submission.sites)
+    errors, warnings, _ = _validate_sites(submission.sites)
     if errors:
         return JSONResponse(
             status_code=400,
@@ -436,7 +436,7 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
                 f"('{site.code}' does not match '{code}')"
             ),
         )
-    errors, warnings = _validate_sites([site], {code})
+    errors, warnings, verified = _validate_sites([site], {code})
     if not errors:
         _resolve_site_locations([site], errors)
     if errors:
@@ -448,6 +448,8 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
     # from the existing manifest for a legacy record with no sidecar).
     site_instances.ensure_instance(
         data_dir(), code, existing_manifest=_read_manifest(path))
+    if code in verified:
+        site_instances.remember_devices(data_dir(), code, *verified[code])
     manifest = build_manifest(site)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

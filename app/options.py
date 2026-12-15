@@ -53,7 +53,7 @@ from pipeline.ctx import MIST_BASE, WAN_LABEL_IDS
 from pipeline.stages import HttpShim
 from pipeline.stages.orch_extras import OVERLAY_IDS
 
-from . import inventory
+from . import instances, inventory
 from .inventory import networks as _networks
 from .schemas import (
     COUNTRIES,
@@ -65,7 +65,7 @@ from .schemas import (
     TIER_DISPLAYS,
     VRRP_SIDES,
 )
-from .validate import SUPERNET, load_saved_index, reserved_entries
+from .validate import CODE_RE, SUPERNET, load_saved_index, reserved_entries
 
 #: Cache window for every source (issue #17: "a few minutes").
 TTL_SECONDS: float = 300.0
@@ -249,6 +249,7 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
             if site and host and serial.strip("0:-"):
                 for claim in deployed:
                     claim["site_code"] = site
+                    claim["registration"] = [pk, serial, host.lower()]
             claims.extend(deployed)
         except Exception:  # A separate, clean deployment still proves occupancy.
             complete = False
@@ -513,22 +514,46 @@ class OptionsService:
         if states is None:
             states = {key: self._state_for(key) for key in ("unifi", "lans")}
         unifi, lans = states["unifi"], states["lans"]
+        needs_cidr = set()
         if unifi["status"] == "live":
             for net in unifi["data"]["networks"]:
                 entry = {"source": "unifi", "label": net["name"], "cidr": net["ip_subnet"] or ""}
+                if net.get("needs_cidr"):
+                    needs_cidr.add(net["vlan_id"])
                 if net["vlan_id"] is not None:
                     entry["vlan"] = net["vlan_id"]
                 entries.append(entry)
         saved = load_saved_index(Path(data_dir))
+        verified = {}
         if lans["status"] == "live":
-            owners = {(str(row["code"]).upper(), host) for row in saved for host in row["hosts"]}
-            for claim in lans["data"]["claims"]:
-                # Match against the persisted identity, never the submitted name.
-                # Keep the cached inventory independent of the saved manifests.
-                code = claim.get("site_code")
-                if (code, claim["label"].lower()) in owners:
-                    claim = {**claim, "owner_code": code}
-                entries.append(claim)
+            claims = lans["data"]["claims"]
+            for row in saved:
+                code = str(row["code"])
+                if not CODE_RE.fullmatch(code):
+                    continue
+                instance = instances.read_instance(data_dir, code) or {}
+                instance_id = instance.get("instance_id") or instances.legacy_instance_id(row["generated_utc"])
+                if not instance_id:
+                    continue
+                # Bootstrap only from registration plus the saved deployment's
+                # hostname and LAN. Once pinned, edits cannot add new owners.
+                devices = instance.get("deployed_devices")
+                if devices is None:
+                    devices = [c["registration"] for c in claims
+                               if c.get("site_code") == code and c["label"].lower() in row["hosts"]
+                               and c["cidr"] == row["cidr"]]
+                if isinstance(devices, list) and devices:
+                    verified[code] = (instance_id, devices)
+            for claim in claims:
+                entry = dict(claim)
+                registration = entry.pop("registration", None)
+                code = entry.get("site_code")
+                if registration and code in verified and registration in verified[code][1]:
+                    entry["owner_code"] = code
+                entries.append(entry)
+        # Only an explicit live VLAN/CIDR pair resolves an ambiguous UniFi row.
+        needs_cidr.difference_update(e.get("vlan") for e in entries
+                                     if e["source"] in ("unifi", "orchestrator") and e["cidr"])
         for row in saved:
             if row.get("cidr"):
                 entries.append({
@@ -537,8 +562,8 @@ class OptionsService:
                     "label": str(row.get("code") or ""),
                 })
         complete = (unifi["status"] == lans["status"] == "live"
-                    and lans["data"]["complete"])
-        return {"occupied": entries, "lan_complete": complete}
+                    and lans["data"]["complete"] and not needs_cidr)
+        return {"occupied": entries, "lan_complete": complete, "verified": verified}
 
     def occupied(self, data_dir: Path | str) -> list[dict[str, Any]]:
         """Known claims only. Use lan_evidence to establish availability."""
@@ -551,6 +576,7 @@ class OptionsService:
         evidence["identity_complete"] = states["mist"]["status"] == "live"
         if validation:
             return {**evidence, "options": self.live_lists(states)}
+        evidence.pop("verified")
         return {
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "ttl_seconds": self.ttl,
