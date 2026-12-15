@@ -11,6 +11,7 @@ the template-groups multi-select round-tripping through the API.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 from pathlib import Path
@@ -584,7 +585,12 @@ NETWORK = {"ip_subnet": "192.168.77.1/24", "vlan": 77}
 ADDRESS = {"ip": "192.168.78.1", "mask": 24}
 INTERFACE = {"ifName": "lan0", "applianceIPs": [ADDRESS]}
 DEPLOYMENT = {"modeIfs": [INTERFACE], "mgmtIfData": {"mgmt0": {"ip": "192.168.79.2", "mask": 24}}}
-MIST = {"name": "Spring", "notes": "Site code: SPR1\nLab LAN: 192.168.77.0/24"}
+MIST = {
+    "id": "site-spring", "org_id": "org", "name": "Spring",
+    "notes": "Site code: SPR1\nLab LAN: 192.168.77.0/24",
+    "address": "500 Spring Rd", "country_code": "US", "timezone": "America/Chicago",
+    "latlng": {"lat": 38.5, "lng": -97.9},
+}
 
 
 def inventory_service(monkeypatch, **changes):
@@ -633,6 +639,28 @@ def test_supported_inventory_independent_of_dropdowns(client, monkeypatch):
     assert client.post("/api/sites", json={"sites": [site(lan_cidr="192.168.255.0/24")]}).status_code == 200
 
 
+@pytest.mark.parametrize("edge,ha", [("ec01", "169.254.1.4/30"), ("ec02", "169.254.1.0/30")])
+def test_captured_deployment(edge, ha):
+    from app.inventory import deployment
+
+    path = PROJECT_ROOT / "tests" / "fixtures" / "spr1" / f"src-deployment-yoder-{edge}.json"
+    payload = json.loads(path.read_text())
+    assert [claim["cidr"] for claim in deployment(payload, edge)] == [
+        "192.168.253.0/24", ha, "192.168.254.0/24",
+    ]
+    payload["modeIfs"][0]["applianceIPs"][0]["dhcpd"]["server"]["prefix"] = "192.168.40.0/24"
+    with pytest.raises(ValueError):
+        deployment(payload, edge)
+
+
+def test_incomplete_inventory_error_on_visible_interfaces(client, monkeypatch):
+    inventory_service(monkeypatch, deployment={})
+    payload = {"sites": [site(interfaces=[{"role": "lan", "cidr": "192.168.41.0/24", "vlan": 41}])]}
+    errors = client.post("/api/validate", json=payload).json()["errors"]["0"]
+    assert "UNKNOWN" in " ".join(errors["interfaces"])
+    assert "lan_cidr" not in errors
+
+
 @pytest.mark.parametrize("source,bad", [
     ("unifi", {"data": [NETWORK], "networks": []}),
     ("unifi", {"data": {"items": [NETWORK]}}),
@@ -648,6 +676,7 @@ def test_supported_inventory_independent_of_dropdowns(client, monkeypatch):
     ("appliance", {"data": [{"nePk": "19.NE"}], "count": True}),
     ("appliance", [{"nePk": "19.NE"}, {}]),
     ("deployment", {"data": DEPLOYMENT}),
+    ("deployment", {**DEPLOYMENT, "vifs": {"bondedIfs": [INTERFACE]}}),
     ("deployment", {**DEPLOYMENT, "extra": {"modeIfs": [INTERFACE]}}),
     ("deployment", {"modeIfs": [INTERFACE, None]}),
     ("deployment", {"modeIfs": [{**INTERFACE, "other": {"addresses": [ADDRESS]}}]}),

@@ -84,8 +84,10 @@ def mist_sites(payload: Any) -> list[dict]:
     """Flat Mist sites with a name and/or code. All Site code notes must agree."""
     result = []
     for row in collection(payload, "sites"):
-        fields(row, "id org_id name notes code")
-        for key in ("id", "org_id"):
+        fields(row, "id org_id name notes code address country_code timezone latlng")
+        if "latlng" in row:
+            fields(row["latlng"], "lat lng")
+        for key in ("id", "org_id", "address", "country_code", "timezone"):
             text(row.get(key, ""))
         name = text(row.get("name", ""))
         code = text(row.get("code", "")).upper()
@@ -113,7 +115,14 @@ def deployment(payload: Any, label: str) -> list[dict]:
     Side flags take precedence for HA links on WAN ports. Without flags the
     interface name determines the side. Only LAN and management count.
     """
-    fields(payload, "modeIfs mgmtIfData")
+    fields(payload, "modeIfs mgmtIfData scalars sysConfig dpRoutes vifs dhcpFailover")
+    for key in ("scalars", "sysConfig", "dhcpFailover"):
+        require(isinstance(payload.get(key, {}), dict))
+    # The captures have no additional routes or virtual interfaces to interpret.
+    require(payload.get("dpRoutes", []) == [])
+    vifs = payload.get("vifs", {})
+    fields(vifs, "pppoe bondedIfs")
+    require(all(value == [] for value in vifs.values()))
     claims = []
     for interface in rows(payload.get("modeIfs")):
         fields(interface, "ifName devNum applianceIPs")
@@ -121,7 +130,9 @@ def deployment(payload: Any, label: str) -> list[dict]:
         require(re.fullmatch(r"(lan|wan|mgmt)[0-9]+", name))
         text(interface.get("devNum", ""))
         for item in rows(interface.get("applianceIPs")):
-            fields(item, "ip mask lanSide wanSide vlan dhcp")
+            fields(item, "ip mask lanSide wanSide vlan dhcp wanNexthop label zone harden "
+                         "behindNAT maxBW comment vrf role proxy_arp dhcpd intf_mode version")
+            require(item.get("version", 4) == 4)
             lan = item.get("lanSide", not name.startswith("wan"))
             require(isinstance(lan, bool) and item.get("wanSide", not lan) is (not lan))
             require(lan or name.startswith("wan"))
@@ -129,6 +140,12 @@ def deployment(payload: Any, label: str) -> list[dict]:
             if "vlan" in item:
                 require(re.fullmatch(r"[0-9]{1,4}", str(item["vlan"])) and int(item["vlan"]) <= 4094)
             cidr = address(item)
+            if "dhcpd" in item:
+                config = item["dhcpd"]
+                fields(config, "type server relay")
+                server = config.get("server")
+                require(lan and config.get("type") == "server" and isinstance(server, dict))
+                require(server.get("prefix") == cidr)
             if lan:
                 claims.append(cidr)
     if "mgmtIfData" in payload:

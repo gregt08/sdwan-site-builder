@@ -260,9 +260,10 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
         sites, root, options=evidence["options"], occupied=evidence["occupied"],
         exclude_codes=exclude_codes or set(),
     )
-    for index in range(len(sites)):
+    for index, site in enumerate(sites):
         if not evidence["lan_complete"]:
-            errors.setdefault(str(index), {}).setdefault("lan_cidr", []).append(LAN_UNKNOWN)
+            field = "interfaces" if site.interfaces is not None else "lan_cidr"
+            errors.setdefault(str(index), {}).setdefault(field, []).append(LAN_UNKNOWN)
         if not evidence["identity_complete"]:
             errors.setdefault(str(index), {}).setdefault("code", []).append(
                 "Cannot verify site identity because Mist inventory is incomplete"
