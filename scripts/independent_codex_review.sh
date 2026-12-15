@@ -364,11 +364,11 @@ merge_base="$(git_safe -C "$repo" merge-base "$base_sha" "$head_sha" 2>/dev/null
 if [ "$merge_base" != "$base_sha" ]; then
   block "base commit is not an ancestor of head (base=${base_sha} merge-base=${merge_base})"
 fi
-if git_safe -C "$repo" diff --quiet "$base_sha" "$head_sha"; then
+if git_safe -C "$repo" diff --no-textconv --quiet "$base_sha" "$head_sha"; then
   block "empty diff between base and head"
 fi
-diff_sha256="$(git_safe -C "$repo" diff "$base_sha" "$head_sha" | sha256sum | awk '{print $1}')"
-diff_stat="$(git_safe -C "$repo" diff --stat "$base_sha" "$head_sha" | tail -n 1 | tr -s ' ')"
+diff_sha256="$(git_safe -C "$repo" diff --no-textconv "$base_sha" "$head_sha" | sha256sum | awk '{print $1}')"
+diff_stat="$(git_safe -C "$repo" diff --no-textconv --stat "$base_sha" "$head_sha" | tail -n 1 | tr -s ' ')"
 
 if [ ! -f "$template" ]; then
   block "review prompt template not found: $template"
@@ -578,7 +578,8 @@ set -e
 chmod 600 "$log_path" 2>/dev/null || true
 
 # Always scan the transcript first — including nonzero-exit and empty-report
-# paths — before branching on Codex success.
+# paths. The emitted report is scanned next, also before branching on Codex
+# success, so secret-shaped output from failed runs is quarantined.
 log_scan="$(scan_file_json "$log_path")"
 log_scan_rc="$(printf '%s' "$log_scan" | sed -n '1p')"
 log_scan_json="$(printf '%s' "$log_scan" | sed -n '2p')"
@@ -597,6 +598,24 @@ if [ "$log_scan_rc" -ne 0 ] || [ "$log_scan_status" != "clean" ]; then
   block "secret-shaped content detected in Codex transcript (rules: ${log_scan_rules:-unknown}); output quarantined" 3
 fi
 
+# Scan the emitted report before branching on codex_rc: a failed or hanging
+# run can still have written a secret-shaped report, which must be quarantined
+# and recorded instead of deleted unscanned with the ephemeral session home.
+if [ -s "$report_tmp" ]; then
+  report_scan="$(scan_file_json "$report_tmp")"
+  scan_rc="$(printf '%s' "$report_scan" | sed -n '1p')"
+  scan_json="$(printf '%s' "$report_scan" | sed -n '2p')"
+  scan_status="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status","error"))' 2>/dev/null || echo error)"
+  scan_matches="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("matches",""))' 2>/dev/null || echo "")"
+  scan_rules="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("rules",[])))' 2>/dev/null || echo "")"
+  if [ "$scan_rc" -ne 0 ] || [ "$scan_status" != "clean" ]; then
+    report_path="${out_dir}/report.blocked.txt"
+    mv "$report_tmp" "$report_path"
+    chmod 600 "$report_path" 2>/dev/null || true
+    block "secret-shaped content detected in review report (rules: ${scan_rules:-unknown}); report quarantined" 3
+  fi
+fi
+
 if [ "$codex_rc" -eq 124 ] || [ "$codex_rc" -eq 137 ]; then
   block "review exceeded overall deadline of ${review_timeout}s; process group terminated"
 fi
@@ -605,20 +624,6 @@ if [ "$codex_rc" -ne 0 ]; then
 fi
 if [ ! -s "$report_tmp" ]; then
   block "codex produced no review report (see ${log_path})"
-fi
-
-report_scan="$(scan_file_json "$report_tmp")"
-scan_rc="$(printf '%s' "$report_scan" | sed -n '1p')"
-scan_json="$(printf '%s' "$report_scan" | sed -n '2p')"
-scan_status="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status","error"))' 2>/dev/null || echo error)"
-scan_matches="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("matches",""))' 2>/dev/null || echo "")"
-scan_rules="$(printf '%s' "$scan_json" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("rules",[])))' 2>/dev/null || echo "")"
-
-if [ "$scan_rc" -ne 0 ] || [ "$scan_status" != "clean" ]; then
-  report_path="${out_dir}/report.blocked.txt"
-  mv "$report_tmp" "$report_path"
-  chmod 600 "$report_path" 2>/dev/null || true
-  block "secret-shaped content detected in review report (rules: ${scan_rules:-unknown}); report quarantined" 3
 fi
 
 report_path="${out_dir}/report.md"

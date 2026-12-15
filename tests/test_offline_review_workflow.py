@@ -134,6 +134,10 @@ if MODE == "fail":
 if MODE == "fail_secret":
     sys.stderr.write("simulated failure with leaked ghp_" + "B" * 36 + "\\n")
     sys.exit(1)
+if MODE == "fail_report_secret":
+    body = f"VERDICT: PASS\\n\\nLeaked ghp_{'B' * 36}\\n\\n## Reviewed revision\\n{head}\\n"
+    pathlib.Path(out).write_text(body, encoding="utf-8")
+    sys.exit(1)
 if MODE == "hang":
     while True:
         time.sleep(1)
@@ -477,6 +481,25 @@ def test_failed_run_secret_transcript_is_quarantined(
     assert not (out_dir / "codex.log").exists()
     assert (out_dir / "codex.blocked.log").exists()
     assert (out_dir / "codex.blocked.log").stat().st_mode & 0o077 == 0
+
+
+def test_failed_run_secret_report_is_quarantined(
+    tmp_path: Path, repo: tuple[Path, str, str]
+) -> None:
+    repo_path, base, head = repo
+    result, out_dir, _ = _run(tmp_path, repo_path, base, head, mode="fail_report_secret")
+    assert result.returncode == 3
+    meta = _meta(out_dir)
+    assert meta["status"] == "blocked"
+    assert "secret-shaped content detected in review report" in meta["reason"]
+    assert meta["codex_exit_code"] == 1
+    assert meta["log_secret_scan"]["status"] == "clean"
+    assert meta["secret_scan"]["status"] == "hit"
+    assert "github-token" in meta["secret_scan"]["rules"]
+    assert not (out_dir / "report.md").exists()
+    assert (out_dir / "report.blocked.txt").exists()
+    assert (out_dir / "report.blocked.txt").stat().st_mode & 0o077 == 0
+    assert _git(repo_path, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
 def test_missing_verdict_is_blocked(tmp_path: Path, repo: tuple[Path, str, str]) -> None:
