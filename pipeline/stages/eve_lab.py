@@ -71,7 +71,7 @@ from typing import Any
 from xml.etree.ElementTree import ElementTree
 
 from ..ctx import BuildContext, LAB_TEMPLATES, LAB_TEMPLATES_DIR
-from ..eve_xml import parse_lab, write_lab
+from ..eve_xml import parse_lab, strip_site_prefix, write_lab
 from . import StageIO, StageResult
 
 STAGE = "eve_lab"
@@ -121,14 +121,11 @@ def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> 
     return True
 
 
-def _role_matches(name: str, prefix: str, marker: Any) -> bool:
-    if name.startswith(prefix):
-        name = name[len(prefix):]
-    else:
-        title_prefix = prefix.split("-", 1)[0] + "-"
-        if name.startswith(title_prefix):
-            name = name[len(title_prefix):]
-    return bool(marker.search(name))
+def _role_matches(name: str, site_name: str, marker: Any) -> bool:
+    stripped = strip_site_prefix(name, site_name)
+    if stripped == name:
+        stripped = strip_site_prefix(name, site_name.split("-", 1)[0])
+    return bool(marker.search(stripped.casefold()))
 
 
 def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
@@ -187,13 +184,12 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
         network_id = str(interfaces[0].get("network_id") or "") \
             if len(interfaces) == 1 else ""
         role = rf"(?:ecv|ec){appliance[-2:]}"
-        prefix = ctx.name.casefold() + "-"
         # Strip site and abbreviated title prefixes before looking for a role.
         marker = re.compile(rf"(?<![a-z0-9]){role}(?![a-z0-9])")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
-             if _role_matches(str(row.get("new_name") or "").casefold(),
-                              prefix, marker)), None)
+             if _role_matches(str(row.get("new_name") or ""),
+                              ctx.name, marker)), None)
         expected_name = str((expected_row or {}).get("new_name") or "")
         neighbours = [candidate.get("name") or "" for candidate in all_nodes
                       if candidate is not node

@@ -346,6 +346,49 @@ def test_default_templates_render_without_identity_or_topology_drift(
             assert node.get("firstmac") != planned["old_firstmac"]
 
 
+def test_site_mac_tokens_are_nonzero_distinct_and_deterministic() -> None:
+    tokens = set()
+    for code in ("TST130", "TST140", "ZERO69489"):
+        manifest = spring_manifest()
+        manifest["site"]["code"] = code
+        ctx = BuildContext.from_manifest(manifest)
+        plan = ctx.identity_plan()
+        assert plan == ctx.identity_plan()
+        macs = [row["new_firstmac"] for row in plan["nodes"]
+                if "new_firstmac" in row]
+        assert len(macs) == 3
+        assert len(set(macs)) == len(macs)
+        assert {mac.split(":")[3] for mac in macs} == {"01", "02", "05"}
+        site_tokens = {mac[-5:] for mac in macs}
+        assert len(site_tokens) == 1
+        token = site_tokens.pop()
+        assert token != "00:00"
+        assert all(row["new_firstmac"] != row["old_firstmac"]
+                   for row in plan["nodes"] if "new_firstmac" in row)
+        if code == "ZERO69489":
+            assert token == "00:01"
+        else:
+            tokens.add(token)
+    assert len(tokens) == 2
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_unicode_site_name_has_correct_vex_trunk_evidence(
+        tmp_path: Path, override: bool) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "Straße-Taylor"
+    ctx = BuildContext.from_manifest(
+        manifest, **({"source_lab": SOURCE_LAB} if override else {}))
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+    trunks = eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]
+    expected = "straße-taylor-ecv" if override else "straße-taylor-ec"
+    assert {port: name.casefold() for port, name in trunks.items()} == {
+        "ge-0/0/0": f"{expected}01".casefold(),
+        "ge-0/0/1": f"{expected}02".casefold(),
+    }
+
+
 def test_explicit_source_lab_override_is_preserved() -> None:
     ctx = BuildContext.from_manifest(
         spring_manifest("standalone"), source_lab=SOURCE_LAB)

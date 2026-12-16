@@ -21,7 +21,7 @@ Provenance (all values are the ones proven in the real builds):
 - nePk allocation starts at 19.NE — SPR1 took 19.NE/20.NE
   (``spr1/appexpress-body.json``).
 - Deterministic identity regeneration: uuid5 over ``<code>:node:<id>:uuid``
-  and firstmac ``52:01:00:NN:<site-byte>:00`` — port of
+  and firstmac ``52:01:00:NN:<site-hi>:<site-lo>`` — port of
   ``sunnyvale-lab/transform_eve_identities.py`` (random uuid4 there; made
   deterministic here so repeated dry runs are byte-identical).
 """
@@ -447,19 +447,21 @@ class BuildContext:
         return pattern.sub(lambda match: replacements[match.group()], text)
 
     @property
-    def site_byte(self) -> str:
-        """Deterministic 4th MAC octet for this site (sha256 of the code)."""
-        return hashlib.sha256(self.code.encode("utf-8")).hexdigest()[:2]
+    def site_mac_token(self) -> str:
+        """Nonzero deterministic two-octet site token from sha256 of the code."""
+        digest = hashlib.sha256(self.code.encode("utf-8")).digest()
+        token = int.from_bytes(digest[:2], "big") or 1
+        return f"{token >> 8:02x}:{token & 0xff:02x}"
 
     def new_uuid(self, node_id: str) -> str:
         return str(uuid.uuid5(_UUID_NAMESPACE, f"{self.code}:node:{node_id}:uuid"))
 
     def new_firstmac(self, old_firstmac: str) -> str:
-        """52:01:00:NN:SS:00 — keep the source prefix, stamp the site byte."""
+        """Keep the first four source octets and stamp the two-octet site token."""
         parts = old_firstmac.lower().split(":")
         if len(parts) != 6:
             raise ValueError(f"unexpected firstmac shape: {old_firstmac!r}")
-        return ":".join(parts[:4] + [self.site_byte, "00"])
+        return ":".join(parts[:4] + [self.site_mac_token])
 
     def identity_plan(self) -> dict[str, Any]:
         """Derive the EVE identity plan from the source lab (pure, offline).
@@ -472,7 +474,7 @@ class BuildContext:
         """
         rules: dict[str, Any] = {
             "uuid_rule": f"uuid5(<builder-ns>, '{self.code}:node:<id>:uuid')",
-            "firstmac_rule": "52:01:00:NN:<sha256(code)[:2]>:00",
+            "firstmac_rule": "52:01:00:NN:<sha256(code) first 16 bits, zero mapped to 1>",
             "network_id_rule": "unchanged — never remap, never add bridges",
         }
         if not self.source_lab.is_file():

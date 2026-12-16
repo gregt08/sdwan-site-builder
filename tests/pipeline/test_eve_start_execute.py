@@ -1143,6 +1143,17 @@ def test_console_budget_expiry_names_the_cpu_check(
 
 
 # ------------------------------------------------- node resolution rules
+@pytest.mark.parametrize("node_prefix", ["Straße-Taylor", "STRASSE-TAYLOR"])
+def test_unicode_site_name_resolves_both_ha_roles(node_prefix: str) -> None:
+    nodes = {
+        "1": {"id": 1, "name": f"{node_prefix}-ec01", "template": "silveredge"},
+        "6": {"id": 6, "name": f"{node_prefix}-ec02", "template": "silveredge"},
+    }
+    resolved = eve_start._resolve_targets(nodes, ["ec01", "ec02"], "Straße-Taylor")
+    assert resolved["ec01"]["id"] == 1
+    assert resolved["ec02"]["id"] == 6
+
+
 def test_site_name_containing_role_boots_both_ecs(tmp_path, monkeypatch) -> None:
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)

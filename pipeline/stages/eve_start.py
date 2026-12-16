@@ -75,6 +75,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..ctx import BuildContext
+from ..eve_xml import strip_site_prefix
 from . import StageIO, StageResult
 
 STAGE = "eve_start"
@@ -245,12 +246,9 @@ def _resolve_targets(node_map: dict[str, Any],
             # A standalone lab carries a single EC — no ambiguity possible.
             targets[role] = candidates[0]
             continue
-        prefix = site_name.casefold() + "-" if site_name else ""
         matches = []
         for node in candidates:
-            name = str(node.get("name") or "")
-            if prefix and name.casefold().startswith(prefix):
-                name = name[len(prefix):]
+            name = strip_site_prefix(str(node.get("name") or ""), site_name)
             if _NAME_RE[role].search(name):
                 matches.append(node)
         if len(matches) != 1:
