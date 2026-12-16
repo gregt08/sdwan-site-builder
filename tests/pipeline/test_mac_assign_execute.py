@@ -48,6 +48,7 @@ Covered here:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 from pathlib import Path
 from typing import Any
@@ -1967,6 +1968,75 @@ def test_cold_listener_accepts_deleted_wrapper_executable(
     assert len(ssh.listener_calls) == 1
 
 
+@pytest.mark.parametrize("foreign_first", [False, True])
+def test_cold_listener_ignores_unrelated_socket_holder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        foreign_first: bool) -> None:
+    good = listener_record("1111", wrapper_cmdline(intended_row(), 51701))
+    shell = listener_record("2222", argv_bytes("sh", "-c", "unrelated"),
+                            executable="/usr/bin/dash")
+    listeners = [shell, good] if foreign_first else [good, shell]
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch, listeners)
+    assert result.ok, result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+
+
+@pytest.mark.parametrize(("v4_owner", "v6_owner", "expected"), [
+    ("intended", "intended", True),
+    ("foreign", "intended", False),
+    ("foreign", "foreign", False),
+])
+def test_cold_listener_requires_coverage_of_both_address_families(
+        monkeypatch: pytest.MonkeyPatch, v4_owner: str, v6_owner: str,
+        expected: bool) -> None:
+    install_seams(monkeypatch)
+    row = intended_row()
+    destinations = {ipaddress.ip_address("192.0.2.10"),
+                    ipaddress.ip_address("2001:db8::1")}
+    monkeypatch.setattr(mac_assign, "_destination_addresses",
+                        lambda host: destinations)
+    good = listener_record("5", wrapper_cmdline(row, 51701))
+    foreign = listener_record("6", argv_bytes("sh", "-c", "unrelated"),
+                              executable="/usr/bin/dash")
+    records = {"intended": good, "foreign": foreign}
+    lines = []
+    for family, endpoint, owner in [
+            ("4", "0.0.0.0:51701", v4_owner),
+            ("6", "[::]:51701", v6_owner)]:
+        pid, executable, raw = records[owner]
+        lines.append(f"{family} {endpoint} {pid} "
+                     f"{executable.encode().hex()} {raw.hex()}")
+    monkeypatch.setattr(ecv_register, "ssh_exec",
+                        lambda command: (0, "\n".join(lines), ""))
+
+    def verify() -> None:
+        mac_assign._verify_cold_listener(
+            CallLedger(), lambda before: None, "ec01", EVE_ENV["EVE_HOST"],
+            51701, row["new_name"], row["new_uuid"])
+
+    if expected:
+        verify()
+    else:
+        with pytest.raises(ValueError, match="every resolved console destination"):
+            verify()
+
+
+def test_cold_listener_requires_coverage_of_each_address(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    install_seams(monkeypatch, ssh=FakeSsh(
+        listeners=[listener_record("5", wrapper_cmdline(intended_row(), 51701))],
+        bind="192.0.2.10"))
+    monkeypatch.setattr(mac_assign, "_destination_addresses", lambda host: {
+        ipaddress.ip_address("192.0.2.10"), ipaddress.ip_address("192.0.2.11")})
+    row = intended_row()
+    with pytest.raises(ValueError, match="every resolved console destination"):
+        mac_assign._verify_cold_listener(
+            CallLedger(), lambda before: None, "ec01", EVE_ENV["EVE_HOST"],
+            51701, row["new_name"], row["new_uuid"])
+
+
 def test_cold_listener_rechecks_before_readback(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row = intended_row()
@@ -1981,6 +2051,9 @@ def test_cold_listener_rechecks_before_readback(
     assert len(ssh.listener_calls) == 2
     assert len(console.opens) == 1
     assert console.sessions[0].sent.count("show interfaces") == 1
+    sent = console.sessions[0].sent
+    assert sent[sent.index("reboot noconfirm") + 1:] == [""]
+    assert console.sessions[0].script[0] == "Password:"
 
 
 @pytest.mark.parametrize(("host", "family", "bind"), [

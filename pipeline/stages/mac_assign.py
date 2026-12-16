@@ -485,6 +485,7 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
     if not ok:
         raise refuse(f"listener ssh check failed (exit {status})")
     listeners = 0
+    covered: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     for line in str(out).splitlines():
         fields = line.split()
         if len(fields) != 5:
@@ -493,7 +494,10 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
         if not pid.isdigit():
             continue
         listeners += 1
-        if not _listener_endpoint_matches(family, endpoint, port, destinations):
+        reachable = {address for address in destinations
+                     if _listener_endpoint_matches(family, endpoint, port,
+                                                   {address})}
+        if not reachable:
             continue
         try:
             executable = bytes.fromhex(executable_hex).decode(
@@ -505,11 +509,12 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
             continue  # truncated cmdline cannot prove ownership
         argv = raw[:-1].decode("utf-8", errors="replace").split("\0")
         if _listener_argv_matches(argv, port, name, uuid, executable):
-            return
+            covered.update(reachable)
     if not listeners:
         raise refuse("no process is listening on the console port")
-    raise refuse("no listener on the console port belongs to the planned "
-                 "node name and uuid")
+    if covered != destinations:
+        raise refuse("listeners do not verify the planned node name and uuid "
+                     "for every resolved console destination")
 
 
 # ------------------------------------------------------ console helpers
@@ -898,6 +903,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _send(session, "", appliance, port, phase)
             _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
                   timeout=REBOOT_WAIT_BUDGET_S)
+            if listener_check is not None:
+                listener_check()
         else:
             _close(session)
             session = None
@@ -921,8 +928,6 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _send(session, "enable", appliance, port, phase)
             _read(session, appliance, port, phase,
                   prompts=[ecv_register.PROMPT_PRIV])
-            if listener_check is not None:
-                listener_check()
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)
