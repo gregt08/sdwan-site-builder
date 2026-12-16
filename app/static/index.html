@@ -1095,7 +1095,8 @@ function payloadOf(s){
         instances: multi ? [] : s.vrrpInstances.map(it => ({
           side: it.side,
           vlan: intOrNull(it.vlan),
-          vip: String(it.vip || "").trim()
+          vip: String(it.vip || "").trim(),
+          group: (it.group === null || it.group === undefined) ? null : intOrNull(it.group)
         })),
         ec01_priority: intOrNull(s.pri1),
         ec02_priority: intOrNull(s.pri2)
@@ -1865,6 +1866,9 @@ function manifestToSite(m){
       side: it.side === "wan" ? "wan" : "lan",
       vlan: (it.vlan === null || it.vlan === undefined) ? "" : String(it.vlan),
       vip: String(it.vip || "").trim(),
+      // custom group id survives the round trip (blank -> server defaults
+      // it to the instance VLAN)
+      group: (it.group === null || it.group === undefined) ? null : it.group,
       vlanTouched: true, vipTouched: true
     }));
     s.pri1 = (vrrp.ec01_priority === null || vrrp.ec01_priority === undefined)

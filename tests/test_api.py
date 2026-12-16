@@ -1149,3 +1149,53 @@ def test_edit_rejects_unreadable_manifest(client, tmp_path, monkeypatch, corrupt
     assert response.status_code == 500
     assert response.json()["detail"] == "stored manifest is unreadable"
     assert path.read_text() == corrupt
+
+
+# ------------------------------------------------------- VRRP round trip
+def test_custom_vrrp_group_survives_a_legacy_edit(
+        client: TestClient, tmp_path: Path):
+    """The form never edits `group`; a DNS-only save must not reset a
+    hand-set group id back to the VLAN-derived default."""
+    assert save(client, site()).status_code == 200
+    path = tmp_path / "sites" / "RVB1.json"
+    manifest = json.loads(path.read_text())
+    manifest["vrrp"]["instances"][0]["group"] = 77
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    edit = client.put("/api/sites/RVB1", json={"sites": [site(notes="Edited")]})
+    assert edit.status_code == 200, edit.text
+    stored = json.loads(path.read_text())
+    assert stored["vrrp"]["instances"][0]["group"] == 77
+
+
+def test_explicit_vrrp_instances_survive_an_interface_mode_edit(
+        client: TestClient, tmp_path: Path):
+    """Interface mode submits an empty instances list (server derives from
+    row toggles); with the rows unchanged, saved explicit instances stay."""
+    spec = site()
+    spec["interfaces"] = [
+        {"role": "lan", "cidr": spec["lan_cidr"], "vlan": spec["vlan"],
+         "vrrp": True, "vip": "192.168.40.1"},
+        {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+         "label": "LOCAL_INET"},
+    ]
+    assert save(client, spec).status_code == 200
+    path = tmp_path / "sites" / "RVB1.json"
+    manifest = json.loads(path.read_text())
+    manifest["vrrp"]["instances"] = [
+        {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 77}
+    ]
+    manifest["vrrp"]["ec01_priority"] = 180
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    edit = client.put("/api/sites/RVB1", json={
+        "sites": [site(interfaces=spec["interfaces"],
+                       vrrp={"instances": [], "ec01_priority": 200,
+                             "ec02_priority": 128}, notes="Edited")],
+    })
+    assert edit.status_code == 200, edit.text
+    stored = json.loads(path.read_text())
+    assert stored["vrrp"]["instances"] == [
+        {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 77}
+    ]
+    assert stored["vrrp"]["ec01_priority"] == 180

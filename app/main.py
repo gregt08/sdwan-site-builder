@@ -470,6 +470,39 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
         if code in verified:
             site_instances.remember_devices(data_dir(), code, *verified[code])
         manifest = build_manifest(site)
+        # ---- preserve VRRP data the form does not carry forward ------
+        # The browser never edits `group`, and in interface mode it submits
+        # an empty instance list (the server re-derives from row toggles).
+        prior_vrrp = prior_manifest.get("vrrp")
+        if isinstance(prior_vrrp, dict) and isinstance(manifest.get("vrrp"), dict):
+            prior_instances = [
+                inst for inst in (prior_vrrp.get("instances") or [])
+                if isinstance(inst, dict)
+            ]
+            submitted = (list(site.vrrp.instances)
+                         if site.vrrp is not None else [])
+            if (not submitted and site.interfaces is not None
+                    and prior_instances
+                    and prior_manifest.get("interfaces")
+                    == manifest.get("interfaces")):
+                # interface mode, rows unchanged -> keep the saved instances
+                manifest["vrrp"] = prior_vrrp
+            else:
+                # legacy mode: adopt a saved custom group id when the form
+                # did not send one (it falls back to the VLAN-derived id)
+                by_key = {
+                    (inst.get("side"), inst.get("vlan"), inst.get("vip")): inst
+                    for inst in prior_instances
+                }
+                for inst in manifest["vrrp"].get("instances") or []:
+                    if not isinstance(inst, dict):
+                        continue
+                    prior_inst = by_key.get(
+                        (inst.get("side"), inst.get("vlan"), inst.get("vip")))
+                    if (prior_inst
+                            and inst.get("group") == inst.get("vlan")
+                            and prior_inst.get("group") is not None):
+                        inst["group"] = prior_inst["group"]
         if site.lan_dhcp is None:
             if "lan_dhcp" in prior_manifest:
                 manifest["lan_dhcp"] = prior_manifest["lan_dhcp"]
