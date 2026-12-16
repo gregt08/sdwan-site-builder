@@ -311,14 +311,15 @@ def _read_until_prompt(session: Any, timeout: float) -> str:
 
 
 def _read_dns_probe(session: Any, command: str, timeout: float,
-                    evidence: dict[str, Any]) -> str:
-    session.send_line(command)
+                    evidence: dict[str, Any], failures: list[str]) -> str | None:
     try:
+        session.send_line(command)
         return session.read_until(VPC_PROMPT, timeout=timeout)
     except Exception as exc:
         error = f"{command} console read failed: {type(exc).__name__}: {exc}"
         evidence["read_error"] = error
-        raise ValueError(error) from exc
+        failures.append(error)
+        return None
 
 
 def _lease_once(session: Any) -> tuple[str, str] | None:
@@ -501,12 +502,17 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
             raise ValueError(
                 "the VPC's lease is wrong: " + "; ".join(problems))
 
+        dns_failures: list[str] = []
         if dhcp:
             dns_evidence = detail["dns"] = {"expected": dhcp["dns"]}
             output = _read_dns_probe(session, "show ip", DHCP_READ_TIMEOUT_S,
-                                     dns_evidence)
-            servers, line = parse_dns(output)
-            dns_evidence.update({"servers": servers, "line": line})
+                                     dns_evidence, dns_failures)
+            if output is not None:
+                servers, line = parse_dns(output)
+                dns_evidence.update({"servers": servers, "line": line})
+                if servers != dhcp["dns"]:
+                    dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
+                                        f"observed {servers!r}")
 
         pings: dict[str, Any] = {}
         failures: list[str] = []
@@ -520,19 +526,18 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
                     f"ping {target}: {replies} replies "
                     f"(need {PING_MIN_REPLIES})")
         detail["pings"] = pings
-        dns_failures: list[str] = []
         if dhcp:
             output = _read_dns_probe(session, f"ping {HOSTNAME_PROBE}",
-                                     PING_READ_TIMEOUT_S, dns_evidence)
-            resolved = parse_resolution(output, HOSTNAME_PROBE)
-            replies = parse_ping(output)
-            dns_evidence.update({"resolve_output": output, "resolved": resolved,
-                                 "replies": replies})
-            if servers != dhcp["dns"]:
-                dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
-                                    f"observed {servers!r}")
-            if resolved is None:
-                dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
+                                     PING_READ_TIMEOUT_S, dns_evidence,
+                                     dns_failures)
+            if output is not None:
+                resolved = parse_resolution(output, HOSTNAME_PROBE)
+                dns_evidence.update({"resolve_output": output, "resolved": resolved,
+                                     "replies": parse_ping(output)})
+                if resolved is None:
+                    dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
+            if dns_failures:
+                dns_evidence["failures"] = dns_failures
         if failures:
             raise ValueError("the VPC cannot reach the LAN/internet: "
                              + "; ".join(failures + dns_failures))
@@ -575,12 +580,17 @@ def _summary(detail: dict[str, Any]) -> str:
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Lease + ping from the lab's VPC — the client's-eye view of the site."""
-    artifacts = [io.write_json("vpc-e2e-plan.json", _plan(ctx))]
+    plan = _plan(ctx)
+    artifacts = [io.write_json("vpc-e2e-plan.json", plan)]
     if io.dry_run:
-        return StageResult(
-            STAGE, True, artifacts,
-            "VPC end-to-end plan: ip dhcp inside the site LAN with the LAN "
-            "VIP as gateway, then ping VIP + internet")
+        expected = plan["expectations"]
+        summary = (f"VPC end-to-end plan: ip dhcp inside the site LAN with "
+                   f"gateway {expected['gateway']}, then ping "
+                   + " and ".join(expected["ping"]))
+        if "dns_servers" in expected:
+            summary += (f", verify leased DNS {', '.join(expected['dns_servers'])}, "
+                        f"and resolve {expected['hostname_probe']}")
+        return StageResult(STAGE, True, artifacts, summary)
 
     try:
         detail = _execute(ctx, io)

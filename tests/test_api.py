@@ -1105,3 +1105,47 @@ def test_manifest_without_tags_is_unchanged(client: TestClient):
     assert list(m.keys()) == MANIFEST_KEYS
     assert "appliance_tags" not in m
     assert "appliance_tags" not in client.get("/api/sites").text
+
+
+@pytest.mark.parametrize("extras", [{}, {
+    "deployment_lane": "wizard",
+    "app_express_groups": ["example"],
+}])
+def test_edit_preserves_manifest_extras(client, tmp_path, monkeypatch, extras):
+    from app import main
+
+    assert save(client, site()).status_code == 200
+    path = tmp_path / "sites" / "RVB1.json"
+    prior = json.loads(path.read_text())
+    path.write_text(json.dumps({**prior, **extras}))
+
+    build_manifest = main.build_manifest
+    expected = {}
+
+    def build_for_edit(site_input):
+        manifest = build_manifest(site_input, generated_utc=prior["generated_utc"])
+        expected.update(manifest)
+        return manifest
+
+    monkeypatch.setattr(main, "build_manifest", build_for_edit)
+    response = client.put("/api/sites/RVB1", json={"sites": [site(notes="Edited")]})
+    assert response.status_code == 200, response.text
+    assert path.read_text() == json.dumps({**expected, **extras}, indent=2) + "\n"
+
+
+@pytest.mark.parametrize("corrupt", ["{", "[]"])
+def test_edit_rejects_unreadable_manifest(client, tmp_path, monkeypatch, corrupt):
+    from app import main
+
+    assert save(client, site()).status_code == 200
+    path = tmp_path / "sites" / "RVB1.json"
+    path.write_text(corrupt)
+
+    def unexpected_bookkeeping(*args, **kwargs):
+        pytest.fail("attempted site-instance bookkeeping")
+
+    monkeypatch.setattr(main.site_instances, "ensure_instance", unexpected_bookkeeping)
+    response = client.put("/api/sites/RVB1", json={"sites": [site(notes="Edited")]})
+    assert response.status_code == 500
+    assert response.json()["detail"] == "stored manifest is unreadable"
+    assert path.read_text() == corrupt

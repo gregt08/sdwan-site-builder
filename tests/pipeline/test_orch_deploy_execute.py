@@ -1215,10 +1215,11 @@ def test_err_clear() -> None:
 
 
 @pytest.mark.parametrize("interface_mode", [False, True])
-def test_wizard_deployment_uses_lan_dhcp_dns_override(interface_mode: bool) -> None:
+@pytest.mark.parametrize("opt_out", [{}, {"enabled": False}, {"ha_failover": False}])
+def test_wizard_deployment_respects_lan_dhcp_settings(interface_mode, opt_out) -> None:
     manifest = spring_manifest()
     dns = ["10.9.9.9", "10.9.9.10"]
-    manifest["lan_dhcp"] = {"dns": dns}
+    manifest["lan_dhcp"] = {"dns": dns, **opt_out}
     if interface_mode:
         manifest["interfaces"] = [
             {"name": "lan0", "role": "lan", "vlan": 248,
@@ -1234,4 +1235,12 @@ def test_wizard_deployment_uses_lan_dhcp_dns_override(interface_mode: bool) -> N
         payload = orch_deploy.build_deployment(ctx, appliance)
         assert payload is not None
         lan = next(entry for entry in payload["modeIfs"] if entry["devNum"] == "rtr1")
-        assert lan["applianceIPs"][0]["dhcpd"]["server"]["dns"] == dns
+        address = lan["applianceIPs"][0]
+        if opt_out.get("enabled") is False:
+            assert "dhcpd" not in address
+        else:
+            server = address["dhcpd"]["server"]
+            assert server["dns"] == dns
+            assert server["failover"] is (not opt_out)
+        if opt_out:
+            assert payload["dhcpFailover"] == {}

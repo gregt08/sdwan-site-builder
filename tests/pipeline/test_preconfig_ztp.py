@@ -1004,10 +1004,11 @@ def test_a_site_with_coordinates_passes_the_location_guard() -> None:
     preconfig_ztp.require_site_location(ctx)      # does not raise
 
 
-def test_default_lan_dhcp_dns_and_mirrored_failover() -> None:
+@pytest.mark.parametrize("deployment", ["edge_ha", "traditional_ha"])
+def test_default_lan_dhcp_dns_and_mirrored_failover(deployment) -> None:
     from pipeline.ctx import LAN_DNS
 
-    ctx = make_ctx("edge_ha")
+    ctx = make_ctx(deployment)
     assert "lan_dhcp" not in ctx.manifest
     primary, secondary = [
         yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
@@ -1023,8 +1024,9 @@ def test_default_lan_dhcp_dns_and_mirrored_failover() -> None:
     assert first["foRelationshipName"] == second["foRelationshipName"]
 
 
-def test_lan_dhcp_dns_override_and_failover_opt_out() -> None:
-    ctx = make_ctx("edge_ha", lan_dhcp={
+@pytest.mark.parametrize("deployment", ["edge_ha", "traditional_ha"])
+def test_lan_dhcp_dns_override_and_failover_opt_out(deployment) -> None:
+    ctx = make_ctx(deployment, lan_dhcp={
         "dns": ["192.0.2.9", "192.0.2.8"], "ha_failover": False,
     })
     for appliance in ctx.appliances:
@@ -1032,3 +1034,9 @@ def test_lan_dhcp_dns_override_and_failover_opt_out() -> None:
         entry = doc["deploymentInfo"]["dhcpInfo"][0]
         assert entry["dnsServers"] == ["192.0.2.9", "192.0.2.8"]
         assert "dhcpHA" not in entry
+
+
+def test_standalone_lan_dhcp_has_no_failover_role() -> None:
+    ctx = make_ctx("standalone")
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    assert "dhcpHA" not in doc["deploymentInfo"]["dhcpInfo"][0]

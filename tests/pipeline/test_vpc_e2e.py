@@ -505,10 +505,11 @@ def test_hostname_resolution_passes_without_icmp_replies(fake_console, tmp_path)
 @pytest.mark.parametrize("command", ["show ip", "ping www.google.com"])
 def test_dns_probe_read_failure_writes_evidence(fake_console, tmp_path, command) -> None:
     ctx = make_ctx()
+    gateway = vpc_e2e._lan_dhcp(ctx, "ec01")["gateway"]
     responses = {
         "ip dhcp": DORA,
         "show ip": DNS_INFO,
-        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {gateway}": "VPCS> ",
         f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
     }
     responses[command] = TimeoutError("prompt never arrived")
@@ -519,3 +520,13 @@ def test_dns_probe_read_failure_writes_evidence(fake_console, tmp_path, command)
     assert f"{command} console read failed" in result.summary
     detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
     assert "TimeoutError: prompt never arrived" in detail["dns"]["read_error"]
+    assert f"ping {gateway}: 0 replies" in result.summary
+    assert detail["pings"][gateway] == {"replies": 0}
+
+
+def test_standalone_dry_run_reports_rendered_gateway(tmp_path) -> None:
+    ctx = make_ctx(deployment_type="standalone", edge_ha=False, vrrp=None)
+    result = vpc_e2e.run(ctx, make_io(tmp_path, dry_run=True))
+    assert result.ok
+    assert f"gateway {ctx.ec01_ip}" in result.summary
+    assert vpc_e2e.HOSTNAME_PROBE in result.summary

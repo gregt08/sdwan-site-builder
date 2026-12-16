@@ -463,6 +463,8 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
         # Preserve the immutable site-instance identity across edits (seeding one
         # from the existing manifest for a legacy record with no sidecar).
         prior_manifest = _read_manifest(path)
+        if not isinstance(prior_manifest, dict):
+            raise HTTPException(status_code=500, detail="stored manifest is unreadable")
         site_instances.ensure_instance(
             data_dir(), code, existing_manifest=prior_manifest)
         if code in verified:
@@ -479,6 +481,13 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
                 prior_block.pop("dns", None)
             if prior_block:
                 manifest["lan_dhcp"] = prior_block
+        form_keys = {
+            "schema_version", "generated_utc", "lan_dhcp", "interfaces",
+            "appliance_tags", "ecos_version",
+        }
+        for key, value in prior_manifest.items():
+            if key not in manifest and key not in form_keys:
+                manifest[key] = value
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)  # atomic-ish: readers never see a half-written file

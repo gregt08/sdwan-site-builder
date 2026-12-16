@@ -239,14 +239,29 @@ def _interface_lan_address(ctx: BuildContext, appliance: Appliance,
         "vlan": _interface_vlan(row),
         "dhcp": bool(row.get("dhcp")),
     })
+    _configure_lan_dhcp(ctx, address, net,
+                        str(row.get("gateway") or (net.network_address + 1)))
+    return address
+
+
+def _lan_dhcp_failover(ctx: BuildContext) -> bool:
+    cfg = ctx.manifest.get("lan_dhcp") or {}
+    return (not ctx.is_standalone and cfg.get("enabled") is not False
+            and cfg.get("ha_failover") is not False)
+
+
+def _configure_lan_dhcp(ctx: BuildContext, address: dict[str, Any],
+                        net: ipaddress.IPv4Network, gateway: str) -> None:
+    if (ctx.manifest.get("lan_dhcp") or {}).get("enabled") is False:
+        address.pop("dhcpd", None)
+        return
     server = address["dhcpd"]["server"]
     server["prefix"] = str(net)
     server["ipStart"] = str(net.network_address + 10)
     server["ipEnd"] = str(net.broadcast_address - 1)
-    server["gw"] = [str(row.get("gateway") or (net.network_address + 1))]
+    server["gw"] = [gateway]
     server["dns"] = lan_dhcp_dns(ctx.manifest)
-    server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
-    return address
+    server["failover"] = _lan_dhcp_failover(ctx)
 
 
 def _peer_label(ctx: BuildContext, appliance: Appliance, name: str) -> str:
@@ -486,13 +501,7 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
         lan_address["ip"] = lan_ip
         lan_address["mask"] = ctx.lan_mask
         lan_address["vlan"] = ctx.lan_vlan
-        server = lan_address["dhcpd"]["server"]
-        server["prefix"] = str(ctx.lan_net)
-        server["ipStart"] = str(ctx.lan_net.network_address + 10)
-        server["ipEnd"] = str(ctx.lan_net.broadcast_address - 1)
-        server["gw"] = [ctx.gateway]
-        server["dns"] = lan_dhcp_dns(ctx.manifest)
-        server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
+        _configure_lan_dhcp(ctx, lan_address, ctx.lan_net, ctx.gateway)
 
         # ------------------------------------------------------------- WAN0
         labels = ctx.wan_labels(appliance)
@@ -520,7 +529,7 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
     payload["modeIfs"] = roster
 
     # ------------------------------------------------------- dhcp failover
-    if ctx.is_standalone:
+    if not _lan_dhcp_failover(ctx):
         payload["dhcpFailover"] = {}
     else:
         peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip

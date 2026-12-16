@@ -264,11 +264,11 @@ def test_execute_replaced_row_without_id_refuses(
     fresh = render(ctx)
     stale_yaml = fresh.replace('region: "NorthAmerica"',
                                'region: "NorthAmerica-OLD"')
-    row = staged_row(ctx, "ec01", 71, stale_yaml)
+    row = staged_row(ctx, "ec02", 72, stale_yaml)
     del row["id"]  # no id on the row
     fake = FakeTransport().add(
         ok(GROUP_TREE),
-        ok([row, staged_row(ctx, "ec02", 72, stale_yaml)]),
+        ok([staged_row(ctx, "ec01", 71, stale_yaml), row]),
         ok(None),
         ok(None),
     )
@@ -276,9 +276,16 @@ def test_execute_replaced_row_without_id_refuses(
     result = preconfig_ztp.run(ctx, io)
 
     assert result.ok is False
+    assert "ec02" in result.summary
     assert "no id" in result.summary
     assert "blind DELETE" in result.summary
-    assert fake.outcomes == []  # nothing after both validations
+    assert fake.outcomes == []
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL),
+        ("GET", LIST_URL),
+        ("POST", LIST_URL + "/validate"),
+        ("POST", LIST_URL + "/validate"),
+    ]
 
 
 # --------------------------------------------- apply-health gate (2026-12-10)

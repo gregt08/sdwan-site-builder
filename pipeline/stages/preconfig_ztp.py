@@ -582,7 +582,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
           "dns": ["1.1.1.1", "8.8.8.8"],
           "default_lease": 3600,
           "maximum_lease": 7200,
-          "ha_failover": true              # Edge HA pair -> dhcpHA
+          "ha_failover": true              # HA pair -> dhcpHA
         }
     """
     # [Greg 2026-12-13] the LAN hands out addresses as part of the site
@@ -598,7 +598,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
     role: str | None = None
-    if ctx.is_edge_ha and cfg.get("ha_failover") is not False:
+    if (ctx.is_edge_ha or ctx.is_traditional_ha) and cfg.get("ha_failover") is not False:
         role = "primary" if appliance == "ec01" else "secondary"
     # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
     # IP — clients must be handed the VIP, not one member's own address,
@@ -1068,24 +1068,6 @@ def _settle_apply(io: StageIO, preconfig_id: Any
     return True, "applied green: all sections completionStatus true"
 
 
-def _delete_preconfig(io: Any, row: Any) -> None:
-    """DELETE one staged preconfig row (the replace half)."""
-    _id = None
-    if isinstance(row, dict):
-        for key in ("id", "preconfigId", "preconfig_id"):
-            value = row.get(key)
-            if value:
-                _id = value
-                break
-    if _id is None:
-        raise ValueError(
-            "staged preconfig row carries no id — refusing a blind "
-            "DELETE; the replace gate needs the row id"
-        )
-    io.call(STAGE, "orch", "DELETE", "/gms/appliance/preconfiguration",
-            params={"preconfigId": _id})
-
-
 def _preconfig_id(response: Any) -> str | int | None:
     """The created preconfig's id, if the reply carries one ([U])."""
     if isinstance(response, dict):
@@ -1282,9 +1264,20 @@ def _execute(ctx: BuildContext, io: StageIO,
                 f"{scrub(err)!r} — the create POST was not sent"
             )
 
-    for entry, stale, form in pending:
+    replacements = {}
+    for entry, stale, _ in pending:
         if entry["action"] == "replaced":
-            _delete_preconfig(io, stale)
+            row_id = _preconfig_id(stale)
+            if row_id is None:
+                raise ValueError(
+                    f"staged preconfig row for {entry['appliance']} ({entry['name']}) "
+                    "carries no id — refusing a blind DELETE")
+            replacements[entry["appliance"]] = row_id
+
+    for entry, _, form in pending:
+        if entry["action"] == "replaced":
+            io.call(STAGE, "orch", "DELETE", "/gms/appliance/preconfiguration",
+                    params={"preconfigId": replacements[entry["appliance"]]})
         # ---- create: stage the YAML against the tag ------------------
         response = io.call(
             STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
