@@ -33,8 +33,8 @@ Covered here:
    console that never returns to ``login:`` fails in the ``reboot``
    phase; a readback that still shows ``Unassigned`` fails in the
    ``verify`` phase;
-6. non-edge_ha — orch_deploy's original gate: zero calls, zero
-   connections, recorded skip;
+6. standalone — enrollment gate and console flow assign the three
+   deployment targets, save, reboot and verify;
 7. the two LIVE read fixes (run 4ab5556e): every login's
    stale-prompt drain read (nudge + read, so a console already at
    ``#`` cannot hand its residual prompt to ``show interfaces``), and
@@ -150,7 +150,7 @@ def spring_manifest() -> dict[str, Any]:
 
 
 def standalone_manifest() -> dict[str, Any]:
-    """Standalone shape: ec01 only, NOT edge_ha (the beat's original gate)."""
+    """Standalone shape: ec01 only, not edge_ha."""
     manifest = spring_manifest()
     manifest["deployment_type"] = "standalone"
     manifest["edge_ha"] = False
@@ -1379,17 +1379,73 @@ def test_verify_failure_names_the_box_and_phase(
     assert "verify phase" in (io.calls[2]["error"] or "")
 
 
-def test_not_edge_ha_skips_with_zero_calls(tmp_path: Path) -> None:
-    """orch_deploy's original gate preserved: the beat only ever ran for
-    the HA pair — a standalone manifest records the skip with ZERO
-    connections (no env needed, no ps read, no console)."""
-    io = make_io(tmp_path)
+def test_standalone_runs_console_flow(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone assigns only its three targets using the positional pool."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
     ctx = BuildContext.from_manifest(standalone_manifest())
+    assert ctx.appliances == ["ec01"]
+    plan = mac_assign.build_plan(ctx)
+    assert plan["deployment_type"] == "standalone"
+    assert plan["edge_ha"] is False
+    assert "GET /appliance enrollment gate per appliance" in plan["mode"]
+    assert "skip — not edge_ha" not in plan["mode"]
+
+    node = "Spring-Taylor-ec01"
+    targets = ["mgmt0", "lan0", "wan0"]
+    sessions = [
+        login_script(node) + [
+            drain_prompt(node),
+            show_interfaces(node, macs_for(targets="unassigned")),
+            f"{node}(config)#",
+            *[mac_write_reply(node) for _ in targets],
+            f"{node}(config)#",
+            reboot_banner(node),
+        ],
+        [f"{node} login:"],
+        login_script(node) + [
+            drain_prompt(node),
+            show_interfaces(node, macs_for(targets="assigned")),
+        ],
+    ]
+    console = make_console({node: sessions})
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
     result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
-    assert io.calls == []
-    assert "not edge_ha" in result.summary
+    assert result.summary == "console mac_assign: ec01: 3 set + reboot + verified"
+    assert [call["method"] for call in io.calls] == ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[0]["path"] == "/appliance"
+    assert all(call["ok"] is True for call in io.calls)
+    assert io.calls[2]["status"] == "macs-set"
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.consumed()
+    assert [port for _host, port in console.opens] == [51701] * 3
+    assert all(session.closed for session in console.sessions)
+    assert console.sessions[0].sent == [
+        "", "admin", "admin", "enable", "", "show interfaces",
+        "configure terminal",
+        *[f"interface {name} mac address {POOL[i]}"
+          for i, name in enumerate(targets)],
+        "write memory", "reboot noconfirm",
+    ]
+    assert console.sessions[1].sent == [""]
+    assert console.sessions[2].sent == [
+        "", "admin", "admin", "enable", "", "show interfaces",
+    ]
+    assert sleeps == [0.0] * 6
     detail = mac_detail(tmp_path)
-    assert detail["interface_macs"] == []
-    assert "skipped" in detail
+    assert "skipped" not in detail
+    assert len(detail["interface_macs"]) == 1
+    entry = detail["interface_macs"][0]
+    assert entry["appliance"] == "ec01"
+    assert entry["targets"] == targets
+    assert entry["pool"] == POOL
+    assert [w["ifname"] for w in entry["writes"]] == targets
+    assert [w["mac"] for w in entry["writes"]] == POOL[:3]
+    assert entry["reboot_required"] is True
+    assert entry["rebooted"] is True and entry["verified"] is True
+    assert entry["macs"] == dict(zip(targets, POOL[:3]))
+    assert "skip_reason" not in entry

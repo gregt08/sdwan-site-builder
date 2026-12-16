@@ -807,14 +807,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
 
-    if not ctx.is_edge_ha:
-        return {
-            "stage": STAGE,
-            "skipped": "not edge_ha — orch_deploy's original gate; the "
-                       "MAC beat only ever ran for the HA pair (zero "
-                       "calls)",
-            "interface_macs": [],
-        }
     ledger = CallLedger()
 
     def _adopt(before: int) -> None:
@@ -960,9 +952,6 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         "deployment_type": str(ctx.manifest.get("deployment_type") or ""),
         "edge_ha": bool(ctx.is_edge_ha),
         "mode": (
-            "skip — not edge_ha (orch_deploy's original gate: the beat "
-            "only ever ran for the HA pair; zero calls)"
-            if not ctx.is_edge_ha else
             "GET /appliance enrollment gate per appliance; enrolled boxes "
             "receive a bounded read-only console identity probe plus one "
             "discovered/approved reconciliation, and only positive planned-"
@@ -1034,7 +1023,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(
             STAGE, True, [plan_artifact],
             f"plan: ECOS interface MAC assignment for {len(ctx.appliances)} "
-            f"appliance(s) ({'edge_ha' if ctx.is_edge_ha else 'not edge_ha'})",
+            f"appliance(s) ({ctx.deployment_type})",
         )
 
     from ..http import HttpCallError  # lazy: dry-run never loads it
