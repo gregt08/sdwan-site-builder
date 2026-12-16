@@ -114,6 +114,11 @@ from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
 
+
+class _LiveLabUnavailable(ValueError):
+    """The EVE API could not provide live lab evidence."""
+
+
 #: The pool source: ``show interfaces``'s ``eth0..eth3`` blocks'
 #: ``HW address:`` lines, read IN ORDER (bare-box ec01 live:
 #: ``52:01:00:01:16:00..03`` = the availMACs pool).
@@ -782,21 +787,27 @@ def _resolve_lab_node_names(
 def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
                            ) -> dict[Appliance, int]:
     """Bind all planned console targets to the current EVE lab roster."""
-    from ..http import ConfigMissingError, HttpError
+    from ..http import ConfigMissingError, HttpCallError, HttpError
 
     planned = _resolve_planned_lab_nodes(ctx, appliances)
     try:
         node_map = eve_start.live_lab_node_map(ctx)
-    except Exception as exc:
+    except (HttpCallError, OSError) as exc:
         reason = type(exc).__name__
         if isinstance(exc, ConfigMissingError):
             reason += f": missing {', '.join(exc.missing)}"
         elif isinstance(exc, HttpError):
             reason += f": HTTP {exc.status}"
-        raise ValueError(
+        raise _LiveLabUnavailable(
             f"mac_assign set phase failed: live lab {ctx.code}.unl is "
             f"unavailable ({reason}); planned identities "
             f"{planned!r}; refusing to open a console"
+        ) from exc
+    except ValueError as exc:
+        raise ValueError(
+            f"mac_assign set phase failed: invalid live lab response for "
+            f"{ctx.code}.unl; planned identities {planned!r}; "
+            "refusing to open a console"
         ) from exc
     if not isinstance(node_map, dict) or not all(
             isinstance(node, dict) for node in node_map.values()):
@@ -881,6 +892,18 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
     targets = appliances if appliances is not None else list(ctx.appliances)
     needed = targets if required is None else required
 
+    owners_by_port: dict[int, Appliance] = {}
+    for appliance in targets:
+        port = live_ports[appliance]
+        other = owners_by_port.get(port)
+        if other is not None:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: live EVE "
+                f"console port {port} is claimed by targets {other} and "
+                f"{appliance}; refusing to open a shared console"
+            )
+        owners_by_port[port] = appliance
+
     command = "ps -eo args | grep qemu_wrapper | grep -v grep"
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
@@ -936,7 +959,6 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 f"qemu_wrapper console ports {sorted(found)} in ps — "
                 "refusing to guess which console to use"
             )
-    owners_by_port: dict[int, Appliance] = {}
     for appliance, port in ports.items():
         if port != live_ports[appliance]:
             raise ValueError(
@@ -944,14 +966,6 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 f"advertised console port {live_ports[appliance]} differs "
                 f"from ps discovered port {port}; refusing to open a console"
             )
-        other = owners_by_port.get(port)
-        if other is not None:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: EVE console "
-                f"port {port} is claimed by targets {other} and {appliance}; "
-                "refusing to open a shared console"
-            )
-        owners_by_port[port] = appliance
         expected_identity = tuple(
             value.casefold() for value in node_identities[appliance])
         conflicting = port_claims.get(port, set()) - {expected_identity}
@@ -1054,7 +1068,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     read, two registration reads when any box is enrolled, one EVE ps read,
     and each bounded identity probe / assignment console session.
     """
-    from ..http import CallLedger, ConfigMissingError
+    from ..http import CallLedger
     from . import eve_lab
 
     # Refuse unsupported interface shapes before the enrollment request,
@@ -1082,20 +1096,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     port_fallback = ""
     ports: dict[Appliance, int] = {}
     try:
-        host, _user, _key_path = eve_lab._ssh_env()
         live_ports = _verify_live_lab_nodes(ctx, list(ctx.appliances))
-        ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
-                                live_ports=live_ports, required=cold)
-    except (ConfigMissingError, ValueError) as exc:
-        # An all-enrolled run keeps the pre-verification contract: EVE is
-        # an OPTIONAL evidence source there (the registration rows still
-        # decide).  A cold box still refuses loudly — its console work
-        # cannot be skipped.
+    except _LiveLabUnavailable as exc:
         if cold:
             raise
-        ports = {}
         port_fallback = (f"EVE console ports unavailable ({exc}); enrolled "
                          "identity decided from registration rows alone")
+    else:
+        host, _user, _key_path = eve_lab._ssh_env()
+        ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
+                                live_ports=live_ports, required=cold)
     details: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         if appliance in enrolled:

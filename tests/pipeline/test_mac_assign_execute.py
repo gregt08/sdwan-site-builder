@@ -56,7 +56,7 @@ from typing import Any
 import pytest
 
 from pipeline.ctx import BuildContext
-from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.http import CallLedger, ConfigMissingError, ExecuteHttp, Provider
 from pipeline.stages import StageIO, ecv_register, mac_assign
 
 ORCH_BASE = "https://orch.example/gms/rest"
@@ -1913,7 +1913,7 @@ def test_unavailable_live_lab_refuses_without_leaking_error(
     set_eve_env(monkeypatch)
 
     def unavailable(_ctx: BuildContext) -> dict[str, Any]:
-        raise RuntimeError("sensitive-session-value")
+        raise ConnectionError("sensitive-session-value")
 
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", unavailable)
     ssh, console = install_seams(monkeypatch)
@@ -1928,13 +1928,18 @@ def test_unavailable_live_lab_refuses_without_leaking_error(
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("id", "999"), ("name", "Foreign-ecv01"),
+    ("template", "Silveredge"), ("url", "http://eve-host:51701"),
+])
 def test_enrolled_live_mismatch_never_opens_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        field: str, value: str) -> None:
     set_eve_env(monkeypatch)
     ctx = make_ctx()
     nodes = planned_live_nodes(ctx)
     ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    nodes[ec01["id"]]["id"] = "999"
+    nodes[ec01["id"]][field] = value
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
                         lambda _ctx: nodes)
     ssh, console = install_seams(monkeypatch)
@@ -1948,9 +1953,115 @@ def test_enrolled_live_mismatch_never_opens_console(
 
     result = mac_assign.run(ctx, io)
 
+    assert not result.ok
+    assert "mac_assign set phase failed" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+@pytest.mark.parametrize("error", [
+    ConfigMissingError("eve_api", ["EVE_API_USER"]),
+    ConnectionError("sensitive-session-value"),
+])
+def test_enrolled_unavailable_live_lab_uses_registration_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        error: Exception) -> None:
+    set_eve_env(monkeypatch)
+
+    def unavailable(_ctx: BuildContext) -> dict[str, Any]:
+        raise error
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", unavailable)
+    ssh, console = install_seams(monkeypatch)
+    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in (1, 2)]
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
+
+    result = mac_assign.run(make_ctx(), io)
+
     assert result.ok, result.summary
     assert "fast path" in result.summary
+    assert "sensitive-session-value" not in result.summary
     assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_enrolled_invalid_live_response_does_not_use_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+
+    def invalid(_ctx: BuildContext) -> dict[str, Any]:
+        raise ValueError("invalid response")
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", invalid)
+    ssh, console = install_seams(monkeypatch)
+    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in (1, 2)]
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
+
+    result = mac_assign.run(make_ctx(), io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed: invalid live lab response" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_mixed_enrollment_duplicate_live_ports_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    identities = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01", "ec02"])
+    nodes[identities["ec02"]["id"]]["url"] = "telnet://eve-host:51701"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    cold = identities["ec01"]
+    ssh = FakeSsh(lines=[(cold["name"], cold["uuid"], 51701)])
+    ssh, console = install_seams(monkeypatch, ssh=ssh)
+    io = make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}])
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed" in result.summary
+    assert "port 51701" in result.summary
+    assert "ec01 and ec02" in result.summary
+    assert console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+    assert ssh.calls == []
+
+
+def test_enrolled_live_port_disagreement_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
+    nodes[ec01["id"]]["url"] = "telnet://eve-host:51999"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in (1, 2)]
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "live advertised console port 51999" in result.summary
+    assert "ps discovered port 51701" in result.summary
+    assert len(ssh.calls) == 1
+    assert console.opens == [] and console.sessions == []
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
