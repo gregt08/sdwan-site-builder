@@ -1658,6 +1658,127 @@ def test_configure_timeout_reconnects_in_config_mode(
                         output.out, output.err)
 
 
+@pytest.mark.parametrize(
+    ("fail_after", "readback", "registration_count", "clear", "stale"),
+    [
+        ("registration", "absent", 2, False, False),
+        ("registration", "matching", 1, False, False),
+        ("registration", "matching", 1, False, True),
+        ("registration", "unreadable", 1, False, False),
+        ("registration", "unreadable_failure", 1, False, False),
+        ("registration", "different", 2, True, False),
+        ("registration_send", "matching", 1, False, False),
+        ("exit", "matching", 1, False, False),
+        ("write memory", "matching", 1, False, False),
+        ("verify", "matching", 1, False, False),
+    ],
+)
+def test_post_write_timeout_rechecks_before_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fail_after: str, readback: str, registration_count: int,
+        clear: bool, stale: bool) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    port = NODE_PORTS[node]
+    if readback == "unreadable_failure":
+        monkeypatch.setattr(ecv_register, "REGISTRATION_SETTLE_BUDGET_S", 0.0)
+    script = fresh_console_script("ecv01", "SPR1-EC01")
+    first_script = (stale_tag_script("ecv01", "SPR1-EC01")
+                    if stale else script)
+
+    class PostWriteTimeoutSession(FakeSession):
+        def send_line(self, text: str) -> None:
+            super().send_line(text)
+            if fail_after == "registration_send" and text.startswith(
+                    "system registration "):
+                raise OSError("connection lost after registration write")
+
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            last = self.sent[-1] if self.sent else ""
+            if ((fail_after == "registration"
+                 and last.startswith("system registration "))
+                    or last == fail_after
+                    or (fail_after == "verify"
+                        and last == "show system registration"
+                        and self.sent.count(last) == 2)):
+                raise TimeoutError(
+                    "console never showed a prompt within 20s "
+                    "(last output: 1-dev 2026-09-27 x86_64)")
+            return super().read_until_any(patterns, timeout)
+
+    if readback == "absent":
+        retry_script = script
+    elif readback == "different":
+        retry_script = wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01")
+    else:
+        retry_script = [
+            *script[:4],
+            show_block("SPR1-EC01" if readback == "matching" else ""),
+            f"{node} # ",
+            show_block("" if readback == "unreadable_failure"
+                       else "SPR1-EC01"),
+        ]
+        retry_script[0] = f"{PORTAL_KEY} {PORTAL_ACCOUNT}\n{node} login:"
+
+    class PostWriteRetryConsole(FakeConsole):
+        def __call__(self, host: str, requested_port: int, *,
+                     connect_timeout: float = 10.0) -> Any:
+            self.opens.append((host, requested_port))
+            if requested_port == port and len(self.sessions) == 0:
+                session = PostWriteTimeoutSession(first_script)
+            else:
+                assert self.sessions[0].closed
+                session = FakeSession(self.scripts[requested_port])
+            self.sessions.append(session)
+            return session
+
+    console = PostWriteRetryConsole({
+        port: retry_script,
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    })
+
+    def sleep_after_close(seconds: float) -> None:
+        if seconds == ecv_register.LOGIN_RETRY_INTERVAL_S:
+            assert console.sessions[0].closed
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(ecv_register.time, "sleep", sleep_after_close)
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, FakeTransport().add(*happy_outcomes()))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert sum(opened_port == port for _, opened_port in console.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    failed, retried = console.sessions[:2]
+    assert failed.closed and retried.closed
+    assert sum(line.startswith("system registration ")
+               for session in (failed, retried) for line in session.sent) \
+        == registration_count
+    assert ("no system registration" in retried.sent) is clear
+    assert "write memory" in retried.sent
+    if readback in ("matching", "unreadable", "unreadable_failure"):
+        assert "configure terminal" not in retried.sent
+    if readback == "unreadable_failure":
+        assert not result.ok
+        assert "registration verification failed" in result.summary
+        artifacts = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (tmp_path / "out").glob("*.json"))
+        no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
+        return
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    entry = next(item for item in detail["appliances"]
+                 if item["appliance"] == "ec01")
+    assert entry["registered"] is True
+    expected_cleared = "OLDTAG9" if clear else "SPR1-EC01" if stale else None
+    assert entry["cleared_previous_tag"] == expected_cleared
+    assert entry.get("stale_console_registration", False) is stale
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
+
+
 def test_ready_config_prompt_is_normalized() -> None:
     session = FakeSession(["Spring-Taylor-ecv01 # "])
     prompt = "Spring-Taylor-ecv01 (config)#"
@@ -1875,16 +1996,20 @@ class TimeoutMidRegistrationSession:
         self.closed = True
 
 
-class SingleSessionConsole:
-    """Returns the one scripted session for the one node port."""
+class TimeoutSessionsConsole:
+    """Returns a fresh registration-timeout session on each open."""
 
-    def __init__(self, session: Any) -> None:
-        self.session = session
+    def __init__(self) -> None:
+        self.sessions: list[TimeoutMidRegistrationSession] = []
         self.calls: list[tuple[str, int]] = []
 
     def __call__(self, host: str, port: int) -> Any:
+        if self.sessions:
+            assert self.sessions[-1].closed
         self.calls.append((host, int(port)))
-        return self.session
+        session = TimeoutMidRegistrationSession("SPR1-EC01")
+        self.sessions.append(session)
+        return session
 
 
 def test_console_timeout_mid_registration_leaks_nothing(
@@ -1897,9 +2022,8 @@ def test_console_timeout_mid_registration_leaks_nothing(
     console-failed record's error field), or any artifact."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    session = TimeoutMidRegistrationSession("SPR1-EC01")
     fake = FakeTransport().add(ok(portal_config()), ok([]))
-    console = SingleSessionConsole(session)
+    console = TimeoutSessionsConsole()
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -1910,9 +2034,11 @@ def test_console_timeout_mid_registration_leaks_nothing(
     assert "console interaction with ec01" in result.summary
     assert "redacted" in result.summary.lower()
     # the registration line WAS sent before the timeout
-    assert sum(sent.startswith("system registration ")
-               for sent in session.sent) == 1
-    assert len(console.calls) == 1
+    assert all(sum(sent.startswith("system registration ")
+                   for sent in session.sent) == 1
+               for session in console.sessions)
+    assert len(console.calls) == ecv_register.LOGIN_ATTEMPTS
+    assert f"after {ecv_register.LOGIN_ATTEMPTS} attempts" in result.summary
     # SECRET-ECHO GUARD over every surface: summary, the whole ledger
     # (the console-failed record's error field included), and every
     # out/*.json artifact written by the stage
@@ -1921,7 +2047,7 @@ def test_console_timeout_mid_registration_leaks_nothing(
         for path in sorted((tmp_path / "out").glob("*.json")))
     no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
     # the failed console session is still closed
-    assert session.closed is True
+    assert all(session.closed for session in console.sessions)
 
 
 def test_verify_show_settles_within_budget(
