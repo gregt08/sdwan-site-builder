@@ -132,7 +132,7 @@ CONSOLE_PACE_S = 1.0
 #: - ``enable`` (no password on factory) escalates to the PRIVILEGED
 #:   prompt ``silverpeak-xxxxxx #``;
 #: - ``configure terminal`` exists ONLY at privileged, entering
-#:   ``...(config)#`` — at operator it is Unrecognized;
+#:   ``...(config) #`` — at operator it is Unrecognized;
 #: - ``show system registration`` exists ONLY at privileged and
 #:   prints tab-separated fields (``Appliance Site Name:\t<site>``);
 #: - a console may ALSO attach already-authenticated (an earlier
@@ -142,14 +142,15 @@ LOGIN_PROMPT = "login:"
 PASSWORD_PROMPT = "Password:"
 #: The operator prompt landmark (live: "silverpeak-9dff98 > ").
 PROMPT_OP = "> "
-#: The configure-mode prompt landmark (live: "...(config)#").
-PROMPT_CONF = "(config)#"
-#: The privileged prompt landmark — space-hash, which does NOT occur
-#: in "(config)#" (no space before its hash) (live: "... # ").
+#: Configure-mode landmarks, including the compact form on older consoles.
+PROMPT_CONF = "(config) #"
+PROMPT_CONF_COMPACT = "(config)#"
+#: The privileged prompt landmark also occurs at the end of PROMPT_CONF,
+#: so configure-mode detection must take precedence.
 PROMPT_PRIV = " #"
 #: Every console read is bounded by whichever prompt the console is
 #: at (operator, configure, or privileged).
-READ_PROMPTS = [PROMPT_OP, PROMPT_CONF, PROMPT_PRIV]
+READ_PROMPTS = [PROMPT_OP, PROMPT_CONF, PROMPT_CONF_COMPACT, PROMPT_PRIV]
 
 #: [2026-12-08 live evidence] The show's Appliance Site field settles
 #: only AFTER the appliance completes its portal handshake — both live
@@ -1772,7 +1773,8 @@ def _console_tail(exc: BaseException, *, account: str = "",
 
 
 def _console_failure(exc: BaseException, appliance: Appliance, port: int,
-                     *, account: str = "", key: str = "") -> ValueError:
+                     *, step: str, attempt: int,
+                     account: str = "", key: str = "") -> ValueError:
     """A console-seam ``TimeoutError``/``OSError`` -> a redacted,
     legible :class:`ValueError`.
 
@@ -1790,7 +1792,8 @@ def _console_failure(exc: BaseException, appliance: Appliance, port: int,
                 "redacted — the tail carried the registration echo)")
     return ValueError(
         f"console interaction with {appliance} (port {port}) failed: "
-        f"{tail} — the console tail is echo-suppressed before it can "
+        f"step={step} attempt={attempt}/{LOGIN_ATTEMPTS} {tail} — "
+        "the console tail is echo-suppressed before it can "
         "reach any record (spec §2.3)"
     )
 
@@ -1819,11 +1822,11 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         def _pace() -> None:
             time.sleep(CONSOLE_PACE_S)
 
-        def _read() -> str:
+        def _read(step: str) -> str:
             """One prompt-bounded read, echo-suppressed on capture.
 
             Bounded by whichever prompt the console is at — operator
-            ``> `` or configure-mode ``(config)#`` (live-calibrated
+            ``> `` or configure-mode ``(config) #`` (live-calibrated
             2026-12-08: the old single ``#`` landmark never matched
             the operator prompt a factory admin actually lands on).
 
@@ -1836,10 +1839,11 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                     READ_PROMPTS, CONSOLE_READ_TIMEOUT_S)
             except (TimeoutError, OSError) as exc:
                 raise _console_failure(exc, appliance, port,
+                                       step=step, attempt=attempt,
                                        account=account, key=key) from exc
             return redact_console_text(raw)
 
-        def _send(line: str) -> None:
+        def _send(line: str, step: str) -> None:
             """One paced console write; a transport failure is redacted
             the same way a read failure is (the line being sent may be
             the registration command)."""
@@ -1847,6 +1851,7 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 session.send_line(line)
             except (TimeoutError, OSError) as exc:
                 raise _console_failure(exc, appliance, port,
+                                       step=step, attempt=attempt,
                                        account=account, key=key) from exc
 
         # A lost post-authentication session can occur at any point in
@@ -1863,28 +1868,29 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             post_authentication = False
             try:
                 session, login_evidence, shell_prompt = _console_login(
-                    host, port, appliance, secrets=(key, account))
+                    host, port, appliance, secrets=(key, account),
+                    attempt=attempt)
                 post_authentication = True
                 # ---- pre-check (idempotency flavor 2): is the tag set?
                 _pace()
-                _send("show system registration")
+                _send("show system registration", "precheck-show")
                 pre_registered, pre_matches, pre_observed = \
-                    _registration_state(_read(), tag)
+                    _registration_state(_read("precheck-show"), tag)
 
                 resume_save = (registration_attempted and pre_registered
                                and (pre_matches or pre_observed is None))
                 if not resume_save:
                     _pace()
-                    _send("configure terminal")
-                    _read()
+                    _send("configure terminal", "configure-terminal")
+                    _read("configure-terminal")
                     if pre_registered and pre_observed:
                         # Clear a different or stale same-tag registration.
                         _pace()
                         if cleared_previous_tag is None:
                             cleared_previous_tag = pre_observed
                         cleared_stale_registration |= pre_matches
-                        _send("no system registration")
-                        _read()
+                        _send("no system registration", "stale-clear")
+                        _read("stale-clear")
                     stale_console_registration |= (
                         pre_matches or cleared_stale_registration)
 
@@ -1892,37 +1898,40 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                     line = registration_line(key, account, group, tag)
                     _pace()
                     registration_attempted = True
-                    _send(line)
-                    reply = _read()
+                    _send(line, "registration-send")
+                    reply = _read("registration-reply")
                     if _UNRECOGNIZED_RE.search(reply):
                         raise ValueError(
                             f"the console rejected the registration line for "
-                            f"{appliance} ('Unrecognized command' in the reply, "
+                            f"{appliance} step=registration-reply "
+                            f"attempt={attempt}/{LOGIN_ATTEMPTS} "
+                            "('Unrecognized command' in the reply, "
                             "redacted) — check the ECOS registration syntax against "
                             "pipeline.md phase 8 (the reply is never recorded)"
                         )
                     # write memory is a privileged command.
                     _pace()
-                    _send("exit")
-                    _read()
+                    _send("exit", "exit-config")
+                    _read("exit-config")
 
                 _pace()
-                _send("write memory")
-                _read()
+                _send("write memory", "write-memory")
+                _read("write-memory")
 
                 # The Site field settles after the portal handshake.
                 deadline = time.monotonic() + REGISTRATION_SETTLE_BUDGET_S
                 while True:
                     _pace()
-                    _send("show system registration")
+                    _send("show system registration", "verify-show")
                     _registered, tag_matches, _observed = \
-                        _registration_state(_read(), tag)
+                        _registration_state(_read("verify-show"), tag)
                     if tag_matches or time.monotonic() >= deadline:
                         break
                     time.sleep(REGISTRATION_SETTLE_INTERVAL_S)
                 if not tag_matches:
                     raise ValueError(
                         f"registration verification failed for {appliance}: "
+                        f"step=verify-show attempt={attempt}/{LOGIN_ATTEMPTS}\n"
                         "'show system registration' (redacted, booleans only) "
                         "does not show the expected tag within "
                         f"{REGISTRATION_SETTLE_BUDGET_S:.0f}s of the write — "
@@ -2044,7 +2053,8 @@ def _is_transient_no_prompt(exc: BaseException | None) -> bool:
 def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_session: Any = None,
                    ready_prompt: str | None = None,
-                   secrets: tuple[str, ...] = ()):
+                   secrets: tuple[str, ...] = (),
+                   attempt: int | None = None):
     """R4 — cold-box console session at a shell prompt, admin/admin.
 
     Three failure KINDS, three budgets:
@@ -2097,6 +2107,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
     transient_started: float | None = None
     while True:
         session = ready_session
+        step = "login:prompt"
         try:
             if ready_prompt is not None:
                 # A caller may perform a longer appliance-boot wait and
@@ -2113,12 +2124,15 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 # whatever prompt the guest tty is at.
                 session.send_line("")
                 first = session.read_until_any(
-                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_CONF, PROMPT_PRIV],
+                    [LOGIN_PROMPT, *READ_PROMPTS],
                     CONSOLE_READ_TIMEOUT_S)
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
             # credential failure: settle-retry within the budget.
-            last = (f"{type(exc).__name__}: "
+            metadata = f"step={step}"
+            if attempt is not None:
+                metadata += f" attempt={attempt}/{LOGIN_ATTEMPTS}"
+            last = (f"{metadata} {type(exc).__name__}: "
                     + (_console_tail(exc)
                        or "console silent (no prompt after the nudge)"))
             if session is not None:
@@ -2140,7 +2154,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             time.sleep(CONSOLE_SETTLE_INTERVAL_S)
             continue
         try:
-            if PROMPT_CONF in first:
+            if PROMPT_CONF in first or PROMPT_CONF_COMPACT in first:
+                step = "login:config-exit"
                 session.send_line("exit")
                 shell_prompt = session.read_until(
                     PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
@@ -2157,9 +2172,11 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 return session, evidence(first), evidence(first)
             else:
                 prompt_line = first
+                step = "login:username"
                 session.send_line(CONSOLE_USER)
                 session.read_until(PASSWORD_PROMPT,
                                    CONSOLE_READ_TIMEOUT_S)
+                step = "login:password"
                 session.send_line(CONSOLE_PASSWORD)
                 session.read_until(PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
             # [2026-12-08 live calibration] `configure terminal` and
@@ -2167,6 +2184,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             # prompt; `enable` escalates there with NO password on a
             # factory box.  A console that demanded an enable password
             # fails loudly here instead of misreading every reply.
+            step = "login:enable"
             session.send_line("enable")
             shell_prompt = session.read_until(
                 PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
@@ -2175,7 +2193,10 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             # The raw tail may carry console bytes — redact it the same
             # way the mid-registration seam does (never a secret in the
             # refusal message or the telnet ledger error).
-            last = (f"{type(exc).__name__}: "
+            metadata = f"step={step}"
+            if attempt is not None:
+                metadata += f" attempt={attempt}/{LOGIN_ATTEMPTS}"
+            last = (f"{metadata} {type(exc).__name__}: "
                     + (_console_tail(exc) or "console output redacted"))
             if session is not None:
                 try:

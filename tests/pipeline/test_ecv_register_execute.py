@@ -65,6 +65,7 @@ from pipeline.stages import (
     stages_for_lane,
 )
 from pipeline.stages import ecv_register, mac_assign, orch_group, preconfig_ztp
+from pipeline.telnet_console import TelnetConsole
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_LAB = REPO_ROOT / "tests" / "fixtures" / "spr1" / "Yoder-Taylor.unl"
@@ -1408,6 +1409,7 @@ def test_login_rejection_stops_after_two_attempts(
     assert result.summary.startswith("ValueError:")
     assert "failed after 2 attempts" in result.summary
     assert "admin/admin" in result.summary
+    assert "step=login:username attempt=1/4" in result.summary
     assert "console password is unknowable by design" in result.summary
     assert len(console.opens) == 2            # exactly LOGIN_ATTEMPTS
     for session in console.sessions:
@@ -1663,6 +1665,7 @@ def test_configure_timeout_reconnects_in_config_mode(
     [
         ("registration", "absent", 2, False, False),
         ("registration", "matching", 1, False, False),
+        ("registration", "matching-config", 1, False, False),
         ("registration", "matching", 1, False, True),
         ("registration", "unreadable", 1, False, False),
         ("registration", "unreadable_failure", 1, False, False),
@@ -1714,12 +1717,15 @@ def test_post_write_timeout_rechecks_before_retry(
     else:
         retry_script = [
             *script[:4],
-            show_block("SPR1-EC01" if readback == "matching" else ""),
+            show_block("SPR1-EC01" if readback in (
+                "matching", "matching-config") else ""),
             f"{node} # ",
             show_block("" if readback == "unreadable_failure"
                        else "SPR1-EC01"),
         ]
         retry_script[0] = f"{PORTAL_KEY} {PORTAL_ACCOUNT}\n{node} login:"
+        if readback == "matching-config":
+            retry_script[:4] = [f"{node} (config) # ", f"{node} # "]
 
     class PostWriteRetryConsole(FakeConsole):
         def __call__(self, host: str, requested_port: int, *,
@@ -1758,8 +1764,12 @@ def test_post_write_timeout_rechecks_before_retry(
         == registration_count
     assert ("no system registration" in retried.sent) is clear
     assert "write memory" in retried.sent
-    if readback in ("matching", "unreadable", "unreadable_failure"):
+    if readback in ("matching", "matching-config", "unreadable",
+                    "unreadable_failure"):
         assert "configure terminal" not in retried.sent
+    if readback == "matching-config":
+        assert retried.sent[:4] == ["", "exit", "show system registration",
+                                    "write memory"]
     if readback == "unreadable_failure":
         assert not result.ok
         assert "registration verification failed" in result.summary
@@ -1779,17 +1789,39 @@ def test_post_write_timeout_rechecks_before_retry(
     no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
-def test_ready_config_prompt_is_normalized() -> None:
+@pytest.mark.parametrize("config_prompt", ["(config)#", "(config) # "])
+def test_ready_config_prompt_is_normalized(config_prompt: str) -> None:
     session = FakeSession(["Spring-Taylor-ecv01 # "])
-    prompt = "Spring-Taylor-ecv01 (config)#"
+    prompt = f"Spring-Taylor-ecv01 {config_prompt}"
 
     result, login_evidence, shell_prompt = ecv_register._console_login(
         "unused", 51701, "ec01", ready_session=session, ready_prompt=prompt)
 
     assert result is session
     assert session.sent == ["exit"]
-    assert login_evidence == prompt
+    assert login_evidence == prompt.strip()
     assert shell_prompt == "Spring-Taylor-ecv01 #"
+
+
+def test_live_config_prompt_consumes_privileged_suffix(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    session = TelnetConsole.__new__(TelnetConsole)
+    session._buf = "Spring-Taylor-ecv01 (config) # "
+    sent: list[str] = []
+    monkeypatch.setattr(session, "send_line", sent.append)
+    monkeypatch.setattr(session, "_recv_some",
+                        lambda: "exit\r\nSpring-Taylor-ecv01 # ")
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    result, login_evidence, shell_prompt = ecv_register._console_login(
+        "unused", 51701, "ec01")
+
+    assert result is session
+    assert sent == ["", "exit"]
+    assert login_evidence == "Spring-Taylor-ecv01 (config) #"
+    assert shell_prompt == "exit\nSpring-Taylor-ecv01 #"
+    assert session._buf == " "
 
 
 def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
@@ -2033,6 +2065,7 @@ def test_console_timeout_mid_registration_leaks_nothing(
     assert result.ok is False
     assert "console interaction with ec01" in result.summary
     assert "redacted" in result.summary.lower()
+    assert "step=registration-reply attempt=4/4" in result.summary
     # the registration line WAS sent before the timeout
     assert all(sum(sent.startswith("system registration ")
                    for sent in session.sent) == 1
@@ -2046,8 +2079,120 @@ def test_console_timeout_mid_registration_leaks_nothing(
         path.read_text(encoding="utf-8")
         for path in sorted((tmp_path / "out").glob("*.json")))
     no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
+    assert "step=registration-reply attempt=4/4" in json.dumps(io.calls)
+    assert "system registration" not in result.summary
     # the failed console session is still closed
     assert all(session.closed for session in console.sessions)
+
+
+@pytest.mark.parametrize(
+    ("step", "operation"),
+    [
+        ("precheck-show", "read"),
+        ("configure-terminal", "read"),
+        ("stale-clear", "read"),
+        ("registration-send", "send"),
+        ("registration-reply", "read"),
+        ("exit-config", "read"),
+        ("write-memory", "read"),
+        ("verify-show", "read"),
+    ],
+)
+def test_console_failure_reports_last_step_and_attempt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        step: str, operation: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "LOGIN_ATTEMPTS", 2)
+    node = "Spring-Taylor-ecv01"
+    script = (wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01")
+              if step == "stale-clear"
+              else fresh_console_script("ecv01", "SPR1-EC01"))
+    command = {
+        "precheck-show": "show system registration",
+        "configure-terminal": "configure terminal",
+        "stale-clear": "no system registration",
+        "registration-send": "system registration ",
+        "registration-reply": "system registration ",
+        "exit-config": "exit",
+        "write-memory": "write memory",
+        "verify-show": "show system registration",
+    }[step]
+
+    class FailingSession(FakeSession):
+        def matches_step(self, text: str) -> bool:
+            return (text.startswith(command)
+                    and (step != "verify-show"
+                         or self.sent.count("show system registration") == 2))
+
+        def send_line(self, text: str) -> None:
+            super().send_line(text)
+            if operation == "send" and self.matches_step(text):
+                raise OSError("connection lost")
+
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if (operation == "read" and self.sent
+                    and self.matches_step(self.sent[-1])):
+                raise TimeoutError(
+                    f"console never showed any of {patterns!r}\n"
+                    "last output: system registration " + PORTAL_KEY
+                    + " " + PORTAL_ACCOUNT)
+            return super().read_until_any(patterns, timeout)
+
+    sessions: list[FailingSession] = []
+
+    def open_failing(host: str, port: int) -> FailingSession:
+        session = FailingSession(script)
+        sessions.append(session)
+        return session
+
+    install_seams(monkeypatch, console=open_failing)
+    io = make_io(tmp_path, FakeTransport().add(ok(portal_config()), ok([])))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert not result.ok
+    label = f"step={step} attempt=2/2"
+    assert label in result.summary
+    assert label in json.dumps(io.calls)
+    assert len(sessions) == 2
+    assert "system registration" not in result.summary
+    if step == "configure-terminal":
+        assert "'(config) #'" in result.summary
+        assert "'(config)#'" in result.summary
+    artifacts = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "out").glob("*.json"))
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), artifacts)
+
+
+def test_login_failure_reports_outer_retry_attempt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+
+    class FirstSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if self.sent and self.sent[-1] == "configure terminal":
+                raise TimeoutError("connection lost")
+            return super().read_until_any(patterns, timeout)
+
+    sessions: list[Any] = []
+
+    def open_session(host: str, port: int) -> Any:
+        session = (FirstSession(fresh_console_script("ecv01", "SPR1-EC01"))
+                   if not sessions else RejectingSession())
+        sessions.append(session)
+        return session
+
+    install_seams(monkeypatch, console=open_session)
+    io = make_io(tmp_path, FakeTransport().add(ok(portal_config()), ok([])))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert not result.ok
+    assert "step=login:username attempt=2/4" in result.summary
+    assert "step=login:username attempt=2/4" in json.dumps(io.calls)
+    assert all(session.closed for session in sessions)
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
 
 
 def test_verify_show_settles_within_budget(
