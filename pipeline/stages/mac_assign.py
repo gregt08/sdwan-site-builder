@@ -18,7 +18,7 @@ day — this is ground truth, not a derivation):
   ``(config)#``.  Cold login uses the same credentials and landmarks as
   ``ecv_register``, without its reconnect retries.
 - **Ports** for cold boxes come from the identity-matched live EVE node
-  URL; edge HA also requires their ps entries before probing enrolled boxes.
+  URL; mixed edge HA also requires their ps entries before probing enrolled boxes.
 - **One read = pool + target state**: ``show interfaces``'s
   ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
   ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
@@ -293,7 +293,7 @@ def _endpoint_host(host: str) -> str:
             return str(address.ipv4_mapped)
         return str(address)
     except ValueError:
-        return host.casefold()
+        return host.rstrip(".").casefold()
 
 
 def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
@@ -372,15 +372,20 @@ def _listener_argv_matches(argv: list[str], port: int, name: str,
         return any(argv[i] == flag and argv[i + 1] == value
                    for i in range(len(argv) - 1))
 
-    return pair("-uuid", uuid) and (
-        (pair("-t", name) and pair("-C", str(port))) or pair("-name", name))
+    if not argv or not pair("-uuid", uuid):
+        return False
+    return (
+        (argv[0] == "/opt/unetlab/wrappers/qemu_wrapper"
+         and pair("-t", name) and pair("-C", str(port)))
+        or (argv[0].rsplit("/", 1)[-1] == "qemu-system-x86_64"
+            and pair("-name", name)))
 
 
 def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
-                          port: int, name: str, uuid: str) -> None:
+                          host: str, port: int, name: str, uuid: str) -> None:
     """Refuse unless a process LISTENing on ``port`` carries the planned
     node name + uuid as exact argv elements (one SSH command, no retry)."""
-    from ..http import scrub
+    from ..http import ConfigMissingError, scrub
 
     def refuse(reason: str) -> ValueError:
         return ValueError(f"mac_assign listener phase failed for {appliance} "
@@ -388,12 +393,22 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
 
     if not uuid or not name:
         raise refuse("planned node uuid is unavailable")
+    from . import eve_lab
+    try:
+        ssh_host, _, _ = eve_lab._ssh_env()
+    except ConfigMissingError as exc:
+        raise refuse(f"EVE SSH configuration unavailable: {scrub(exc)}") from exc
+    if _endpoint_host(host) != _endpoint_host(ssh_host.strip("[]")):
+        raise refuse("console URL host does not match the EVE SSH host")
     command = (
-        f"for p in $(ss -H -ltnp 'sport = :{int(port)}' 2>/dev/null "
-        "| grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do "
-        "printf '%s ' \"$p\"; "
+        f"lines=$(ss -H -ltnp 'sport = :{int(port)}') || exit $?; "
+        "printf '%s\\n' \"$lines\" | "
+        "while read -r state recv send local peer process; do "
+        "for p in $(printf '%s\\n' \"$process\" | "
+        "grep -o 'pid=[0-9]*' | cut -d= -f2); do "
+        "printf '%s %s ' \"$local\" \"$p\"; "
         "od -An -v -tx1 /proc/$p/cmdline 2>/dev/null | tr -d ' \\n'; "
-        "echo; done")
+        "echo; done; done")
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
     _adopt(before)
@@ -409,10 +424,19 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
         raise refuse(f"listener ssh check failed (exit {status})")
     listeners = 0
     for line in str(out).splitlines():
-        pid, _, hexed = line.strip().partition(" ")
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        endpoint, pid, hexed = fields
         if not pid.isdigit():
             continue
         listeners += 1
+        address, sep, listener_port = endpoint.rpartition(":")
+        address = address.removeprefix("[").removesuffix("]")
+        if (not sep or listener_port != str(port)
+                or (address not in ("*", "0.0.0.0", "::")
+                    and _endpoint_host(address) != _endpoint_host(host))):
+            continue
         try:
             raw = bytes.fromhex(hexed.strip())
         except ValueError:
@@ -613,22 +637,25 @@ def _read_show(session: Any, appliance: Appliance, port: int,
 def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
     """Poll fresh console sessions until the reboot reaches ``login:``."""
     deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
-    last: BaseException = ValueError("login prompt not seen")
+    last = "login prompt not seen"
     while True:
         session = None
         try:
             session = ecv_register.open_console(host, port)
             session.send_line("")
-            first = session.read_until(LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            first = session.read_until_any([LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S)
             if LOGIN_PROMPT in first:
                 return
-            last = ValueError("login prompt not seen")
+            last = "login prompt not seen"
         except Exception as exc:
-            last = exc
+            last = f"{type(exc).__name__}: {_console_tail(exc) or 'console silent'}"
         finally:
             _close(session)
         if time.monotonic() >= deadline:
-            raise _phase_failure(last, appliance, port, "reboot") from last
+            raise ValueError(
+                f"mac_assign reboot phase failed for {appliance} (port {port}): "
+                f"`login:` did not return within {REBOOT_WAIT_BUDGET_S:.0f}s "
+                f"after `reboot noconfirm`; last failure: {last}")
         time.sleep(REBOOT_WAIT_INTERVAL_S)
 
 
@@ -994,7 +1021,7 @@ def _probe_identity(host: str, port: int, appliance: Appliance,
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Console MAC assignment for cold appliances and enrolled edge HA.
 
-    Call order: appliance-tree enrollment read -> edge HA ps port read
+    Call order: appliance-tree enrollment read -> enrolled edge HA ps port read
     and enrolled identity probes -> live node identity check for each cold
     box -> console flow unless positive enrollment identity permits the fast
     path. Enrolled non-edge HA boxes are skipped.
@@ -1003,7 +1030,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
     read, two registration reads when any edge HA box is enrolled, one EVE ps
-    read for edge HA, and each bounded identity probe / assignment session.
+    read for enrolled edge HA, and each bounded identity probe / assignment session.
     """
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
@@ -1035,7 +1062,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     port_fallback = ""
     ports: dict[Appliance, int] = {}
     try:
-        if ctx.is_edge_ha:
+        if ctx.is_edge_ha and enrolled:
             host, _user, _key_path = eve_lab._ssh_env()
             ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
                                     required=cold)
@@ -1115,7 +1142,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         else:
             cold_host, cold_port, cold_name, cold_uuid = _cold_console_endpoint(
                 ctx, appliance)
-            _verify_cold_listener(ledger, _adopt, appliance, cold_port,
+            _verify_cold_listener(ledger, _adopt, appliance, cold_host, cold_port,
                                   cold_name, cold_uuid)
             detail = _assign_on_console(
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True)
@@ -1131,7 +1158,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "site": ctx.code,
         "console": {
             "port_discovery": (
-                "edge HA: ps requires cold peers and locates enrolled ports; "
+                "enrolled edge HA: ps requires cold peers and locates enrolled ports; "
                 "cold connections use the identity-matched live EVE node URL"),
             "login": ("login: -> admin -> Password: -> admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
