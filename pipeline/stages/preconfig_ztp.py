@@ -1039,6 +1039,41 @@ def _staged_yaml(row: Any) -> str | None:
         return None
 
 
+def _apply_sections_healthy(row: dict[str, Any]) -> tuple[bool, str]:
+    """Judge the recorded apply sections and explain any failure."""
+    sections = row.get("result")
+    if not isinstance(sections, list) or not sections:
+        return False, (
+            "apply has NO result sections (missing, empty or malformed) — "
+            "the staged config was not proven applied")
+    failed = [
+        str(section.get("name") or f"entry {index}") + ": "
+        + str(section.get("result") or "")
+        for index, section in enumerate(sections, 1)
+        if isinstance(section, dict)
+        and section.get("completionStatus") is False
+    ]
+    if failed:
+        return False, "failed section(s) — " + "; ".join(
+            item[:120] for item in failed)
+    for index, section in enumerate(sections, 1):
+        if not isinstance(section, dict):
+            return False, f"malformed result section entry {index}: not a dict"
+        name = section.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return False, f"malformed result section entry {index}: missing name"
+        if (section.get("taskStatus") != 2
+                or section.get("completionStatus") is not True):
+            return False, (
+                f"incomplete section {name[:120]}: "
+                f"taskStatus={section.get('taskStatus')!r}, "
+                f"completionStatus={section.get('completionStatus')!r}")
+    if not any(section["name"] == "Applying deployment configuration"
+               for section in sections):
+        return False, "missing required section: Applying deployment configuration"
+    return True, "applied green: all sections completionStatus true"
+
+
 def _row_apply_unhealthy(row: Any) -> bool:
     """[Live 2026-12-10, ORO1 rows 11/12] True when the row's recorded
     APPLY failed: the orch marks a completed-but-failed apply with
@@ -1056,24 +1091,15 @@ def _row_apply_unhealthy(row: Any) -> bool:
         return False
     task = row.get("taskstatus")
     sections = row.get("result")
-    if not sections:
+    if sections is None or sections == []:
         # never applied (taskstatus 0/absent) vs in-progress or a
         # completed apply that recorded NOTHING
         return task is not None and task != 0
     if task is not None and task != 2:
         return True
-    if row.get("completionstatus") is False:
+    if row.get("completionstatus") is not True:
         return True
-    if isinstance(sections, list):
-        for section in sections:
-            if not isinstance(section, dict):
-                continue
-            status = section.get("completionStatus")
-            if status is False:
-                return True
-            if task == 2 and status is not True:
-                return True
-    return False
+    return not _apply_sections_healthy(row)[0]
 
 
 def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
@@ -1123,35 +1149,16 @@ def _settle_apply(io: StageIO, preconfig_id: Any
                 f"within {int(PRECONFIG_APPLY_BUDGET_S)}s — the action is "
                 f"still pending; re-run to re-check")
         time.sleep(PRECONFIG_APPLY_INTERVAL_S)
-    sections = row.get("result")
-    failed = [
-        str(section.get("name")) + ": " + str(section.get("result") or "")
-        for section in (sections if isinstance(sections, list) else [])
-        if isinstance(section, dict)
-        and section.get("completionStatus") is False
-    ]
-    if failed:
-        return False, "failed section(s) — " + "; ".join(
-            f[:120] for f in failed)
+    healthy, note = _apply_sections_healthy(row)
+    if not healthy and note.startswith("failed section(s)"):
+        return False, note
     if row.get("completionstatus") is False:
         return False, (
             "apply reached taskstatus 2 with completionstatus False — the "
             "orch marked the apply failed")
-    if not isinstance(sections, list) or not sections:
-        return False, (
-            "apply reached taskstatus 2 with NO result sections — an "
-            "appliance/orchestrator connection failure records an empty "
-            "result; the staged config was not proven applied")
-    incomplete = [
-        str(section.get("name"))
-        for section in sections
-        if isinstance(section, dict)
-        and section.get("completionStatus") is not True
-    ]
-    if incomplete:
-        return False, ("section(s) did not report completionStatus true — "
-                       + ", ".join(incomplete))
-    return True, "applied green: all sections completionStatus true"
+    if row.get("completionstatus") is not True:
+        return False, "apply did not report completionstatus True"
+    return healthy, note
 
 
 def _preconfig_id(response: Any) -> str | int | None:
@@ -1388,19 +1395,34 @@ def _execute(ctx: BuildContext, io: StageIO,
     # every section completionStatus true.  Rows on undiscovered boxes
     # wait for discovery's autoApply (the fresh-build path).
     apply_detail: list[dict[str, Any]] = []
-    rows_by_id = {_preconfig_id(row): row for row in row_list
-                  if _preconfig_id(row) is not None}
+    skipped_rows = {
+        entry["appliance"]: existing_rows[entry["name"].lower()]
+        for entry in entries if entry["action"] == "skipped"
+    }
+    idless_failed = [
+        entry for entry in entries
+        if entry["action"] == "skipped"
+        and entry.get("preconfig_id") is None
+        and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
+    ]
+    if idless_failed:
+        names = ", ".join(
+            f"{entry['appliance']} ({entry['name']})" for entry in idless_failed)
+        raise ValueError(
+            f"staged preconfig for {names} has no id and its apply is "
+            "unhealthy or in progress — remove the row in the orchestrator "
+            "so it can be re-staged clean.")
     needs_apply = [
         entry for entry in entries
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
         or (entry.get("content_verified") is True
-            and _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id"))))
+            and _row_apply_unhealthy(skipped_rows[entry["appliance"]]))
     ]
     unreadable_failed = [
         entry for entry in entries
         if entry.get("content_verified") is False
-        and _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id")))
+        and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
     if unreadable_failed:
         names = ", ".join(
@@ -1417,8 +1439,9 @@ def _execute(ctx: BuildContext, io: StageIO,
         entry for entry in entries
         if entry["action"] == "skipped"
         and entry.get("content_verified") is True
-        and entry.get("preconfig_id") in rows_by_id
-        and not rows_by_id[entry["preconfig_id"]].get("result")
+        and entry.get("preconfig_id") is not None
+        and not skipped_rows[entry["appliance"]].get("result")
+        and not _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
     if needs_apply or awaiting_apply:
         approved = _approved_ne_by_hostname(io)

@@ -217,9 +217,13 @@ def detail_of(tmp_path: Path) -> dict[str, Any]:
 #: by TAG in the create form.
 PRECONFIG_ROWS: list[dict[str, Any]] = [
     {"id": 71, "name": "Spring-Taylor-EC01",
-     "result": [{"completionStatus": True}]},
+     "taskstatus": 2, "completionstatus": True,
+     "result": [{"name": "Applying deployment configuration",
+                 "taskStatus": 2, "completionStatus": True}]},
     {"id": 72, "name": "Spring-Taylor-EC02",
-     "result": [{"completionStatus": True}]},
+     "taskstatus": 2, "completionstatus": True,
+     "result": [{"name": "Applying deployment configuration",
+                 "taskStatus": 2, "completionStatus": True}]},
 ]
 
 #: [2026-12-10 apply-health gate] the approved-row read the create path

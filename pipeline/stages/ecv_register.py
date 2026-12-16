@@ -107,6 +107,7 @@ from typing import TYPE_CHECKING, Any
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
 from .eve_start import _NAME_RE
+from .preconfig_ztp import _apply_sections_healthy
 
 if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
     from ..http import CallLedger as CallLedgerLike
@@ -904,9 +905,9 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
     endtime/result instead of masquerading as a stuck discovery.
 
     PASS per appliance: its staged row shows ``taskstatus == 2`` AND
-    ``completionstatus == true`` AND a non-empty ``nepk``, and that nePk
-    is in the approved list.  Then the readbacks are asserted and a miss
-    FAILS NAMING THE BOX AND THE FIELD.
+    ``completionstatus == true`` AND healthy apply sections AND a non-empty
+    ``nepk``, and that nePk is in the approved list.  Then the readbacks are
+    asserted and a miss FAILS NAMING THE BOX AND THE FIELD.
 
     Re-run/idempotency contract: the first-iteration converged fast path
     writes nothing; a box already in the approved list is never approved
@@ -1106,6 +1107,14 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                 lagging.append(
                     f"{appliance} ({hostname}): staged row applied nePk "
                     f"{row_ne} is not in the approved list yet"
+                )
+                continue
+            sections_healthy, section_note = _apply_sections_healthy(row)
+            if not sections_healthy:
+                lagging.append(
+                    f"{appliance} ({hostname}): staged row "
+                    f"{row.get('id')!r} apply sections unhealthy — "
+                    f"{section_note}"
                 )
                 continue
             converged[appliance] = {

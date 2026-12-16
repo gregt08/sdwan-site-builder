@@ -557,7 +557,9 @@ def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
     different nePks than the build-time guesses)."""
     staged = [
         {"id": 30 + i, "name": hostname, "tag": tag, "taskstatus": 2,
-         "completionstatus": True, "nepk": ne_pk}
+         "completionstatus": True, "nepk": ne_pk,
+         "result": [{"name": "Applying deployment configuration",
+                     "taskStatus": 2, "completionStatus": True}]}
         for i, (hostname, tag, ne_pk) in enumerate(
             zip(HOSTNAMES, TAGS, ne_pks))
     ]
@@ -2479,6 +2481,25 @@ def test_gate_tree_without_applied_ne_pk_stays_lagging(
     assert result.ok is False
     assert "staged row applied nePk 41.NE is not in the approved list yet" \
         in result.summary
+
+
+@pytest.mark.parametrize(("sections", "expected"), [
+    ([{"name": "Applying routes", "taskStatus": 2,
+       "completionStatus": True}], "Applying deployment configuration"),
+    (["malformed"], "entry 1"),
+])
+def test_gate_partial_or_malformed_sections_stay_lagging(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sections: Any, expected: str) -> None:
+    world = gate_world()
+    staged = [dict(world["staged"][0], result=sections), world["staged"][1]]
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes(staged=staged)[:4])
+
+    assert not result.ok
+    assert "ec01" in result.summary
+    assert "apply sections unhealthy" in result.summary
+    assert expected in result.summary
 
 
 def test_gate_starvation_explicitly_approves_then_applies_once(

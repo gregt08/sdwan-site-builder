@@ -316,6 +316,8 @@ def _green_apply_row(ctx: BuildContext, appliance: str, _id: int,
     row["taskstatus"] = 2
     row["completionstatus"] = True
     row["result"] = [
+        {"name": "Applying deployment configuration", "taskStatus": 2,
+         "completionStatus": True},
         {"name": "Applying routes", "taskStatus": 2,
          "completionStatus": True,
          "result": "Finished applying local routes to appliance"},
@@ -543,3 +545,119 @@ def test_apply_taskstatus_2_with_no_sections_is_not_healthy(
     healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
     assert healthy is False
     assert "NO result sections" in note
+
+
+@pytest.mark.parametrize(("sections", "expected"), [
+    ([{"name": "Applying routes", "taskStatus": 2,
+       "completionStatus": True}], "Applying deployment configuration"),
+    (["malformed"], "entry 1"),
+    ([{"taskStatus": 2, "completionStatus": True}], "missing name"),
+    ([{"name": "Applying deployment configuration", "taskStatus": 1,
+       "completionStatus": True}], "taskStatus=1"),
+    ([{"name": "Applying deployment configuration", "taskStatus": 2,
+       "completionStatus": 1}], "completionStatus=1"),
+    ({"unexpected": "shape"}, "NO result sections"),
+])
+def test_incomplete_or_malformed_sections_fail_both_health_checks(
+        sections: Any, expected: str) -> None:
+    ctx = make_ctx()
+    row = _green_apply_row(ctx, "ec01", 71, render(ctx))
+    row["result"] = sections
+
+    class StubIO:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            return [row]
+
+    assert preconfig_ztp._row_apply_unhealthy(row)
+    healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
+    assert not healthy
+    assert expected in note
+
+
+@pytest.mark.parametrize("completion", [False, None, 1])
+def test_aggregate_completion_must_be_true(completion: Any) -> None:
+    ctx = make_ctx()
+    row = _green_apply_row(ctx, "ec01", 71, render(ctx))
+    row["completionstatus"] = completion
+
+    class StubIO:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            return [row]
+
+    assert preconfig_ztp._row_apply_unhealthy(row)
+    healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
+    assert not healthy
+    assert "completionstatus" in note
+
+
+def test_partial_apply_is_reapplied_and_must_settle_healthy(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    partial = _green_apply_row(ctx, "ec01", 71, render(ctx))
+    partial["result"] = [partial["result"][1]]
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok([partial, green]), ok(APPROVED),
+        ok({"actionGroupId": "retry"}), ok([partial, green]),
+    )
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "Applying deployment configuration" in result.summary
+    assert any("preconfiguration/apply?preconfigId=71&nePk=19.NE" in call["url"]
+               for call in fake.seen)
+    assert fake.outcomes == []
+
+
+@pytest.mark.parametrize("taskstatus", [1, 2])
+def test_unhealthy_empty_apply_is_retried_only_once(
+        tmp_path: Path, taskstatus: int) -> None:
+    ctx = make_ctx()
+    row = _green_apply_row(ctx, "ec01", 71, render(ctx))
+    row["taskstatus"] = taskstatus
+    row["result"] = []
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok([row, green]), ok(APPROVED),
+        ok({"actionGroupId": "retry"}),
+        ok([_green_apply_row(ctx, "ec01", 71, render(ctx)), green]),
+    )
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert sum("preconfiguration/apply" in call["url"]
+               for call in fake.seen) == 1
+    assert fake.outcomes == []
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_idless_in_progress_skip_fails_loudly(
+        tmp_path: Path, verified: bool) -> None:
+    ctx = make_ctx()
+    row = staged_row(ctx, "ec01", 71, render(ctx) if verified else None)
+    del row["id"]
+    row["taskstatus"] = 1
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([row, green]))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "ec01" in result.summary and ctx.hostnames["ec01"] in result.summary
+    assert "no id" in result.summary and "remove the row" in result.summary
+    assert fake.outcomes == []
+
+
+def test_idless_never_applied_skip_remains_safe(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    row = staged_row(ctx, "ec01", 71, render(ctx))
+    del row["id"]
+    row["taskstatus"] = 0
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([row, green]))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
