@@ -406,7 +406,8 @@ def _destination_addresses(host: str) -> set[
 
 def _listener_endpoint_matches(family: str, endpoint: str, port: int,
                                destinations: set[
-                                   ipaddress.IPv4Address | ipaddress.IPv6Address]
+                                   ipaddress.IPv4Address | ipaddress.IPv6Address],
+                               v6only: str
                                ) -> bool:
     address, sep, listener_port = endpoint.rpartition(":")
     address = address.removeprefix("[").removesuffix("]")
@@ -418,10 +419,12 @@ def _listener_endpoint_matches(family: str, endpoint: str, port: int,
         if address in ("*", "0.0.0.0"):
             return True
     elif family == "6":
+        if address in ("*", "::"):
+            return any(item.version == 6 or
+                       (item.version == 4 and v6only == "v6only:0")
+                       for item in destinations)
         if not any(item.version == 6 for item in destinations):
             return False
-        if address in ("*", "::"):
-            return True
     else:
         return False
     try:
@@ -458,15 +461,19 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
     if not destinations:
         raise refuse("console URL host has no resolved IP addresses")
     command = (
-        "for family in 4 6; do "
-        f"if [ \"$family\" = 4 ]; then lines=$(ss -H -ltnp4 "
+        "set -f; for family in 4 6; do "
+        f"if [ \"$family\" = 4 ]; then lines=$(ss -H -ltnp4e "
         f"'sport = :{int(port)}') || exit $?; "
-        f"else lines=$(ss -H -ltnp6 'sport = :{int(port)}') || exit $?; fi; "
+        f"else lines=$(ss -H -ltnp6e 'sport = :{int(port)}') || exit $?; fi; "
         "printf '%s\\n' \"$lines\" | "
         "while read -r state recv send local peer process; do "
+        "v6only=-; for field in $process; do "
+        "case \"$field\" in v6only:*) "
+        "if [ \"$v6only\" = - ]; then v6only=$field; "
+        "else v6only=invalid; fi;; esac; done; "
         "for p in $(printf '%s\\n' \"$process\" | "
         "grep -o 'pid=[0-9]*' | cut -d= -f2); do "
-        "printf '%s %s %s ' \"$family\" \"$local\" \"$p\"; "
+        "printf '%s %s %s %s ' \"$family\" \"$local\" \"$p\" \"$v6only\"; "
         "readlink -n \"/proc/$p/exe\" 2>/dev/null | "
         "od -An -v -tx1 | tr -d ' \\n'; printf ' '; "
         "od -An -v -tx1 \"/proc/$p/cmdline\" 2>/dev/null | "
@@ -488,15 +495,15 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
     covered: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     for line in str(out).splitlines():
         fields = line.split()
-        if len(fields) != 5:
+        if len(fields) != 6:
             continue
-        family, endpoint, pid, executable_hex, cmdline_hex = fields
+        family, endpoint, pid, v6only, executable_hex, cmdline_hex = fields
         if not pid.isdigit():
             continue
         listeners += 1
         reachable = {address for address in destinations
                      if _listener_endpoint_matches(family, endpoint, port,
-                                                   {address})}
+                                                   {address}, v6only)}
         if not reachable:
             continue
         try:
