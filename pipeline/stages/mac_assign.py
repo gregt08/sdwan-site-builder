@@ -255,8 +255,8 @@ def _target_candidates(ctx: BuildContext, appliance: Appliance) -> list[str]:
         names = (["lan0", "wan0", "wan1"] if ctx.is_edge_ha
                  else ["lan0", "wan0"])
     else:
-        slots = _target_slots(names)
-        names.sort(key=slots.__getitem__)
+        fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
+        names.sort(key=lambda name: fixed.get(name, len(fixed) + 1))
     return ["mgmt0", *names]
 
 
@@ -264,17 +264,13 @@ def _target_slots(names: list[str]) -> dict[str, int]:
     """Map named interfaces to their fixed ECOS physical MAC slots."""
     slots = {"mgmt0": 0}
     fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
-    for name in names:
-        if name in fixed:
-            slots[name] = fixed[name]
-    next_slot = 1
-    for name in names:
-        if name in slots:
-            continue
-        while next_slot in slots.values() and next_slot <= 3:
-            next_slot += 1
-        slots[name] = next_slot
-        next_slot += 1
+    unsupported = sorted(set(names) - set(fixed) - {"mgmt0"})
+    if unsupported:
+        raise ValueError(
+            f"unsupported interface name(s) [{', '.join(unsupported)}]; "
+            "supported set is {lan0, wan0, wan1}"
+        )
+    slots.update({name: fixed[name] for name in names if name in fixed})
     return slots
 
 
@@ -289,6 +285,15 @@ def _target_pool_slots(ctx: BuildContext,
 def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
     """Targets mapped positionally onto the four physical eth slots."""
     targets = _target_candidates(ctx, appliance)
+    if ctx.manifest.get("interfaces"):
+        unsupported = sorted(set(targets[1:]) - {"lan0", "wan0", "wan1"})
+        if unsupported:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: site "
+                f"{ctx.name!r} has unsupported interface name(s) "
+                f"[{', '.join(unsupported)}]; supported set is "
+                "{lan0, wan0, wan1}"
+            )
     if len(targets) > len(POOL_IFS):
         requested = ", ".join(targets)
         raise ValueError(
@@ -805,6 +810,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
     matching_ports: dict[Appliance, set[int]] = {
         appliance: set() for appliance in targets
     }
+    port_claims: dict[int, set[tuple[str, str]]] = {}
     by_identity = {
         (name.casefold(), node_uuid.casefold()): appliance
         for appliance, (name, node_uuid) in node_identities.items()
@@ -815,10 +821,13 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         port_match = _PORT_RE.search(line)
         if not name_match or not uuid_match or not port_match:
             continue
-        appliance = by_identity.get((
-            name_match.group(1).casefold(), uuid_match.group(1).casefold()))
+        identity = (name_match.group(1).casefold(),
+                    uuid_match.group(1).casefold())
+        port = int(port_match.group(1))
+        port_claims.setdefault(port, set()).add(identity)
+        appliance = by_identity.get(identity)
         if appliance is not None:
-            matching_ports[appliance].add(int(port_match.group(1)))
+            matching_ports[appliance].add(port)
 
     ports: dict[Appliance, int] = {}
     for appliance, found in matching_ports.items():
@@ -831,6 +840,31 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 f"(UUID {node_identities[appliance][1]}) has multiple running "
                 f"qemu_wrapper console ports {sorted(found)} in ps — "
                 "refusing to guess which console to use"
+            )
+    owners_by_port: dict[int, Appliance] = {}
+    for appliance, port in ports.items():
+        other = owners_by_port.get(port)
+        if other is not None:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: EVE console "
+                f"port {port} is claimed by targets {other} and {appliance}; "
+                "refusing to open a shared console"
+            )
+        owners_by_port[port] = appliance
+        expected_identity = tuple(
+            value.casefold() for value in node_identities[appliance])
+        conflicting = port_claims.get(port, set()) - {expected_identity}
+        if conflicting:
+            claimed = ", ".join(
+                f"{name!r} (UUID {node_uuid})"
+                for name, node_uuid in sorted(conflicting)
+            )
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: EVE console "
+                f"port {port} for exact node "
+                f"{node_identities[appliance][0]!r} is also claimed by "
+                f"different qemu_wrapper identity(ies) {claimed}; refusing "
+                "to open an ambiguous console"
             )
     for appliance in needed:
         if ports.get(appliance) is None:

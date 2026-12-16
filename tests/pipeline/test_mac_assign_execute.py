@@ -167,7 +167,7 @@ def named_edge_manifest() -> dict[str, Any]:
     """Named edge_ha rows whose target slots include the reserved HA wan1."""
     manifest = spring_manifest()
     manifest["interfaces"] = [
-        {"role": "lan", "name": "lan1", "vlan": 248,
+        {"role": "lan", "name": "lan0", "vlan": 248,
          "cidr": "192.168.248.0/24"},
         {"role": "wan", "name": "wan0", "vlan": 92,
          "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
@@ -1569,7 +1569,7 @@ def test_named_edge_ha_uses_fixed_slots_through_console_flow(
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     ctx = BuildContext.from_manifest(named_edge_manifest())
-    targets = ("mgmt0", "lan1", "wan0", "wan1")
+    targets = ("mgmt0", "lan0", "wan0", "wan1")
     scripts = {
         node: set_sessions(node, before="unassigned", after="assigned",
                            target_names=targets)
@@ -1590,7 +1590,7 @@ def test_named_edge_ha_uses_fixed_slots_through_console_flow(
         "", "admin", "admin", "enable", "", "show interfaces",
         "configure terminal",
         "interface mgmt0 mac address 52:01:00:01:16:00",
-        "interface lan1 mac address 52:01:00:01:16:01",
+        "interface lan0 mac address 52:01:00:01:16:01",
         "interface wan0 mac address 52:01:00:01:16:02",
         "interface wan1 mac address 52:01:00:01:16:03",
         "write memory", "reboot noconfirm",
@@ -1726,6 +1726,32 @@ def test_discovery_rejects_same_name_foreign_uuid_before_console_use(
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
+def test_discovery_rejects_foreign_claim_on_exact_node_port(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A foreign wrapper cannot share the selected node's console port."""
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    node_name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[
+        (node_name, node_uuid, 51701),
+        ("Foreign-node", "00000000-0000-0000-0000-000000000000", 51701),
+    ])
+    console = FakeConsole()
+    install_seams(monkeypatch, ssh=ssh, console=console)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "51701" in result.summary
+    assert "foreign-node" in result.summary
+    assert "ambiguous console" in result.summary
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.opens == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
 def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Duplicate node rows are ambiguous even when names/UUIDs coincide."""
@@ -1743,9 +1769,9 @@ def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
         mac_assign._resolve_lab_node_names(ctx, ["ec01"])
 
 
-def test_named_interfaces_over_pool_limit_fail_before_transport(
+def test_noncanonical_names_fail_before_transport(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Named interfaces beyond four physical slots fail before console use."""
+    """Unsupported names fail before enrollment or EVE interaction."""
     manifest = named_edge_manifest()
     manifest["interfaces"] = [
         {"role": "lan", "name": "lan0", "vlan": 248,
@@ -1764,10 +1790,30 @@ def test_named_interfaces_over_pool_limit_fail_before_transport(
     result = mac_assign.run(ctx, io)
 
     assert result.ok is False
+    assert "mac_assign set phase failed for ec01" in result.summary
     assert "Spring-Taylor" in result.summary
-    assert "lan0" in result.summary and "lan1" in result.summary
-    assert "wan0" in result.summary and "wan2" in result.summary
+    assert "lan1" in result.summary and "wan2" in result.summary
+    assert "supported set is {lan0, wan0, wan1}" in result.summary
+    assert io.calls == []
+    assert ssh.calls == []
+    assert console.opens == []
+
+
+def test_more_than_four_targets_refuse_before_transport(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The four-target cap remains enforced independently of name validation."""
+    ctx = BuildContext.from_manifest(named_edge_manifest())
+    over_limit = ["mgmt0", "lan0", "wan0", "wan1", "wan1"]
+    monkeypatch.setattr(mac_assign, "_target_candidates",
+                        lambda _ctx, _appliance: list(over_limit))
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok is False
     assert "four-slot HW-address pool (eth0..eth3)" in result.summary
+    assert "mgmt0, lan0, wan0, wan1, wan1" in result.summary
     assert io.calls == []
     assert ssh.calls == []
     assert console.opens == []
@@ -1776,4 +1822,6 @@ def test_named_interfaces_over_pool_limit_fail_before_transport(
     assert plan["target_slot_policy"]["pool_interfaces"] == [
         "eth0", "eth1", "eth2", "eth3",
     ]
-    assert len(plan["target_slot_policy"]["targets_by_appliance"]["ec01"]) == 6
+    assert plan["target_slot_policy"]["targets_by_appliance"]["ec01"] == (
+        over_limit
+    )
