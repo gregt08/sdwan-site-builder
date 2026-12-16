@@ -2121,7 +2121,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 # whatever prompt the guest tty is at.
                 session.send_line("")
                 first = session.read_until_any(
-                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
+                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_CONF, PROMPT_PRIV],
                     CONSOLE_READ_TIMEOUT_S)
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
@@ -2148,7 +2148,13 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             time.sleep(CONSOLE_SETTLE_INTERVAL_S)
             continue
         try:
-            if PROMPT_OP in first:
+            if PROMPT_CONF in first:
+                session.send_line("exit")
+                shell_prompt = session.read_until(
+                    PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
+                return session, first.strip()[:120], \
+                    shell_prompt.strip()[:120]
+            elif PROMPT_OP in first:
                 # Already authenticated at OPERATOR level: an earlier
                 # session's login persists on the guest tty (live
                 # evidence: a failed attempt left the console at

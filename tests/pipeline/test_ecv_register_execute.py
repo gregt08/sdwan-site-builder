@@ -1601,6 +1601,76 @@ def test_pre_write_no_prompt_retries_fresh(
     no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
+def test_configure_timeout_reconnects_in_config_mode(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    port = NODE_PORTS[node]
+    script = fresh_console_script("ecv01", "SPR1-EC01")
+
+    class ConfigureTimeoutSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if self.sent and self.sent[-1] == "configure terminal":
+                raise TimeoutError(
+                    f"console never showed any of {patterns!r} within 20s "
+                    "(last output: \"1-dev 2026-09-27 12:22:16 x86_64\r\n"
+                    "sptest@ecos-build-2:unknown'\r\n\r\n\")")
+            return super().read_until_any(patterns, timeout)
+
+    class ConfigModeRetryConsole(FakeConsole):
+        def __call__(self, host: str, port: int, *,
+                     connect_timeout: float = 10.0) -> Any:
+            self.opens.append((host, port))
+            if len(self.opens) == 1:
+                session = ConfigureTimeoutSession(script)
+            else:
+                assert self.sessions[0].closed
+                session = FakeSession(
+                    [f"{node} (config)#", f"{node} # ", *script[4:]])
+            self.sessions.append(session)
+            return session
+
+    console = ConfigModeRetryConsole()
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    ledger = CallLedger()
+    entry = ecv_register._register_on_console(
+        make_ctx(), make_io(tmp_path, FakeTransport()), ledger, lambda _: None,
+        "eve-host-fake-ecvreg", port, "ec01", "SPR1-EC01",
+        PORTAL_KEY, PORTAL_ACCOUNT, PORTAL_GROUP)
+
+    assert len(console.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    failed, retried = console.sessions
+    assert failed.closed
+    assert failed.sent == ["", "admin", "admin", "enable",
+                           "show system registration", "configure terminal"]
+    assert retried.sent[:4] == ["", "exit", "show system registration",
+                                "configure terminal"]
+    registrations = [line for session in console.sessions for line in session.sent
+                     if line.startswith("system registration ")]
+    assert len(registrations) == 1
+    assert registrations[0] in retried.sent
+    assert entry["registered"] is True
+    assert entry["tag_matches"] is True
+    output = capsys.readouterr()
+    no_secrets_anywhere(json.dumps(entry), json.dumps(ledger.records),
+                        output.out, output.err)
+
+
+def test_ready_config_prompt_is_normalized() -> None:
+    session = FakeSession(["Spring-Taylor-ecv01 # "])
+    prompt = "Spring-Taylor-ecv01 (config)#"
+
+    result, login_evidence, shell_prompt = ecv_register._console_login(
+        "unused", 51701, "ec01", ready_session=session, ready_prompt=prompt)
+
+    assert result is session
+    assert session.sent == ["exit"]
+    assert login_evidence == prompt
+    assert shell_prompt == "Spring-Taylor-ecv01 #"
+
+
 def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
