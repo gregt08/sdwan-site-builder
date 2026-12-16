@@ -301,9 +301,16 @@ class FakeSsh:
         self.calls.append(command)
         if self.empty:
             return 0, "", ""
+        plan = make_ctx().identity_plan()
+        uuids = {
+            str(row["new_name"]).casefold(): str(row["new_uuid"])
+            for row in plan["nodes"]
+            if row.get("new_name") and row.get("new_uuid")
+        }
         lines = "".join(
             f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
-            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 "
+            f"-uuid {uuids[name.casefold()]} -C {port}\n"
             for name, port in self.ports.items())
         return 0, lines, ""
 

@@ -102,7 +102,6 @@ from .ecv_register import (
     CONSOLE_READ_TIMEOUT_S,
     LOGIN_PROMPT,
     READ_PROMPTS,
-    _PS_NAME_RE,
     _PORT_RE,
     _UNRECOGNIZED_RE,
     _console_login,
@@ -167,6 +166,8 @@ SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 #: :func:`_parse_show_interfaces` is unaffected: it matches one line
 #: at a time, where ``^``/``$`` still mean start/end of that line).
 _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
+_PS_UUID_RE = re.compile(r"(?:^|\s)-uuid\s+(\S+)(?=\s|$)", re.IGNORECASE)
+_PS_NODE_RE = re.compile(r"(?:^|\s)-t\s+(\S+)(?=\s|$)", re.IGNORECASE)
 
 #: One indented ``HW address:`` field line inside a block — the value
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
@@ -254,13 +255,35 @@ def _target_candidates(ctx: BuildContext, appliance: Appliance) -> list[str]:
         names = (["lan0", "wan0", "wan1"] if ctx.is_edge_ha
                  else ["lan0", "wan0"])
     else:
-        # Keep the existing named slots stable; additional manifest
-        # interfaces consume only the remaining slots.
-        fixed = ["lan0", "wan0", "wan1"]
-        names = [name for name in fixed if name in names] + [
-            name for name in names if name not in fixed
-        ]
+        slots = _target_slots(names)
+        names.sort(key=slots.__getitem__)
     return ["mgmt0", *names]
+
+
+def _target_slots(names: list[str]) -> dict[str, int]:
+    """Map named interfaces to their fixed ECOS physical MAC slots."""
+    slots = {"mgmt0": 0}
+    fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
+    for name in names:
+        if name in fixed:
+            slots[name] = fixed[name]
+    next_slot = 1
+    for name in names:
+        if name in slots:
+            continue
+        while next_slot in slots.values() and next_slot <= 3:
+            next_slot += 1
+        slots[name] = next_slot
+        next_slot += 1
+    return slots
+
+
+def _target_pool_slots(ctx: BuildContext,
+                       targets: list[str]) -> dict[str, int]:
+    """Return each target's physical eth slot without compacting gaps."""
+    if not ctx.manifest.get("interfaces"):
+        return {target: index for index, target in enumerate(targets)}
+    return _target_slots(targets)
 
 
 def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
@@ -588,16 +611,15 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 "(zero writes, no write memory, no reboot, zero sleeps)")
             return detail
 
-        # ---- the FIXED positional map: targets[i] -> pool[i] --------
-        # A target that already carries a valid MAC keeps its value and
-        # does NOT shift the others' positions (mgmt0=eth0, lan0=eth1,
-        # wan0=eth2, wan1=eth3).
+        # A valid existing MAC keeps its value and does not shift any
+        # other target away from its physical slot.
         padded = pool + [""] * max(0, len(targets) - len(pool))
-        plan = [(i, t) for i, t in enumerate(targets) if t in set(missing)]
+        target_slots = _target_pool_slots(ctx, targets)
+        plan = [(target_slots[t], t) for t in targets if t in set(missing)]
         unusable = [
-            f"{targets[i]}="
+            f"{t}="
             + (padded[i] or f"<no {POOL_IFS[i] if i < len(POOL_IFS) else 'eth'} HW address>")
-            for i, _ in plan if not _MAC_RE.match(padded[i])
+            for i, t in plan if not _MAC_RE.match(padded[i])
         ]
         if unusable:
             raise ValueError(
@@ -694,8 +716,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 # ------------------------------------------------------- port discovery
 def _resolve_lab_node_names(
         ctx: BuildContext, appliances: list[Appliance]
-        ) -> dict[Appliance, str]:
-    """Resolve role names from this site's transformed lab node list."""
+        ) -> dict[Appliance, tuple[str, str]]:
+    """Resolve each role's unique transformed lab name and UUID."""
     plan = ctx.identity_plan()
     entries = plan.get("nodes") if plan.get("available") else None
     if not isinstance(entries, list):
@@ -705,25 +727,37 @@ def _resolve_lab_node_names(
             "(the site lab identity plan is unavailable)"
         )
 
-    resolved: dict[Appliance, str] = {}
+    resolved: dict[Appliance, tuple[str, str]] = {}
     for appliance in appliances:
         pattern = _NAME_RE.get(appliance)
-        matches = {
-            str(entry.get("new_name") or "")
+        matches = [
+            entry
             for entry in entries
             if isinstance(entry, dict)
             and pattern is not None
             and pattern.search(str(entry.get("new_name") or ""))
-        }
-        matches.discard("")
+        ]
         if len(matches) != 1:
+            candidates = sorted({
+                str(entry.get("new_name") or "") for entry in matches
+                if str(entry.get("new_name") or "")
+            })
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: cannot "
-                f"resolve one exact node name from site {ctx.code}.unl "
-                f"(candidates: {', '.join(sorted(matches)) or 'none'}); "
-                "refusing to guess a console"
+                f"resolve exactly one node name/UUID from site "
+                f"{ctx.code}.unl (candidates: "
+                f"{', '.join(candidates) or 'none'}); refusing to guess "
+                "a console"
             )
-        resolved[appliance] = next(iter(matches))
+        name = str(matches[0].get("new_name") or "")
+        node_uuid = str(matches[0].get("new_uuid") or "")
+        if not name or not node_uuid:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: exact node "
+                f"{name or '<unnamed>'!r} in site {ctx.code}.unl has no "
+                "planned UUID; refusing to guess a console"
+            )
+        resolved[appliance] = (name, node_uuid)
     return resolved
 
 
@@ -767,19 +801,22 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             f"(exit {status}) on the EVE host: {command} :: "
             f"{scrub((err or out)[:300])}"
         )
-    node_names = _resolve_lab_node_names(ctx, targets)
+    node_identities = _resolve_lab_node_names(ctx, targets)
     matching_ports: dict[Appliance, set[int]] = {
         appliance: set() for appliance in targets
     }
-    by_name = {
-        name.casefold(): appliance for appliance, name in node_names.items()
+    by_identity = {
+        (name.casefold(), node_uuid.casefold()): appliance
+        for appliance, (name, node_uuid) in node_identities.items()
     }
     for line in out.splitlines():
-        name_match = _PS_NAME_RE.search(line)
+        name_match = _PS_NODE_RE.search(line)
+        uuid_match = _PS_UUID_RE.search(line)
         port_match = _PORT_RE.search(line)
-        if not name_match or not port_match:
+        if not name_match or not uuid_match or not port_match:
             continue
-        appliance = by_name.get(name_match.group(1).casefold())
+        appliance = by_identity.get((
+            name_match.group(1).casefold(), uuid_match.group(1).casefold()))
         if appliance is not None:
             matching_ports[appliance].add(int(port_match.group(1)))
 
@@ -790,7 +827,8 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         elif len(found) > 1:
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: exact "
-                f"EVE node {node_names[appliance]!r} has multiple running "
+                f"EVE node {node_identities[appliance][0]!r} "
+                f"(UUID {node_identities[appliance][1]}) has multiple running "
                 f"qemu_wrapper console ports {sorted(found)} in ps — "
                 "refusing to guess which console to use"
             )
@@ -799,7 +837,9 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: no running "
                 f"qemu_wrapper console line matches exact EVE node "
-                f"{node_names[appliance]!r} (site {ctx.name!r}) in ps — "
+                f"{node_identities[appliance][0]!r} with UUID "
+                f"{node_identities[appliance][1]!r} (site {ctx.name!r}) "
+                "in ps — "
                 "the node is not running: run eve_start first (console "
                 "ports are re-read from ps every run and never cached)"
             )

@@ -163,6 +163,18 @@ def standalone_manifest() -> dict[str, Any]:
     return manifest
 
 
+def named_edge_manifest() -> dict[str, Any]:
+    """Named edge_ha rows whose target slots include the reserved HA wan1."""
+    manifest = spring_manifest()
+    manifest["interfaces"] = [
+        {"role": "lan", "name": "lan1", "vlan": 248,
+         "cidr": "192.168.248.0/24"},
+        {"role": "wan", "name": "wan0", "vlan": 92,
+         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
+    ]
+    return manifest
+
+
 def make_ctx() -> BuildContext:
     return BuildContext.from_manifest(spring_manifest())
 
@@ -224,7 +236,7 @@ class FakeSsh:
 
     def __init__(self, *, ports: dict[str, int] | None = None,
                  empty: bool = False,
-                 lines: list[tuple[str, int]] | None = None) -> None:
+                 lines: list[tuple[str, str, int]] | None = None) -> None:
         self.ports = dict(ports) if ports is not None \
             else dict(LAB_NODE_PORTS)
         self.empty = empty
@@ -236,12 +248,24 @@ class FakeSsh:
         self.calls.append(command)
         if self.empty:
             return 0, "", ""
-        entries = self.lines if self.lines is not None \
-            else list(self.ports.items())
+        if self.lines is not None:
+            entries = self.lines
+        else:
+            plan = make_ctx().identity_plan()
+            uuids = {
+                str(row["new_name"]).casefold(): str(row["new_uuid"])
+                for row in plan.get("nodes", [])
+                if row.get("new_name") and row.get("new_uuid")
+            }
+            entries = [
+                (name, uuids[name.casefold()], port)
+                for name, port in self.ports.items()
+            ]
         lines = "".join(
             f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
-            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
-            for name, port in entries)
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 -uuid {node_uuid} "
+            f"-C {port}\n"
+            for name, node_uuid, port in entries)
         return 0, lines, ""
 
 
@@ -574,20 +598,25 @@ Interface wan1 state
 }
 
 
-def show_interfaces(node: str, macs: dict[str, str]) -> str:
+def show_interfaces(node: str, macs: dict[str, str], *,
+                    target_names: tuple[str, ...] = tuple(TARGETS)) -> str:
     """A REAL-format ``show interfaces`` dump (live ec02 capture shape):
     eth0..eth3 (THE POOL) plus every target block, each carrying its
     indented ``HW address:`` line, closed by the privileged prompt
     landmark the console read waits on."""
     parts = [f"{node} # show interfaces"]
-    for name in ("eth0", "eth1", "eth2", "eth3", *TARGETS):
-        parts.append(_BLOCKS[name].strip("\n").replace("__MAC__",
-                                                        macs[name]))
+    for name in ("eth0", "eth1", "eth2", "eth3", *target_names):
+        block_name = name if name in _BLOCKS else "lan0"
+        block = _BLOCKS[block_name].replace(
+            f"Interface {block_name} state", f"Interface {name} state")
+        parts.append(block.strip("\n").replace("__MAC__", macs[name]))
     parts.append(f"{node} # ")
     return "\n".join(parts) + "\n"
 
 
-def macs_for(*, targets: str) -> dict[str, str]:
+def macs_for(*, targets: str,
+             target_names: tuple[str, ...] = tuple(TARGETS)
+             ) -> dict[str, str]:
     """The eth pool + the four targets' current HW addresses.
 
     ``targets``: ``"unassigned"`` (bare box), ``"partial"`` (mgmt0 set —
@@ -603,7 +632,7 @@ def macs_for(*, targets: str) -> dict[str, str]:
         current = list(POOL)
     else:  # pragma: no cover - fixture misuse
         raise AssertionError(f"unknown target state {targets!r}")
-    macs.update({name: value for name, value in zip(TARGETS, current)})
+    macs.update({name: value for name, value in zip(target_names, current)})
     return macs
 
 
@@ -621,7 +650,8 @@ def mac_write_reply(node: str) -> str:
 
 
 def set_sessions(node: str, *, before: str,
-                 after: str, stale_first_chunk: bool = False
+                 after: str, stale_first_chunk: bool = False,
+                 target_names: tuple[str, ...] = tuple(TARGETS)
                  ) -> list[list[str]]:
     """Three sessions for one appliance that needs MAC writes: the
     login+set flow, the post-reboot ``login:`` probe, the re-login +
@@ -637,16 +667,18 @@ def set_sessions(node: str, *, before: str,
     The scripted writes mirror the TARGETS that are Unassigned in the
     ``before`` state — a pre-set target (mgmt0 on the live box) never
     gets a write line, so the script and the flow read-for-read."""
-    current = macs_for(targets=before)
+    current = macs_for(targets=before, target_names=target_names)
     writes = [
         f"interface {name} mac address {POOL[i]}"
-        for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
+        for i, name in enumerate(target_names) if current[name] == "Unassigned"
     ]
     return [
         login_script(node) + [
             drain_prompt(node),                             # the drain
             *([f"{node} # "] if stale_first_chunk else []),  # stale P2
-            show_interfaces(node, macs_for(targets=before)),  # one read
+            show_interfaces(node, macs_for(
+                targets=before, target_names=target_names),
+                target_names=target_names),  # one read
             f"{node}(config)#",                               # configure
             *[mac_write_reply(node) for _ in writes],         # the writes
             f"{node}(config)#",                               # write memory
@@ -655,7 +687,9 @@ def set_sessions(node: str, *, before: str,
         [f"{node} login:"],                                  # the probe
         login_script(node) + [
             drain_prompt(node),                             # the drain
-            show_interfaces(node, macs_for(targets=after)),   # verify
+            show_interfaces(node, macs_for(
+                targets=after, target_names=target_names),
+                target_names=target_names),   # verify
         ],
     ]
 
@@ -1529,14 +1563,113 @@ def test_traditional_ha_runs_both_console_flows(
         assert entry["macs"] == dict(zip(targets, POOL[:3]))
 
 
+def test_named_edge_ha_uses_fixed_slots_through_console_flow(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Named interfaces preserve their physical slot MACs end to end."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = BuildContext.from_manifest(named_edge_manifest())
+    targets = ("mgmt0", "lan1", "wan0", "wan1")
+    scripts = {
+        node: set_sessions(node, before="unassigned", after="assigned",
+                           target_names=targets)
+        for node in NODE_PORTS
+    }
+    console = make_console(scripts)
+    ssh, console = install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.consumed()
+    assert [port for _host, port in console.opens] == [
+        51701, 51701, 51701, 51702, 51702, 51702,
+    ]
+    expected_set_sends = [
+        "", "admin", "admin", "enable", "", "show interfaces",
+        "configure terminal",
+        "interface mgmt0 mac address 52:01:00:01:16:00",
+        "interface lan1 mac address 52:01:00:01:16:01",
+        "interface wan0 mac address 52:01:00:01:16:02",
+        "interface wan1 mac address 52:01:00:01:16:03",
+        "write memory", "reboot noconfirm",
+    ]
+    for index in (0, 3):
+        assert console.sessions[index].sent == expected_set_sends
+        assert console.sessions[index + 1].sent == [""]
+        assert console.sessions[index + 2].sent == [
+            "", "admin", "admin", "enable", "", "show interfaces",
+        ]
+    entries = mac_detail(tmp_path)["interface_macs"]
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry["targets"] == list(targets)
+        assert [(write["ifname"], write["mac"])
+                for write in entry["writes"]] == [
+                    (name, POOL[index])
+                    for index, name in enumerate(targets)
+                ]
+        assert entry["rebooted"] is True and entry["verified"] is True
+        assert entry["macs"] == dict(zip(targets, POOL))
+
+
+def test_named_targets_preserve_missing_canonical_slot() -> None:
+    """Named standalone lan0 + wan1 keeps the eth2 slot unused."""
+    manifest = standalone_manifest()
+    manifest["interfaces"] = [
+        {"role": "lan", "name": "lan0", "vlan": 248,
+         "cidr": "192.168.248.0/24"},
+        {"role": "wan", "name": "wan1", "vlan": 92,
+         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
+    ]
+    ctx = BuildContext.from_manifest(manifest)
+    targets = mac_assign._targets(ctx, "ec01")
+
+    assert targets == ["mgmt0", "lan0", "wan1"]
+    assert mac_assign._target_pool_slots(ctx, targets) == {
+        "mgmt0": 0, "lan0": 1, "wan1": 3,
+    }
+
+
+def test_named_target_with_gap_refuses_unavailable_pool_slot(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    manifest = standalone_manifest()
+    manifest["interfaces"] = [
+        {"role": "lan", "name": "lan0", "vlan": 248,
+         "cidr": "192.168.248.0/24"},
+        {"role": "wan", "name": "wan1", "vlan": 92,
+         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
+    ]
+    targets = ("mgmt0", "lan0", "wan1")
+    broken = macs_for(targets="unassigned", target_names=targets)
+    broken["eth3"] = "Unassigned"
+    node = "Spring-Taylor-ec01"
+    console = FakeConsole({51701: [
+        login_script(node) + [
+            drain_prompt(node),
+            show_interfaces(node, broken, target_names=targets),
+        ],
+    ]})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(BuildContext.from_manifest(manifest), make_io(tmp_path))
+
+    assert not result.ok
+    assert "positionally usable at wan1=Unassigned" in result.summary
+    assert "configure terminal" not in console.sessions[0].sent
+
+
 def test_discovery_uses_exact_site_node_name(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """A longer foreign site name must never satisfy this site's role."""
     ctx = make_ctx()
-    node_name = mac_assign._resolve_lab_node_names(ctx, ["ec01"])["ec01"]
+    node_name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
     ssh = FakeSsh(lines=[
-        (f"North-{node_name}", 51000),
-        (node_name, 51701),
+        (f"North-{node_name}", node_uuid, 51000),
+        (node_name, node_uuid, 51701),
     ])
     install_seams(monkeypatch, ssh=ssh)
     ledger = CallLedger()
@@ -1553,8 +1686,12 @@ def test_discovery_rejects_multiple_exact_node_ports(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Ambiguous exact-node ports fail rather than selecting the first."""
     ctx = make_ctx()
-    node_name = mac_assign._resolve_lab_node_names(ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[(node_name, 51701), (node_name, 51799)])
+    node_name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[
+        (node_name, node_uuid, 51701),
+        (node_name, node_uuid, 51799),
+    ])
     install_seams(monkeypatch, ssh=ssh)
     ledger = CallLedger()
 
@@ -1566,27 +1703,74 @@ def test_discovery_rejects_multiple_exact_node_ports(
     assert ledger.records[-1]["ok"] is True
 
 
+def test_discovery_rejects_same_name_foreign_uuid_before_console_use(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A same-name process with another UUID cannot be used for writes."""
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    node_name, _node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[
+        (node_name, "00000000-0000-0000-0000-000000000000", 51701),
+    ])
+    console = FakeConsole()
+    install_seams(monkeypatch, ssh=ssh, console=console)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "no running qemu_wrapper console line" in result.summary
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.opens == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Duplicate node rows are ambiguous even when names/UUIDs coincide."""
+    ctx = make_ctx()
+    plan = ctx.identity_plan()
+    node_name, _node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    ec01 = next(row for row in plan["nodes"]
+                if str(row.get("new_name", "")).casefold()
+                == node_name.casefold())
+    plan["nodes"].append(dict(ec01))
+    monkeypatch.setattr(ctx, "identity_plan", lambda: plan)
+
+    with pytest.raises(ValueError, match="exactly one node name/UUID"):
+        mac_assign._resolve_lab_node_names(ctx, ["ec01"])
+
+
 def test_named_interfaces_over_pool_limit_fail_before_transport(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Named interfaces beyond four physical slots fail before console use."""
-    ctx = make_ctx()
-    ctx.manifest["interfaces"] = [{"role": "lan"}, {"role": "wan"}]
-    required = ["lan0", "wan0", "lan1", "wan2", "wan1"]
-
-    def named_deployment(_ctx: BuildContext, _appliance: str
-                         ) -> dict[str, Any]:
-        return {"modeIfs": [{"ifName": name} for name in required]}
-
-    monkeypatch.setattr(mac_assign, "build_deployment", named_deployment)
+    manifest = named_edge_manifest()
+    manifest["interfaces"] = [
+        {"role": "lan", "name": "lan0", "vlan": 248,
+         "cidr": "192.168.248.0/24"},
+        {"role": "lan", "name": "lan1", "vlan": 249,
+         "cidr": "192.168.249.0/24"},
+        {"role": "wan", "name": "wan0", "vlan": 92,
+         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
+        {"role": "wan", "name": "wan2", "vlan": 93,
+         "cidr": "192.168.93.0/24", "label": "LOCAL_INET2"},
+    ]
+    ctx = BuildContext.from_manifest(manifest)
+    ssh, console = install_seams(monkeypatch)
     io = make_io(tmp_path)
 
     result = mac_assign.run(ctx, io)
 
     assert result.ok is False
     assert "Spring-Taylor" in result.summary
-    assert "lan1" in result.summary and "wan2" in result.summary
+    assert "lan0" in result.summary and "lan1" in result.summary
+    assert "wan0" in result.summary and "wan2" in result.summary
     assert "four-slot HW-address pool (eth0..eth3)" in result.summary
     assert io.calls == []
+    assert ssh.calls == []
+    assert console.opens == []
     plan = io.read_json("mac-assign.json")
     assert plan["target_slot_policy"]["max_targets"] == 4
     assert plan["target_slot_policy"]["pool_interfaces"] == [
