@@ -199,12 +199,11 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
     wrapper_names: dict[int, str] = {}
     target_prefixes = tuple(f"{stem}-".lower() for stem in
                             (lab_stem, *name_stems) if stem)
-    if runtime_root:
-        return [{"pid": row["pid"], "name": row["name"]}
-                for row in proc_rows
-                if row["pid"] not in excluded and
-                (row["cwd"] == runtime_root or
-                 row["cwd"].startswith(runtime_root + "/"))]
+    rooted = {
+        row["pid"] for row in proc_rows
+        if row["pid"] not in excluded and
+        (row["cwd"] == runtime_root or row["cwd"].startswith(runtime_root + "/"))
+    } if runtime_root else set()
     for row in proc_rows:
         pid = row["pid"]
         if pid in excluded:
@@ -217,24 +216,28 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
                 if (arg == "-t" and any(target.lower().startswith(prefix)
                                         and len(target) > len(prefix)
                                         for prefix in target_prefixes)):
-                    wrappers.add(pid)
-                    matched.add(pid)
-                    wrapper_names[pid] = target
+                    if (not runtime_root or pid in rooted or any(
+                            child["ppid"] == pid and child["pid"] in rooted and
+                            (os.path.basename(child["argv"][0]).startswith(
+                                "qemu-system") or
+                             os.path.basename(child["argv"][0]) == "qemu")
+                            for child in proc_rows if child["pid"] not in excluded
+                            and child["argv"])):
+                        wrappers.add(pid)
+                        wrapper_names[pid] = target
                     break
-        executable = os.path.basename(argv[0]) if argv else ""
-        cwd = row["cwd"]
-        if (runtime_root and
-                (executable.startswith("qemu-system") or executable == "qemu") and
-                (cwd == runtime_root or cwd.startswith(runtime_root + "/"))):
+        if pid in rooted:
             matched.add(pid)
 
-    parents = set(wrappers)
-    while parents:
-        children = {row["pid"] for row in proc_rows
-                    if row["pid"] not in excluded and row["pid"] not in matched
-                    and row["ppid"] in parents}
-        matched.update(children)
-        parents = children
+    matched.update(wrappers)
+    if not runtime_root:
+        parents = set(wrappers)
+        while parents:
+            children = {row["pid"] for row in proc_rows
+                        if row["pid"] not in excluded and row["pid"] not in matched
+                        and row["ppid"] in parents}
+            matched.update(children)
+            parents = children
 
     return [{"pid": row["pid"], "name": wrapper_names.get(row["pid"], row["name"])}
             for row in proc_rows if row["pid"] in matched]
@@ -2060,6 +2063,9 @@ class DecommissionService:
                 }
                 raise RuntimeError("EVE process ownership could not be confirmed before signaling")
             if after_stop:
+                state["verification_readback"] = {
+                    "processes": after_stop, "ownership_unconfirmed": [],
+                }
                 raise RuntimeError("EVE qemu processes still alive after TERM/KILL: " +
                                    ", ".join(str(r.get("name") or r.get("pid"))
                                              for r in after_stop))

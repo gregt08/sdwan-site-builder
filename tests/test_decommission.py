@@ -72,6 +72,41 @@ class Eve:
     def runtime_exists(self, lab_uuid): self.log.append("eve.read-runtime"); return self.runtime
 
 
+class RuntimeProcessEve(Eve):
+    def __init__(self, log, *, sticky=False, recheck_failure=None):
+        super().__init__(log, sticky=sticky)
+        self.rows = [
+            {"pid": 201, "ppid": 1, "cwd": "/", "name": "python3",
+             "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+            {"pid": 202, "ppid": 201, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+             "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
+            {"pid": 203, "ppid": 1, "cwd": "/", "name": "python3",
+             "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+            {"pid": 204, "ppid": 203, "cwd": "/opt/unetlab/tmp/2/foreign/1",
+             "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
+        ]
+        self.process_reads = 0
+        self.recheck_failure = recheck_failure
+        self.signaled = []
+
+    def process_survivors(self, stem, lab_uuid, name_stem=""):
+        self.log.append("eve.read-processes")
+        self.process_reads += 1
+        if self.process_reads == 2 and self.recheck_failure == "disappeared":
+            self.rows = [row for row in self.rows if row["pid"] != 202]
+        elif self.process_reads == 2 and self.recheck_failure == "unreadable":
+            raise RuntimeError("proc unreadable")
+        return _eve_process_survivors(
+            self.rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+            (name_stem,) if name_stem else ())
+
+    def stop_node_process(self, pid):
+        self.log.append(f"eve.stop:{pid}")
+        self.signaled.append(pid)
+        if not self.sticky:
+            self.rows = [row for row in self.rows if row["pid"] != pid]
+
+
 class Mist:
     def __init__(self, log):
         self.log = log
@@ -1693,6 +1728,59 @@ def test_eve_survivor_that_will_not_die_fails_closed(tmp_path):
     assert "orch.delete-appliance" not in log
 
 
+def test_owned_wrapper_is_rechecked_and_foreign_wrapper_is_never_signaled(tmp_path):
+    eve = RuntimeProcessEve([])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    assert job["status"] == "done"
+    assert state["processes_before"] == [
+        {"pid": 201, "name": "TST1-ec01"},
+        {"pid": 202, "name": "qemu-system-x86_64"},
+    ]
+    assert eve.signaled == [201, 202]
+    assert not {203, 204}.intersection(eve.signaled)
+    assert state["processes_after"] == []
+
+
+@pytest.mark.parametrize("failure", ["disappeared", "unreadable"])
+def test_wrapper_without_fresh_owned_child_is_left_unconfirmed(tmp_path, failure):
+    eve = RuntimeProcessEve([], recheck_failure=failure)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    unconfirmed_pids = {
+        row["pid"] for row in state["verification_readback"]["ownership_unconfirmed"]
+    }
+    assert job["status"] == "failed"
+    assert 201 not in eve.signaled
+    assert 201 in unconfirmed_pids
+    assert not {203, 204}.intersection(eve.signaled)
+
+
+def test_surviving_owned_wrapper_is_in_final_readback_and_fails_job(tmp_path):
+    eve = RuntimeProcessEve([], sticky=True)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert state["state"] == "failed"
+    assert 201 in {row["pid"] for row in state["processes_after"]}
+    assert 201 in {
+        row["pid"] for row in state["verification_readback"]["processes"]
+    }
+    assert job.get("final_verification") is not True
+
+
 @pytest.mark.parametrize(("source", "pid"), [
     ("wrapper-child", 124),
     ("qemu-cwd", 125),
@@ -2289,9 +2377,11 @@ def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     adapter._exec = lambda command: commands.append(command) or \
         "\n".join(["SELF\t999",
                     encoded(101, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
-                    encoded(102, 1, "/opt/unetlab/tmp/2/lab-u/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
+                    encoded(102, 101, "/opt/unetlab/tmp/2/lab-u/1", ["qemu-system-x86_64"], "qemu-system-x86_64"),
+                    encoded(103, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
+                    encoded(104, 103, "/opt/unetlab/tmp/2/foreign/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
     rows = adapter.process_survivors("TST1", "lab-u")
-    assert [row["pid"] for row in rows] == [102]
+    assert [row["pid"] for row in rows] == [101, 102]
     command = commands[0]
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
