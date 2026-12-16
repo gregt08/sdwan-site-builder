@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+import unicodedata
 import uuid
 from app.storage import Snapshot
 from dataclasses import dataclass, field
@@ -52,18 +53,17 @@ LAB_TEMPLATES: dict[str, Path] = {
 }
 
 
-_LAB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.: '-]{0,127}")
-
-
 def validate_lab_name(name: str) -> str:
     """Single rule for a site name used as an EVE ``<name>.unl`` filename."""
     if isinstance(name, str):
         name = name.strip()
-    if not isinstance(name, str) or not _LAB_NAME.fullmatch(name):
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or any(c in "/\\" or unicodedata.category(c) == "Cc" for c in name)
+            or len((name + ".unl").encode("utf-8", errors="surrogatepass")) > 255
+            or any(unicodedata.category(c) == "Cs" for c in name)):
         raise ValueError(
-            f"unsafe site name {name!r} for an EVE lab filename: only letters, "
-            "digits, spaces, hyphens, underscores, dots, colons and "
-            "apostrophes are allowed (no path separators or control characters)")
+            f"unsafe site name {name!r} for an EVE lab filename: "
+            "no path separators or control characters; maximum 255 filename bytes")
     return name
 
 

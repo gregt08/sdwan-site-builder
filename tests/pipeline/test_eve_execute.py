@@ -1189,6 +1189,36 @@ def test_legacy_lab_without_site_lab_refuses_before_reap_or_upload(
     assert fake.puts == []
 
 
+def test_unrelated_code_named_lab_does_not_block_upload(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    manifest = spring_manifest()
+    manifest["site"].update(code="WEST", name="West Campus")
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    fake = FakeEve(exists=False, remote_id="another-site",
+                   fail={f"test -f {LABS_DIR}/WEST.unl": (0, "", "")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert len(fake.puts) == 1
+    assert any(cmd == f"cat {LABS_DIR}/WEST.unl" for cmd, _, _ in fake.execs)
+
+
+def test_long_filename_uses_safe_length_remote_auxiliary_paths(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "é" * 125
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    fake = FakeEve()
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    detail = execute_detail(tmp_path)
+    assert len(Path(detail["backup"]["path"]).name.encode()) <= 255
+    assert len(Path(fake.puts[0][1]).name.encode()) <= 255
+
+
 @pytest.mark.parametrize("running", [0, 3])
 def test_other_sites_lab_at_target_refuses_without_backup(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, running: int) -> None:
@@ -1263,13 +1293,14 @@ def test_ssh_env_shapes() -> None:
 
 
 def test_lab_filename_rule_shared_with_decommission_and_rejects_slash() -> None:
-    from app.decommission import _SAFE_SITE_NAME, _eve_lab_path
+    from app.decommission import _eve_lab_path
+    from pipeline.ctx import validate_lab_name
     manifest = spring_manifest()
-    for name in ("O'Brien", "Spring Taylor"):
+    for name in ("O'Brien", "Spring Taylor", "Québec", "R&D West"):
         manifest["site"]["name"] = name
         assert BuildContext.from_manifest(
             manifest, source_lab=SOURCE_LAB).lab_filename == f"{name}.unl"
-        assert _SAFE_SITE_NAME.fullmatch(name)
+        assert _eve_lab_path("/labs", "SPR1", name) == f"/labs/{name}.unl"
     manifest["site"]["name"] = "West "
     ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
     assert ctx.lab_filename == _eve_lab_path("", "SPR1", "West ").lstrip("/")
@@ -1278,6 +1309,10 @@ def test_lab_filename_rule_shared_with_decommission_and_rejects_slash() -> None:
     manifest["site"]["name"] = "../evil/x"
     with pytest.raises(ValueError, match="unsafe site name"):
         BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB).lab_filename
+    for name in (".", "..", "a\\b", "a\x00b", "a\nb", "é" * 126):
+        with pytest.raises(ValueError, match="unsafe site name"):
+            validate_lab_name(name)
+    assert len((validate_lab_name("é" * 125) + ".unl").encode()) == 254
 
 
 def test_site_named_like_placeholder_passes_token_guard(tmp_path: Path) -> None:

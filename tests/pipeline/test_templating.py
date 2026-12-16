@@ -235,6 +235,32 @@ def test_deployment_type_selects_its_default_template(
     assert ctx.lab_filename == "Spring-Taylor.unl"
 
 
+@pytest.mark.parametrize("name", ["Site", "sitename-west", "Québec", "R&D West"])
+def test_template_substitutes_placeholder_for_site_name(tmp_path: Path, name: str) -> None:
+    manifest = spring_manifest("standalone")
+    manifest["site"]["name"] = name
+    ctx = BuildContext.from_manifest(manifest)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+    assert any(node.get("name") == f"{name}-ec01"
+               for node in parse_lab(tmp_path / ctx.lab_filename).iter("node"))
+
+
+def test_template_rejects_missing_sitename_substitution(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = spring_manifest("standalone")
+    manifest["site"]["name"] = "Site"
+    ctx = BuildContext.from_manifest(manifest)
+    plan = ctx.identity_plan()
+    plan["tokens"] = [pair for pair in plan["tokens"] if pair[0] != "sitename"]
+    for entry in plan["nodes"] + plan["networks"]:
+        entry["new_name"] = ctx.apply_tokens(entry["old_name"] or "", plan["tokens"])
+    monkeypatch.setattr(ctx, "identity_plan", lambda: plan)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert not result.ok
+    assert "source token 'sitename'" in result.summary
+
+
 @pytest.mark.parametrize(
     "deployment_type,expected_network_ids",
     [

@@ -29,8 +29,14 @@ class Eve:
         self.lab = {"file": "/opt/unetlab/labs/Lab/TST1.unl", "lab_uuid": "lab-u",
                     "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}]}
 
-    def inspect(self, code, site_name=None):
+    def inspect(self, code, site_name=None, expected_lab_uuid=None):
         self.log.append("eve.read")
+        if site_name and self.site_lab and self.lab:
+            matches = [lab for lab in (self.site_lab, self.lab)
+                       if expected_lab_uuid and lab["lab_uuid"] == expected_lab_uuid]
+            if len(matches) != 1:
+                raise ValueError("ambiguous EVE labs")
+            return matches[0]
         if site_name and self.site_lab:
             return self.site_lab
         return self.lab
@@ -552,7 +558,7 @@ def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
 
 
 def test_legacy_preview_for_unsafe_filename_site_name(tmp_path):
-    service, _, eve, *_ = make(tmp_path, name="Café West", evidence=ownership())
+    service, _, eve, *_ = make(tmp_path, name="../West", evidence=ownership())
     preview = service.preview("TST1")
     assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
     assert preview["planes"]["eve"]["present"]
@@ -575,7 +581,7 @@ def test_spaced_manifest_name_uses_normalized_lab_path(tmp_path):
 
 def test_ambiguous_site_and_legacy_eve_labs_refuse_preview(tmp_path):
     class AmbiguousEve(Eve):
-        def inspect(self, code, site_name=None):
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
             raise ValueError("ambiguous EVE labs: resolve before decommissioning")
 
     service, _, *_ = make(tmp_path, evidence=ownership(), eve=AmbiguousEve([]))
@@ -610,6 +616,13 @@ def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
     legacy.write_text('<lab id="expected"/>')
     with pytest.raises(ValueError, match="ambiguous EVE labs"):
         adapter.inspect("SPR1", "Spring Taylor")
+    assert adapter.inspect("SPR1", "Spring Taylor", "expected")["file"] == str(legacy)
+    assert adapter.inspect("SPR1", "Spring Taylor", "changed")["file"] == str(site)
+    with pytest.raises(ValueError, match="ambiguous EVE labs"):
+        adapter.inspect("SPR1", "Spring Taylor", "neither")
+    site.write_text('<lab id="expected"/>')
+    with pytest.raises(ValueError, match="ambiguous EVE labs"):
+        adapter.inspect("SPR1", "Spring Taylor", "expected")
     legacy.unlink()
     (tmp_path / "O'Brien.unl").write_text('<lab id="ob"/>')
     assert adapter.inspect("SPR1", "O'Brien")["file"] == str(tmp_path / "O'Brien.unl")
@@ -620,7 +633,8 @@ def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
         adapter.remove_lab("SPR1", "other", str(tmp_path / "other.unl"), "Spring Taylor")
 
 
-def test_ssh_eve_legacy_lab_with_unsafe_filename_site_name(tmp_path):
+@pytest.mark.parametrize("name", ["Québec", "R&D West"])
+def test_ssh_eve_site_lab_with_unicode_or_ampersand(tmp_path, name):
     class LocalClient:
         def exec(self, command, timeout):
             result = subprocess.run(command, shell=True, text=True, capture_output=True)
@@ -629,19 +643,48 @@ def test_ssh_eve_legacy_lab_with_unsafe_filename_site_name(tmp_path):
     adapter = object.__new__(SshEveAdapter)
     adapter.client = LocalClient()
     adapter.LABS = str(tmp_path)
-    legacy = tmp_path / "SPR1.unl"
-    legacy.write_text('<lab id="expected"/>')
-    unexpected = tmp_path / "Café West.unl"
-    unexpected.write_text('<lab id="expected"/>')
-    inspected = adapter.inspect("SPR1", "Café West")
-    assert inspected["file"] == str(legacy)
+    site = tmp_path / f"{name}.unl"
+    site.write_text('<lab id="expected"/>')
+    inspected = adapter.inspect("SPR1", name)
+    assert inspected["file"] == str(site)
     with pytest.raises(ValueError, match="unsafe"):
-        adapter.remove_lab("SPR1", "expected", str(unexpected), "Café West")
-    with pytest.raises(ValueError, match="unsafe"):
-        adapter.remove_lab("../SPR1", "expected", str(legacy), "Café West")
-    adapter.remove_lab("SPR1", "expected", inspected["file"], "Café West")
-    assert not legacy.exists()
-    assert unexpected.exists()
+        adapter.remove_lab("../SPR1", "expected", str(site), name)
+    adapter.remove_lab("SPR1", "expected", inspected["file"], name)
+    assert not site.exists()
+
+
+def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    site = tmp_path / "West Campus.unl"
+    legacy = tmp_path / "TST1.unl"
+    site.write_text('<lab id="lab-u"><node id="1" name="Test-EC01" uuid="node-u"/></lab>')
+    legacy.write_text('<lab id="other"/>')
+
+    class FileEve(Eve):
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            return adapter.inspect(code, site_name, expected_lab_uuid)
+
+        def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
+            return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
+
+    service, _, _, mist, *_ = make(tmp_path, name="West Campus", evidence=ownership(),
+                                    eve=FileEve([]))
+    mist.site_rows[0]["name"] = "West Campus"
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == str(site)
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert not site.exists()
+    assert legacy.exists()
 
 
 def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):

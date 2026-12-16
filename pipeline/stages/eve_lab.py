@@ -244,6 +244,31 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     tokens: list[tuple[str, str]] = [tuple(pair) for pair in plan["tokens"]]  # type: ignore[misc]
     changes: list[dict[str, Any]] = []
 
+    def check_name(old_name: str, new_name: str) -> str | None:
+        # Track only source text: replacement text can itself contain a token.
+        source_parts = [old_name]
+        for token, _ in tokens:
+            if token:
+                for source in source_parts:
+                    for placeholder in re.finditer("sitename", source, re.IGNORECASE):
+                        for match in re.finditer(re.escape(token), source):
+                            if (match.start() < placeholder.end()
+                                    and placeholder.start() < match.end()
+                                    and not (match.start() <= placeholder.start()
+                                             and match.end() >= placeholder.end())):
+                                return f"source token 'sitename' remains in {new_name!r}"
+                source_parts = [part for source in source_parts
+                                for part in source.split(token)]
+        for source in source_parts:
+            for token in [old for old, _ in tokens if old]:
+                if token in source:
+                    return f"source token {token!r} remains in {new_name!r}"
+            if "sitename" in source.lower():
+                return f"source token 'sitename' remains in {new_name!r}"
+        if ctx.apply_tokens(old_name, tokens) != new_name:
+            return f"source token substitution mismatch in {new_name!r}"
+        return None
+
     # ------------------------------------------------------------- nodes
     expected = {entry["id"]: entry for entry in plan["nodes"]}
     seen_uuids: list[str] = []
@@ -257,6 +282,9 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
                 f"identity drift: unexpected node id {node_id!r} in source lab",
             )
         old_name = node.get("name") or ""
+        error = check_name(old_name, entry["new_name"])
+        if error:
+            return StageResult(STAGE, False, [], error)
         node.set("name", entry["new_name"])
         change: dict[str, Any] = {
             "node_id": node_id,
@@ -303,6 +331,9 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
             )
         old_name = network.get("name") or ""
         new_name = entry["new_name"]
+        error = check_name(old_name, new_name)
+        if error:
+            return StageResult(STAGE, False, [], error)
         if new_name != old_name:
             network.set("name", new_name)
             changes.append({
@@ -319,19 +350,6 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(STAGE, False, [], "bridge networks were added — forbidden")
     if not any("LAB-CORE" in (n.get("name") or "") for n in root.iter("network")):
         return StageResult(STAGE, False, [], "LAB-CORE network missing after transform")
-
-    for element in list(root.iter("node")) + list(root.iter("network")):
-        name = element.get("name") or ""
-        residue = name
-        for _, replacement in sorted(tokens, key=lambda t: -len(t[1])):
-            if replacement:
-                residue = residue.replace(replacement, "")
-        for token, _ in tokens:
-            if token and token in residue:
-                return StageResult(
-                    STAGE, False, [],
-                    f"source token {token!r} remains in {name!r}",
-                )
 
     if seen_uuids and len(set(seen_uuids)) != len(seen_uuids):
         return StageResult(STAGE, False, [], "regenerated uuids are not unique")
@@ -373,7 +391,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
                     ctx, io.out_dir,
                     "lab re-upload changed the vEX node id, uuid, or firstmac",
                 )
-    tmp_path = destination.with_name(f".{destination.name}.tmp-{uuid.uuid4().hex}")
+    tmp_path = destination.with_name(f".eve-lab-tmp-{uuid.uuid4().hex}")
     fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     os.close(fd)
     try:
@@ -601,6 +619,12 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         )
     remote_path = f"{LABS_DIR}/{ctx.lab_filename}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # Keep temporary and backup names within the filesystem component limit.
+    aux_base = remote_path
+    longest_suffix = f".tmp-{stamp}-{'0' * 32}"
+    if len((ctx.lab_filename + longest_suffix).encode("utf-8")) > 255:
+        digest = hashlib.sha256(ctx.lab_filename.encode("utf-8")).hexdigest()
+        aux_base = f"{LABS_DIR}/.eve-lab-{digest}.unl"
     local_id = parse_lab(local_lab).get("id")
     if not local_id:
         raise ValueError("generated lab has no id; refusing to upload")
@@ -681,12 +705,14 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                 lstatus, _ = _exec(f"test -f {shlex.quote(legacy_path)}",
                                    ok_when=lambda code: code in (0, 1))
                 if lstatus == 0:
-                    raise ValueError(
-                        f"legacy EVE lab {legacy_path} exists but "
-                        f"{remote_path} does not — refusing to upload (a "
-                        "bootable site-name lab would be missing or "
-                        "duplicated); remove/archive the legacy lab before "
-                        "building the site-name lab")
+                    _, legacy_xml = _exec(f"cat {shlex.quote(legacy_path)}")
+                    if _remote_lab_id(legacy_xml) == local_id:
+                        raise ValueError(
+                            f"legacy EVE lab {legacy_path} exists but "
+                            f"{remote_path} does not — refusing to upload (a "
+                            "bootable site-name lab would be missing or "
+                            "duplicated); remove/archive the legacy lab before "
+                            "building the site-name lab")
         if site_exists:
             _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
             remote_id = _remote_lab_id(remote_xml)
@@ -716,7 +742,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
 
         # 2 ---- backup the existing lab BEFORE any write (AC ordering)
         if site_exists:
-            backup_path = f"{remote_path}.bak-{stamp}"
+            backup_path = f"{aux_base}.bak-{stamp}"
             _exec(f"cp -p {shlex.quote(remote_path)} "
                   f"{shlex.quote(backup_path)}")
             backup = {"performed": True, "path": backup_path}
@@ -728,7 +754,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             }
 
         # 3 ---- upload to a unique tmp name, then check and publish under lock
-        tmp_path = f"{remote_path}.tmp-{stamp}-{uuid.uuid4().hex}"
+        tmp_path = f"{aux_base}.tmp-{stamp}-{uuid.uuid4().hex}"
         before = len(ledger.records)
         seq = ledger.begin(STAGE, "eve", "sftp-put", tmp_path)
         _adopt(before)
