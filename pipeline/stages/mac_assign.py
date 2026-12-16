@@ -254,8 +254,18 @@ def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
 
 
 def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    from ..http import scrub
+
+    try:
+        deployment = build_deployment(ctx, appliance)
+    except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
+            raise
+        raise ValueError(
+            f"mac_assign set phase failed for {appliance}: {scrub(exc)}"
+        ) from exc
     targets = ["mgmt0"]
-    for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
+    for mif in (deployment or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
         if name not in TARGET_SLOTS:
             raise ValueError(
@@ -730,6 +740,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # ``written`` — the SET phase's RECORDED map, carried across the
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
+        phase = "verify"
         if cold:
             _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
             _read(session, appliance, port, phase,
@@ -741,10 +752,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _read(session, appliance, port, phase,
                   prompts=[ecv_register.PROMPT_PRIV])
         else:
-            phase = "verify"
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)
-        phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
@@ -959,8 +968,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                                     [a for a in ctx.appliances if a in enrolled],
                                     required=[])
     except (ConfigMissingError, ValueError) as exc:
-        # EVE ps is optional evidence for enrolled boxes; cold boxes use
-        # their separately confirmed live node URLs.
+        if ctx.is_edge_ha and cold:
+            raise
         ports = {}
         port_fallback = (f"EVE console ports unavailable ({exc}); enrolled "
                          "identity decided from registration rows alone")

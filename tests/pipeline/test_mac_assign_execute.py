@@ -1410,6 +1410,25 @@ def test_verify_failure_names_the_box_and_phase(
     assert "verify phase" in (io.calls[1]["error"] or "")
 
 
+def test_cold_post_reboot_password_timeout_is_verify_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    reboot_index = sessions[0].index(reboot_banner(node))
+    sessions[0] = sessions[0][:reboot_index + 1] + [
+        f"{node} login:", TimeoutError("password prompt timed out")]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "reboot phase failed" not in result.summary
+    assert console.sessions[0].closed
+
+
 @pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha", "edge_ha"])
 def test_cold_deployments_use_live_url_and_canonical_gap(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1624,6 +1643,41 @@ def test_cold_invalid_targets_refuse_before_transport(
     assert not ssh.calls and not console.opens
 
 
+def test_missing_cold_source_payload_refuses_before_eve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_ctx()
+    ctx.src_deployment_ec01 = tmp_path / "missing-deployment.json"
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(eve_start, "live_lab_node_map",
+                        lambda ctx: pytest.fail("unexpected EVE API"))
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert "reference deployment missing" in result.summary
+    assert not ssh.calls and not console.opens
+
+
+def test_cold_builder_value_error_is_phase_named_and_scrubbed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_API_KEY", "sensitive-test-token")
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(eve_start, "live_lab_node_map",
+                        lambda ctx: pytest.fail("unexpected EVE API"))
+
+    def broken_builder(ctx: BuildContext, appliance: str) -> None:
+        raise ValueError("invalid payload sensitive-test-token")
+
+    monkeypatch.setattr(mac_assign, "build_deployment", broken_builder)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert "invalid payload <ORCH_API_KEY>" in result.summary
+    assert not ssh.calls and not console.opens
+
+
 def test_cold_targets_deduplicate_mgmt0_and_valid_names(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "build_deployment", lambda ctx, appliance: {
@@ -1708,6 +1762,43 @@ def test_mixed_enrolled_and_cold_discovers_only_enrolled_port(
     assert result.ok, result.summary
     assert len(ssh.calls) == 1
     assert [port for _, port in console.opens] == [51701, 51702]
+
+
+@pytest.mark.parametrize("failure", ["ssh_env", "ps"])
+@pytest.mark.parametrize("all_enrolled", [False, True])
+def test_edge_ha_discovery_failure_only_falls_back_when_all_enrolled(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        failure: str, all_enrolled: bool) -> None:
+    set_eve_env(monkeypatch)
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(eve_start, "live_lab_node_map",
+                        lambda ctx: pytest.fail("unexpected EVE API"))
+    if failure == "ssh_env":
+        monkeypatch.delenv("EVE_HOST", raising=False)
+    else:
+        monkeypatch.setattr(ecv_register, "ssh_exec",
+                            lambda command: (1, "", "ps failed"))
+    count = 2 if all_enrolled else 1
+    tree = [{"hostName": f"Spring-Taylor-EC0{i}"}
+            for i in range(1, count + 1)]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in range(1, count + 1)]
+
+    result = mac_assign.run(
+        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+
+    assert result.ok is all_enrolled
+    if all_enrolled:
+        assert "registration row hostname" in result.summary
+        assert "EVE console ports unavailable" in (
+            mac_detail(tmp_path)["console"]["port_discovery_fallback"])
+    elif failure == "ssh_env":
+        assert "config-missing" in result.summary
+    else:
+        assert "ssh command failed" in result.summary
+    assert not ssh.calls and not console.opens
 
 
 @pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha"])
