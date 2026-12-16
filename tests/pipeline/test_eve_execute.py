@@ -497,6 +497,7 @@ class FakeEve:
                  sha: str | None = None, reap_ok: bool = True,
                  remote_id: str | None = None,
                  local_lab: Path | None = None,
+                 transaction_result: dict[str, Any] | None = None,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
         self.running = running
         self.exists = exists
@@ -506,6 +507,7 @@ class FakeEve:
         self.sha = sha
         self.local_lab = local_lab
         self.fail = fail or {}
+        self.transaction_result = transaction_result
         self.connects: list[tuple[str, str, str]] = []
         self.execs: list[tuple[str, int, str]] = []
         self.puts: list[tuple[str, str]] = []
@@ -543,8 +545,19 @@ class _FakeSession:
             rest = 0 if eve.reap_ok else eve.running
             return 0, f"{pids} \n{rest}\n", ""
         if command.startswith("python3 -c "):
-            eve.published = True
-            return 0, "", ""
+            args = shlex.split(command)
+            digest = hashlib.sha256(Path(eve.puts[-1][0]).read_bytes()).hexdigest()
+            result = eve.transaction_result
+            if result is None:
+                if eve.sha is not None and eve.sha != digest:
+                    result = {"ok": False, "rolled_back": True,
+                              "error": f"sha256 readback MISMATCH for {args[-4]}: {digest} {eve.sha}"}
+                else:
+                    result = {"ok": True, "sha256": digest,
+                              "backup": ({"performed": True, "path": args[-1]}
+                                         if eve.exists else {"performed": False})}
+            eve.published = result["ok"] or result.get("recovery_needed", False)
+            return 0, json.dumps(result), ""
         if command.startswith("rm -f -- "):
             eve.published = False
             return 0, "", ""
@@ -625,8 +638,12 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
     second = tmp_path / "second.tmp"
     first.write_text('<lab id="first"/>')
     second.write_text('<lab id="second"/>')
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", eve_lab._PUBLISH_SCRIPT.replace(
+        'shutil.chown(destination, user="www-data", group="www-data")', "pass"))
     commands = [
-        shlex.split(eve_lab._publish_command(str(path), str(destination), lab_id))
+        shlex.split(eve_lab._publish_command(
+            str(path), str(destination), lab_id,
+            hashlib.sha256(path.read_bytes()).hexdigest(), str(path) + ".bak"))
         for path, lab_id in ((first, "first"), (second, "second"))
     ]
     with (tmp_path / ".site-builder-upload.lock").open("a") as lock:
@@ -640,13 +657,130 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             results = [proc.communicate(timeout=10) for proc in processes]
-    assert sorted(proc.returncode for proc in processes) == [0, 1]
-    winner = next(i for i, proc in enumerate(processes) if proc.returncode == 0)
+    assert all(proc.returncode == 0 for proc in processes)
+    outcomes = [json.loads(result[0]) for result in results]
+    winner = next(i for i, result in enumerate(outcomes) if result["ok"])
     loser = 1 - winner
-    assert "site-name collision" in results[loser][1]
+    assert "site-name collision" in outcomes[loser]["error"]
     assert destination.read_text() == ('<lab id="first"/>' if winner == 0
                                        else '<lab id="second"/>')
     assert (second if loser == 1 else first).exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_rollback_holds_lock_until_original_state_restored(tmp_path, monkeypatch, existing):
+    import fcntl
+    import time
+
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    destination, upload = tmp_path / "West.unl", tmp_path / "upload.tmp"
+    backup, marker, release = tmp_path / "backup", tmp_path / "entered", tmp_path / "release"
+    original = '<lab id="owned" name="old"/>'
+    if existing:
+        destination.write_text(original)
+    upload.write_text('<lab id="owned" name="new"/>')
+    script = eve_lab._PUBLISH_SCRIPT.replace(
+        'shutil.chown(destination, user="www-data", group="www-data")',
+        'raise OSError("forced chown failure")')
+    hook = (f"open({str(marker)!r}, 'w').close()\n"
+            f"                while not os.path.exists({str(release)!r}):\n"
+            "                    __import__('time').sleep(0.01)\n"
+            "                ")
+    script = script.replace("if (installed_identity is None", hook + "if (installed_identity is None")
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
+    cmd = shlex.split(eve_lab._publish_command(
+        str(upload), str(destination), "owned",
+        hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup)))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 5
+        while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists()
+        with (tmp_path / ".site-builder-upload.lock").open("a") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release.touch()
+            out, err = proc.communicate(timeout=5)
+            assert proc.returncode == 0, err
+            result = json.loads(out)
+            assert not result["ok"] and result["rolled_back"]
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if existing:
+            assert destination.read_text() == original
+            assert backup.read_text() == original
+        else:
+            assert not destination.exists()
+    finally:
+        release.touch()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("replacement_id", ["newer", "owned"])
+def test_rollback_refuses_replaced_destination(tmp_path, monkeypatch, existing, replacement_id):
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    destination, upload = tmp_path / "West.unl", tmp_path / "upload.tmp"
+    replacement, backup = tmp_path / "replacement", tmp_path / "backup"
+    if existing:
+        destination.write_text('<lab id="owned" name="old"/>')
+    upload.write_text('<lab id="owned" name="new"/>')
+    replacement_bytes = f'<lab id="{replacement_id}" name="newer"/>'
+    replacement.write_text(replacement_bytes)
+    injection = (f"os.replace({str(replacement)!r}, destination)\n"
+                 '        raise OSError("forced failure")')
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", eve_lab._PUBLISH_SCRIPT.replace(
+        'shutil.chown(destination, user="www-data", group="www-data")', injection))
+    command = eve_lab._publish_command(str(upload), str(destination), "owned",
+                                      hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup))
+    result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+    response = json.loads(result.stdout)
+    assert response["recovery_needed"] and not response["ok"]
+    assert "expected UUID owned" in response["error"]
+    assert destination.read_text() == replacement_bytes
+    if existing:
+        assert backup.read_text() == '<lab id="owned" name="old"/>'
+
+
+@pytest.mark.parametrize("same_uuid", [False, True])
+def test_actual_replaced_publish_writes_exact_recovery_record(tmp_path, monkeypatch, same_uuid):
+    import shutil
+
+    set_eve_env(monkeypatch, tmp_path)
+    labs = tmp_path / "labs"
+    labs.mkdir()
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(labs))
+    expected = make_ctx().identity_plan()["lab_uuid"]
+    replacement = labs / "replacement"
+    replacement.write_text(f'<lab id="{expected if same_uuid else "foreign"}" name="newer"/>')
+    replacement_bytes = replacement.read_bytes()
+    injection = (f"os.replace({str(replacement)!r}, destination)\n"
+                 '        raise OSError("forced failure")')
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", eve_lab._PUBLISH_SCRIPT.replace(
+        'shutil.chown(destination, user="www-data", group="www-data")', injection))
+
+    class LocalSession(_FakeSession):
+        def _answer(self, command):
+            if command.startswith("python3 -c "):
+                result = subprocess.run(shlex.split(command), text=True, capture_output=True)
+                return result.returncode, result.stdout, result.stderr
+            return super()._answer(command)
+
+        def sftp_put(self, local_path, remote_tmp):
+            super().sftp_put(local_path, remote_tmp)
+            shutil.copyfile(local_path, remote_tmp)
+
+    fake = FakeEve(exists=False)
+    monkeypatch.setattr(eve_lab, "ssh_connect", lambda *args: LocalSession(fake))
+    result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert not result.ok
+    recovery = execute_detail(tmp_path)
+    assert recovery["publish_recovery"] and not recovery["sha256_verified"]
+    assert recovery["lab_uuid"] == expected
+    assert json.loads((tmp_path / "out" / "identity-map.json").read_text())["lab_uuid"] == expected
+    assert (labs / LAB_FILENAME).read_bytes() == replacement_bytes
 
 
 def test_publish_refusal_is_reported_in_ledger(
@@ -683,8 +817,10 @@ def test_execute_happy_path_exact_sequence(
 
     # ---- EXACT server-command sequence (stamps normalized) -------------
     exec_cmds = [no_stamp(cmd) for cmd, _status, _out in fake.execs]
+    detail = execute_detail(tmp_path)
     publish = no_stamp(eve_lab._publish_command(
-        fake.puts[0][1], REMOTE, make_ctx().identity_plan()["lab_uuid"]))
+        fake.puts[0][1], REMOTE, make_ctx().identity_plan()["lab_uuid"],
+        local_sha(tmp_path / "out"), detail["backup"]["path"]))
     assert exec_cmds == [
         # running-check greps the STEM: running nodes carry '<stem>-<node>'
         # process names, never the .unl path (empirical EVE probe 2026-12-07)
@@ -692,16 +828,8 @@ def test_execute_happy_path_exact_sequence(
         "| grep -v grep | wc -l",
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
-        f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>",
         publish,
-        f"chown www-data:www-data {REMOTE}",
-        f"chmod 644 {REMOTE}",
-        f"sha256sum {REMOTE}",
     ]
-    # AC3 ordering: the backup cp precedes ANY upload interaction
-    cp_index = exec_cmds.index(f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>")
-    publish_index = exec_cmds.index(publish)
-    assert cp_index < publish_index
     # one SFTP interaction: the local artifact to a tmp remote name
     assert len(fake.puts) == 1
     put_local, tmp_name = fake.puts[0]
@@ -711,23 +839,18 @@ def test_execute_happy_path_exact_sequence(
 
     # ---- ledger: same record shape as the HTTP stages ------------------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 10))
+    assert [call["seq"] for call in calls] == list(range(1, 6))
     assert [call["method"] for call in calls] == [
-        "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SFTP-PUT",
-        "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SSH-EXEC",
+        "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SFTP-PUT", "SSH-EXEC",
     ]
     assert [call["status"] for call in calls] == [
-        "exit 0", "exit 0", "exit 0", "exit 0", "uploaded",
-        "exit 0", "exit 0", "exit 0", "exit 0",
+        "exit 0", "exit 0", "exit 0", "uploaded", "exit 0",
     ]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "eve_lab" for call in calls)
     assert all(call["provider"] == "eve" for call in calls)
-    assert no_stamp(calls[3]["path"]) == \
-        f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>"
 
     # ---- execute-only artifact -----------------------------------------
-    detail = execute_detail(tmp_path)
     assert detail["code"] == "SPR1"
     assert detail["dest"] == REMOTE
     assert detail["bytes"] == (tmp_path / "out" / LAB_FILENAME).stat().st_size
@@ -892,23 +1015,15 @@ def test_execute_readback_mismatch_fails(
     assert "installed lab was rolled back" in result.summary
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
     assert not (tmp_path / "out" / "identity-map.json").exists()
-    commands = [command for command, _, _ in fake.execs]
-    publish_index = next(i for i, command in enumerate(commands)
-                         if command.startswith("python3 -c "))
-    cat_index = commands.index(f"cat {REMOTE}")
-    remove_index = commands.index(f"rm -f -- {REMOTE}")
-    verify_index = commands.index(f"test -f {REMOTE}", remove_index + 1)
-    assert publish_index < cat_index < remove_index < verify_index
-    assert [command for command in commands if command.startswith("rm -f")] == [
-        f"rm -f -- {REMOTE}"]
-    assert all(call["ok"] for call in io.calls)
+    assert sum(command.startswith("python3 -c ") for command, _, _ in fake.execs) == 1
+    assert io.calls[-1]["ok"] is False
 
 
 def test_execute_first_upload_chown_failure_rolls_back_after_uuid_check(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(exists=False, fail={
-        "chown ": (1, "", "permission denied")})
+    fake = FakeEve(exists=False, transaction_result={
+        "ok": False, "rolled_back": True, "error": "permission denied"})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
 
@@ -919,13 +1034,7 @@ def test_execute_first_upload_chown_failure_rolls_back_after_uuid_check(
     assert "installed lab was rolled back" in result.summary
     assert result.artifacts == [LAB_FILENAME]
     assert fake.published is False
-    commands = [command for command, _, _ in fake.execs]
-    publish_index = next(i for i, command in enumerate(commands)
-                         if command.startswith("python3 -c "))
-    cat_index = commands.index(f"cat {REMOTE}")
-    remove_index = commands.index(f"rm -f -- {REMOTE}")
-    assert publish_index < cat_index < remove_index
-    assert not any(command.startswith("rm -f") for command in commands[:cat_index])
+    assert sum(command.startswith("python3 -c ") for command, _, _ in fake.execs) == 1
     assert not (tmp_path / "out" / "identity-map.json").exists()
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
 
@@ -935,20 +1044,16 @@ def test_execute_existing_lab_postpublish_failure_restores_backup(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         restore_fails: bool) -> None:
     set_eve_env(monkeypatch, tmp_path)
-    failures = {"chown ": (1, "", "permission denied")}
-    if restore_fails:
-        failures[f"cp -p {REMOTE}.bak-"] = (1, "", "restore failed")
-    fake = FakeEve(fail=failures)
+    fake = FakeEve(transaction_result={
+        "ok": False, "rolled_back": not restore_fails,
+        "recovery_needed": restore_fails,
+        "error": "permission denied" + ("; rollback failed: restore failed" if restore_fails else "")})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(
         make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
 
     commands = [command for command, _, _ in fake.execs]
-    backup_copies = [command for command in commands
-                     if command.startswith(f"cp -p {REMOTE}")]
-    assert len(backup_copies) == 2
-    assert backup_copies[0].startswith(f"cp -p {REMOTE} {REMOTE}.bak-")
-    assert backup_copies[1].startswith(f"cp -p {REMOTE}.bak-")
+    assert sum(command.startswith("python3 -c ") for command in commands) == 1
     assert not any(command.startswith("rm -f") for command in commands)
     assert not result.ok
     if restore_fails:
@@ -964,19 +1069,18 @@ def test_execute_existing_lab_postpublish_failure_restores_backup(
 def test_execute_first_upload_uuid_mismatch_refuses_rollback(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(
-        exists=False, remote_id="foreign-lab",
-        fail={"chown ": (1, "", "permission denied")})
+    fake = FakeEve(exists=False, transaction_result={
+        "ok": False, "recovery_needed": True,
+        "error": "rollback failed: destination UUID or identity changed"})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(
         make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
 
     assert not result.ok
-    assert "does not match this build UUID" in result.summary
+    assert "destination UUID or identity changed" in result.summary
     assert "recovery record written for lab UUID " + \
         make_ctx().identity_plan()["lab_uuid"] in result.summary
     commands = [command for command, _, _ in fake.execs]
-    assert f"cat {REMOTE}" in commands
     assert not any(command.startswith("rm -f") for command in commands)
     assert fake.published is True
     recovery = execute_detail(tmp_path)
@@ -987,10 +1091,9 @@ def test_execute_first_upload_uuid_mismatch_refuses_rollback(
 def test_execute_failed_first_upload_rollback_writes_exact_uuid_recovery(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(exists=False, fail={
-        "chown ": (1, "", "permission denied"),
-        "rm -f --": (1, "", "read-only"),
-    })
+    fake = FakeEve(exists=False, transaction_result={
+        "ok": False, "recovery_needed": True,
+        "error": "permission denied; rollback failed: read-only"})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(
         make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
@@ -1020,15 +1123,15 @@ def test_execute_readback_unreadable_output_refuses(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Loud-refusal: garbage sha256sum output never counts as verified."""
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(fail={"sha256sum": (0, "garbage\n", "")})
+    fake = FakeEve(fail={"python3 -c ": (0, "garbage\n", "")})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
 
     assert result.ok is False
-    assert result.summary.startswith("ValueError:")
-    assert "unrecognized sha256sum output" in result.summary
-    assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
+    assert result.summary.startswith("PublishRecoveryError:")
+    assert "outcome unknown" in result.summary
+    assert execute_detail(tmp_path)["sha256_verified"] is False
 
 
 # ---------------------------------------------------------- env failures
@@ -1098,22 +1201,19 @@ def test_execute_failure_at_call_n_records_prior_interactions(
     interactions recorded (running-check + test -f landed), the failed
     call marked, no upload attempted, no execute artifact."""
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(fail={"cp -p": (1, "", "Read-only file system")})
+    fake = FakeEve(transaction_result={
+        "ok": False, "error": "Read-only file system"})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "ssh command failed (exit 1)" in result.summary
-    assert "cp -p" in result.summary
     assert "Read-only file system" in result.summary
-    assert fake.puts == []            # the upload never happened
+    assert len(fake.puts) == 1
     assert fake.closed == 1
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, True, False]
-    assert calls[3]["status"] == "exit 1"
-    assert calls[3]["error"] == "Read-only file system"
+    assert [call["ok"] for call in calls] == [True, True, True, True, False]
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
     assert (tmp_path / "out" / LAB_FILENAME).exists()   # dry-run artifacts
 
@@ -1215,11 +1315,11 @@ def test_execute_build_happy_path_report(
     # 8 eve ssh interactions + the read-only verify GETs (the ecv
     # check skips: the chunk-9 manifest carries no appliance_macs;
     # -2: the VRRP reads verify no longer makes)
-    assert report["landed_calls"] == 23
+    assert report["landed_calls"] == 19
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 9 + ["verify"] * 14   # incl. the section readbacks
-    assert all(call["method"] == "GET" for call in report["calls"][9:])
+        ["eve_lab"] * 5 + ["verify"] * 14
+    assert all(call["method"] == "GET" for call in report["calls"][5:])
     stage = report["stages"][0]
     assert stage["ok"] is True
     assert stage["artifacts"] == [LAB_FILENAME, "identity-map.json",
@@ -1231,7 +1331,7 @@ def test_execute_build_happy_path_report(
     assert "15 check(s): 13 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.execs) == 8 and len(fake.puts) == 1
+    assert len(fake.execs) == 4 and len(fake.puts) == 1
     # AC8: no EVE host VALUE, no key CONTENT in the report
     report_text = json.dumps(report)
     assert EVE_ENV["EVE_HOST"] not in report_text
@@ -1248,7 +1348,7 @@ def test_execute_build_failure_skips_later_stages(
     set_eve_env(monkeypatch, tmp_path)
     for key, value in PROVIDER_ENV.items():
         monkeypatch.setenv(key, value)
-    fake = FakeEve(fail={"cp -p": (1, "", "Read-only file system")})
+    fake = FakeEve(transaction_result={"ok": False, "error": "Read-only file system"})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
 
     manifest_path = tmp_path / "manifest.json"
@@ -1265,11 +1365,11 @@ def test_execute_build_failure_skips_later_stages(
     stage = report["stages"][0]
     assert stage["ok"] is False
     assert stage["summary"].startswith("ValueError:")
-    assert report["landed_calls"] == 3
+    assert report["landed_calls"] == 4
     assert report["failed_calls"] == 1
     assert report["stages_skipped"] == STAGES_AFTER_EVE
-    assert [call["seq"] for call in report["calls"]] == [1, 2, 3, 4]
-    assert [call["ok"] for call in report["calls"]] == [True, True, True, False]
+    assert [call["seq"] for call in report["calls"]] == [1, 2, 3, 4, 5]
+    assert [call["ok"] for call in report["calls"]] == [True, True, True, True, False]
     report_text = json.dumps(report)
     assert EVE_ENV["EVE_HOST"] not in report_text
 
@@ -1343,7 +1443,6 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert "-e SPR1 -e Spring-Taylor" in reaper
     # upload path: probe(absent) -> locked publish -> perms -> sha readback
     assert any(cmd.startswith("python3 -c ") for cmd in exec_cmds)
-    assert f"sha256sum {REMOTE}" in exec_cmds
     assert len(fake.puts) == 1
     detail = execute_detail(tmp_path)
     assert detail["orphan_nodes_reaped"] == {

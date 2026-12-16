@@ -43,14 +43,9 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
   never the ``.unl`` path, so the check greps the STEM — a ``.unl``-path
   grep read 0 while a lab was live.  [Amended 2026-12-07 per Greg: skip,
   never refuse, and never overwrite.]
-- **Backup:** an existing remote lab is copied aside server-side
-  (``cp -p <SITE-NAME>.unl <SITE-NAME>.unl.bak-<UTCstamp>``) before writing; the
-  backup path rides the stage detail.
-- **Upload:** SFTP to a unique tmp name, then a locked ownership check and
-  atomic replacement, then
-  ``chown www-data:www-data`` + ``chmod 644`` (the proven install shape).
-- **Readback:** server-side ``sha256sum`` must equal the local
-  artifact's hash — mismatch is a loud stage failure, never silent.
+- **Upload:** SFTP to a unique tmp name, then one locked transaction for
+  ownership check, backup, atomic replacement, ownership/mode, SHA-256
+  readback, and any rollback. The backup path rides the stage detail.
 - Every server interaction is ledger-recorded through the shared
   :class:`~pipeline.http.CallLedger` (same record shape as the HTTP
   stages, ``provider: "eve"``, ``method: "ssh-exec"``/``"sftp-put"``);
@@ -602,21 +597,81 @@ def _remote_lab_id(xml_text: str) -> str | None:
 
 
 _PUBLISH_SCRIPT = """\
-import fcntl, os, sys, xml.etree.ElementTree as ET
-lock_path, temp_path, destination, expected_id = sys.argv[1:]
+import fcntl, hashlib, json, os, shutil, sys, tempfile, xml.etree.ElementTree as ET
+lock_path, temp_path, destination, expected_id, expected_sha, backup_path = sys.argv[1:]
+def lab_id(path):
+    root = ET.parse(path).getroot()
+    return root.get("id") if root.tag == "lab" else None
+def identity(path):
+    stat = os.stat(path)
+    return (stat.st_dev, stat.st_ino)
+def copy_preserving_owner(source, target):
+    stat = os.stat(source)
+    shutil.copy2(source, target)
+    os.chown(target, stat.st_uid, stat.st_gid)
+    shutil.copystat(source, target)
+result = {"ok": False, "recovery_needed": False, "backup": {"performed": False}}
 with open(lock_path, "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    if os.path.exists(destination):
-        root = ET.parse(destination).getroot()
-        if root.tag != "lab" or root.get("id") != expected_id:
-            sys.exit("site-name collision: destination belongs to a different lab; refusing to publish")
-    os.replace(temp_path, destination)
+    installed = False
+    installed_identity = None
+    try:
+        if os.path.exists(destination):
+            if lab_id(destination) != expected_id:
+                raise ValueError("site-name collision: destination belongs to a different lab; refusing to publish")
+            copy_preserving_owner(destination, backup_path)
+            result["backup"] = {"performed": True, "path": backup_path}
+        os.replace(temp_path, destination)
+        installed = True
+        installed_identity = identity(destination)
+        if lab_id(destination) != expected_id:
+            raise ValueError("installed lab UUID does not match expected UUID")
+        shutil.chown(destination, user="www-data", group="www-data")
+        os.chmod(destination, 0o644)
+        with open(destination, "rb") as source:
+            digest = hashlib.sha256(source.read()).hexdigest()
+        if digest != expected_sha:
+            raise ValueError("sha256 readback MISMATCH: expected %s, got %s" % (expected_sha, digest))
+        if identity(destination) != installed_identity or lab_id(destination) != expected_id:
+            raise ValueError("installed lab identity changed during publish")
+        result.update(ok=True, sha256=digest)
+    except Exception as error:
+        result["error"] = str(error)
+        if installed:
+            try:
+                if (installed_identity is None or identity(destination) != installed_identity
+                        or lab_id(destination) != expected_id):
+                    raise ValueError("rollback refused: destination UUID or identity changed; expected UUID " + expected_id)
+                if result["backup"]["performed"]:
+                    backup_id = lab_id(backup_path)
+                    if backup_id != expected_id:
+                        raise ValueError("backup UUID changed; expected UUID " + expected_id)
+                    fd, restore_path = tempfile.mkstemp(prefix=".site-builder-restore-", dir=os.path.dirname(destination))
+                    os.close(fd)
+                    try:
+                        copy_preserving_owner(backup_path, restore_path)
+                        os.replace(restore_path, destination)
+                    finally:
+                        if os.path.exists(restore_path):
+                            os.unlink(restore_path)
+                    if lab_id(destination) != expected_id:
+                        raise ValueError("restored lab UUID verification failed")
+                else:
+                    os.unlink(destination)
+                    if os.path.lexists(destination):
+                        raise ValueError("rollback failed: destination still exists")
+                result["rolled_back"] = True
+            except Exception as rollback_error:
+                result["recovery_needed"] = True
+                result["error"] += "; rollback failed: " + str(rollback_error)
+    print(json.dumps(result))
 """
 
 
-def _publish_command(tmp_path: str, remote_path: str, lab_id: str) -> str:
+def _publish_command(tmp_path: str, remote_path: str, lab_id: str,
+                     local_sha: str, backup_path: str) -> str:
     args = ("python3", "-c", _PUBLISH_SCRIPT, f"{LABS_DIR}/.site-builder-upload.lock",
-            tmp_path, remote_path, lab_id)
+            tmp_path, remote_path, lab_id, local_sha, backup_path)
     return " ".join(shlex.quote(arg) for arg in args)
 
 
@@ -624,11 +679,9 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     """Live ssh upload for this stage (issue #33 chunk 9).
 
     Call order (every step ledger-recorded, shared record shape):
-    env check -> connect -> running-check (SKIP the upload when live,
-    never overwrite a running lab) -> backup when an existing lab is
-    present -> SFTP tmp + locked ownership check and atomic replacement ->
-    ``chown www-data:www-data`` + ``chmod 644`` -> ``sha256sum`` readback
-    (mismatch refuses).
+    env check -> connect -> running-check (SKIP the upload when live) ->
+    SFTP tmp -> locked ownership check, backup, publish, permissions,
+    SHA-256 readback, and rollback on failure.
 
     Raises :class:`~pipeline.http.ConfigMissingError` (missing env, before
     any connection), or :class:`ValueError` (legible refusal / command
@@ -696,8 +749,6 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             )
         return status, out
 
-    backup: dict[str, Any]
-    published = False
     try:
         # 1 ---- running check (read-only; NOTHING may write before it)
         # Empirical evidence (2026-12-07, bare-metal EVE host, read-only
@@ -788,20 +839,9 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             # console ports (ALP1 2026-12-12) — reap, then upload normally.
             orphans = _reap_orphan_nodes(ctx, _exec, scrub)
 
-        # 2 ---- backup the existing lab BEFORE any write (AC ordering)
-        if site_exists:
-            backup_path = f"{aux_base}.bak-{stamp}"
-            _exec(f"cp -p {shlex.quote(remote_path)} "
-                  f"{shlex.quote(backup_path)}")
-            backup = {"performed": True, "path": backup_path}
-        else:
-            backup = {
-                "performed": False,
-                "skip_reason": f"no existing lab at {remote_path} — first "
-                               "upload, no backup taken",
-            }
-
-        # 3 ---- upload to a unique tmp name, then check and publish under lock
+        # Upload to a unique tmp name, then transact under the shared lock.
+        backup_path = f"{aux_base}.bak-{stamp}"
+        local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
         tmp_path = f"{aux_base}.tmp-{stamp}-{uuid.uuid4().hex}"
         before = len(ledger.records)
         seq = ledger.begin(STAGE, "eve", "sftp-put", tmp_path)
@@ -813,56 +853,33 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                           error=scrub(exc))
             raise ValueError(f"sftp upload failed: {scrub(exc)}") from exc
         ledger.finish(seq, status="uploaded", ok=True)
-        _exec(_publish_command(tmp_path, remote_path, local_id))
-        published = True
-
         try:
-            # 4 ---- install perms (EVE serves the lab as www-data, mode 644)
-            _exec(f"chown www-data:www-data {shlex.quote(remote_path)}")
-            _exec(f"chmod 644 {shlex.quote(remote_path)}")
-
-            # 5 ---- sha256 readback: mismatch is a loud failure, never silent
-            _, out = _exec(f"sha256sum {shlex.quote(remote_path)}")
-            remote_sha = _sha256_from(out)
-            local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
-            if remote_sha != local_sha:
-                raise ValueError(
-                    f"sha256 readback MISMATCH for {remote_path}: uploaded "
-                    f"{local_sha} but the server now holds {remote_sha} — the "
-                    "lab file on the EVE host is NOT what this build rendered; "
-                    "refusing to mark verified"
-                )
-        except Exception as original:
-            if not published:
-                raise
-            try:
-                if backup["performed"]:
-                    _exec(f"cp -p {shlex.quote(backup['path'])} "
-                          f"{shlex.quote(remote_path)}")
-                else:
-                    _, installed_xml = _exec(f"cat {shlex.quote(remote_path)}")
-                    installed_id = _remote_lab_id(installed_xml)
-                    if installed_id != local_id:
-                        raise ValueError(
-                            f"rollback refused: installed lab UUID "
-                            f"{installed_id!r} does not match this build "
-                            f"UUID {local_id!r}; refusing to delete {remote_path}")
-                    _exec(f"rm -f -- {shlex.quote(remote_path)}")
-                    status, _ = _exec(
-                        f"test -f {shlex.quote(remote_path)}",
-                        ok_when=lambda code: code in (0, 1))
-                    if status == 0:
-                        raise ValueError(
-                            f"rollback failed: {remote_path} is still present")
-            except Exception as rollback_error:
-                raise PublishRecoveryError(
-                    remote_path, local_id,
-                    f"{type(original).__name__}: {original}; "
-                    f"rollback failed: {rollback_error}",
-                ) from original
-            raise ValueError(
-                f"{type(original).__name__}: {original}; installed lab was "
-                f"rolled back from {remote_path}") from original
+            _, out = _exec(_publish_command(tmp_path, remote_path, local_id,
+                                            local_sha, backup_path))
+            result = json.loads(out)
+            if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
+                raise ValueError("invalid publish transaction response")
+        except (ValueError, TypeError) as exc:
+            ledger.finish(len(ledger.records), status="transaction outcome unknown",
+                          ok=False, error=scrub(str(exc))[:300])
+            raise PublishRecoveryError(remote_path, local_id,
+                                       f"publish transaction outcome unknown: {exc}") from exc
+        if not result["ok"]:
+            error = str(result.get("error") or "publish transaction failed")
+            ledger.finish(len(ledger.records), status="transaction failed",
+                          ok=False, error=scrub(error)[:300])
+            if result.get("recovery_needed"):
+                raise PublishRecoveryError(remote_path, local_id, error)
+            raise ValueError(error + ("; installed lab was rolled back"
+                                      if result.get("rolled_back") else ""))
+        if result.get("sha256") != local_sha or not isinstance(result.get("backup"), dict):
+            ledger.finish(len(ledger.records), status="transaction outcome unknown",
+                          ok=False, error="invalid successful publish transaction response")
+            raise PublishRecoveryError(remote_path, local_id,
+                                       "invalid successful publish transaction response")
+        backup = result["backup"]
+        if not backup.get("performed"):
+            backup["skip_reason"] = f"no existing lab at {remote_path} — first upload, no backup taken"
     finally:
         client.close()
 

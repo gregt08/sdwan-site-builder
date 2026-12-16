@@ -199,6 +199,12 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
     wrapper_names: dict[int, str] = {}
     target_prefixes = tuple(f"{stem}-".lower() for stem in
                             (lab_stem, *name_stems) if stem)
+    if runtime_root:
+        return [{"pid": row["pid"], "name": row["name"]}
+                for row in proc_rows
+                if row["pid"] not in excluded and
+                (row["cwd"] == runtime_root or
+                 row["cwd"].startswith(runtime_root + "/"))]
     for row in proc_rows:
         pid = row["pid"]
         if pid in excluded:
@@ -364,7 +370,7 @@ class HttpOrchAdapter:
 
 
 class SshEveAdapter:
-    """EVE teardown using exact /proc node-name matches (never pkill)."""
+    """EVE teardown using recorded runtime ownership (never pkill)."""
     LABS = "/opt/unetlab/labs/Lab"
     TMP = "/opt/unetlab/tmp/2"
 
@@ -381,32 +387,46 @@ class SshEveAdapter:
 
     def inspect(self, code: str, site_name: str | None = None,
                 expected_lab_uuid: str | None = None) -> dict[str, Any] | None:
+        return self.inspect_with_foreign(code, site_name, expected_lab_uuid)[0]
+
+    def inspect_with_foreign(self, code: str, site_name: str | None = None,
+                             expected_lab_uuid: str | None = None
+                             ) -> tuple[dict[str, Any] | None, list[str]]:
         if not _SAFE_ID.fullmatch(code):
             raise ValueError("unsafe EVE identifier")
         from defusedxml import ElementTree
 
         def parse(path: str, xml: str) -> dict[str, Any]:
             root = ElementTree.fromstring(xml)
+            if root.tag != "lab":
+                raise ValueError(f"invalid EVE lab file: {path}")
             return {"file": path, "lab_uuid": root.get("id"),
                     "nodes": [{"id": n.get("id"), "name": n.get("name"),
                                "uuid": n.get("uuid")} for n in root.iter("node")]}
 
         legacy_path = f"{self.LABS}/{code}.unl"
         site_path = _eve_lab_path(self.LABS, code, site_name)
+        if expected_lab_uuid is not None:
+            labs = []
+            for path in dict.fromkeys((site_path, legacy_path)):
+                status, out, err = self.client.exec(
+                    f"if [ -f {shlex.quote(path)} ]; then cat {shlex.quote(path)} || exit 2; "
+                    "else exit 1; fi", timeout=30)
+                if status == 1:
+                    continue
+                if status:
+                    raise RuntimeError(f"EVE command exit {status}: {scrub(err)}")
+                labs.append(parse(path, out))
+            matches = [lab for lab in labs if lab["lab_uuid"] == expected_lab_uuid]
+            foreign = [lab["file"] for lab in labs if lab["lab_uuid"] != expected_lab_uuid]
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous EVE labs: multiple files match {expected_lab_uuid}")
+            return (matches[0] if matches else None, foreign)
         if site_path != legacy_path:
             status, _, err = self.client.exec(
                 f"test -f {shlex.quote(site_path)} && test -f {shlex.quote(legacy_path)}",
                 timeout=30)
             if status == 0:
-                labs = [parse(path, self._exec(f"cat {shlex.quote(path)}"))
-                        for path in (site_path, legacy_path)]
-                if expected_lab_uuid is not None:
-                    matches = [lab for lab in labs
-                               if lab["lab_uuid"] == expected_lab_uuid]
-                    if len(matches) == 1:
-                        return matches[0]
-                    if not matches:
-                        return None
                 raise ValueError(
                     f"ambiguous EVE labs: both {site_path} and {legacy_path} "
                     "exist; resolve (archive/remove one) before decommissioning")
@@ -419,15 +439,12 @@ class SshEveAdapter:
         )
         status, out, err = self.client.exec(command, timeout=30)
         if status == 1:
-            return None
+            return None, []
         if status:
             raise RuntimeError(f"EVE command exit {status}: {scrub(err)}")
         path, _, xml = out.partition("\n")
         lab = parse(path, xml)
-        if (expected_lab_uuid is not None
-                and lab["lab_uuid"] != expected_lab_uuid):
-            return None
-        return lab
+        return lab, []
 
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "") -> list[dict[str, Any]]:
@@ -436,7 +453,7 @@ class SshEveAdapter:
                 (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
             raise ValueError("unsafe EVE lab identity")
         cwd_read = ("cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; "
-                    "cwd=${cwd% (deleted)}; ") if lab_uuid else "cwd=; "
+                    "case \"$cwd\" in *' (deleted)') cwd=;; esac; ") if lab_uuid else "cwd=; "
         script = (
             "printf 'SELF\\t%s\\n' \"$$\"; for d in /proc/[0-9]*; do "
             "pid=${d#/proc/}; ppid=$(awk '/^PPid:/{print $2}' \"$d/status\" 2>/dev/null) || continue; "
@@ -506,18 +523,21 @@ class SshEveAdapter:
         if lab_file not in (site_path, legacy_path):
             raise ValueError("unsafe or unexpected inspected EVE lab path")
         script = (
-            "import os, sys, xml.etree.ElementTree as ET\n"
-            "path, expected = sys.argv[1:]\n"
-            "try:\n"
-            "    root = ET.parse(path).getroot()\n"
-            "except FileNotFoundError:\n"
-            "    sys.exit(0)\n"
-            "if root.get('id') != expected:\n"
-            "    sys.exit('EVE lab UUID changed; refusing removal')\n"
-            "os.unlink(path)\n"
+            "import fcntl, os, sys, xml.etree.ElementTree as ET\n"
+            "path, expected, lock_path = sys.argv[1:]\n"
+            "with open(lock_path, 'a') as lock:\n"
+            "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "    try:\n"
+            "        root = ET.parse(path).getroot()\n"
+            "    except FileNotFoundError:\n"
+            "        sys.exit(0)\n"
+            "    if root.tag != 'lab' or root.get('id') != expected:\n"
+            "        sys.exit('EVE lab UUID changed; refusing removal')\n"
+            "    os.unlink(path)\n"
         )
         command = (f"python3 -c {shlex.quote(script)} "
-                   f"{shlex.quote(lab_file)} {shlex.quote(lab_uuid)}")
+                   f"{shlex.quote(lab_file)} {shlex.quote(lab_uuid)} "
+                   f"{shlex.quote(f'{self.LABS}/.site-builder-upload.lock')}")
         return self._exec(command)
 
     def remove_runtime(self, lab_uuid: str) -> Any:
@@ -1355,8 +1375,15 @@ class DecommissionService:
         prefixes = self._site_tag_prefixes(code, manifest)
         # Live reads only; preview never invokes a mutating adapter method.
         ev_eve = evidence.get("eve") or {}
-        live_eve = read("eve", code, self.adapters.eve.inspect, code, name,
-                        ev_eve.get("lab_uuid"))
+        inspect_details = getattr(self.adapters.eve, "inspect_with_foreign", None)
+        foreign_eve: list[str] = []
+        if inspect_details and ev_eve.get("lab_uuid"):
+            details = read("eve", code, inspect_details, code, name,
+                           ev_eve["lab_uuid"])
+            live_eve, foreign_eve = details if details is not None else (None, [])
+        else:
+            live_eve = read("eve", code, self.adapters.eve.inspect, code, name,
+                            ev_eve.get("lab_uuid"))
         eve_absence = None
         eve_absence_readback = None
         if "eve" in unreadable:
@@ -1655,7 +1682,8 @@ class DecommissionService:
             "code": code, "site_name": name, "generated_at": utcnow(),
             "expires_in_seconds": PREVIEW_TTL_SECONDS,
             "planes": {
-                "eve": {"lab_file": (live_eve or {}).get("file", _eve_lab_path(SshEveAdapter.LABS, code, name)),
+                "eve": {"lab_file": (live_eve or {}).get("file"),
+                        "foreign_lab_files": foreign_eve,
                         "lab_uuid": ev_eve.get("lab_uuid"),
                         "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
                         "present": live_eve is not None,
@@ -1968,7 +1996,7 @@ class DecommissionService:
             name_stem = str(preview.get("site_name") or "")
             if target.get("absence") == ABSENT_VERIFIED:
                 live = self._call(job, plane, "reverify-lab-absence-before-write",
-                                  self.adapters.eve.inspect, code, name_stem, lab_uuid)
+                                  self.adapters.eve.inspect, code, name_stem, None)
                 survivors = self._call(job, plane,
                     "reverify-process-absence-before-write",
                     self.adapters.eve.process_survivors, code, "", name_stem)
@@ -2000,14 +2028,37 @@ class DecommissionService:
             state["processes_before"] = survivors
             state["process_count_before"] = len(survivors)
             state["before_count"] += len(survivors)
+            unconfirmed = []
             for row in survivors:
+                try:
+                    fresh = self._call(job, plane, "recheck-process-ownership",
+                                       self.adapters.eve.process_survivors,
+                                       process_stem, lab_uuid, process_name)
+                except Exception as exc:
+                    unconfirmed.append({**row, "reason": scrub(str(exc))})
+                    continue
+                if not any(r.get("pid") == row["pid"] for r in fresh):
+                    unconfirmed.append({**row, "reason": "ownership no longer confirmed"})
+                    continue
                 self._call(job, plane, "stop-node-process",
                            self.adapters.eve.stop_node_process, int(row["pid"]))
-            after_stop = self._call(job, plane, "read-process-survivors-after-stop",
-                                    self.adapters.eve.process_survivors, process_stem, lab_uuid,
-                                    process_name)
+            state["ownership_unconfirmed"] = unconfirmed
+            try:
+                after_stop = self._call(job, plane, "read-process-survivors-after-stop",
+                                        self.adapters.eve.process_survivors, process_stem, lab_uuid,
+                                        process_name)
+            except Exception:
+                state["verification_readback"] = {
+                    "processes": "unreadable", "ownership_unconfirmed": unconfirmed,
+                }
+                raise
             state["processes_after"] = after_stop
             state["process_count_after"] = len(after_stop)
+            if unconfirmed:
+                state["verification_readback"] = {
+                    "processes": after_stop, "ownership_unconfirmed": unconfirmed,
+                }
+                raise RuntimeError("EVE process ownership could not be confirmed before signaling")
             if after_stop:
                 raise RuntimeError("EVE qemu processes still alive after TERM/KILL: " +
                                    ", ".join(str(r.get("name") or r.get("pid"))
@@ -2347,9 +2398,16 @@ class DecommissionService:
         target, code = job["preview"]["planes"][plane], job["code"]
         if plane == "eve":
             lab_uuid = str(target.get("lab_uuid") or "")
-            live = self._call(job, plane, "verify-lab-absent",
-                              self.adapters.eve.inspect, code,
-                              str(job["preview"].get("site_name") or ""), lab_uuid)
+            name = str(job["preview"].get("site_name") or "")
+            inspect_details = getattr(self.adapters.eve, "inspect_with_foreign", None)
+            foreign_files: list[str] = []
+            if inspect_details and lab_uuid:
+                live, foreign_files = self._call(
+                    job, plane, "verify-lab-absent", inspect_details,
+                    code, name, lab_uuid)
+            else:
+                live = self._call(job, plane, "verify-lab-absent",
+                                  self.adapters.eve.inspect, code, name, lab_uuid or None)
             lab_absent = (live is None or (
                 target.get("absence") != ABSENT_VERIFIED
                 and live.get("file") != target.get("lab_file")
@@ -2383,6 +2441,7 @@ class DecommissionService:
             job["planes"][plane]["verification_readback"] = {
                 "lab_absent": lab_absent, "processes": survivors,
                 "runtime_absent": runtime_absent, "mounts": mounts,
+                "foreign_lab_files": foreign_files,
             }
         elif plane == "mist":
             site_id, macs = str(target["site"].get("id") or ""), set(target["macs"])
