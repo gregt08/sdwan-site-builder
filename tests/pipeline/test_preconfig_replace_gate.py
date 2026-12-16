@@ -483,8 +483,11 @@ def test_undecodable_skipped_row_with_failed_apply_is_not_reapplied(
     fake = FakeTransport().add(ok(GROUP_TREE), ok([ec01, ec02]))
     result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
 
-    assert result.ok, result.summary
+    # refusing silently would let the build proceed without proving the
+    # requested DNS/failover settings were staged -> fail loudly instead
+    assert result.ok is False
+    assert "no decodable configData" in result.summary
+    assert "Remove that row" in result.summary
     assert [(call["method"], call["url"]) for call in fake.seen] == [
         ("GET", GROUP_URL), ("GET", LIST_URL),
     ]
-    assert detail_of(tmp_path)["applies"] == []

@@ -485,8 +485,14 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
                     and prior_instances
                     and prior_manifest.get("interfaces")
                     == manifest.get("interfaces")):
-                # interface mode, rows unchanged -> keep the saved instances
-                manifest["vrrp"] = prior_vrrp
+                # interface mode, rows unchanged -> keep the saved
+                # instances, but honour the priorities the form submitted
+                merged_vrrp = dict(prior_vrrp)
+                merged_vrrp["ec01_priority"] = manifest["vrrp"].get(
+                    "ec01_priority")
+                merged_vrrp["ec02_priority"] = manifest["vrrp"].get(
+                    "ec02_priority")
+                manifest["vrrp"] = merged_vrrp
             else:
                 # legacy mode: adopt a saved custom group id when the form
                 # did not send one (it falls back to the VLAN-derived id)

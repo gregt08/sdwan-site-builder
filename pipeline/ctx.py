@@ -87,6 +87,10 @@ def lan_dhcp_dns(manifest: Mapping[str, Any]) -> list[str]:
     raw = config.get("dns")
     if isinstance(raw, str):
         raw = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        raw = list(raw)
+    else:
+        raw = None          # malformed direct manifest -> site standard
     return [str(addr) for addr in (raw or LAN_DNS)]
 
 #: Mist API surface (org id is not a secret; the token never lands in files).

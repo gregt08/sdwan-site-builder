@@ -628,17 +628,24 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     # instance naming another VLAN/interface is ignored (an instance with
     # neither key is a bare "LAN VIP" and matches).  Falling back to a
     # foreign VIP would hand out a gateway on a different segment.
-    chosen = next(
-        (inst for inst in lan_instances
-         if str(inst.get("vlan") or "") == str(dhcp_vlan)
-         or str(inst.get("interface") or "") == iface_name
-         or (not inst.get("vlan") and not inst.get("interface"))),
-        None)
+    # An instance naming an interface must be ON that interface; else one
+    # naming a VLAN must be on the DHCP VLAN; a bare "LAN VIP" matches.
+    def _matches(inst: dict[str, Any]) -> bool:
+        interface = inst.get("interface")
+        if interface:
+            return str(interface) == iface_name
+        vlan = inst.get("vlan")
+        if vlan not in (None, ""):
+            return str(vlan) == str(dhcp_vlan)
+        return True
+
+    chosen = next((inst for inst in lan_instances if _matches(inst)), None)
     lan_vip_ip = str(chosen["vip"]) if chosen else ""
     gateway = lan_vip_ip or own_ip
     # DHCP failover requires a shared LAN VIP so both peers advertise the
-    # same router.  Edge HA defaults ON (opt out with ha_failover: false);
-    # traditional HA is EC01-only unless ha_failover: true opts in.
+    # same router.  Both HA types default ON (Greg 2026-12-16: traditional
+    # HA shares the pool with failover configured); `ha_failover: false`
+    # opts out and leaves EC01 as the only server.
     failover_opt = cfg.get("ha_failover")
     failover_wanted = ((ctx.is_edge_ha or ctx.is_traditional_ha)
                        and failover_opt is not False)
@@ -1355,6 +1362,22 @@ def _execute(ctx: BuildContext, io: StageIO,
         or (entry.get("content_verified") is True
             and _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id"))))
     ]
+    unreadable_failed = [
+        entry for entry in entries
+        if entry.get("content_verified") is False
+        and _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id")))
+    ]
+    if unreadable_failed:
+        names = ", ".join(
+            f"{entry['appliance']} ({entry['name']}, row "
+            f"{entry.get('preconfig_id')})" for entry in unreadable_failed)
+        raise ValueError(
+            f"staged preconfig for {names} carries no decodable configData "
+            "and its recorded apply FAILED — refusing to continue: the "
+            "pending DNS/failover settings cannot be proven staged or "
+            "applied.  Remove that row in the orchestrator so it can be "
+            "re-staged clean."
+        )
     awaiting_apply = [
         entry for entry in entries
         if entry["action"] == "skipped"

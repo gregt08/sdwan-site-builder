@@ -1141,3 +1141,10 @@ def test_wan_only_vrrp_has_no_dhcp_failover(deployment) -> None:
     assert "dhcpHA" not in entry
     peer = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
     assert "dhcpInfo" not in peer["deploymentInfo"]
+
+
+def test_malformed_direct_manifest_dns_falls_back_to_the_site_standard() -> None:
+    from pipeline.ctx import LAN_DNS, lan_dhcp_dns
+
+    assert lan_dhcp_dns({"lan_dhcp": {"dns": 12345}}) == LAN_DNS
+    assert lan_dhcp_dns({"lan_dhcp": {"dns": None}}) == LAN_DNS

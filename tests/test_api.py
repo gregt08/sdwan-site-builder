@@ -1198,4 +1198,6 @@ def test_explicit_vrrp_instances_survive_an_interface_mode_edit(
     assert stored["vrrp"]["instances"] == [
         {"side": "lan", "vlan": 40, "vip": "192.168.40.1", "group": 77}
     ]
-    assert stored["vrrp"]["ec01_priority"] == 180
+    # the submitted priorities win: only the saved INSTANCES are preserved
+    assert stored["vrrp"]["ec01_priority"] == 200
+    assert stored["vrrp"]["ec02_priority"] == 128
