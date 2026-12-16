@@ -614,12 +614,20 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
     # IP — clients must be handed the VIP, not one member's own address,
     # otherwise a failover takes the default gateway with it.
-    gateway = own_ip
-    for inst in (ctx.manifest.get("vrrp") or {}).get("instances") or []:
-        if isinstance(inst, dict) and str(inst.get("side") or "lan").lower() == "lan":
-            if inst.get("vip"):
-                gateway = str(inst["vip"])
-                break
+    iface_name = str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}")
+    lan_instances = [
+        inst for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or [])
+        if isinstance(inst, dict)
+        and str(inst.get("side") or "lan").lower() == "lan"
+        and inst.get("vip")
+    ]
+    chosen = next(
+        (inst for inst in lan_instances
+         if str(inst.get("vlan") or "") == str(ctx.lan_vlan)
+         or str(inst.get("interface") or "") == iface_name),
+        lan_instances[0] if lan_instances else None)
+    lan_vip_ip = str(chosen["vip"]) if chosen else ""
+    gateway = lan_vip_ip or own_ip
     # DHCP failover requires a shared LAN VIP so both peers advertise the
     # same router.  Edge HA defaults ON (opt out with ha_failover: false);
     # traditional HA is EC01-only unless ha_failover: true opts in.
@@ -630,8 +638,12 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
         failover_wanted = failover_opt is True
     else:
         failover_wanted = False
+    # The VIP must be a THIRD address: a VIP equal to a peer's own LAN IP
+    # (validation allows it) would give one peer no role and the other a
+    # secondary with no primary.
+    peer_ips = {ctx.ec01_ip, ctx.ec02_ip or ""}
     role: str | None = None
-    if failover_wanted and gateway != own_ip:
+    if failover_wanted and lan_vip_ip and lan_vip_ip not in peer_ips:
         role = "primary" if appliance == "ec01" else "secondary"
     if appliance == "ec02" and role is None:
         # No failover pair: EC01 is the only DHCP server (a second
@@ -1236,6 +1248,10 @@ def _execute(ctx: BuildContext, io: StageIO,
             )
         elif stale is not None:
             entry["action"] = "skipped"
+            # Only a row whose staged YAML was READ and matched the render
+            # may be re-applied later: an undecodable row is never applied
+            # (it might carry stale settings).
+            entry["content_verified"] = stale_yaml is not None
             # the row's id rides the entry so the apply-health gate can
             # read the row's recorded apply result ([live 2026-12-10]
             # a skipped row can still carry a FAILED apply the
@@ -1337,6 +1353,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     awaiting_apply = [
         entry for entry in entries
         if entry["action"] == "skipped"
+        and entry.get("content_verified") is True
         and entry.get("preconfig_id") in rows_by_id
         and not rows_by_id[entry["preconfig_id"]].get("result")
     ]

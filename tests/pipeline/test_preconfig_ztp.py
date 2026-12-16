@@ -1069,6 +1069,41 @@ def test_lan_dhcp_dns_override_and_failover_opt_out(deployment) -> None:
     assert "dhcpInfo" not in peer["deploymentInfo"]
 
 
+def test_lan_vip_equal_to_a_peer_address_disables_failover() -> None:
+    """A VIP that IS EC01's own LAN address (validation allows it) would
+    leave EC02 a secondary with no primary — render no failover at all."""
+    base = make_ctx("edge_ha")
+    ctx = make_ctx("edge_ha", vrrp={"instances": [
+        {"side": "lan", "vlan": base.lan_vlan, "vip": base.ec01_ip},
+        {"side": "wan", "vlan": 92, "vip": "203.0.113.1"},
+    ]})
+    entry = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))[
+        "deploymentInfo"]["dhcpInfo"][0]
+    assert entry["gatewayIpAddress"] == base.ec01_ip
+    assert "dhcpHA" not in entry
+    peer = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpInfo" not in peer["deploymentInfo"]
+
+
+def test_lan_vip_is_matched_to_the_dhcp_vlan() -> None:
+    base = make_ctx("edge_ha")
+    ctx = make_ctx("edge_ha", vrrp={"instances": [
+        {"side": "lan", "vlan": base.lan_vlan + 7, "vip": "10.99.99.1"},
+        {"side": "lan", "vlan": base.lan_vlan, "vip": base.gateway_ip
+         if hasattr(base, "gateway_ip") else "192.168.228.1"},
+    ]})
+    entry = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))[
+        "deploymentInfo"]["dhcpInfo"][0]
+    assert entry["gatewayIpAddress"] != "10.99.99.1"
+
+
+def test_lan_dhcp_dns_accepts_a_comma_string_manifest_value() -> None:
+    from pipeline.ctx import lan_dhcp_dns
+
+    manifest = {"lan_dhcp": {"dns": "192.0.2.9, 192.0.2.8"}}
+    assert lan_dhcp_dns(manifest) == ["192.0.2.9", "192.0.2.8"]
+
+
 def test_standalone_lan_dhcp_has_no_failover_role() -> None:
     ctx = make_ctx("standalone")
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))

@@ -172,7 +172,6 @@ def test_execute_no_blind_delete_without_decodable_configdata(
         ok(GROUP_TREE),
         ok([staged_row(ctx, "ec01", 71, None),
             staged_row(ctx, "ec02", 72, None)]),
-        ok([]),
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -180,10 +179,8 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     assert result.ok, result.summary
     assert fake.outcomes == []
     dispatch = [(call["method"], call["url"]) for call in fake.seen]
-    assert dispatch == [
-        ("GET", GROUP_URL), ("GET", LIST_URL),
-        ("GET", ORCH_BASE + "/appliance/approved"),
-    ]
+    # an undecodable row is never re-applied: no approved read at all
+    assert dispatch == [("GET", GROUP_URL), ("GET", LIST_URL)]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
     assert "no configData to diff" in detail["appliances"][0]["reason"]
@@ -449,3 +446,26 @@ def test_identical_unapplied_row_applies_only_after_discovery(tmp_path, discover
     assert detail["appliances"][0]["action"] == "skipped"
     assert [apply["healthy"] for apply in detail["applies"]] == (
         [True] if discovered else [])
+
+
+def test_undecodable_skipped_row_is_never_reapplied_even_when_discovered(
+        tmp_path: Path) -> None:
+    """Apply recovery only touches a skipped row whose staged YAML was
+    read and matched the render — an unreadable row might carry stale
+    settings and must not be pushed to a discovered box."""
+    ctx = make_ctx()
+    ec01 = staged_row(ctx, "ec01", 71, None)
+    ec01["result"] = []
+    ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok([ec01, ec02]),
+    )
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL), ("GET", LIST_URL),
+    ]
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0].get("content_verified") is False
+    assert detail["applies"] == []

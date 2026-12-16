@@ -447,12 +447,12 @@ def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
     assert detail["appliances"] == [
         {"appliance": "ec01", "name": "Spring-Taylor-EC01",
          "tag": "SPR1-EC01", "action": "skipped",
-         "preconfig_id": 71,
+         "preconfig_id": 71, "content_verified": False,
          "reason": "preconfig with the same name exists (list-gate; row "
                    "carries no configData to diff)"},
         {"appliance": "ec02", "name": "Spring-Taylor-EC02",
          "tag": "SPR1-EC02", "action": "skipped",
-         "preconfig_id": 72,
+         "preconfig_id": 72, "content_verified": False,
          "reason": "preconfig with the same name exists (list-gate; row "
                    "carries no configData to diff)"},
     ]

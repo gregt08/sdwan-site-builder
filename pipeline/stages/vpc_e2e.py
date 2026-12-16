@@ -529,6 +529,10 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
             if output is not None:
                 servers, line = parse_dns(output)
                 dns_evidence.update({"servers": servers, "line": line})
+                if line is None:
+                    # unrecognized console format: keep the raw text so the
+                    # artifact shows what the box actually printed
+                    dns_evidence["show_ip_output"] = output[:2000]
                 if servers != dhcp["dns"]:
                     dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
                                         f"observed {servers!r}")

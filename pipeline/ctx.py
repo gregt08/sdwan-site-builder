@@ -80,8 +80,14 @@ LAN_DNS: list[str] = ["192.168.254.2", "192.168.254.1"]
 
 
 def lan_dhcp_dns(manifest: Mapping[str, Any]) -> list[str]:
+    """DNS servers for the LAN DHCP scope: manifest override or the site
+    standard.  A comma-separated string is accepted and split — iterating a
+    bare string would yield single characters."""
     config = manifest.get("lan_dhcp") or {}
-    return [str(addr) for addr in (config.get("dns") or LAN_DNS)]
+    raw = config.get("dns")
+    if isinstance(raw, str):
+        raw = [part.strip() for part in raw.split(",") if part.strip()]
+    return [str(addr) for addr in (raw or LAN_DNS)]
 
 #: Mist API surface (org id is not a secret; the token never lands in files).
 MIST_BASE: str = "https://api.mistsys.com/api/v1"
