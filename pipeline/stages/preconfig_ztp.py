@@ -587,15 +587,15 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
 
     DHCP placement on an HA pair (Greg/Morpheus 2026-12-16):
 
-    * Edge HA  — both peers serve the pool as a mirrored ``dhcpHA`` pair
-      (EC01 primary, EC02 secondary) when a shared LAN VIP exists.  An
-      explicit ``ha_failover: false`` opts out.
-    * Traditional HA — EC01 is the ONLY DHCP server; EC02 renders no
-      ``dhcpInfo`` at all.  Two uncoordinated servers on one pool hand
-      out duplicate addresses, and synchronized failover is a separate
-      design decision: opt in with ``ha_failover: true`` (then the
-      mirrored ``dhcpHA`` pair is rendered exactly as for Edge HA, and
-      needs the same shared LAN VIP).
+    * Any HA pair (Edge HA or traditional HA) — both peers serve the
+      SAME pool as a mirrored ``dhcpHA`` failover pair (EC01 primary,
+      EC02 secondary, reciprocal peer addresses, one shared
+      foRelationshipName) when an eligible shared LAN VIP exists.
+      [Greg 2026-12-16: "a traditional HA build should still share DHCP
+      ranges, the important part is DHCP failover is still configured."]
+    * ``ha_failover: false`` opts out: EC01 is then the only DHCP
+      server and EC02 renders no ``dhcpInfo`` (two uncoordinated
+      servers on one pool would hand out duplicate leases).
     * A failover pair also requires a shared LAN VIP — without one the
       two servers would advertise different default routers.
     """
@@ -640,12 +640,8 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     # same router.  Edge HA defaults ON (opt out with ha_failover: false);
     # traditional HA is EC01-only unless ha_failover: true opts in.
     failover_opt = cfg.get("ha_failover")
-    if ctx.is_edge_ha:
-        failover_wanted = failover_opt is not False
-    elif ctx.is_traditional_ha:
-        failover_wanted = failover_opt is True
-    else:
-        failover_wanted = False
+    failover_wanted = ((ctx.is_edge_ha or ctx.is_traditional_ha)
+                       and failover_opt is not False)
     # The VIP must be a THIRD address: a VIP equal to a peer's own LAN IP
     # (validation allows it) would give one peer no role and the other a
     # secondary with no primary.

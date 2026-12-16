@@ -1023,22 +1023,30 @@ def test_edge_ha_default_lan_dhcp_dns_and_mirrored_failover() -> None:
     assert first["foRelationshipName"] == second["foRelationshipName"]
 
 
-def test_traditional_ha_default_is_ec01_only_dhcp() -> None:
-    """Traditional HA: EC01 serves the pool, EC02 renders no DHCP at all
-    (two uncoordinated servers would hand out duplicate leases)."""
+def test_traditional_ha_shares_the_pool_with_mirrored_dhcp_failover() -> None:
+    """Traditional HA: both peers serve the SAME pool with a mirrored
+    dhcpHA failover pair (EC01 primary, EC02 secondary), same as Edge HA."""
     from pipeline.ctx import LAN_DNS
 
     ctx = make_ctx("traditional_ha",
                    vrrp=make_ctx("edge_ha").manifest["vrrp"])
-    primary = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
-    entry = primary["deploymentInfo"]["dhcpInfo"][0]
-    assert entry["dnsServers"] == LAN_DNS
-    assert entry["gatewayIpAddress"] == next(
+    primary, secondary = [
+        yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        ["deploymentInfo"]["dhcpInfo"][0]
+        for appliance in ("ec01", "ec02")
+    ]
+    assert primary["startIpAddress"] == secondary["startIpAddress"]
+    assert primary["endIpAddress"] == secondary["endIpAddress"]
+    assert primary["gatewayIpAddress"] == secondary["gatewayIpAddress"] == next(
         inst["vip"] for inst in ctx.manifest["vrrp"]["instances"]
         if inst.get("side") == "lan")
-    assert "dhcpHA" not in entry
-    secondary = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
-    assert "dhcpInfo" not in secondary["deploymentInfo"]
+    assert primary["dnsServers"] == secondary["dnsServers"] == LAN_DNS
+    assert primary["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert secondary["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    assert primary["dhcpHA"]["ipAddress"] == secondary["dhcpHA"]["peerIpAddress"]
+    assert secondary["dhcpHA"]["ipAddress"] == primary["dhcpHA"]["peerIpAddress"]
+    assert (primary["dhcpHA"]["foRelationshipName"]
+            == secondary["dhcpHA"]["foRelationshipName"])
 
 
 def test_traditional_ha_failover_opt_in_renders_mirrored_pair() -> None:
