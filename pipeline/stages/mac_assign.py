@@ -89,6 +89,7 @@ import time
 from typing import Any
 
 from ..ctx import Appliance, BuildContext
+from ..eve_xml import parse_lab
 from . import StageIO, StageResult
 from . import ecv_register
 from . import orch_group
@@ -107,7 +108,7 @@ from .ecv_register import (
     _console_login,
     _console_tail,
 )
-from .eve_start import _NAME_RE
+from .eve_start import _resolve_targets
 from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
@@ -246,17 +247,11 @@ def _target_candidates(ctx: BuildContext, appliance: Appliance) -> list[str]:
     names: list[str] = []
     for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
-        if name and name not in names:
+        if name not in names:
             names.append(name)
 
-    if not ctx.manifest.get("interfaces"):
-        # Preserve the physical slot order for the established legacy
-        # deployment shapes, regardless of how modeIfs happens to be emitted.
-        names = (["lan0", "wan0", "wan1"] if ctx.is_edge_ha
-                 else ["lan0", "wan0"])
-    else:
-        fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
-        names.sort(key=lambda name: fixed.get(name, len(fixed) + 1))
+    fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
+    names.sort(key=lambda name: fixed.get(name, len(fixed) + 1))
     return ["mgmt0", *names]
 
 
@@ -277,23 +272,21 @@ def _target_slots(names: list[str]) -> dict[str, int]:
 def _target_pool_slots(ctx: BuildContext,
                        targets: list[str]) -> dict[str, int]:
     """Return each target's physical eth slot without compacting gaps."""
-    if not ctx.manifest.get("interfaces"):
-        return {target: index for index, target in enumerate(targets)}
     return _target_slots(targets)
 
 
 def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
     """Targets mapped positionally onto the four physical eth slots."""
     targets = _target_candidates(ctx, appliance)
-    if ctx.manifest.get("interfaces"):
-        unsupported = sorted(set(targets[1:]) - {"lan0", "wan0", "wan1"})
-        if unsupported:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: site "
-                f"{ctx.name!r} has unsupported interface name(s) "
-                f"[{', '.join(unsupported)}]; supported set is "
-                "{lan0, wan0, wan1}"
-            )
+    unsupported = sorted(set(targets[1:]) - {"lan0", "wan0", "wan1"})
+    if unsupported:
+        raise ValueError(
+            f"mac_assign set phase failed for {appliance}: site "
+            f"{ctx.name!r} has unsupported interface name(s) "
+            f"[{', '.join(name or '<empty>' for name in unsupported)}]; "
+            "supported set is "
+            "{lan0, wan0, wan1}"
+        )
     if len(targets) > len(POOL_IFS):
         requested = ", ".join(targets)
         raise ValueError(
@@ -732,30 +725,37 @@ def _resolve_lab_node_names(
             "(the site lab identity plan is unavailable)"
         )
 
+    source_nodes = list(parse_lab(ctx.source_lab).iter("node"))
+    templates: dict[str, str] = {}
+    for node in source_nodes:
+        node_id = node.get("id")
+        if not node_id or node_id in templates:
+            raise ValueError(
+                f"mac_assign set phase failed for {', '.join(appliances)}: "
+                f"site {ctx.code}.unl has missing or duplicate node IDs; "
+                "refusing to guess a console"
+            )
+        templates[node_id] = node.get("template") or ""
+    node_map = {
+        str(index): {
+            "name": entry.get("new_name"),
+            "template": templates.get(str(entry.get("id") or ""), ""),
+            "entry": entry,
+        }
+        for index, entry in enumerate(entries) if isinstance(entry, dict)
+    }
     resolved: dict[Appliance, tuple[str, str]] = {}
     for appliance in appliances:
-        pattern = _NAME_RE.get(appliance)
-        matches = [
-            entry
-            for entry in entries
-            if isinstance(entry, dict)
-            and pattern is not None
-            and pattern.search(str(entry.get("new_name") or ""))
-        ]
-        if len(matches) != 1:
-            candidates = sorted({
-                str(entry.get("new_name") or "") for entry in matches
-                if str(entry.get("new_name") or "")
-            })
+        try:
+            entry = _resolve_targets(node_map, [appliance])[appliance]["entry"]
+        except ValueError as exc:
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: cannot "
                 f"resolve exactly one node name/UUID from site "
-                f"{ctx.code}.unl (candidates: "
-                f"{', '.join(candidates) or 'none'}); refusing to guess "
-                "a console"
-            )
-        name = str(matches[0].get("new_name") or "")
-        node_uuid = str(matches[0].get("new_uuid") or "")
+                f"{ctx.code}.unl ({exc}); refusing to guess a console"
+            ) from exc
+        name = str(entry.get("new_name") or "")
+        node_uuid = str(entry.get("new_uuid") or "")
         if not name or not node_uuid:
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: exact node "
@@ -819,10 +819,10 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         name_match = _PS_NODE_RE.search(line)
         uuid_match = _PS_UUID_RE.search(line)
         port_match = _PORT_RE.search(line)
-        if not name_match or not uuid_match or not port_match:
+        if not port_match:
             continue
-        identity = (name_match.group(1).casefold(),
-                    uuid_match.group(1).casefold())
+        identity = (name_match.group(1).casefold() if name_match else "",
+                    uuid_match.group(1).casefold() if uuid_match else "")
         port = int(port_match.group(1))
         port_claims.setdefault(port, set()).add(identity)
         appliance = by_identity.get(identity)

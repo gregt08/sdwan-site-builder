@@ -1752,6 +1752,74 @@ def test_discovery_rejects_foreign_claim_on_exact_node_port(
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
+def test_discovery_rejects_uuidless_claim_before_console_use(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    node_name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[(node_name, node_uuid, 51701)])
+
+    def ps_with_uuidless_claim(command: str, *,
+                               timeout: float = 90.0) -> tuple[int, str, str]:
+        status, out, err = ssh(command, timeout=timeout)
+        return status, out + "qemu_wrapper -t Foreign-node -C 51701\n", err
+
+    console = FakeConsole()
+    install_seams(monkeypatch, console=console)
+    monkeypatch.setattr(ecv_register, "ssh_exec", ps_with_uuidless_claim)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "51701" in result.summary and "foreign-node" in result.summary
+    assert "ambiguous console" in result.summary
+    assert console.opens == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+@pytest.mark.parametrize(
+    ("nodes", "expected_id"),
+    [
+        ([("1", "custom-router", "silveredge")], "1"),
+        ([("1", "custom-router", "silveredge"),
+          ("2", "decoy-ec01", "vpcs")], "1"),
+        ([("1", "actual-ec01", "silveredge"),
+          ("2", "actual-ec02", "silveredge"),
+          ("3", "decoy-ec01", "vpcs")], "1"),
+        ([("1", "other-a", "silveredge"),
+          ("2", "other-b", "silveredge"),
+          ("3", "decoy-ec01", "vpcs")], None),
+        ([("1", "first-ec01", "silveredge"),
+          ("2", "second-ec01", "silveredge")], None),
+        ([("1", "decoy-ec01", "vpcs")], None),
+    ],
+)
+def test_lab_resolution_uses_boot_template_and_role_rules(
+        tmp_path: Path, nodes: list[tuple[str, str, str]],
+        expected_id: str | None) -> None:
+    lab = tmp_path / "source.unl"
+    lab.write_text(
+        '<lab name="Source"><topology><nodes>'
+        + "".join(
+            f'<node id="{node_id}" name="{name}" template="{template}" '
+            f'uuid="source-{node_id}"/>'
+            for node_id, name, template in nodes
+        )
+        + "</nodes></topology></lab>", encoding="utf-8")
+    ctx = BuildContext.from_manifest(standalone_manifest(), source_lab=lab)
+
+    if expected_id is None:
+        with pytest.raises(ValueError, match="exactly one node name/UUID"):
+            mac_assign._resolve_lab_node_names(ctx, ["ec01"])
+    else:
+        name = next(name for node_id, name, _ in nodes if node_id == expected_id)
+        assert mac_assign._resolve_lab_node_names(ctx, ["ec01"]) == {
+            "ec01": (name, ctx.new_uuid(expected_id)),
+        }
+
+
 def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Duplicate node rows are ambiguous even when names/UUIDs coincide."""
@@ -1767,6 +1835,19 @@ def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
 
     with pytest.raises(ValueError, match="exactly one node name/UUID"):
         mac_assign._resolve_lab_node_names(ctx, ["ec01"])
+
+
+def test_lab_resolution_rejects_missing_ec02_with_sole_ec(
+        tmp_path: Path) -> None:
+    lab = tmp_path / "source.unl"
+    lab.write_text(
+        '<lab name="Source"><topology><nodes>'
+        '<node id="1" name="custom-router" template="silveredge" uuid="u1"/>'
+        '</nodes></topology></lab>', encoding="utf-8")
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=lab)
+
+    with pytest.raises(ValueError, match="exactly one node name/UUID"):
+        mac_assign._resolve_lab_node_names(ctx, ["ec02"])
 
 
 def test_noncanonical_names_fail_before_transport(
@@ -1797,6 +1878,48 @@ def test_noncanonical_names_fail_before_transport(
     assert io.calls == []
     assert ssh.calls == []
     assert console.opens == []
+
+
+@pytest.mark.parametrize(("name", "reported"), [
+    ("lan9", "lan9"),
+    ("", "<empty>"),
+])
+def test_legacy_noncanonical_rendered_name_fails_before_transport(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+        reported: str) -> None:
+    ctx = BuildContext.from_manifest(standalone_manifest())
+    source = json.loads(ctx.src_deployment_ec01.read_text(encoding="utf-8"))
+    next(row for row in source["modeIfs"] if row["devNum"] == "rtr1")[
+        "ifName"] = name
+    ctx.src_deployment_ec01 = tmp_path / "deployment.json"
+    ctx.src_deployment_ec01.write_text(json.dumps(source), encoding="utf-8")
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok is False
+    assert f"unsupported interface name(s) [{reported}]" in result.summary
+    assert io.calls == []
+    assert ssh.calls == []
+    assert console.opens == []
+
+
+def test_legacy_rendered_names_preserve_canonical_slot_gaps(
+        tmp_path: Path) -> None:
+    ctx = BuildContext.from_manifest(standalone_manifest())
+    source = json.loads(ctx.src_deployment_ec01.read_text(encoding="utf-8"))
+    next(row for row in source["modeIfs"] if row["devNum"] == "rtr2")[
+        "ifName"] = "wan1"
+    ctx.src_deployment_ec01 = tmp_path / "deployment.json"
+    ctx.src_deployment_ec01.write_text(json.dumps(source), encoding="utf-8")
+
+    targets = mac_assign._targets(ctx, "ec01")
+
+    assert targets == ["mgmt0", "lan0", "wan1"]
+    assert mac_assign._target_pool_slots(ctx, targets) == {
+        "mgmt0": 0, "lan0": 1, "wan1": 3,
+    }
 
 
 def test_more_than_four_targets_refuse_before_transport(
