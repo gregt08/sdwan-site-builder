@@ -307,11 +307,21 @@ class FakeSsh:
             for row in plan["nodes"]
             if row.get("new_name") and row.get("new_uuid")
         }
-        lines = "".join(
-            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
-            f"-F /opt/unetlab/qemu/silveredge.qcow2 "
-            f"-uuid {uuids[name.casefold()]} -C {port}\n"
-            for name, port in self.ports.items())
+        if command == mac_assign._WRAPPER_SCAN_COMMAND:
+            lines = "".join(
+                "\x1f".join((
+                    "1234", "/opt/unetlab/wrappers/qemu_wrapper",
+                    "-d", "-s", "250", "-t", name,
+                    "-F", "/opt/unetlab/qemu/silveredge.qcow2",
+                    "-uuid", uuids[name.casefold()], "-C", str(port),
+                )) + "\n"
+                for name, port in self.ports.items())
+        else:
+            lines = "".join(
+                f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+                f"-F /opt/unetlab/qemu/silveredge.qcow2 "
+                f"-uuid {uuids[name.casefold()]} -C {port}\n"
+                for name, port in self.ports.items())
         return 0, lines, ""
 
 

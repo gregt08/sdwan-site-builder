@@ -77,6 +77,11 @@ LAB_NODE_PORTS: dict[str, int] = {
     "Spring-Taylor-ecv01": 51701,
     "Spring-Taylor-ecv02": 51702,
 }
+WRAPPER_PATH = "/opt/unetlab/wrappers/qemu_wrapper"
+
+
+def wrapper_record(*argv: str, pid: str = "1234") -> str:
+    return "\x1f".join((pid, WRAPPER_PATH, *argv)) + "\n"
 
 #: The bare-box pool read off eth0..eth3 (live ec01 shape).
 POOL: list[str] = [
@@ -246,7 +251,7 @@ def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None,
 
 # ---------------------------------------------------------------- fakes
 class FakeSsh:
-    """The ssh seam fake: one full qemu_wrapper ps answer."""
+    """The ssh seam fake: full argv-preserving wrapper process records."""
 
     def __init__(self, *, ports: dict[str, int] | None = None,
                  empty: bool = False,
@@ -276,9 +281,10 @@ class FakeSsh:
                 for name, port in self.ports.items()
             ]
         lines = "".join(
-            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
-            f"-F /opt/unetlab/qemu/silveredge.qcow2 -uuid {node_uuid} "
-            f"-C {port}\n"
+            wrapper_record(
+                "-d", "-s", "250", "-t", name,
+                "-F", "/opt/unetlab/qemu/silveredge.qcow2",
+                "-uuid", node_uuid, "-C", str(port))
             for name, node_uuid, port in entries)
         return 0, lines, ""
 
@@ -842,8 +848,8 @@ def test_execute_full_set_save_reboot_verify(
     assert result.ok, result.summary
     assert console.consumed()
 
-    # ---- ONE ps read, both appliances, ports re-read every run ------
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    # Initial discovery plus a fresh live/argv check before each assignment.
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 3
 
     # ---- EXACT console line sequence per appliance ------------------
     for session in console.sessions[::3]:
@@ -896,18 +902,19 @@ def test_execute_full_set_save_reboot_verify(
     assert [port for _host, port in console.opens] == \
         [51701] * 3 + [51702] * 3
 
-    # ---- ledger: one credential read + ssh-exec + one telnet per box
+    # ---- ledger: initial discovery plus fresh check before each console
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET", "SSH-EXEC", "TELNET"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
     assert calls[0]["provider"] == "orch"
     assert all(call["provider"] == "eve" for call in calls[1:])
     assert calls[1]["status"] == "exit 0"
-    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[2]["status"] == "macs-set"
-    assert calls[3]["path"] == "<EVE_HOST>:51702"
+    assert calls[2]["status"] == calls[4]["status"] == "exit 0"
+    assert calls[3]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[3]["status"] == "macs-set"
+    assert calls[5]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -1015,9 +1022,10 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: ssh + one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
+         "SSH-EXEC", "TELNET"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "fast-path", "fast-path"]
+        ["200", "exit 0", "exit 0", "fast-path", "exit 0", "fast-path"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1259,7 +1267,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "fast-path", "fast-path"]
+        ["200", "exit 0", "exit 0", "fast-path", "exit 0", "fast-path"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -1366,10 +1374,10 @@ def test_pool_short_refuses_before_configure(
     assert sleeps == []
     # the failed telnet is recorded, redacted, alongside the ssh read
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["ok"] is False
-    assert io.calls[2]["status"] == "console-failed"
-    assert "set phase" in (io.calls[2]["error"] or "")
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET"]
+    assert io.calls[3]["ok"] is False
+    assert io.calls[3]["status"] == "console-failed"
+    assert "set phase" in (io.calls[3]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -1400,9 +1408,9 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].sent[-1] == "reboot noconfirm"
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["ok"] is False
-    assert io.calls[2]["status"] == "console-failed"
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET"]
+    assert io.calls[3]["ok"] is False
+    assert io.calls[3]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -1431,9 +1439,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[2]["error"] or "")
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET"]
+    assert io.calls[3]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[3]["error"] or "")
 
 
 def test_standalone_runs_console_flow(
@@ -1473,11 +1481,12 @@ def test_standalone_runs_console_flow(
 
     assert result.ok, result.summary
     assert result.summary == "console mac_assign: ec01: 3 set + reboot + verified"
-    assert [call["method"] for call in io.calls] == ["GET", "SSH-EXEC", "TELNET"]
+    assert [call["method"] for call in io.calls] == \
+        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET"]
     assert io.calls[0]["path"] == "/appliance"
     assert all(call["ok"] is True for call in io.calls)
-    assert io.calls[2]["status"] == "macs-set"
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert io.calls[3]["status"] == "macs-set"
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 2
     assert console.consumed()
     assert [port for _host, port in console.opens] == [51701] * 3
     assert all(session.closed for session in console.sessions)
@@ -1564,7 +1573,7 @@ def test_traditional_ha_runs_both_console_flows(
         assert console.sessions[i * 3 + 2].sent == [
             "", "admin", "admin", "enable", "", "show interfaces",
         ]
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 3
     assert sleeps == [0.0] * 12
     entries = mac_detail(tmp_path)["interface_macs"]
     assert [entry["appliance"] for entry in entries] == ["ec01", "ec02"]
@@ -1595,7 +1604,7 @@ def test_named_edge_ha_uses_fixed_slots_through_console_flow(
     result = mac_assign.run(ctx, make_io(tmp_path))
 
     assert result.ok, result.summary
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 3
     assert console.consumed()
     assert [port for _host, port in console.opens] == [
         51701, 51701, 51701, 51702, 51702, 51702,
@@ -1693,31 +1702,37 @@ def test_discovery_uses_exact_site_node_name(
         live_ports={"ec01": 51701}, required=["ec01"])
 
     assert ports == {"ec01": 51701}
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
     assert ledger.records[-1]["ok"] is True
 
 
 @pytest.mark.parametrize("suffix", [
-    "--other-C 45123junk",
-    "-C 51701junk",
-    "-C 0",
-    "-C 65536",
-    "-C",
-    "-C 51701 -C 51702",
+    ("--other-C", "45123junk"),
+    ("-C", "51701junk"),
+    ("-C", "0"),
+    ("-C", "65536"),
+    ("-C",),
+    ("-t", "Duplicate-node"),
+    ("-uuid", "00000000-0000-0000-0000-000000000000"),
+    ("-C", "51701", "-C", "51702"),
 ])
 @pytest.mark.parametrize("executable", [
-    "/opt/unetlab/wrappers/qemu_wrapper",
+    WRAPPER_PATH,
     "/tmp/qemu_wrapper",
     "prefix/opt/unetlab/wrappers/qemu_wrapper",
 ])
 def test_discovery_ignores_malformed_wrapper_lines(
-        monkeypatch: pytest.MonkeyPatch, suffix: str, executable: str) -> None:
+        monkeypatch: pytest.MonkeyPatch,
+        suffix: tuple[str, ...], executable: str) -> None:
     ctx = make_ctx()
     name, node_uuid = mac_assign._resolve_lab_node_names(
         ctx, ["ec01"])["ec01"]
-    invalid = f"{executable} -t {name} -uuid {node_uuid} {suffix}\n"
-    valid = (f"/opt/unetlab/wrappers/qemu_wrapper -t {name} "
-             f"-uuid {node_uuid} -C 51701\n")
+    invalid = wrapper_record("-t", name, "-uuid", node_uuid, *suffix)
+    if executable != WRAPPER_PATH:
+        invalid = "\x1f".join(
+            ("1234", executable, "-t", name, "-uuid", node_uuid, *suffix)
+        ) + "\n"
+    valid = wrapper_record("-t", name, "-uuid", node_uuid, "-C", "51701")
     output = invalid
     monkeypatch.setattr(ecv_register, "ssh_exec",
                         lambda _command: (0, output, ""))
@@ -1739,9 +1754,11 @@ def test_discovery_ignores_valid_options_on_non_wrapper(
     ctx = make_ctx()
     name, node_uuid = mac_assign._resolve_lab_node_names(
         ctx, ["ec01"])["ec01"]
-    line = f"-t {name} -uuid {node_uuid} -C 51701\n"
+    args = ("-t", name, "-uuid", node_uuid, "-C", "51701")
     monkeypatch.setattr(ecv_register, "ssh_exec",
-                        lambda _command: (0, "/tmp/qemu_wrapper " + line, ""))
+                        lambda _command: (
+                            0, "\x1f".join(("1234", "/tmp/qemu_wrapper",
+                                            *args)) + "\n", ""))
     with pytest.raises(ValueError, match="no running qemu_wrapper console line"):
         mac_assign._discover_ports(
             ctx, CallLedger(), lambda _before: None, ["ec01"],
@@ -1749,25 +1766,47 @@ def test_discovery_ignores_valid_options_on_non_wrapper(
 
     monkeypatch.setattr(
         ecv_register, "ssh_exec",
-        lambda _command: (0, "/opt/unetlab/wrappers/qemu_wrapper " + line
-                          + "/tmp/qemu_wrapper -t Foreign-node -C 51701\n", ""))
+        lambda _command: (
+            0, wrapper_record(*args)
+            + "\x1f".join(("1235", "/tmp/qemu_wrapper", "-t",
+                           "Foreign-node", "-C", "51701")) + "\n", ""))
     assert mac_assign._discover_ports(
         ctx, CallLedger(), lambda _before: None, ["ec01"],
         live_ports={"ec01": 51701}) == {"ec01": 51701}
 
 
-@pytest.mark.parametrize(("port", "foreign_option"), [
-    (45123, "--other-C 45123junk"),
-    (51701, "-C 51701junk"),
-])
-def test_malformed_wrapper_does_not_claim_selected_port(
-        monkeypatch: pytest.MonkeyPatch, port: int, foreign_option: str) -> None:
+def test_discovery_preserves_wrapper_argv_boundaries(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = make_ctx()
     name, node_uuid = mac_assign._resolve_lab_node_names(
         ctx, ["ec01"])["ec01"]
-    wrapper = "/opt/unetlab/wrappers/qemu_wrapper"
-    output = (f"{wrapper} -t {name} -uuid {node_uuid} -C {port}\n"
-              f"{wrapper} -t Foreign-node {foreign_option}\n")
+    spoofed = wrapper_record(
+        "-d", "-t Fake -C 51701", "-uuid", node_uuid)
+    proper = wrapper_record(
+        "-d", "-t", name, "-uuid", node_uuid, "-C", "51701")
+    monkeypatch.setattr(ecv_register, "ssh_exec",
+                        lambda _command: (0, spoofed + proper, ""))
+
+    assert mac_assign._discover_ports(
+        ctx, CallLedger(), lambda _before: None, ["ec01"],
+        live_ports={"ec01": 51701}) == {"ec01": 51701}
+    assert "/proc/[0-9]*/cmdline" in mac_assign._WRAPPER_SCAN_COMMAND
+    assert r"\x1f" in mac_assign._WRAPPER_SCAN_COMMAND
+
+
+@pytest.mark.parametrize(("port", "foreign_option"), [
+    (45123, ("--other-C", "45123junk")),
+    (51701, ("-C", "51701junk")),
+])
+def test_malformed_wrapper_does_not_claim_selected_port(
+        monkeypatch: pytest.MonkeyPatch, port: int,
+        foreign_option: tuple[str, ...]) -> None:
+    ctx = make_ctx()
+    name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    output = (wrapper_record("-t", name, "-uuid", node_uuid,
+                             "-C", str(port))
+              + wrapper_record("-t", "Foreign-node", *foreign_option))
     monkeypatch.setattr(ecv_register, "ssh_exec",
                         lambda _command: (0, output, ""))
 
@@ -1824,9 +1863,88 @@ def test_live_console_port_mismatch_refuses_before_console(
     assert "mac_assign set phase failed for ec02" in result.summary
     assert "live advertised console port 51999" in result.summary
     assert "ps discovered port 51702" in result.summary
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
     assert console.opens == [] and console.sessions == []
     assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_assignment_revalidates_later_live_console_port(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = make_ctx()
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    live_reads: list[int] = []
+
+    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
+        live_reads.append(1)
+        nodes = planned_live_nodes(ctx)
+        if len(live_reads) >= 3:
+            nodes[ec02["id"]]["url"] = "telnet://eve-host:51802"
+        return nodes
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
+    ssh_calls: list[str] = []
+
+    def ssh_exec(command: str, *,
+                 timeout: float = 90.0) -> tuple[int, str, str]:
+        ssh_calls.append(command)
+        ports = dict(LAB_NODE_PORTS)
+        if len(ssh_calls) >= 3:
+            ports["Spring-Taylor-ecv02"] = 51802
+        return FakeSsh(ports=ports)(command, timeout=timeout)
+
+    monkeypatch.setattr(ecv_register, "ssh_exec", ssh_exec)
+    console = FakeConsole({
+        51701: set_sessions("Spring-Taylor-ecv01", before="unassigned",
+                            after="assigned"),
+        51802: set_sessions("Spring-Taylor-ecv02", before="unassigned",
+                            after="assigned"),
+    })
+    monkeypatch.setattr(ecv_register, "open_console", console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert len(live_reads) == 3
+    assert ssh_calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 3
+    assert [port for _host, port in console.opens] == [
+        51701, 51701, 51701, 51802, 51802, 51802,
+    ]
+
+
+def test_assignment_revalidation_disagreement_refuses_second_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = make_ctx()
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    live_reads: list[int] = []
+
+    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
+        live_reads.append(1)
+        nodes = planned_live_nodes(ctx)
+        if len(live_reads) >= 3:
+            nodes[ec02["id"]]["url"] = "telnet://eve-host:51802"
+        return nodes
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
+    ssh, _ = install_seams(monkeypatch)
+    console = FakeConsole({
+        51701: set_sessions("Spring-Taylor-ecv01", before="unassigned",
+                            after="assigned"),
+    })
+    monkeypatch.setattr(ecv_register, "open_console", console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert not result.ok
+    assert "live advertised console port 51802" in result.summary
+    assert "ps discovered port 51702" in result.summary
+    assert len(live_reads) == 3
+    assert len(ssh.calls) == 3
+    assert [port for _host, port in console.opens] == [51701] * 3
+    assert console.consumed()
 
 
 @pytest.mark.parametrize("changed_field", ["id", "name", "template"])
@@ -2083,7 +2201,7 @@ def test_discovery_rejects_multiple_exact_node_ports(
             ctx, ledger, lambda _before: None, ["ec01"],
             live_ports={"ec01": 51701}, required=["ec01"])
 
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
     assert ledger.records[-1]["ok"] is True
 
 
@@ -2104,8 +2222,8 @@ def test_discovery_rejects_same_name_foreign_uuid_before_console_use(
     result = mac_assign.run(ctx, io)
 
     assert not result.ok
-    assert "no running qemu_wrapper console line" in result.summary
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert "ambiguous console" in result.summary
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
     assert console.opens == []
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
@@ -2131,8 +2249,32 @@ def test_discovery_rejects_foreign_claim_on_exact_node_port(
     assert "51701" in result.summary
     assert "foreign-node" in result.summary
     assert "ambiguous console" in result.summary
-    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
     assert console.opens == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_mixed_enrollment_rejects_foreign_claim_without_exact_match(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A foreign-only claim on the enrolled peer's live port blocks all work."""
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    identities = mac_assign._resolve_planned_lab_nodes(
+        ctx, ["ec01", "ec02"])
+    ssh = FakeSsh(lines=[
+        (identities["ec01"]["name"], identities["ec01"]["uuid"], 51701),
+        ("Foreign-node", "00000000-0000-0000-0000-000000000000", 51702),
+    ])
+    console = FakeConsole()
+    install_seams(monkeypatch, ssh=ssh, console=console)
+    io = make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}])
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "51702" in result.summary and "foreign-node" in result.summary
+    assert "ambiguous console" in result.summary
+    assert console.opens == [] and console.sessions == []
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
@@ -2147,8 +2289,8 @@ def test_discovery_rejects_uuidless_claim_before_console_use(
     def ps_with_uuidless_claim(command: str, *,
                                timeout: float = 90.0) -> tuple[int, str, str]:
         status, out, err = ssh(command, timeout=timeout)
-        return (status, out + "/opt/unetlab/wrappers/qemu_wrapper "
-                "-t Foreign-node -C 51701\n", err)
+        return (status, out + wrapper_record(
+            "-t", "Foreign-node", "-C", "51701"), err)
 
     console = FakeConsole()
     install_seams(monkeypatch, console=console)

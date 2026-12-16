@@ -18,9 +18,9 @@ day — this is ground truth, not a derivation):
   ``(config)#``.  The ladder, the telnet session, the prompt landmarks
   and the redaction path are ``ecv_register``'s — IMPORTED, never
   copied (one login ladder in the repo, one ``TelnetConsole``).
-- **Ports** resolve exactly the way ``ecv_register`` resolves them:
-  ``ps -eo args | grep qemu_wrapper`` -> ``-t <node name> -C <port>``,
-  re-read every run, never cached (ports change every start).
+- **Ports** come from argv-preserving ``/proc/<pid>/cmdline`` records
+  for exact ``qemu_wrapper`` processes, re-read before each cold console
+  assignment and never cached (ports change every start).
 - **One read = pool + target state**: ``show interfaces``'s
   ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
   ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
@@ -175,6 +175,25 @@ SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
 _CONSOLE_URL_RE = re.compile(
     r"telnet://(?:\[[0-9a-fA-F:.%]+\]|[^:/?#@\s]+):([0-9]{1,5})")
+_WRAPPER_SCAN_COMMAND = (
+    "python3 -c '"
+    "import glob, sys\n"
+    "separator = b\"\\x1f\"\n"
+    "wrapper = b\"/opt/unetlab/wrappers/qemu_wrapper\"\n"
+    "for path in glob.glob(\"/proc/[0-9]*/cmdline\"):\n"
+    "    try:\n"
+    "        with open(path, \"rb\") as process:\n"
+    "            raw = process.read()\n"
+    "    except OSError:\n"
+    "        continue\n"
+    "    parts = raw.split(b\"\\0\")\n"
+    "    argv = parts[:-1] if parts and parts[-1] == b\"\" else parts\n"
+    "    if not argv or argv[0] != wrapper or any(separator in arg or b\"\\n\" in arg for arg in argv):\n"
+    "        continue\n"
+    "    pid = path.split(\"/\")[-2].encode()\n"
+    "    sys.stdout.buffer.write(separator.join([pid, *argv]) + b\"\\n\")"
+    "'"
+)
 
 #: One indented ``HW address:`` field line inside a block — the value
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
@@ -853,18 +872,24 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
     return ports
 
 
-def _wrapper_claim(line: str) -> tuple[str, str, int] | None:
-    tokens = line.split()
-    if not tokens or tokens[0] != "/opt/unetlab/wrappers/qemu_wrapper":
+def _wrapper_claim(record: str) -> tuple[str, str, int] | None:
+    fields = record.split("\x1f")
+    if (len(fields) < 3 or not re.fullmatch(r"[0-9]+", fields[0])
+            or fields[1] != "/opt/unetlab/wrappers/qemu_wrapper"):
         return None
     options: dict[str, str] = {}
-    for index, token in enumerate(tokens[1:], 1):
+    tokens = fields[2:]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
         if token not in ("-t", "-uuid", "-C"):
+            index += 1
             continue
         if (token in options or index + 1 >= len(tokens)
                 or tokens[index + 1].startswith("-")):
             return None
         options[token] = tokens[index + 1]
+        index += 2
     port_text = options.get("-C", "")
     if "-t" not in options or not re.fullmatch(r"[0-9]{1,5}", port_text):
         return None
@@ -879,8 +904,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                     *, live_ports: dict[Appliance, int],
                     required: list[Appliance] | None = None
                     ) -> dict[Appliance, int]:
-    """EVE console ports from ``ps`` — the SAME mapping ecv_register
-    uses (re-read every run, never cached: ports change every start).
+    """EVE console ports from argv-preserving process records.
 
     ``required`` narrows the loud no-wrapper refusal to the boxes that
     genuinely cannot proceed without a console (the cold ones).  An
@@ -904,7 +928,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             )
         owners_by_port[port] = appliance
 
-    command = "ps -eo args | grep qemu_wrapper | grep -v grep"
+    command = _WRAPPER_SCAN_COMMAND
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
     _adopt(before)
@@ -936,8 +960,8 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         (name.casefold(), node_uuid.casefold()): appliance
         for appliance, (name, node_uuid) in node_identities.items()
     }
-    for line in out.splitlines():
-        claim = _wrapper_claim(line)
+    for record in out.splitlines():
+        claim = _wrapper_claim(record)
         if claim is None:
             continue
         name, node_uuid, port = claim
@@ -966,6 +990,8 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 f"advertised console port {live_ports[appliance]} differs "
                 f"from ps discovered port {port}; refusing to open a console"
             )
+    for appliance in targets:
+        port = live_ports[appliance]
         expected_identity = tuple(
             value.casefold() for value in node_identities[appliance])
         conflicting = port_claims.get(port, set()) - {expected_identity}
@@ -993,6 +1019,16 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 "ports are re-read from ps every run and never cached)"
             )
     return ports
+
+
+def _revalidate_assignment_port(ctx: BuildContext, appliance: Appliance,
+                                ledger: Any, _adopt: Any) -> int:
+    """Refresh the live identity and console endpoint before cold assignment."""
+    targets = list(ctx.appliances)
+    live_ports = _verify_live_lab_nodes(ctx, targets)
+    ports = _discover_ports(ctx, ledger, _adopt, targets,
+                            live_ports=live_ports, required=[appliance])
+    return ports[appliance]
 
 
 # ------------------------------------------------------ credential source
@@ -1155,8 +1191,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "console port is unavailable, so the required bounded "
                     "factory console flow cannot run")
             try:
+                assignment_port = _revalidate_assignment_port(
+                    ctx, appliance, ledger, _adopt)
                 detail = _assign_on_console(
-                    ctx, appliance, host, ports[appliance], ledger, _adopt)
+                    ctx, appliance, host, assignment_port, ledger, _adopt)
             except Exception as exc:
                 text = _error_chain_text(exc)
                 if ("login incorrect" in text or "credential" in text
@@ -1173,8 +1211,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx.mac_assigned_tags.add(tag)
             details.append(detail)
         else:
+            assignment_port = _revalidate_assignment_port(
+                ctx, appliance, ledger, _adopt)
             detail = _assign_on_console(
-                ctx, appliance, host, ports[appliance], ledger, _adopt)
+                ctx, appliance, host, assignment_port, ledger, _adopt)
             if detail.get("rebooted") and detail.get("verified"):
                 # The box is now booting with its FINAL MACs and will register
                 # under a new serial: remember it so ecv_register retires the
@@ -1195,9 +1235,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         },
         "console": {
             "port_discovery": (
-                "ps -eo args | grep qemu_wrapper -> -t <node name> "
-                "-C <port> (re-read every run, never cached — ports "
-                "change every start)"),
+                "/proc/<pid>/cmdline argv records for exact qemu_wrapper "
+                "processes; revalidated before each cold assignment"),
             "login": ("login: -> admin -> Password: -> admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (factory "
@@ -1263,8 +1302,8 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         },
         "console": {
             "port_discovery": (
-                "ps -eo args | grep qemu_wrapper -> -t <node name> "
-                "-C <port> (re-read every run, never cached)"),
+                "/proc/<pid>/cmdline argv records for exact qemu_wrapper "
+                "processes; revalidated before each cold assignment"),
             "login": ("cold boxes only: factory admin/admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (ecv_register's "
