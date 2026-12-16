@@ -93,7 +93,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence, Mapping
 
-from ..ctx import LAN_DNS, Appliance, BuildContext, WanLink
+from ..ctx import Appliance, BuildContext, WanLink, lan_dhcp_dns
 from . import StageIO, StageResult
 
 STAGE = "orch_deploy"
@@ -244,7 +244,7 @@ def _interface_lan_address(ctx: BuildContext, appliance: Appliance,
     server["ipStart"] = str(net.network_address + 10)
     server["ipEnd"] = str(net.broadcast_address - 1)
     server["gw"] = [str(row.get("gateway") or (net.network_address + 1))]
-    server["dns"] = list(LAN_DNS)
+    server["dns"] = lan_dhcp_dns(ctx.manifest)
     server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
     return address
 
@@ -491,7 +491,7 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
         server["ipStart"] = str(ctx.lan_net.network_address + 10)
         server["ipEnd"] = str(ctx.lan_net.broadcast_address - 1)
         server["gw"] = [ctx.gateway]
-        server["dns"] = list(LAN_DNS)
+        server["dns"] = lan_dhcp_dns(ctx.manifest)
         server["failover"] = not ctx.is_standalone  # standalone: no DHCP failover
 
         # ------------------------------------------------------------- WAN0

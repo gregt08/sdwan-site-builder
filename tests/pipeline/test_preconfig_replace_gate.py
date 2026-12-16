@@ -10,7 +10,7 @@ split the location (Yoder 15.NE: address "34250 CO-94" / city
   the contact block from the manifest site block (all optional — a
   manifest without them renders exactly as before);
 * the list-gate is no longer a blind skip: a staged row whose decoded
-  YAML DIFFERS from the fresh render is REPLACED (DELETE -> validate ->
+  YAML DIFFERS from the fresh render is REPLACED (validate -> DELETE ->
   create), recorded as action "replaced" — and a row with no decodable
   configData stays a skip (no blind deletes).
 """
@@ -94,8 +94,8 @@ def staged_row(ctx: BuildContext, appliance: str, _id: int,
 
 def test_execute_replaces_a_staged_row_on_content_diff(
         tmp_path: Path) -> None:
-    """Staged configData DIFFERS from the fresh render -> DELETE ->
-    validate -> create, action "replaced", exact dispatch asserted."""
+    """Staged configData DIFFERS from the fresh render -> validate ->
+    DELETE -> create, action "replaced", exact dispatch asserted."""
     ctx = make_ctx()
     fresh = render(ctx)
     stale_yaml = fresh.replace('region: "NorthAmerica"',
@@ -105,10 +105,10 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     fake = FakeTransport().add(
         ok(GROUP_TREE),         # group ensure fast-path (one read)
         ok([staged_row(ctx, "ec01", 71, stale_yaml)]),
-        ok(None),               # DELETE stale ec01 row (200 empty = fine)
-        ok({"err": None}),      # validate ec01 (replaced)
+        ok(None),               # validate ec01 (replaced)
+        ok(None),               # validate ec02 (fresh create)
+        ok(None),               # DELETE stale ec01 row
         ok({"id": 81}),         # create ec01
-        ok({"err": None}),      # validate ec02 (absent -> fresh create)
         ok({"id": 82}),         # create ec02
         ok([]),                 # approved read (apply-health gate)
     )
@@ -121,16 +121,15 @@ def test_execute_replaces_a_staged_row_on_content_diff(
     assert dispatch == [
         ("GET", GROUP_URL),
         ("GET", LIST_URL),
-        ("DELETE", ORCH_BASE
-         + "/gms/appliance/preconfiguration?preconfigId=71"),
-        ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
+        ("POST", LIST_URL + "/validate"),
+        ("POST", LIST_URL + "/validate"),
+        ("DELETE", LIST_URL + "?preconfigId=71"),
         ("POST", LIST_URL),
-        ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
         ("POST", LIST_URL),
         ("GET", ORCH_BASE + "/appliance/approved"),
     ]
     # the DELETE addressed the STALE row's id
-    delete = fake.seen[2]
+    delete = fake.seen[4]
     assert "preconfigId=71" in delete["url"]
     detail = detail_of(tmp_path)
     ec01 = detail["appliances"][0]
@@ -180,7 +179,9 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     assert result.ok, result.summary
     assert fake.outcomes == []
     dispatch = [(call["method"], call["url"]) for call in fake.seen]
-    assert dispatch == [("GET", GROUP_URL), ("GET", LIST_URL)]
+    assert dispatch == [
+        ("GET", GROUP_URL), ("GET", LIST_URL),
+    ]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
     assert "no configData to diff" in detail["appliances"][0]["reason"]
@@ -200,8 +201,8 @@ def test_execute_replaces_a_row_on_autoapply_flag_mismatch(
     fake = FakeTransport().add(
         ok(GROUP_TREE),
         ok([stale, staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]),
+        ok(None),               # validate ec01
         ok(None),               # DELETE stale ec01 row
-        ok({"err": None}),      # validate ec01 (replaced)
         ok({"id": 81}),         # create ec01 (autoApply=true form)
     )
     io = make_io(tmp_path, fake)
@@ -213,9 +214,8 @@ def test_execute_replaces_a_row_on_autoapply_flag_mismatch(
     assert dispatch == [
         ("GET", GROUP_URL),
         ("GET", LIST_URL),
-        ("DELETE", ORCH_BASE
-         + "/gms/appliance/preconfiguration?preconfigId=71"),
-        ("POST", ORCH_BASE + "/gms/appliance/preconfiguration/validate"),
+        ("POST", LIST_URL + "/validate"),
+        ("DELETE", LIST_URL + "?preconfigId=71"),
         ("POST", LIST_URL),
         ("GET", ORCH_BASE + "/appliance/approved"),
     ]
@@ -269,6 +269,8 @@ def test_execute_replaced_row_without_id_refuses(
     fake = FakeTransport().add(
         ok(GROUP_TREE),
         ok([row, staged_row(ctx, "ec02", 72, stale_yaml)]),
+        ok(None),
+        ok(None),
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -276,7 +278,7 @@ def test_execute_replaced_row_without_id_refuses(
     assert result.ok is False
     assert "no id" in result.summary
     assert "blind DELETE" in result.summary
-    assert fake.outcomes == []  # nothing after the list GET
+    assert fake.outcomes == []  # nothing after both validations
 
 
 # --------------------------------------------- apply-health gate (2026-12-10)
@@ -390,3 +392,21 @@ def test_execute_fails_loudly_when_the_apply_stays_unhealthy(
     assert "Applying routes" in result.summary
     assert "Next Hop cannot be empty" in result.summary
     assert not (tmp_path / "out" / "preconfig-execute.json").exists()
+
+def test_second_peer_validation_failure_leaves_both_stale_rows(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    rows = [staged_row(ctx, "ec01", 71, "stale: ec01"),
+            staged_row(ctx, "ec02", 72, "stale: ec02")]
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok(rows), ok(None), ok({"err": "invalid second peer"}),
+    )
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "validate for ec02" in result.summary
+    assert all(call["method"] != "DELETE" for call in fake.seen)
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL), ("GET", LIST_URL),
+        ("POST", LIST_URL + "/validate"), ("POST", LIST_URL + "/validate"),
+    ]
+    assert fake.outcomes == []

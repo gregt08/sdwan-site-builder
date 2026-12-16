@@ -33,7 +33,7 @@ import uuid
 from app.storage import Snapshot
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Mapping, cast
 
 Appliance = Literal["ec01", "ec02"]
 
@@ -77,6 +77,11 @@ LAN_LABEL_ID: str = "8"  # "Cluster" — the LAN-side label in every payload
 MGMT_NEXTHOP: str = "192.168.254.1"
 MGMT_MASK: int = 24
 LAN_DNS: list[str] = ["192.168.254.2", "192.168.254.1"]
+
+
+def lan_dhcp_dns(manifest: Mapping[str, Any]) -> list[str]:
+    config = manifest.get("lan_dhcp") or {}
+    return [str(addr) for addr in (config.get("dns") or LAN_DNS)]
 
 #: Mist API surface (org id is not a secret; the token never lands in files).
 MIST_BASE: str = "https://api.mistsys.com/api/v1"

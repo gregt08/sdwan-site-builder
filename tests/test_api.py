@@ -237,6 +237,28 @@ def test_lan_dhcp_dns_survives_edit_resave(client: TestClient):
     assert client.get("/api/sites/RVB1/manifest").json()["lan_dhcp"] == manifest["lan_dhcp"]
 
 
+def test_lan_dhcp_edit_preserves_non_form_fields(client: TestClient, tmp_path: Path):
+    assert save(client, site()).status_code == 200
+    path = tmp_path / "sites" / "RVB1.json"
+    manifest = json.loads(path.read_text())
+    prior = {"enabled": False, "ha_failover": False, "start": "192.168.40.150"}
+    manifest["lan_dhcp"] = prior
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    original_block = json.dumps(prior, indent=2)
+
+    for fields, expected in [
+        ({}, prior),
+        ({"lan_dhcp": {"dns": ["10.9.9.9"]}}, {**prior, "dns": ["10.9.9.9"]}),
+        ({"lan_dhcp": {"dns": []}}, prior),
+    ]:
+        response = client.put("/api/sites/RVB1", json={"sites": [site(notes="Edited", **fields)]})
+        assert response.status_code == 200, response.text
+        stored = json.loads(path.read_text())["lan_dhcp"]
+        assert stored == expected
+        if expected == prior:
+            assert json.dumps(stored, indent=2) == original_block
+
+
 def test_options_exposes_lan_dhcp_dns_default(client: TestClient):
     from pipeline.ctx import LAN_DNS
 

@@ -93,7 +93,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
-from ..ctx import LAN_DNS, Appliance, BuildContext
+from ..ctx import Appliance, BuildContext, lan_dhcp_dns
 from . import StageIO, StageResult
 # [ZTP lane redesign 2026-12-09] the group recipe lives in ONE place —
 # orch_group owns the parent constants and the tree matcher, this stage
@@ -616,7 +616,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
         "end": str(cfg.get("end") or (net.network_address + 200)),
         "gateway": gateway,
         "own_ip": own_ip,
-        "dns": [str(addr) for addr in (cfg.get("dns") or LAN_DNS)],
+        "dns": lan_dhcp_dns(ctx.manifest),
         "default_lease": int(cfg.get("default_lease") or 3600),
         "maximum_lease": int(cfg.get("maximum_lease") or 7200),
         "role": role,
@@ -1150,8 +1150,8 @@ def _execute(ctx: BuildContext, io: StageIO,
 
     Raises :class:`~pipeline.http.HttpCallError` (typed, already recorded
     in the ledger) or :class:`ValueError` (legible input/gate failure).
-    Call order per appliance: list-gate GET once, then validate POST ->
-    create POST, skipping both when the preconfig name already exists.
+    After the list-gate GET, validate every create or replacement before
+    changing any staged rows.
     """
     from ..http import scrub  # lazy: dry-run never loads pipeline.http
 
@@ -1170,14 +1170,14 @@ def _execute(ctx: BuildContext, io: StageIO,
     # ---- group ensure: the validator rejects an uncreated group -------
     # (2026-12-09 redesign — see _ensure_group; runs before the list-gate
     # so the call order is deterministic: tree read [-> create -> tree
-    # re-read] -> preconfig list -> per-appliance validate/create)
+    # re-read] -> preconfig list -> all validations -> staging)
     group_existed = _ensure_group(ctx, io)
 
     # ---- list-gate: same-name preconfig, then a CONTENT diff --------
     # [Greg 2026-12-08] a same-name row is no longer a blind skip: the
     # staged YAML is decoded and compared to the fresh render — a
     # CHANGED preconfig (the split-address fix, more content) is
-    # REPLACED (DELETE the stale row -> validate -> create), recorded
+    # REPLACED (validate -> DELETE the stale row -> create), recorded
     # as action "replaced" with the reason.  A row that carries no
     # decodable configData stays a skip — no blind deletes.
     rows = io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration")
@@ -1189,6 +1189,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             existing_rows.setdefault(name.lower(), row)
 
     entries: list[dict[str, Any]] = []
+    pending: list[tuple[dict[str, Any], Any, dict[str, Any]]] = []
     for appliance in ctx.appliances:
         name = ctx.hostnames[appliance]
         entry: dict[str, Any] = {
@@ -1215,10 +1216,6 @@ def _execute(ctx: BuildContext, io: StageIO,
         content_differs = (stale_yaml is not None
                            and stale_yaml != rendered[appliance])
         if content_differs or flag_mismatch:
-            # content or apply-mode changed -> replace the staged row
-            # (the orch has no update verb: DELETE then re-create is
-            # the only path)
-            _delete_preconfig(io, stale)
             entry["action"] = "replaced"
             entry["reason"] = (
                 "staged preconfig content differs from "
@@ -1239,17 +1236,22 @@ def _execute(ctx: BuildContext, io: StageIO,
                     break
             entry["reason"] = (
                 "preconfig with the same name exists, content identical "
-                "(list-gate)" if _staged_yaml(stale) is not None else
+                "(list-gate)" if stale_yaml is not None else
                 "preconfig with the same name exists (list-gate; row "
                 "carries no configData to diff)")
-            entries.append(entry)
+        else:
+            entry["action"] = "created"
+        entries.append(entry)
+        if entry["action"] == "skipped":
             continue
 
-        # serialNum stays EMPTY (portal-assigned at registration);
-        # the tag is the only appliance identity a preconfig can stage.
+        # The portal assigns serialNum at registration. Stage by tag.
         form = build_form_data(ctx, appliance, rendered[appliance],
                                tag=tags[appliance])
+        pending.append((entry, stale, form))
 
+    for entry, _, form in pending:
+        appliance, name = entry["appliance"], entry["name"]
         # ---- validate: the authoritative gate before the create ------
         # [live 2026-12-08, run aeff4fd5] this endpoint takes a JSON
         # body — the pyedgeconnect 0.16.0a1 form-urlencoded shape draws
@@ -1280,17 +1282,15 @@ def _execute(ctx: BuildContext, io: StageIO,
                 f"{scrub(err)!r} — the create POST was not sent"
             )
 
+    for entry, stale, form in pending:
+        if entry["action"] == "replaced":
+            _delete_preconfig(io, stale)
         # ---- create: stage the YAML against the tag ------------------
         response = io.call(
             STAGE, "orch", "POST", "/gms/appliance/preconfiguration",
             json=form, timeout=300.0,
         )
-        # a replaced row keeps its "replaced" action — the create is
-        # the second half of the replace, not a fresh staging
-        if entry.get("action") != "replaced":
-            entry["action"] = "created"
         entry["preconfig_id"] = _preconfig_id(response)
-        entries.append(entry)
 
     # ---- apply + health gate (already-discovered boxes) --------------
     # [Live 2026-12-10, ORO1 rows 11/12] the list-gate proves CONTENT
@@ -1381,6 +1381,9 @@ def _execute_summary(detail: dict[str, Any]) -> str:
                 f"REPLACED (content changed), {skipped} skipped "
                 f"(list-gate)")
     if not created:
+        if detail["applies"]:
+            return (f"apply recovery: {len(detail['applies'])} preconfig(s) "
+                    f"re-applied, {skipped} skipped (list-gate)")
         return (f"idempotent re-run: {skipped} preconfig(s) already "
                 f"staged (list-gate), 0 POSTs")
     return (f"execute: {created} preconfig(s) staged by tag, "

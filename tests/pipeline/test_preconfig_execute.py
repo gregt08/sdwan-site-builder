@@ -6,10 +6,10 @@ constructs a real socket.
 
 Covers the chunk-5 acceptance criteria:
 
-1. happy path — exact call sequence (list-gate GET -> validate POST ->
+1. happy path — exact call sequence (list-gate GET -> all validate POSTs ->
    create POST per appliance), the create FORM asserting
    ``tag == appliance_tags[appliance]`` and ``serialNum == ""``;
-2. list-gate — a pre-seeded same-name preconfig -> validate/create
+2. list-gate — a pre-seeded same-name preconfig -> create
    skipped, stage ``ok: True``, skip reason recorded, zero POSTs
    (dispatch list asserted EXACTLY, not just success);
 3. missing ``appliance_tags`` (or one appliance) in execute mode ->
@@ -234,8 +234,8 @@ def happy_outcomes() -> tuple[Any, ...]:
         ok(GROUP_TREE),          # 1 GET  group ensure (present, no write)
         ok([]),                  # 2 GET  list-gate
         ok({"err": None}),       # 3 POST validate ec01
-        ok({"id": 501}),         # 4 POST create  ec01
-        ok({"err": None}),       # 5 POST validate ec02
+        ok({"err": None}),       # 4 POST validate ec02
+        ok({"id": 501}),         # 5 POST create  ec01
         ok({"id": 502}),         # 6 POST create  ec02
         ok([]),                  # 7 GET  approved (apply-health gate)
     )
@@ -253,8 +253,8 @@ def test_execute_validate_empty_body_200_is_success(
         ok(GROUP_TREE),          # 1 GET  group ensure (present)
         ok([]),                  # 2 GET  list-gate
         ("return", 200, b""),    # 3 POST validate ec01: EMPTY 200
-        ok({"id": 501}),         # 4 POST create  ec01
-        ("return", 200, b""),    # 5 POST validate ec02: EMPTY 200
+        ("return", 200, b""),    # 4 POST validate ec02: EMPTY 200
+        ok({"id": 501}),         # 5 POST create  ec01
         ok({"id": 502}),         # 6 POST create  ec02
     )
     io = make_io(tmp_path, fake)
@@ -272,7 +272,7 @@ def test_execute_validate_empty_body_200_is_success(
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     """AC1: exact call sequence (group-ensure GET -> list-gate GET ->
-    validate POST -> create POST per appliance), create FORM asserting
+    validate both -> create both), create FORM asserting
     the manifest tag and an EMPTY serialNum, configData round-tripping
     the rendered YAML."""
     fake = FakeTransport().add(*happy_outcomes())
@@ -286,8 +286,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
         "GET", "GET", "POST", "POST", "POST", "POST", "GET",
     ]
     assert [call["url"] for call in seen] == [
-        GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
-        VALIDATE_URL, CREATE_URL, APPROVED_URL,
+        GROUP_URL, LIST_URL, VALIDATE_URL, VALIDATE_URL,
+        CREATE_URL, CREATE_URL, APPROVED_URL,
     ]
 
     # the stage's existing naming: preconfigs are named after hostnames
@@ -296,8 +296,8 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     for index, (appliance, tag, preconfig_id) in enumerate(
             (("ec01", "SPR1-EC01", 501), ("ec02", "SPR1-EC02", 502)),
             start=1):
-        validate_form = form_of(seen[index * 2])
-        create_form = form_of(seen[index * 2 + 1])
+        validate_form = form_of(seen[index + 1])
+        create_form = form_of(seen[index + 3])
         for form in (validate_form, create_form):
             # the pyedgeconnect 0.16.0a1 FORM contract, field for field
             assert set(form) == set(preconfig_ztp.FORM_FIELDS)
@@ -325,7 +325,7 @@ def test_execute_happy_path_call_sequence(tmp_path: Path) -> None:
     assert all(call["ok"] for call in calls)
     assert calls[1]["path"] == "/gms/appliance/preconfiguration"
     assert calls[2]["path"] == "/gms/appliance/preconfiguration/validate"
-    assert calls[3]["path"] == "/gms/appliance/preconfiguration"
+    assert calls[3]["path"] == "/gms/appliance/preconfiguration/validate"
 
     # execute-only artifact records the tag-based staging AND the group
     # ensure (fast path: the Spring node already existed, no write)
@@ -375,8 +375,8 @@ def test_execute_group_ensure_creates_an_absent_group(tmp_path: Path) -> None:
         ok(GROUP_TREE),           # 3 GET  tree re-read: Spring present
         ok([]),                   # 4 GET  list-gate
         ok({"err": None}),        # 5 POST validate ec01
-        ok({"id": 501}),          # 6 POST create  ec01
-        ok({"err": None}),        # 7 POST validate ec02
+        ok({"err": None}),        # 6 POST validate ec02
+        ok({"id": 501}),          # 7 POST create  ec01
         ok({"id": 502}),          # 8 POST create  ec02
     )
     io = make_io(tmp_path, fake)
@@ -424,9 +424,7 @@ def test_execute_group_ensure_failure_refuses_to_stage(tmp_path: Path) -> None:
 
 # --------------------------------------------------------- idempotency
 def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
-    """AC2 + AC5: pre-seeded same-name preconfigs -> validate/create
-    skipped, stage ok, skip reason recorded — and the dispatch list is
-    asserted EXACTLY (zero POSTs, not just success)."""
+    """AC2 + AC5: Pre-seeded same-name preconfigs skip with only the two list reads."""
     fake = FakeTransport().add(
         ok(GROUP_TREE),          # group ensure fast-path (one read)
         ok(PRECONFIG_ROWS),
@@ -435,7 +433,7 @@ def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
     result = preconfig_ztp.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    # exact dispatch list: two GETs (group + list), nothing else
+    # exact dispatch list: two GETs (group + list)
     assert [(call["method"], call["url"]) for call in fake.seen] == [
         ("GET", GROUP_URL),
         ("GET", LIST_URL),
@@ -463,8 +461,7 @@ def test_execute_list_gate_skips_existing(tmp_path: Path) -> None:
 
 
 def test_execute_list_gate_partial_skip(tmp_path: Path) -> None:
-    """One preconfig already staged, one not -> exactly one validate +
-    create pair, the existing one skipped with its reason."""
+    """Validate and create only the appliance missing a staged row."""
     fake = FakeTransport().add(
         ok(GROUP_TREE),          # group ensure fast-path
         ok(PRECONFIG_ROWS[:1]),   # only ec01's preconfig exists
@@ -502,12 +499,16 @@ def test_execute_list_gate_matches_case_insensitive(tmp_path: Path) -> None:
         ok([
             {"name": "spring-taylor-ec01"},
             {"name": "SPRING-TAYLOR-EC02"},
-        ]))
+        ]),
+    )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert [call["method"] for call in fake.seen] == ["GET", "GET"]
+    assert [call["url"] for call in fake.seen] == [
+        GROUP_URL, LIST_URL,
+    ]
+    assert fake.outcomes == []
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
 
@@ -527,12 +528,12 @@ def test_execute_derived_default_tags_when_manifest_omits_them(
     assert fake.outcomes == []  # every scripted call consumed, in order
     seen = fake.seen
     assert [call["url"] for call in seen] == [
-        GROUP_URL, LIST_URL, VALIDATE_URL, CREATE_URL,
-        VALIDATE_URL, CREATE_URL, APPROVED_URL,
+        GROUP_URL, LIST_URL, VALIDATE_URL, VALIDATE_URL,
+        CREATE_URL, CREATE_URL, APPROVED_URL,
     ]
     for index, (appliance, tag) in enumerate(
             (("ec01", "SPR1-EC01"), ("ec02", "SPR1-EC02")), start=1):
-        for form in map(form_of, seen[index * 2: index * 2 + 2]):
+        for form in map(form_of, (seen[index + 1], seen[index + 3])):
             assert form["tag"] == tag           # derived default
             assert form["serialNum"] == ""      # never a serial
 
@@ -553,8 +554,8 @@ def test_execute_partial_tag_derives_only_the_missing_one(
     assert result.ok, result.summary
     seen = fake.seen
     assert form_of(seen[2])["tag"] == "CUSTOM-EC01"     # explicit wins
-    assert form_of(seen[3])["tag"] == "CUSTOM-EC01"
-    assert form_of(seen[4])["tag"] == "SPR1-EC02"       # derived default
+    assert form_of(seen[4])["tag"] == "CUSTOM-EC01"
+    assert form_of(seen[3])["tag"] == "SPR1-EC02"       # derived default
     assert form_of(seen[5])["tag"] == "SPR1-EC02"
 
 

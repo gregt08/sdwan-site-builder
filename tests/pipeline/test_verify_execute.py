@@ -1492,3 +1492,14 @@ def test_preconfig_sections_rejects_missing_dns_and_failover() -> None:
     assert status == "fail"
     assert "dnsServers" in obs[row["tag"]]
     assert "dhcpHA" in obs[row["tag"]]
+
+
+def test_preconfig_sections_rejects_stale_failover_mapping() -> None:
+    ctx = make_ctx()
+    rows = _rows_for(ctx)
+    ctx.manifest["lan_dhcp"] = {"ha_failover": False}
+
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+
+    assert status == "fail"
+    assert "dhcpHA: expected absence" in obs[rows[0]["tag"]]

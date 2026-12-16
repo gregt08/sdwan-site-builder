@@ -1108,7 +1108,7 @@ function payloadOf(s){
       region: s.region,
       base_license_tier: s.tier,
       wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) },
-      ...(dns ? { lan_dhcp: { dns: dns.split(",").map(entry => entry.trim()) } } : {}),
+      lan_dhcp: { dns: dns ? dns.split(",").map(entry => entry.trim()) : [] },
       ...(s.ecos && s.ecos.trim() ? { ecos_version: s.ecos.trim() } : {})
     };
     if (multi) out.interfaces = ifaces.map(row => {

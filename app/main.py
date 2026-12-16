@@ -462,11 +462,23 @@ def api_update_site(code: str, submission: SiteSubmission) -> Any:
         prior.validate()
         # Preserve the immutable site-instance identity across edits (seeding one
         # from the existing manifest for a legacy record with no sidecar).
+        prior_manifest = _read_manifest(path)
         site_instances.ensure_instance(
-            data_dir(), code, existing_manifest=_read_manifest(path))
+            data_dir(), code, existing_manifest=prior_manifest)
         if code in verified:
             site_instances.remember_devices(data_dir(), code, *verified[code])
         manifest = build_manifest(site)
+        if site.lan_dhcp is None:
+            if "lan_dhcp" in prior_manifest:
+                manifest["lan_dhcp"] = prior_manifest["lan_dhcp"]
+        else:
+            prior_block = dict(prior_manifest.get("lan_dhcp") or {})
+            if site.lan_dhcp.dns:
+                prior_block["dns"] = list(site.lan_dhcp.dns)
+            else:
+                prior_block.pop("dns", None)
+            if prior_block:
+                manifest["lan_dhcp"] = prior_block
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)  # atomic-ish: readers never see a half-written file

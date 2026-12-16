@@ -1212,3 +1212,26 @@ def test_err_clear() -> None:
     assert orch_deploy._err_clear("") is True
     assert orch_deploy._err_clear(["bad"]) is False
     assert orch_deploy._err_clear("bad") is False
+
+
+@pytest.mark.parametrize("interface_mode", [False, True])
+def test_wizard_deployment_uses_lan_dhcp_dns_override(interface_mode: bool) -> None:
+    manifest = spring_manifest()
+    dns = ["10.9.9.9", "10.9.9.10"]
+    manifest["lan_dhcp"] = {"dns": dns}
+    if interface_mode:
+        manifest["interfaces"] = [
+            {"name": "lan0", "role": "lan", "vlan": 248,
+             "cidr": "192.168.248.0/24", "gateway": "192.168.248.1"},
+            {"name": "wan0", "role": "wan", "vlan": 92,
+             "dhcp": True, "label": "LOCAL_INET"},
+        ]
+    else:
+        manifest.pop("interfaces", None)
+    ctx = BuildContext.from_manifest(manifest)
+
+    for appliance in ctx.appliances:
+        payload = orch_deploy.build_deployment(ctx, appliance)
+        assert payload is not None
+        lan = next(entry for entry in payload["modeIfs"] if entry["devNum"] == "rtr1")
+        assert lan["applianceIPs"][0]["dhcpd"]["server"]["dns"] == dns

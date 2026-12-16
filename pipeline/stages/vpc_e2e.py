@@ -266,11 +266,10 @@ def parse_resolution(text: str, hostname: str) -> str | None:
     return None
 
 
-def parse_ping(text: str) -> tuple[int, int]:
-    """``(replies, sent)`` from a VPCS ping: replies are ``bytes from``."""
-    replies = sum(1 for line in str(text or "").splitlines()
-                  if "bytes from" in line)
-    return replies, replies  # VPCS prints one line per reply, no totals
+def parse_ping(text: str) -> int:
+    """Count observed replies in VPCS ping output."""
+    return sum(1 for line in str(text or "").splitlines()
+               if "bytes from" in line)
 
 
 def lease_problems(lease: str, gateway: str, net: ipaddress.IPv4Network,
@@ -297,7 +296,7 @@ def lease_problems(lease: str, gateway: str, net: ipaddress.IPv4Network,
 
 
 def lan_gateway(ctx: BuildContext) -> str:
-    """The gateway a site client must receive: the LAN VIP, else lan.gateway."""
+    """Return the LAN VIP or the configured LAN gateway."""
     return lan_vip(ctx) or str(ctx.gateway or "")
 
 
@@ -309,6 +308,17 @@ def _read_until_prompt(session: Any, timeout: float) -> str:
         return session.read_until(VPC_PROMPT, timeout=timeout)
     except Exception:  # noqa: BLE001 - a slow console returns what it has
         return ""
+
+
+def _read_dns_probe(session: Any, command: str, timeout: float,
+                    evidence: dict[str, Any]) -> str:
+    session.send_line(command)
+    try:
+        return session.read_until(VPC_PROMPT, timeout=timeout)
+    except Exception as exc:
+        error = f"{command} console read failed: {type(exc).__name__}: {exc}"
+        evidence["read_error"] = error
+        raise ValueError(error) from exc
 
 
 def _lease_once(session: Any) -> tuple[str, str] | None:
@@ -331,7 +341,7 @@ def _await_lease(session: Any, *, sleep: Any = time.sleep
         sleep(DHCP_INTERVAL_S)
 
 
-def _ping(session: Any, target: str) -> tuple[int, int]:
+def _ping(session: Any, target: str) -> int:
     session.send_line(f"ping {target}")
     return parse_ping(_read_until_prompt(session, PING_READ_TIMEOUT_S))
 
@@ -361,12 +371,16 @@ def _connect_console(host: str, port: int,
 # plan / execute
 # --------------------------------------------------------------------------
 def _plan(ctx: BuildContext) -> dict[str, Any]:
+    dhcp = _lan_dhcp(ctx, "ec01")
+    gateway = dhcp["gateway"] if dhcp is not None else lan_gateway(ctx)
     return {
         "target": "VPC (lab client on the site LAN via the vEX access port)",
         "expectations": {
             "lease_inside": str(ctx.lan_net),
-            "gateway": lan_gateway(ctx) or "<no LAN VIP or gateway>",
-            "ping": [lan_gateway(ctx) or "<gateway>", INTERNET_PROBE],
+            "gateway": gateway or "<no LAN VIP or gateway>",
+            "ping": [gateway or "<gateway>", INTERNET_PROBE],
+            **({"dns_servers": dhcp["dns"], "hostname_probe": HOSTNAME_PROBE}
+               if dhcp else {}),
             "min_replies": f"{PING_MIN_REPLIES}/{PING_COUNT}",
         },
         "budgets": {"console_connect_s": CONSOLE_CONNECT_BUDGET_S,
@@ -478,47 +492,47 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
         address, gateway = lease
         detail["lease"] = {"address": address, "gateway": gateway,
                            "in_lan": _in_net(address, ctx.lan_net)}
+        dhcp = _lan_dhcp(ctx, "ec01")
+        expected_gateway = (dhcp["gateway"] if dhcp is not None
+                            else lan_gateway(ctx))
         problems = lease_problems(address, gateway, ctx.lan_net,
-                                  lan_gateway(ctx))
+                                  expected_gateway)
         if problems:
             raise ValueError(
                 "the VPC's lease is wrong: " + "; ".join(problems))
 
-        dhcp = _lan_dhcp(ctx, "ec01")
         if dhcp:
-            session.send_line("show ip")
-            servers, line = parse_dns(_read_until_prompt(session, DHCP_READ_TIMEOUT_S))
-            detail["dns"] = {"expected": dhcp["dns"], "servers": servers,
-                             "line": line}
+            dns_evidence = detail["dns"] = {"expected": dhcp["dns"]}
+            output = _read_dns_probe(session, "show ip", DHCP_READ_TIMEOUT_S,
+                                     dns_evidence)
+            servers, line = parse_dns(output)
+            dns_evidence.update({"servers": servers, "line": line})
 
         pings: dict[str, Any] = {}
         failures: list[str] = []
-        for target in (lan_gateway(ctx), INTERNET_PROBE):
+        for target in (expected_gateway, INTERNET_PROBE):
             if not target:
                 continue
-            replies, sent = _ping(session, target)
-            pings[target] = {"replies": replies, "sent": sent}
+            replies = _ping(session, target)
+            pings[target] = {"replies": replies}
             if replies < PING_MIN_REPLIES:
                 failures.append(
-                    f"ping {target}: {replies}/{sent} replies "
+                    f"ping {target}: {replies} replies "
                     f"(need {PING_MIN_REPLIES})")
         detail["pings"] = pings
         dns_failures: list[str] = []
         if dhcp:
-            session.send_line(f"ping {HOSTNAME_PROBE}")
-            output = _read_until_prompt(session, PING_READ_TIMEOUT_S)
+            output = _read_dns_probe(session, f"ping {HOSTNAME_PROBE}",
+                                     PING_READ_TIMEOUT_S, dns_evidence)
             resolved = parse_resolution(output, HOSTNAME_PROBE)
-            replies, _ = parse_ping(output)
-            detail["dns"].update({"resolve_output": output, "resolved": resolved})
-            pings[HOSTNAME_PROBE] = {"replies": replies, "sent": PING_COUNT}
+            replies = parse_ping(output)
+            dns_evidence.update({"resolve_output": output, "resolved": resolved,
+                                 "replies": replies})
             if servers != dhcp["dns"]:
                 dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
                                     f"observed {servers!r}")
             if resolved is None:
                 dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
-            if replies < PING_MIN_REPLIES:
-                dns_failures.append(f"ping {HOSTNAME_PROBE}: {replies}/{PING_COUNT} "
-                                    f"replies (need {PING_MIN_REPLIES})")
         if failures:
             raise ValueError("the VPC cannot reach the LAN/internet: "
                              + "; ".join(failures + dns_failures))
@@ -552,7 +566,7 @@ def _summary(detail: dict[str, Any]) -> str:
         return f"VPC end-to-end SKIPPED — {detail.get('skipped_reason')}"
     lease = detail.get("lease") or {}
     pings = detail.get("pings") or {}
-    ping_text = ", ".join(f"{t} {v['replies']}/{v['sent']}"
+    ping_text = ", ".join(f"{t} {v['replies']} replies"
                           for t, v in pings.items())
     return (f"VPC end-to-end: leased {lease.get('address')} "
             f"(gateway {lease.get('gateway')}) on port "

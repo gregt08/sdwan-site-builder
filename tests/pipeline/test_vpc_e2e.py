@@ -39,6 +39,7 @@ def orono_manifest(**overrides: Any) -> dict[str, Any]:
         "lan": {"cidr": "192.168.25.0/24", "vlan": 25,
                 "gateway": "192.168.25.1",
                 "ec01_ip": "192.168.25.2", "ec02_ip": "192.168.25.3"},
+        "vrrp": {"instances": [{"side": "lan", "vip": "192.168.25.1"}]},
         "edge_ha": True,
         "deployment_type": "edge_ha",
         "region": "NorthAmerica",
@@ -83,7 +84,10 @@ class FakeConsole:
     def read_until(self, token: str, timeout: float | None = None) -> str:
         for cmd in reversed(self.sent):
             if cmd in self._replies:
-                return self._replies[cmd]
+                reply = self._replies[cmd]
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
         return ""
 
     def close(self) -> None:
@@ -130,6 +134,28 @@ def test_a_lease_inside_the_lan_with_vip_gateway_and_pings_passes(
     assert result.ok, result.summary
     assert console.closed
     assert "192.168.25.100" in result.summary
+
+
+def test_standalone_lease_and_plan_use_ec01_gateway(fake_console, tmp_path) -> None:
+    manifest = orono_manifest(edge_ha=False, deployment_type="standalone")
+    del manifest["vrrp"]
+    ctx = BuildContext.from_manifest(manifest)
+    gateway = ctx.ec01_ip
+    console = fake_console({
+        "ip dhcp": f"DDORA IP 192.168.25.100/24 GW {gateway}\nVPCS> ",
+        "show ip": DNS_INFO,
+        f"ping {vpc_e2e.HOSTNAME_PROBE}": HOSTNAME_PING,
+        f"ping {gateway}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+    })
+
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert f"ping {gateway}" in console.sent
+    expectations = vpc_e2e._plan(ctx)["expectations"]
+    assert expectations["gateway"] == gateway
+    assert expectations["ping"] == [gateway, vpc_e2e.INTERNET_PROBE]
 
 
 def test_a_lease_outside_the_site_lan_fails(fake_console, tmp_path) -> None:
@@ -433,7 +459,7 @@ def test_parse_hostname_resolution() -> None:
 @pytest.mark.parametrize(("show_ip", "hostname_output", "problem"), [
     ("DNS         :\nVPCS> ", "www.google.com resolved to 192.0.2.1\n" + FIVE,
      "lease DNS"),
-    ("DNS         : 192.168.254.2  192.168.254.1\nVPCS> ", FIVE,
+    (DNS_INFO, "Cannot resolve www.google.com\nVPCS> ",
      "did not resolve"),
 ])
 def test_dns_acceptance_failure_writes_evidence(
@@ -449,6 +475,47 @@ def test_dns_acceptance_failure_writes_evidence(
     result = vpc_e2e.run(ctx, make_io(tmp_path))
     assert not result.ok
     assert problem in result.summary
+    assert "cannot reach" not in result.summary
+    assert "replies" not in result.summary
     detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
     assert detail["dns"]["line"] == show_ip.splitlines()[0]
     assert detail["dns"]["resolve_output"] == hostname_output
+
+def test_hostname_resolution_passes_without_icmp_replies(fake_console, tmp_path) -> None:
+    ctx = make_ctx()
+    output = "www.google.com resolved to 192.0.2.1\nVPCS> "
+    fake_console({
+        "ip dhcp": DORA,
+        "show ip": DNS_INFO,
+        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+        "ping www.google.com": output,
+    })
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert detail["dns"]["resolved"] == "192.0.2.1"
+    assert detail["dns"]["resolve_output"] == output
+    assert detail["dns"]["replies"] == 0
+    assert "sent" not in detail["dns"]
+    assert vpc_e2e.HOSTNAME_PROBE not in detail["pings"]
+
+
+@pytest.mark.parametrize("command", ["show ip", "ping www.google.com"])
+def test_dns_probe_read_failure_writes_evidence(fake_console, tmp_path, command) -> None:
+    ctx = make_ctx()
+    responses = {
+        "ip dhcp": DORA,
+        "show ip": DNS_INFO,
+        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+    }
+    responses[command] = TimeoutError("prompt never arrived")
+    fake_console(responses)
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+
+    assert not result.ok
+    assert f"{command} console read failed" in result.summary
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert "TimeoutError: prompt never arrived" in detail["dns"]["read_error"]

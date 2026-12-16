@@ -513,8 +513,8 @@ def preconfig_sections_verdict(ctx: BuildContext,
                         f"{path}.dnsServers: expected "
                         f"{want_dhcp['dnsServers']!r}, observed {got_dns!r}")
                 want_ha = want_dhcp["dhcpHA"]
+                got_ha = match.get("dhcpHA")
                 if want_ha:
-                    got_ha = match.get("dhcpHA")
                     if not isinstance(got_ha, dict):
                         problems.append(f"{path}.dhcpHA: expected a failover mapping")
                     else:
@@ -524,6 +524,8 @@ def preconfig_sections_verdict(ctx: BuildContext,
                                 problems.append(
                                     f"{path}.dhcpHA.{field}: expected "
                                     f"{want!r}, observed {got!r}")
+                elif "dhcpHA" in match:
+                    problems.append(f"{path}.dhcpHA: expected absence, observed {got_ha!r}")
 
         got_overlays = {
             str(o.get("name") or "") if isinstance(o, dict) else str(o)
