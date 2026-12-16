@@ -54,6 +54,25 @@ def make_ctx(**overrides: Any) -> BuildContext:
     return BuildContext.from_manifest(orono_manifest(**overrides))
 
 
+def test_spaced_site_uses_encoded_node_paths(monkeypatch):
+    from pipeline.stages import eve_start
+    manifest = orono_manifest()
+    manifest["site"]["name"] = "Spring Taylor"
+    ctx = BuildContext.from_manifest(manifest)
+    paths = []
+    monkeypatch.setattr(eve_start, "_api_env", lambda: ("host", "user", "pass"))
+    monkeypatch.setattr(vpc_e2e, "_login", lambda *args: {})
+    monkeypatch.setattr(vpc_e2e, "_logout", lambda *args: None)
+    def api(method, path, **kwargs):
+        paths.append(path)
+        return 200, {"data": {}}, (), {}
+    monkeypatch.setattr(eve_start, "api_call", api)
+    vpc_e2e.eve_nodes(ctx)
+    vpc_e2e.start_node(ctx, 7)
+    assert paths == ["/api/labs/Lab/Spring%20Taylor.unl/nodes",
+                     "/api/labs/Lab/Spring%20Taylor.unl/nodes/7/start"]
+
+
 class FakeTransport:
     def __call__(self, request: Any, timeout: float) -> Any:
         return 200, b"{}"

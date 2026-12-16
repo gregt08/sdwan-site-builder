@@ -72,6 +72,7 @@ import shlex
 import sys
 import time
 from typing import Any
+from urllib.parse import quote
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
@@ -197,7 +198,7 @@ def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
         },
         "node_ids": (
             "resolved at execute time from GET /api/labs/Lab/"
-            f"{ctx.lab_filename}/nodes — never hardcoded (ids are per-file)"
+            f"{quote(ctx.lab_filename, safe='')}/nodes — never hardcoded (ids are per-file)"
         ),
         "start_stagger_s": dict(START_DELAY_S),
         "port_discovery": {
@@ -637,7 +638,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             f"console port for node {name!r} never appeared in "
             f"qemu_wrapper ps within {PORT_POLL_BUDGET_S:.0f}s — the "
             "start likely failed; check GET /api/labs/Lab/"
-            f"{ctx.lab_filename}/nodes and the qemu exit status on the EVE "
+            f"{quote(ctx.lab_filename, safe='')}/nodes and the qemu exit status on the EVE "
             "host (spec §3 diagnostics)"
         )
 
@@ -728,7 +729,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         # The session jar is kept from the login — a response that sets
         # no cookies must never drop the session.
         map_body, _, _ = _api(
-            "GET", f"/api/labs/Lab/{ctx.lab_filename}/nodes", cookies=jar)
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes", cookies=jar)
         # Live-verified shape (2026-12-08 live run post-mortem, EVE
         # 7.4.0-2-PRO): the node map rides DIRECTLY under ``data`` —
         # ``{"data": {"1": {...}, "6": {...}}}`` — NOT under
@@ -745,7 +746,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             raise ValueError(
                 f"the EVE node map for {ctx.lab_filename} came back empty — "
                 "is the lab uploaded? (run eve_lab first; probed "
-                f"/api/labs/Lab/{ctx.lab_filename}/nodes)"
+                f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes)"
             )
         targets = _resolve_targets(node_map, roles)
         # Validate every resolved target BEFORE any process read or
@@ -815,7 +816,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                     time.sleep(delay)
                     entry["start_delay_s"] = delay
                 _api("GET",
-                     f"/api/labs/Lab/{ctx.lab_filename}/nodes/{node_id}/start",
+                     f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes/{node_id}/start",
                      cookies=jar)
                 entry["already_running"] = False
                 started.append(role)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import base64
+import subprocess
 import time
 from pathlib import Path
 
@@ -44,15 +45,17 @@ class Eve:
     def mounts(self, lab_uuid): self.log.append("eve.read-mounts"); return list(self.mount_rows)
     def unmount_lab(self, lab_uuid): self.log.append("eve.unmount"); self.mount_rows = []
 
-    def remove_lab(self, code, lab_uuid, site_name=None):
+    def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
         self.log.append("eve.remove")
-        if not self.sticky:
-            if site_name and self.site_lab:
-                self.removed_file = self.site_lab["file"]
-                self.site_lab = None
-            else:
-                self.removed_file = self.lab["file"] if self.lab else None
-                self.lab = None
+        for attr in ("site_lab", "lab"):
+            lab = getattr(self, attr)
+            if lab and lab["file"] == lab_file:
+                if lab["lab_uuid"] != lab_uuid:
+                    raise RuntimeError("EVE lab UUID changed; refusing removal")
+                if not self.sticky:
+                    self.removed_file = lab_file
+                    setattr(self, attr, None)
+                break
         if self.crash:
             self.crash = False
             raise RuntimeError("simulated crash after remove")
@@ -573,6 +576,48 @@ def test_site_name_eve_lab_is_preferred_over_legacy_lab(tmp_path):
     assert eve.removed_file == "/opt/unetlab/labs/Lab/Test-Taylor.unl"
     assert eve.site_lab is None
     assert eve.lab["file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+
+
+def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    site = tmp_path / "Spring Taylor.unl"
+    legacy = tmp_path / "SPR1.unl"
+    legacy.write_text('<lab id="expected"/>')
+    inspected = adapter.inspect("SPR1", "Spring Taylor")
+    assert inspected["file"] == str(legacy)
+    site.write_text('<lab id="other"/>')
+    adapter.remove_lab("SPR1", "expected", inspected["file"], "Spring Taylor")
+    assert not legacy.exists()
+    assert site.exists()
+    inspected = adapter.inspect("SPR1", "Spring Taylor")
+    assert inspected["file"] == str(site)
+    site.write_text('<lab id="changed"/>')
+    with pytest.raises(RuntimeError, match="UUID changed"):
+        adapter.remove_lab("SPR1", "other", inspected["file"], "Spring Taylor")
+    assert site.exists()
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.inspect("SPR1", "../Spring Taylor")
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.remove_lab("SPR1", "other", str(tmp_path / "other.unl"), "Spring Taylor")
+
+
+def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):
+    service, log, eve, *_ = make(tmp_path, evidence=ownership())
+    assert service.preview("TST1")["refusals"] == []
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    eve.lab["lab_uuid"] = "changed"
+    service.run(job["job_id"])
+    result = service.view(job["job_id"])
+    assert result["planes"]["eve"]["state"] == "failed"
+    assert "UUID changed" in result["planes"]["eve"]["error"]
+    assert "eve.remove" not in log
 
 
 def discovery(row_id="disc-1", serial="SERIAL-1", tag="TST1-EC01"):

@@ -61,6 +61,7 @@ STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
 ABSENT_VERIFIED = "absent (verified live)"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SAFE_SITE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.: -]{0,127}")
 
 
 def utcnow() -> str:
@@ -90,7 +91,7 @@ class EveAdapter(Protocol):
     def mounts(self, lab_uuid: str) -> list[str]: ...
     def unmount_lab(self, lab_uuid: str) -> Any: ...
     def remove_lab(self, code: str, lab_uuid: str,
-                   site_name: str | None = None) -> Any: ...
+                   lab_file: str, site_name: str | None = None) -> Any: ...
     def remove_runtime(self, lab_uuid: str) -> Any: ...
     def runtime_exists(self, lab_uuid: str) -> bool: ...
 
@@ -364,7 +365,7 @@ class SshEveAdapter:
 
     def inspect(self, code: str, site_name: str | None = None) -> dict[str, Any] | None:
         if not _SAFE_ID.fullmatch(code) or (site_name and
-                                             not _SAFE_ID.fullmatch(site_name)):
+                                             not _SAFE_SITE_NAME.fullmatch(site_name)):
             raise ValueError("unsafe EVE identifier")
         legacy_path = f"{self.LABS}/{code}.unl"
         site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
@@ -451,17 +452,27 @@ class SshEveAdapter:
         return self._exec(cmd)
 
     def remove_lab(self, code: str, lab_uuid: str,
-                   site_name: str | None = None) -> Any:
+                   lab_file: str, site_name: str | None = None) -> Any:
         if (not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid) or
-                (site_name and not _SAFE_ID.fullmatch(site_name))):
+                (site_name and not _SAFE_SITE_NAME.fullmatch(site_name))):
             raise ValueError("unsafe EVE identifier")
         legacy_path = f"{self.LABS}/{code}.unl"
         site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
-        command = (
-            f"if [ -f {shlex.quote(site_path)} ]; then "
-            f"rm -f -- {shlex.quote(site_path)}; else "
-            f"rm -f -- {shlex.quote(legacy_path)}; fi"
+        if lab_file not in (site_path, legacy_path):
+            raise ValueError("unsafe or unexpected inspected EVE lab path")
+        script = (
+            "import os, sys, xml.etree.ElementTree as ET\n"
+            "path, expected = sys.argv[1:]\n"
+            "try:\n"
+            "    root = ET.parse(path).getroot()\n"
+            "except FileNotFoundError:\n"
+            "    sys.exit(0)\n"
+            "if root.get('id') != expected:\n"
+            "    sys.exit('EVE lab UUID changed; refusing removal')\n"
+            "os.unlink(path)\n"
         )
+        command = (f"python3 -c {shlex.quote(script)} "
+                   f"{shlex.quote(lab_file)} {shlex.quote(lab_uuid)}")
         return self._exec(command)
 
     def remove_runtime(self, lab_uuid: str) -> Any:
@@ -1926,6 +1937,8 @@ class DecommissionService:
             live = self._call(job, plane, "read-lab-before",
                               self.adapters.eve.inspect, code, name_stem)
             state["before_count"] = int(live is not None)
+            if live is not None and str(live.get("lab_uuid") or "") != lab_uuid:
+                raise RuntimeError("EVE lab UUID changed; refusing teardown")
             survivors = self._call(job, plane, "read-process-survivors-before",
                                    self.adapters.eve.process_survivors, code, lab_uuid,
                                    name_stem)
@@ -1960,7 +1973,7 @@ class DecommissionService:
             self._step(job, "eve-mounts", "done")
             if live is not None:
                 self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
-                           code, lab_uuid, name_stem)
+                           code, lab_uuid, str(live.get("file") or ""), name_stem)
             self._step(job, "eve-lab", "done" if live is not None else "skipped: already absent")
             if self._call(job, plane, "read-runtime-before",
                           self.adapters.eve.runtime_exists, lab_uuid):

@@ -184,6 +184,49 @@ def test_trunk_neighbour_cross_check_refuses_named_evidence(tmp_path: Path) -> N
         eve_lab.vex_node_evidence(ctx, tmp_path)
 
 
+@pytest.mark.parametrize("old_names", [False, True])
+def test_trunk_neighbour_role_is_a_suffix(tmp_path: Path, old_names: bool) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "EC02-West"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+    # This fixture uses ecvNN; also exercise the new template's ecNN names.
+    if not old_names:
+        tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
+        for node in tree.getroot().iter("node"):
+            node.set("name", (node.get("name") or "").replace("-ecv", "-ec"))
+        write_lab(tree, tmp_path / ctx.lab_filename)
+        plan = ctx.identity_plan()
+        for row in plan["nodes"]:
+            row["new_name"] = row["new_name"].replace("-ecv", "-ec")
+        ctx.identity_plan = lambda: plan
+    evidence = eve_lab.vex_node_evidence(ctx, tmp_path)
+    suffix = "ecv" if old_names else "ec"
+    assert evidence["trunk_neighbours"] == {
+        "ge-0/0/0": f"ec02-west-{suffix}01",
+        "ge-0/0/1": f"ec02-west-{suffix}02",
+    }
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_source_lab_cannot_be_destination(tmp_path: Path, symlink: bool) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    destination = out / LAB_FILENAME
+    destination.write_bytes(SOURCE_LAB.read_bytes())
+    source = destination
+    if symlink:
+        source = tmp_path / "source.unl"
+        source.symlink_to(destination)
+    before = destination.read_bytes()
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=source)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=out))
+    assert not result.ok
+    assert "source lab is the destination" in result.summary
+    assert destination.read_bytes() == before
+
+
 class _FastPathIO:
     def __init__(self, out_dir: Path, ctx: BuildContext,
                  mac: str = "020004000214") -> None:
@@ -957,12 +1000,13 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert exec_cmds[0].startswith(
         "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l")
     assert exec_cmds[1] == f"test -f {REMOTE}"
-    reaper = exec_cmds[2]
+    assert exec_cmds[2] == f"test -f {LABS_DIR}/SPR1.unl"
+    reaper = exec_cmds[3]
     assert reaper.startswith("P=$(")
     assert "kill -TERM $P" in reaper and "kill -9 $Q" in reaper
     assert "-e SPR1 -e Spring-Taylor" in reaper
     # upload path unchanged: probe(absent) -> mv -> perms -> sha readback
-    assert f"test -f {REMOTE}" in exec_cmds[3:]
+    assert f"test -f {REMOTE}" in exec_cmds[4:]
     assert f"mv {REMOTE}.tmp-<STAMP> {REMOTE}" in exec_cmds
     assert f"sha256sum {REMOTE}" in exec_cmds
     assert len(fake.puts) == 1
@@ -971,6 +1015,18 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
         "pids": [900000, 900001], "count": 2, "remaining": 0}
     assert detail["sha256_verified"] is True
     assert "skipped" not in detail
+
+
+def test_running_legacy_lab_is_not_reaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(running=2, exists=False,
+                   fail={f"test -f {LABS_DIR}/SPR1.unl": (0, "", "")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert execute_detail(tmp_path)["skipped"] == "running"
+    assert not any("kill " in cmd for cmd, _, _ in fake.execs)
+    assert fake.puts == []
 
 
 def test_unreapable_orphans_refuse_the_upload(

@@ -174,7 +174,7 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
                       if interface.get("name") == port]
         network_id = str(interfaces[0].get("network_id") or "") \
             if len(interfaces) == 1 else ""
-        marker = re.compile(rf"(?:ecv|ec){appliance[-2:]}(?:$|[^0-9])")
+        marker = re.compile(rf"(?:ecv|ec){appliance[-2:]}$")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
              if marker.search(str(row.get("new_name") or "").casefold())), None)
@@ -211,6 +211,8 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Transform the source lab into ``out/<SITE-NAME>.unl``."""
     if not ctx.source_lab.is_file():
         return StageResult(STAGE, False, [], f"source lab missing: {ctx.source_lab}")
+    if ctx.source_lab.resolve() == (io.out_dir / ctx.lab_filename).resolve():
+        return StageResult(STAGE, False, [], "source lab is the destination artifact; refusing to overwrite it")
 
     plan = ctx.identity_plan()
     if not plan.get("available"):
@@ -621,6 +623,11 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             # and console ports — reap them, then upload normally.
             status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
                               ok_when=lambda code: code in (0, 1))
+            if status != 0:
+                legacy_path = f"{LABS_DIR}/{ctx.code}.unl"
+                if legacy_path != remote_path:
+                    status, _ = _exec(f"test -f {shlex.quote(legacy_path)}",
+                                      ok_when=lambda code: code in (0, 1))
             if status == 0:
                 return {
                     "code": ctx.code,

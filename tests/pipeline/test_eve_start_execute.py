@@ -433,6 +433,27 @@ def no_secrets_anywhere(*texts: str) -> None:
 
 
 # ------------------------------------------------------------ happy path
+def test_spaced_site_uses_encoded_runtime_api_paths(tmp_path, monkeypatch):
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setitem(globals(), "LAB_API_PATH", "/api/labs/Lab/Spring%20Taylor.unl")
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "Spring Taylor"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    nodes = lab_nodes()
+    for node in nodes.values():
+        node["name"] = node["name"].replace("Spring-Taylor", "Spring Taylor")
+    ports = {name.replace("Spring-Taylor", "Spring Taylor"): port
+             for name, port in NODE_PORTS.items()}
+    api, _, _ = install_seams(monkeypatch, api=FakeApi(nodes=nodes),
+                              ssh=FakeSsh(ports=ports))
+    result = eve_start.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    paths = [path for _, path, _, _ in api.calls]
+    assert "/api/labs/Lab/Spring%20Taylor.unl/nodes" in paths
+    assert "/api/labs/Lab/Spring%20Taylor.unl/nodes/1/start" in paths
+
+
 def test_execute_happy_path_exact_sequence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AC1: login -> node map -> full-ps evidence -> three staggered start
