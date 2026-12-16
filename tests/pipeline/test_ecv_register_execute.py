@@ -1669,6 +1669,67 @@ def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
     no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
+def test_clear_send_applies_then_fails_retains_evidence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    port = NODE_PORTS["Spring-Taylor-ecv01"]
+    appliance_tag: str | None = "SPR1-EC01"
+
+    class ClearSendFailureSession(FakeSession):
+        def send_line(self, text: str) -> None:
+            nonlocal appliance_tag
+            super().send_line(text)
+            if text == "no system registration":
+                appliance_tag = None
+                raise OSError("connection lost after clear")
+
+    class ClearSendRetryConsole(FakeConsole):
+        def __call__(self, host: str, requested_port: int, *,
+                     connect_timeout: float = 10.0) -> Any:
+            requested_port = int(requested_port)
+            self.opens.append((host, requested_port))
+            if requested_port == port and appliance_tag is not None:
+                session = ClearSendFailureSession(
+                    stale_tag_script("ecv01", appliance_tag))
+            elif requested_port == port:
+                assert self.sessions[0].closed
+                session = FakeSession(
+                    fresh_console_script("ecv01", "SPR1-EC01"))
+            else:
+                session = FakeSession(self.scripts[requested_port])
+            self.sessions.append(session)
+            return session
+
+    console = ClearSendRetryConsole({
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, FakeTransport().add(*happy_outcomes()))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert sum(opened_port == port for _host, opened_port in console.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    failed, retried = console.sessions[:2]
+    assert failed.closed
+    assert failed.sent[-1] == "no system registration"
+    assert appliance_tag is None
+    assert retried.sent[:5] == ["", "admin", "admin", "enable",
+                                "show system registration"]
+    detail = execute_detail(tmp_path)
+    ecv01 = next(entry for entry in detail["appliances"]
+                 if entry["appliance"] == "ec01")
+    assert ecv01["registered"] is True
+    assert ecv01["cleared_previous_tag"] == "SPR1-EC01"
+    assert ecv01["stale_console_registration"] is True
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
+    for artifact in (tmp_path / "out").rglob("*"):
+        if artifact.is_file():
+            no_secrets_anywhere(artifact.read_text(encoding="utf-8"))
+
+
 def test_console_rejects_registration_line_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An 'Unrecognized command' reply to the registration line is a

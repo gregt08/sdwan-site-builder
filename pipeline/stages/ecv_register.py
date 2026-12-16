@@ -1885,10 +1885,10 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 if pre_registered and pre_observed:
                     # Clear a different or stale same-tag registration.
                     _pace()
-                    _send("no system registration")
                     if cleared_previous_tag is None:
                         cleared_previous_tag = pre_observed
                     cleared_stale_registration |= pre_matches
+                    _send("no system registration")
                     _read()
                 break
             except Exception as exc:
