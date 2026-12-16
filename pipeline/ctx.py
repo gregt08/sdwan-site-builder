@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
 import uuid
 from app.storage import Snapshot
 from dataclasses import dataclass, field
@@ -36,6 +37,12 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 Appliance = Literal["ec01", "ec02"]
+
+
+def is_ec02_node_name(name: str) -> bool:
+    """Recognize the EC02 role in an EVE node name."""
+    return bool(re.search(r"(?:^|[^a-z0-9])ecv?02(?:$|[^a-z0-9])", name, re.IGNORECASE))
+
 
 #: Reference material shipped with the proven builds. Scratch (the live
 #: build output, read-only) takes precedence when readable; otherwise the
@@ -449,6 +456,8 @@ class BuildContext:
         tokens = self.token_map(lab_name, self.name)
         nodes: list[dict[str, Any]] = []
         for node in root.iter("node"):
+            if self.deployment_type == "standalone" and is_ec02_node_name(node.get("name") or ""):
+                continue
             entry: dict[str, Any] = {
                 "id": node.get("id"),
                 "old_name": node.get("name"),

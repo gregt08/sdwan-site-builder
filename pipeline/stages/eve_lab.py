@@ -67,7 +67,7 @@ from typing import Any
 
 from xml.etree.ElementTree import ElementTree
 
-from ..ctx import BuildContext
+from ..ctx import BuildContext, is_ec02_node_name
 from ..eve_xml import parse_lab, write_lab
 from . import StageIO, StageResult
 
@@ -166,6 +166,8 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
     trunk_neighbours: dict[str, str] = {}
     all_nodes = list(root.iter("node"))
     for port, appliance in (("ge-0/0/0", "ec01"), ("ge-0/0/1", "ec02")):
+        if appliance not in ctx.appliances:
+            continue
         interfaces = [interface for interface in node.iter("interface")
                       if interface.get("name") == port]
         network_id = str(interfaces[0].get("network_id") or "") \
@@ -222,6 +224,11 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     expected = {entry["id"]: entry for entry in plan["nodes"]}
     seen_uuids: list[str] = []
     seen_macs: list[str] = []
+    if ctx.deployment_type == "standalone":
+        for parent in root.iter():
+            for node in list(parent):
+                if node.tag == "node" and is_ec02_node_name(node.get("name") or ""):
+                    parent.remove(node)
     for node in root.iter("node"):
         node_id = node.get("id")
         entry = expected.get(node_id)

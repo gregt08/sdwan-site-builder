@@ -341,6 +341,121 @@ def make_ctx() -> BuildContext:
     return BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
 
 
+def test_standalone_lab_omits_ec02_but_preserves_topology(tmp_path: Path) -> None:
+    manifest = spring_manifest()
+    manifest["deployment_type"] = "standalone"
+    manifest["edge_ha"] = False
+    manifest["lan"]["ec02_ip"] = None
+    manifest["vrrp"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    ha_ctx = make_ctx()
+    plan = ctx.identity_plan()
+    ha_plan = ha_ctx.identity_plan()
+    assert plan["nodes"] == [
+        row for row in ha_plan["nodes"] if not re.search(r"ecv?02", row["old_name"], re.I)
+    ]
+    assert any(re.search(r"ecv?01", row["new_name"], re.I) for row in plan["nodes"])
+    assert plan["networks"] == ha_plan["networks"]
+
+    io = StageIO(dry_run=True, out_dir=tmp_path)
+    result = eve_lab.run(ctx, io)
+    assert result.ok, result.summary
+    source = parse_lab(SOURCE_LAB)
+    output = parse_lab(tmp_path / f"{ctx.code}.unl")
+    nodes = list(output.iter("node"))
+    names = [node.get("name") or "" for node in nodes]
+    assert not any(re.search(r"ecv?02", name, re.I) for name in names)
+    assert any(re.search(r"ecv?01", name, re.I) for name in names)
+    for role in ("vex", "vpc", "docker", "firefox"):
+        assert any(role in name.casefold() for name in names)
+    assert len(nodes) == len(list(source.iter("node"))) - 1
+    source_networks = list(source.iter("network"))
+    output_networks = list(output.iter("network"))
+    assert [n.get("id") for n in output_networks] == [n.get("id") for n in source_networks]
+    assert any("LAB-CORE" in (n.get("name") or "") for n in output_networks)
+    source_nodes = {node.get("id"): node for node in source.iter("node")}
+    for node in nodes:
+        assert [i.attrib for i in node.iter("interface")] == [
+            i.attrib for i in source_nodes[node.get("id")].iter("interface")
+        ]
+    changes = json.loads((tmp_path / "identity-map.json").read_text())["changes"]
+    assert {change["node_id"] for change in changes if "node_id" in change} == {
+        node.get("id") for node in nodes
+    }
+    assert set(eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]) == {"ge-0/0/0"}
+
+
+@pytest.mark.parametrize("deployment_type", ["edge_ha", "traditional_ha"])
+def test_ha_lab_retains_both_ecs_and_trunks(tmp_path: Path, deployment_type: str) -> None:
+    manifest = spring_manifest()
+    manifest["deployment_type"] = deployment_type
+    manifest["edge_ha"] = deployment_type == "edge_ha"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+    names = [node.get("name") or "" for node in parse_lab(tmp_path / f"{ctx.code}.unl").iter("node")]
+    for role in ("01", "02"):
+        assert any(re.search(rf"ecv?{role}", name, re.I) for name in names)
+    assert set(eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]) == {
+        "ge-0/0/0", "ge-0/0/1",
+    }
+
+
+@pytest.mark.parametrize("name", ["Yoder-Taylor-ECV02", "Yoder-Taylor-EC02"])
+def test_standalone_omits_ec02_by_name_not_id_and_ignores_its_collisions(
+    tmp_path: Path, name: str,
+) -> None:
+    tree = ElementTree(parse_lab(SOURCE_LAB))
+    ec02 = next(node for node in tree.getroot().iter("node")
+                if "ecv02" in (node.get("name") or "").casefold())
+    ec02.set("id", "42")
+    ec02.set("name", name)
+    source = tmp_path / "source.unl"
+    write_lab(tree, source)
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=source)
+    (tmp_path / "sibling.unl").write_text(
+        f'{ec02.get("uuid")} {ec02.get("firstmac")} '
+        f'{ctx.new_uuid("42")} {ctx.new_firstmac(ec02.get("firstmac") or "")}'
+    )
+    out = tmp_path / "out"
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=out))
+    assert result.ok, result.summary
+    assert all(node.get("id") != "42" for node in parse_lab(out / f"{ctx.code}.unl").iter("node"))
+    assert all(row["id"] != "42" for row in ctx.identity_plan()["nodes"])
+
+
+def test_standalone_still_rejects_unexpected_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    plan = ctx.identity_plan()
+    plan["nodes"] = [row for row in plan["nodes"] if row["old_name"] != "VPC"]
+    monkeypatch.setattr(ctx, "identity_plan", lambda: plan)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert not result.ok
+    assert "identity drift: unexpected node id" in result.summary
+
+
+def test_standalone_still_checks_retained_identity_collisions(tmp_path: Path) -> None:
+    source = tmp_path / "source.unl"
+    source.write_bytes(SOURCE_LAB.read_bytes())
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=source)
+    ec01 = next(row for row in ctx.identity_plan()["nodes"] if "ecv01" in row["old_name"])
+    (tmp_path / "sibling.unl").write_text(ec01["new_uuid"])
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path / "out"))
+    assert not result.ok
+    assert "identity collision" in result.summary
+
+
 def set_eve_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Fake EVE env + a dummy key file; returns the key PATH."""
     key_path = tmp_path / "fake_ed25519"
