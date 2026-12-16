@@ -2,8 +2,8 @@
 on the BARE appliance (Greg's live-calibrated recipe, 2026-12-11).
 
 Mocked seams ONLY: the console machinery is ecv_register's own (the
-stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
-regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
+stage imports ``_console_login`` / ``READ_PROMPTS`` and calls
+``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
 so the seams are patched ONCE on ``ecv_register`` — one login ladder,
 one set of fakes, no duplicated ladder.  The only Orchestrator call is
 the appliance-tree credential read; its fake returns no credential by
@@ -184,9 +184,11 @@ def make_ctx() -> BuildContext:
 def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
     templates = {node.get("id"): node.get("template")
                  for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
+    ports = {name.casefold(): port for name, port in LAB_NODE_PORTS.items()}
     return {
         str(row["id"]): {"id": row["id"], "name": row["new_name"],
-                         "template": templates[row["id"]]}
+                         "template": templates[row["id"]],
+                         "url": f"telnet://eve-host:{ports.get(row['new_name'].casefold(), 51703)}"}
         for row in ctx.identity_plan()["nodes"]
     }
 
@@ -1687,11 +1689,144 @@ def test_discovery_uses_exact_site_node_name(
     ledger = CallLedger()
 
     ports = mac_assign._discover_ports(
-        ctx, ledger, lambda _before: None, ["ec01"], required=["ec01"])
+        ctx, ledger, lambda _before: None, ["ec01"],
+        live_ports={"ec01": 51701}, required=["ec01"])
 
     assert ports == {"ec01": 51701}
     assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
     assert ledger.records[-1]["ok"] is True
+
+
+@pytest.mark.parametrize("suffix", [
+    "--other-C 45123junk",
+    "-C 51701junk",
+    "-C 0",
+    "-C 65536",
+    "-C",
+    "-C 51701 -C 51702",
+])
+@pytest.mark.parametrize("executable", [
+    "/opt/unetlab/wrappers/qemu_wrapper",
+    "/tmp/qemu_wrapper",
+    "prefix/opt/unetlab/wrappers/qemu_wrapper",
+])
+def test_discovery_ignores_malformed_wrapper_lines(
+        monkeypatch: pytest.MonkeyPatch, suffix: str, executable: str) -> None:
+    ctx = make_ctx()
+    name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    invalid = f"{executable} -t {name} -uuid {node_uuid} {suffix}\n"
+    valid = (f"/opt/unetlab/wrappers/qemu_wrapper -t {name} "
+             f"-uuid {node_uuid} -C 51701\n")
+    output = invalid
+    monkeypatch.setattr(ecv_register, "ssh_exec",
+                        lambda _command: (0, output, ""))
+    ledger = CallLedger()
+
+    with pytest.raises(ValueError, match="no running qemu_wrapper console line"):
+        mac_assign._discover_ports(
+            ctx, ledger, lambda _before: None, ["ec01"],
+            live_ports={"ec01": 51701})
+
+    output = valid + invalid.replace(name, "Foreign-node")
+    assert mac_assign._discover_ports(
+        ctx, ledger, lambda _before: None, ["ec01"],
+        live_ports={"ec01": 51701}) == {"ec01": 51701}
+
+
+def test_discovery_ignores_valid_options_on_non_wrapper(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_ctx()
+    name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    line = f"-t {name} -uuid {node_uuid} -C 51701\n"
+    monkeypatch.setattr(ecv_register, "ssh_exec",
+                        lambda _command: (0, "/tmp/qemu_wrapper " + line, ""))
+    with pytest.raises(ValueError, match="no running qemu_wrapper console line"):
+        mac_assign._discover_ports(
+            ctx, CallLedger(), lambda _before: None, ["ec01"],
+            live_ports={"ec01": 51701})
+
+    monkeypatch.setattr(
+        ecv_register, "ssh_exec",
+        lambda _command: (0, "/opt/unetlab/wrappers/qemu_wrapper " + line
+                          + "/tmp/qemu_wrapper -t Foreign-node -C 51701\n", ""))
+    assert mac_assign._discover_ports(
+        ctx, CallLedger(), lambda _before: None, ["ec01"],
+        live_ports={"ec01": 51701}) == {"ec01": 51701}
+
+
+@pytest.mark.parametrize(("port", "foreign_option"), [
+    (45123, "--other-C 45123junk"),
+    (51701, "-C 51701junk"),
+])
+def test_malformed_wrapper_does_not_claim_selected_port(
+        monkeypatch: pytest.MonkeyPatch, port: int, foreign_option: str) -> None:
+    ctx = make_ctx()
+    name, node_uuid = mac_assign._resolve_lab_node_names(
+        ctx, ["ec01"])["ec01"]
+    wrapper = "/opt/unetlab/wrappers/qemu_wrapper"
+    output = (f"{wrapper} -t {name} -uuid {node_uuid} -C {port}\n"
+              f"{wrapper} -t Foreign-node {foreign_option}\n")
+    monkeypatch.setattr(ecv_register, "ssh_exec",
+                        lambda _command: (0, output, ""))
+
+    assert mac_assign._discover_ports(
+        ctx, CallLedger(), lambda _before: None, ["ec01"],
+        live_ports={"ec01": port}) == {"ec01": port}
+
+
+@pytest.mark.parametrize("url", [
+    None, "", "http://eve-host:51702", "telnet://eve-host",
+    "telnet://eve-host:51702junk", "telnet://eve-host:0",
+    "telnet://eve-host:65536", "telnet://eve-host:51702/path",
+    "telnet://[::::]:51702",
+])
+def test_invalid_live_console_url_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    if url is None:
+        del nodes[ec02["id"]]["url"]
+    else:
+        nodes[ec02["id"]]["url"] = url
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec02" in result.summary
+    assert "missing or invalid console URL" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_live_console_port_mismatch_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    nodes[ec02["id"]]["url"] = "telnet://eve-host:51999"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec02" in result.summary
+    assert "live advertised console port 51999" in result.summary
+    assert "ps discovered port 51702" in result.summary
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
 @pytest.mark.parametrize("changed_field", ["id", "name", "template"])
@@ -1834,7 +1969,8 @@ def test_discovery_rejects_multiple_exact_node_ports(
 
     with pytest.raises(ValueError, match="multiple running.*51701.*51799"):
         mac_assign._discover_ports(
-            ctx, ledger, lambda _before: None, ["ec01"], required=["ec01"])
+            ctx, ledger, lambda _before: None, ["ec01"],
+            live_ports={"ec01": 51701}, required=["ec01"])
 
     assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
     assert ledger.records[-1]["ok"] is True
@@ -1900,7 +2036,8 @@ def test_discovery_rejects_uuidless_claim_before_console_use(
     def ps_with_uuidless_claim(command: str, *,
                                timeout: float = 90.0) -> tuple[int, str, str]:
         status, out, err = ssh(command, timeout=timeout)
-        return status, out + "qemu_wrapper -t Foreign-node -C 51701\n", err
+        return (status, out + "/opt/unetlab/wrappers/qemu_wrapper "
+                "-t Foreign-node -C 51701\n", err)
 
     console = FakeConsole()
     install_seams(monkeypatch, console=console)

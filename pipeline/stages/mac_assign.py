@@ -87,6 +87,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..ctx import Appliance, BuildContext
 from ..eve_xml import parse_lab
@@ -96,7 +97,7 @@ from . import eve_start
 from . import orch_group
 # Console machinery imported from ecv_register — helpers, never copies:
 # the login ladder, the prompt landmarks, the read/pace budgets, the
-# ps-port regexes and the redaction path must stay single-sourced (the
+# redaction path must stay single-sourced (the
 # seams tests patch are ecv_register's own: ``ssh_exec`` /
 # ``open_console``).
 from .ecv_register import (
@@ -104,7 +105,6 @@ from .ecv_register import (
     CONSOLE_READ_TIMEOUT_S,
     LOGIN_PROMPT,
     READ_PROMPTS,
-    _PORT_RE,
     _UNRECOGNIZED_RE,
     _console_login,
     _console_tail,
@@ -168,8 +168,8 @@ SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 #: :func:`_parse_show_interfaces` is unaffected: it matches one line
 #: at a time, where ``^``/``$`` still mean start/end of that line).
 _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
-_PS_UUID_RE = re.compile(r"(?:^|\s)-uuid\s+(\S+)(?=\s|$)", re.IGNORECASE)
-_PS_NODE_RE = re.compile(r"(?:^|\s)-t\s+(\S+)(?=\s|$)", re.IGNORECASE)
+_CONSOLE_URL_RE = re.compile(
+    r"telnet://(?:\[[0-9a-fA-F:.%]+\]|[^:/?#@\s]+):([0-9]{1,5})")
 
 #: One indented ``HW address:`` field line inside a block — the value
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
@@ -779,7 +779,8 @@ def _resolve_lab_node_names(
             for role, node in _resolve_planned_lab_nodes(ctx, appliances).items()}
 
 
-def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]) -> None:
+def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
+                           ) -> dict[Appliance, int]:
     """Bind all planned console targets to the current EVE lab roster."""
     from ..http import ConfigMissingError, HttpError
 
@@ -802,6 +803,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]) -> No
         raise ValueError(
             f"mac_assign set phase failed: invalid live lab node map; "
             f"planned identities {planned!r}; refusing to open a console")
+    ports: dict[Appliance, int] = {}
     for role in appliances:
         expected = {key: planned[role][key] for key in ("id", "name", "template")}
         try:
@@ -822,11 +824,49 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]) -> No
                 f"{live_identity!r} versus planned identity {expected!r}; "
                 "refusing to open a console"
             )
+        url = node.get("url")
+        match = _CONSOLE_URL_RE.fullmatch(url) if isinstance(url, str) else None
+        if match:
+            try:
+                urlsplit(url)
+            except ValueError:
+                match = None
+        port = int(match.group(1)) if match else 0
+        if not 1 <= port <= 65535:
+            raise ValueError(
+                f"mac_assign set phase failed for {role}: live node "
+                f"{expected['name']!r} has a missing or invalid console URL; "
+                "refusing to open a console"
+            )
+        ports[role] = port
+    return ports
+
+
+def _wrapper_claim(line: str) -> tuple[str, str, int] | None:
+    tokens = line.split()
+    if not tokens or tokens[0] != "/opt/unetlab/wrappers/qemu_wrapper":
+        return None
+    options: dict[str, str] = {}
+    for index, token in enumerate(tokens[1:], 1):
+        if token not in ("-t", "-uuid", "-C"):
+            continue
+        if (token in options or index + 1 >= len(tokens)
+                or tokens[index + 1].startswith("-")):
+            return None
+        options[token] = tokens[index + 1]
+    port_text = options.get("-C", "")
+    if "-t" not in options or not re.fullmatch(r"[0-9]{1,5}", port_text):
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    return options["-t"].casefold(), options.get("-uuid", "").casefold(), port
 
 
 def _discover_ports(ctx: BuildContext, ledger: Any,
                     _adopt: Any, appliances: list[Appliance] | None = None,
-                    *, required: list[Appliance] | None = None
+                    *, live_ports: dict[Appliance, int],
+                    required: list[Appliance] | None = None
                     ) -> dict[Appliance, int]:
     """EVE console ports from ``ps`` — the SAME mapping ecv_register
     uses (re-read every run, never cached: ports change every start).
@@ -874,14 +914,11 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         for appliance, (name, node_uuid) in node_identities.items()
     }
     for line in out.splitlines():
-        name_match = _PS_NODE_RE.search(line)
-        uuid_match = _PS_UUID_RE.search(line)
-        port_match = _PORT_RE.search(line)
-        if not port_match:
+        claim = _wrapper_claim(line)
+        if claim is None:
             continue
-        identity = (name_match.group(1).casefold() if name_match else "",
-                    uuid_match.group(1).casefold() if uuid_match else "")
-        port = int(port_match.group(1))
+        name, node_uuid, port = claim
+        identity = (name, node_uuid)
         port_claims.setdefault(port, set()).add(identity)
         appliance = by_identity.get(identity)
         if appliance is not None:
@@ -901,6 +938,12 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             )
     owners_by_port: dict[int, Appliance] = {}
     for appliance, port in ports.items():
+        if port != live_ports[appliance]:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: live "
+                f"advertised console port {live_ports[appliance]} differs "
+                f"from ps discovered port {port}; refusing to open a console"
+            )
         other = owners_by_port.get(port)
         if other is not None:
             raise ValueError(
@@ -1040,9 +1083,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     ports: dict[Appliance, int] = {}
     try:
         host, _user, _key_path = eve_lab._ssh_env()
-        _verify_live_lab_nodes(ctx, list(ctx.appliances))
+        live_ports = _verify_live_lab_nodes(ctx, list(ctx.appliances))
         ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
-                                required=cold)
+                                live_ports=live_ports, required=cold)
     except (ConfigMissingError, ValueError) as exc:
         # An all-enrolled run keeps the pre-verification contract: EVE is
         # an OPTIONAL evidence source there (the registration rows still

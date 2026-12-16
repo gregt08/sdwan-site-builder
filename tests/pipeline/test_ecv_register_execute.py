@@ -885,9 +885,11 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
     def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
         templates = {node.get("id"): node.get("template")
                      for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
+        ports = {name.casefold(): port for name, port in NODE_PORTS.items()}
         return {
             str(row["id"]): {"id": row["id"], "name": row["new_name"],
-                             "template": templates[row["id"]]}
+                             "template": templates[row["id"]],
+                             "url": f"telnet://eve-host:{ports.get(row['new_name'].casefold(), 51703)}"}
             for row in ctx.identity_plan()["nodes"]
         }
 
