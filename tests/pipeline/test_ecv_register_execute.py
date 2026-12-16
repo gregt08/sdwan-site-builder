@@ -1601,30 +1601,72 @@ def test_pre_write_no_prompt_retries_fresh(
     no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
-@pytest.mark.parametrize("verdict", ["Login incorrect", "login:"])
-def test_pre_write_credential_verdict_is_not_retried(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str) -> None:
+def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    port = NODE_PORTS[node]
 
-    class CredentialVerdictSession(FakeSession):
+    class LostSessionAfterClear(FakeSession):
         def read_until_any(self, patterns: list[str], timeout: float) -> str:
-            if self.sent and self.sent[-1] == "configure terminal":
-                raise TimeoutError(f"console read timed out: {verdict}")
+            if self.sent and self.sent[-1] == "no system registration":
+                raise TimeoutError("console read timed out: login:")
             return super().read_until_any(patterns, timeout)
 
-    session = CredentialVerdictSession(
-        fresh_console_script("ecv01", "SPR1-EC01"))
-    console = SingleSessionConsole(session)
+    class ClearThenRetryConsole(FakeConsole):
+        def __call__(self, host: str, requested_port: int, *,
+                     connect_timeout: float = 10.0) -> Any:
+            requested_port = int(requested_port)
+            self.opens.append((host, requested_port))
+            if requested_port == port and len([
+                    opened_port for _opened_host, opened_port in self.opens
+                    if opened_port == port]) == 1:
+                session: Any = LostSessionAfterClear([
+                    f"{node} login:", "Password:", f"{node} > ",
+                    f"{node} # ", show_block("SPR1-EC01",
+                                              prompt=f"{node} # "),
+                    "(config)#",
+                ])
+            else:
+                session = FakeSession(self.scripts[requested_port])
+            self.sessions.append(session)
+            return session
+
+    console = ClearThenRetryConsole({
+        port: fresh_console_script("ecv01", "SPR1-EC01"),
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    })
+
+    def sleep_after_close(seconds: float) -> None:
+        if seconds == ecv_register.LOGIN_RETRY_INTERVAL_S:
+            assert console.sessions[0].closed
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(ecv_register.time, "sleep", sleep_after_close)
     install_seams(monkeypatch, console=console)
-    io = make_io(tmp_path, FakeTransport().add(ok(portal_config()), ok([])))
+    io = make_io(tmp_path, FakeTransport().add(*happy_outcomes()))
     result = ecv_register.run(make_ctx(), io)
 
-    assert not result.ok
-    assert len(console.calls) == 1
-    assert session.closed
-    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 0
-    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+    assert result.ok, result.summary
+    assert sum(opened_port == port
+               for _host, opened_port in console.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    failed, retried = console.sessions[:2]
+    assert failed.closed
+    assert failed.sent[-1] == "no system registration"
+    assert not any(line.startswith("system registration ")
+                   for line in failed.sent)
+    assert retried.sent[:5] == ["", "admin", "admin", "enable",
+                                "show system registration"]
+    detail = execute_detail(tmp_path)
+    ecv01 = next(entry for entry in detail["appliances"]
+                 if entry["appliance"] == "ec01")
+    assert ecv01["registered"] is True
+    assert ecv01["cleared_previous_tag"] == "SPR1-EC01"
+    assert ecv01["stale_console_registration"] is True
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
 def test_console_rejects_registration_line_fails_loudly(
