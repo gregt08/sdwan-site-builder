@@ -496,12 +496,14 @@ class FakeEve:
     def __init__(self, *, running: int = 0, exists: bool = True,
                  sha: str | None = None, reap_ok: bool = True,
                  remote_id: str | None = None,
+                 local_lab: Path | None = None,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
         self.running = running
         self.exists = exists
         self.reap_ok = reap_ok
         self.remote_id = remote_id or make_ctx().identity_plan()["lab_uuid"]
         self.sha = sha
+        self.local_lab = local_lab
         self.fail = fail or {}
         self.connects: list[tuple[str, str, str]] = []
         self.execs: list[tuple[str, int, str]] = []
@@ -547,7 +549,9 @@ class _FakeSession:
             if eve.sha is not None:
                 digest = eve.sha
             else:
-                local = Path(eve.puts[-1][0])
+                local = (Path(eve.puts[-1][0]) if eve.puts
+                         else eve.local_lab)
+                assert local is not None
                 digest = hashlib.sha256(
                     local.read_bytes()).hexdigest()
             return 0, f"{digest}  {REMOTE}\n", ""
@@ -589,6 +593,17 @@ def test_upload_temporary_names_are_unique_with_same_timestamp(
     for _ in range(2):
         result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
         assert result.ok, result.summary
+        assert result.artifacts == [
+            LAB_FILENAME, "identity-map.json", "eve-lab-execute.json",
+        ]
+    identity = json.loads(
+        (tmp_path / "out" / "identity-map.json").read_text(encoding="utf-8"))
+    assert identity["site"] == make_ctx().name
+    assert identity["lab_uuid"] == make_ctx().identity_plan()["lab_uuid"]
+    assert {change["new_name"] for change in identity["changes"]
+            if "node_id" in change} == {
+        entry["new_name"] for entry in make_ctx().identity_plan()["nodes"]
+    }
     assert fake.puts[0][1] != fake.puts[1][1]
     assert all(".tmp-20261216T000000Z-" in path for _, path in fake.puts)
 
@@ -746,7 +761,7 @@ def test_execute_running_lab_skips_upload_zero_writes(
     skipped, the execute artifact records the skip — and the chain
     proceeds against the live lab."""
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(running=3)
+    fake = FakeEve(running=3, local_lab=tmp_path / "out" / LAB_FILENAME)
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
@@ -762,19 +777,48 @@ def test_execute_running_lab_skips_upload_zero_writes(
         "| grep -v grep | wc -l",
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
+        f"sha256sum {REMOTE}",
     ]
     assert fake.puts == []
     assert fake.closed == 1
-    assert len(io.calls) == 3 and all(c["ok"] is True for c in io.calls)
+    assert len(io.calls) == 4 and all(c["ok"] is True for c in io.calls)
     # the skip is recorded in the execute artifact
     detail = execute_detail(tmp_path)
     assert detail["skipped"] == "running"
     assert detail["running_check"] == {"live_process_lines": 3}
+    assert detail["sha256"] == local_sha(tmp_path / "out")
+    assert detail["sha256_verified"] is True
     assert "upload skipped, a running lab is never overwritten" \
         in detail["reason"]
     # dry-run-style artifacts stay on disk
     assert (tmp_path / "out" / LAB_FILENAME).exists()
     assert (tmp_path / "out" / "identity-map.json").exists()
+
+
+def test_execute_running_lab_with_stale_generation_refuses_without_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(running=3, sha="ab" * 32)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(
+        make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
+    assert not result.ok
+    assert "running lab" in result.summary
+    assert "differs from this generation" in result.summary
+    assert "stop and remove it before rebuilding" in result.summary
+    assert fake.puts == []
+    assert fake.closed == 1
+    assert [command for command, _, _ in fake.execs] == [
+        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
+        "| grep -v grep | wc -l",
+        f"test -f {REMOTE}",
+        f"cat {REMOTE}",
+        f"sha256sum {REMOTE}",
+    ]
+    assert not any(command.startswith(("kill ", "cp ", "chown ", "chmod ",
+                                       "python3 -c "))
+                   for command, _, _ in fake.execs)
 
 
 def test_execute_unreadable_running_check_refuses(
@@ -1190,6 +1234,51 @@ def test_legacy_lab_without_site_lab_refuses_before_reap_or_upload(
     assert "remove/archive the legacy lab" in result.summary
     assert not any("kill " in cmd or cmd.startswith(("mv ", "P=$("))
                    for cmd, _, _ in fake.execs)
+    assert fake.puts == []
+
+
+def test_failed_migration_preserves_existing_identity_map(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    manifest = spring_manifest()
+    manifest["site"].update(code="WEST", name="New-West")
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    legacy_map = {
+        "site": "West",
+        "code": "WEST",
+        "lab_uuid": ctx.identity_plan()["lab_uuid"],
+        "changes": [
+            {"node_id": "1", "new_name": "ecv01"},
+            {"node_id": "2", "new_name": "ecv02"},
+        ],
+    }
+    identity_path = out_dir / "identity-map.json"
+    original_bytes = (json.dumps(legacy_map, indent=2) + "\n").encode()
+    identity_path.write_bytes(original_bytes)
+    fake = FakeEve(
+        running=0, exists=False, remote_id=ctx.identity_plan()["lab_uuid"],
+        fail={f"test -f {LABS_DIR}/WEST.unl": (0, "", "")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=out_dir))
+
+    assert not result.ok
+    assert "remove/archive the legacy lab" in result.summary
+    assert identity_path.read_bytes() == original_bytes
+    # Ownership consumers still see the prior generation's appliance names.
+    preserved = json.loads(identity_path.read_text(encoding="utf-8"))
+    assert [change["new_name"] for change in preserved["changes"]] == [
+        "ecv01", "ecv02",
+    ]
+    rendered = parse_lab(out_dir / ctx.lab_filename)
+    generated_names = {
+        entry["new_name"] for entry in ctx.identity_plan()["nodes"]
+        if entry["id"] in {"1", "2"}
+    }
+    assert generated_names <= {
+        node.get("name") for node in rendered.iter("node")}
     assert fake.puts == []
 
 

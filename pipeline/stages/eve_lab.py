@@ -397,7 +397,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         os.replace(tmp_path, destination)
     finally:
         tmp_path.unlink(missing_ok=True)
-    identity_artifact = io.write_json("identity-map.json", {
+    identity_map = {
         "site": ctx.name,
         "code": ctx.code,
         "lab_uuid": plan["lab_uuid"],
@@ -406,13 +406,14 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         "network_id_rule": plan["rules"]["network_id_rule"],
         "bridge_networks_added": 0,
         "changes": changes,
-    })
-    artifacts = [lab_artifact, identity_artifact]
+    }
+    artifacts = [lab_artifact]
     summary = (
         f"transformed {len(plan['nodes'])} nodes / {len(plan['networks'])} networks "
         f"-> {lab_artifact} (no bridge adds, no id remap)"
     )
     if io.dry_run:
+        artifacts.append(io.write_json("identity-map.json", identity_map))
         # Byte-identical dry-run output: the live SSH wiring lives only in
         # the execute block below (issue #33 chunk 9, dry-run parity AC).
         return StageResult(STAGE, True, artifacts, summary)
@@ -425,8 +426,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     except (HttpCallError, ValueError) as exc:
         # Every server interaction up to the failure is already recorded
         # in io.calls; the mapped error text rides the summary, the
-        # dry-run artifacts stay on disk, no execute artifact is written.
+        # rendered lab stays on disk, and no identity or execute artifact
+        # from this failed generation is written.
         return StageResult(STAGE, False, artifacts, f"{type(exc).__name__}: {exc}")
+    artifacts.append(io.write_json("identity-map.json", identity_map))
     artifacts.append(io.write_json("eve-lab-execute.json", detail))
     return StageResult(STAGE, True, artifacts, _execute_summary(summary, detail))
 
@@ -722,10 +725,23 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                     f"different lab (id {remote_id!r}, this build "
                     f"{local_id!r}) — refusing to back up or overwrite it")
         if running and site_exists:
+            _, remote_sha_out = _exec(
+                f"sha256sum {shlex.quote(remote_path)}")
+            remote_sha = _sha256_from(remote_sha_out)
+            local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
+            if remote_sha != local_sha:
+                raise ValueError(
+                    f"running lab {remote_path} differs from this generation "
+                    f"(remote sha256 {remote_sha}, local sha256 {local_sha}) — "
+                    "stop and remove it before rebuilding; refusing to kill "
+                    "or overwrite the running lab"
+                )
             return {
                 "code": ctx.code,
                 "dest": remote_path,
                 "skipped": "running",
+                "sha256": local_sha,
+                "sha256_verified": True,
                 "running_check": {"live_process_lines": running},
                 "reason": (
                     f"lab {ctx.lab_filename} is RUNNING on the EVE host "

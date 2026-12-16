@@ -261,6 +261,17 @@ def test_site_name_containing_placeholder_is_substituted_once(
     assert eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]
 
 
+def test_sitename_placeholder_prefers_exact_site_name_deterministically() -> None:
+    tokens = BuildContext.token_map("Sitename", "New-West")
+    assert tokens.count(("sitename", "New-West")) == 1
+    assert ("sitename", "new-west") not in tokens
+    assert BuildContext.apply_tokens("sitename-vEX", tokens) == "New-West-vEX"
+    assert BuildContext.apply_tokens(
+        "sitename-vEX",
+        [("sitename", "new-west"), ("sitename", "New-West")],
+    ) == "New-West-vEX"
+
+
 def test_template_rejects_missing_sitename_substitution(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manifest = spring_manifest("standalone")

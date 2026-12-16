@@ -424,26 +424,30 @@ class BuildContext:
         """
         src_title = lab_name.split("-")[0]
         dst_title = site_name.split("-")[0]
-        pairs = [
-            (lab_name, site_name),
-            (lab_name.lower(), site_name.lower()),
-            (src_title, dst_title),
-            (src_title.lower(), dst_title.lower()),
-            ("sitename", site_name),
-        ]
+        replacements = {
+            lab_name: site_name,
+            lab_name.lower(): site_name.lower(),
+            src_title: dst_title,
+            src_title.lower(): dst_title.lower(),
+        }
+        # The literal template token is an explicit placeholder, not a
+        # generated case variant; it must retain the exact site spelling.
+        replacements["sitename"] = site_name
         # Longest first so 'Yoder-Taylor' wins over 'Yoder'.
-        return sorted(set(pairs), key=lambda pair: len(pair[0]), reverse=True)
+        return sorted(replacements.items(),
+                      key=lambda pair: (-len(pair[0]), pair[0]))
 
     @staticmethod
     def apply_tokens(text: str, tokens: list[tuple[str, str]]) -> str:
         replacements: dict[str, str] = {}
-        for old, new in tokens:
+        for old, new in sorted(tokens, key=lambda pair: (pair[0], pair[1])):
             if old and old not in replacements:
                 replacements[old] = new
         if not replacements:
             return text
         pattern = re.compile("|".join(
-            re.escape(old) for old in sorted(replacements, key=len, reverse=True)))
+            re.escape(old) for old in sorted(
+                replacements, key=lambda old: (-len(old), old))))
         return pattern.sub(lambda match: replacements[match.group()], text)
 
     @property
