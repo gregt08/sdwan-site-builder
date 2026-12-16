@@ -209,11 +209,13 @@ def test_trunk_neighbour_role_is_a_suffix(tmp_path: Path, old_names: bool) -> No
     }
 
 
-def test_trunk_neighbour_accepts_override_names_with_role_suffix(tmp_path: Path) -> None:
+@pytest.mark.parametrize("role_first", [False, True])
+def test_trunk_neighbour_accepts_override_names(tmp_path: Path, role_first: bool) -> None:
     ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
     assert eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path)).ok
-    names = {"ec01": "Spring-Taylor-ecv01-primary",
-             "ec02": "Spring-Taylor-ecv02-primary"}
+    names = {role: (f"Spring-Taylor-ecv{role[-2:]}-primary" if role_first
+                    else f"Spring-Taylor-primary-ecv{role[-2:]}")
+             for role in ("ec01", "ec02")}
     plan = ctx.identity_plan()
     tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
     for row in plan["nodes"]:
@@ -246,6 +248,25 @@ def test_source_lab_cannot_be_destination(tmp_path: Path, symlink: bool) -> None
     assert not result.ok
     assert "source lab is the destination" in result.summary
     assert destination.read_bytes() == before
+
+
+@pytest.mark.parametrize("template_name", [
+    "EdgeHA Site", "Single Appliance Site", "Traditional HA Site",
+])
+def test_vendored_template_cannot_be_destination(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template_name: str) -> None:
+    templates = {name: tmp_path / f"{name}.unl" for name in (
+        "EdgeHA Site", "Single Appliance Site", "Traditional HA Site")}
+    for path in templates.values():
+        path.write_bytes(b"untouched template")
+    monkeypatch.setattr(eve_lab, "LAB_TEMPLATES", templates)
+    manifest = spring_manifest()
+    manifest["site"]["name"] = template_name
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert not result.ok
+    assert "vendored lab template" in result.summary
+    assert all(path.read_bytes() == b"untouched template" for path in templates.values())
 
 
 class _FastPathIO:
@@ -618,17 +639,16 @@ def test_execute_running_lab_skips_upload_zero_writes(
     assert "RUNNING" in result.summary
     assert "3 live process line" in result.summary
     assert "never overwritten" in result.summary
-    # zero writes: the read-only running check + the file corroboration
-    # (a missing .unl would make the matched lines ORPHANS, not a lab)
+    # All probes, including ownership verification, are read-only.
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
         "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
         "| grep -v grep | wc -l",
         f"test -f {REMOTE}",
+        f"cat {REMOTE}",
     ]
     assert fake.puts == []
     assert fake.closed == 1
-    # two read-only probes recorded (stem count + file corroboration)
-    assert len(io.calls) == 2 and all(c["ok"] is True for c in io.calls)
+    assert len(io.calls) == 3 and all(c["ok"] is True for c in io.calls)
     # the skip is recorded in the execute artifact
     detail = execute_detail(tmp_path)
     assert detail["skipped"] == "running"
@@ -1056,16 +1076,22 @@ def test_legacy_lab_without_site_lab_refuses_before_reap_or_upload(
     assert fake.puts == []
 
 
+@pytest.mark.parametrize("running", [0, 3])
 def test_other_sites_lab_at_target_refuses_without_backup(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, running: int) -> None:
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(remote_id="00000000-0000-0000-0000-000000000000")
+    fake = FakeEve(running=running, remote_id="00000000-0000-0000-0000-000000000000")
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
     assert result.ok is False
     assert "site-name collision" in result.summary
+    assert "SKIPPED" not in result.summary
+    assert [cmd for cmd, _, _ in fake.execs] == [
+        "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l",
+        f"test -f {REMOTE}", f"cat {REMOTE}"]
     assert not any(cmd.startswith(("cp ", "mv ")) for cmd, _, _ in fake.execs)
     assert fake.puts == []
+    assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
 
 
 def test_unreapable_orphans_refuse_the_upload(

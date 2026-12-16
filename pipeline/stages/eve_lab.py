@@ -68,7 +68,7 @@ from typing import Any
 
 from xml.etree.ElementTree import ElementTree
 
-from ..ctx import BuildContext, LAB_TEMPLATES_DIR
+from ..ctx import BuildContext, LAB_TEMPLATES, LAB_TEMPLATES_DIR
 from ..eve_xml import parse_lab, write_lab
 from . import StageIO, StageResult
 
@@ -121,7 +121,7 @@ def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> 
 
 def _role_matches(name: str, prefix: str, marker: Any, strict: Any) -> bool:
     if name.startswith(prefix):
-        return bool(marker.fullmatch(name[len(prefix):]))
+        return bool(marker.search(name[len(prefix):]))
     return bool(strict.fullmatch(name))
 
 
@@ -183,8 +183,8 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
         role = rf"(?:ecv|ec){appliance[-2:]}"
         prefix = ctx.name.casefold() + "-"
         # Strip the site prefix first so a site like EC02-West cannot match;
-        # legacy override names (<site>-ecv01-primary) keep a role suffix.
-        marker = re.compile(rf"{role}(?:-[a-z0-9]+)*")
+        # Legacy overrides can place other tokens on either side of the role.
+        marker = re.compile(rf"(?:^|-){role}(?:-|$)")
         strict = re.compile(rf"(?:.*-)?{role}")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
@@ -223,8 +223,11 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Transform the source lab into ``out/<SITE-NAME>.unl``."""
     if not ctx.source_lab.is_file():
         return StageResult(STAGE, False, [], f"source lab missing: {ctx.source_lab}")
-    if ctx.source_lab.resolve() == (io.out_dir / ctx.lab_filename).resolve():
+    destination = (io.out_dir / ctx.lab_filename).resolve()
+    if ctx.source_lab.resolve() == destination:
         return StageResult(STAGE, False, [], "source lab is the destination artifact; refusing to overwrite it")
+    if destination in {path.resolve() for path in LAB_TEMPLATES.values()}:
+        return StageResult(STAGE, False, [], "destination is a vendored lab template; refusing to overwrite it")
 
     plan = ctx.identity_plan()
     if not plan.get("available"):
@@ -650,6 +653,15 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                         "bootable site-name lab would be missing or "
                         "duplicated); remove/archive the legacy lab before "
                         "building the site-name lab")
+        if site_exists:
+            _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
+            local_id = parse_lab(local_lab).get("id")
+            remote_id = _remote_lab_id(remote_xml)
+            if not local_id or remote_id != local_id:
+                raise ValueError(
+                    f"site-name collision: {remote_path} belongs to a "
+                    f"different lab (id {remote_id!r}, this build "
+                    f"{local_id!r}) — refusing to back up or overwrite it")
         if running and site_exists:
             return {
                 "code": ctx.code,
@@ -671,14 +683,6 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
 
         # 2 ---- backup the existing lab BEFORE any write (AC ordering)
         if site_exists:
-            _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
-            local_id = parse_lab(local_lab).get("id")
-            remote_id = _remote_lab_id(remote_xml)
-            if not local_id or remote_id != local_id:
-                raise ValueError(
-                    f"site-name collision: {remote_path} belongs to a "
-                    f"different lab (id {remote_id!r}, this build "
-                    f"{local_id!r}) — refusing to back up or overwrite it")
             backup_path = f"{remote_path}.bak-{stamp}"
             _exec(f"cp -p {shlex.quote(remote_path)} "
                   f"{shlex.quote(backup_path)}")

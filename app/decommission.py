@@ -64,6 +64,11 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
 from pipeline.ctx import _LAB_NAME as _SAFE_SITE_NAME
 
 
+def _eve_lab_path(labs: str, code: str, site_name: str | None) -> str:
+    name = site_name if site_name and _SAFE_SITE_NAME.fullmatch(site_name) else code
+    return f"{labs}/{name}.unl"
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -364,11 +369,10 @@ class SshEveAdapter:
         return out
 
     def inspect(self, code: str, site_name: str | None = None) -> dict[str, Any] | None:
-        if not _SAFE_ID.fullmatch(code) or (site_name and
-                                             not _SAFE_SITE_NAME.fullmatch(site_name)):
+        if not _SAFE_ID.fullmatch(code):
             raise ValueError("unsafe EVE identifier")
         legacy_path = f"{self.LABS}/{code}.unl"
-        site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
+        site_path = _eve_lab_path(self.LABS, code, site_name)
         if site_path != legacy_path:
             status, _, _ = self.client.exec(
                 f"test -f {shlex.quote(site_path)} && test -f {shlex.quote(legacy_path)}",
@@ -461,11 +465,10 @@ class SshEveAdapter:
 
     def remove_lab(self, code: str, lab_uuid: str,
                    lab_file: str, site_name: str | None = None) -> Any:
-        if (not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid) or
-                (site_name and not _SAFE_SITE_NAME.fullmatch(site_name))):
+        if not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid):
             raise ValueError("unsafe EVE identifier")
         legacy_path = f"{self.LABS}/{code}.unl"
-        site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
+        site_path = _eve_lab_path(self.LABS, code, site_name)
         if lab_file not in (site_path, legacy_path):
             raise ValueError("unsafe or unexpected inspected EVE lab path")
         script = (
@@ -1614,7 +1617,7 @@ class DecommissionService:
             "code": code, "site_name": name, "generated_at": utcnow(),
             "expires_in_seconds": PREVIEW_TTL_SECONDS,
             "planes": {
-                "eve": {"lab_file": (live_eve or {}).get("file", f"/opt/unetlab/labs/Lab/{name}.unl"),
+                "eve": {"lab_file": (live_eve or {}).get("file", _eve_lab_path(SshEveAdapter.LABS, code, name)),
                         "lab_uuid": ev_eve.get("lab_uuid"),
                         "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
                         "present": live_eve is not None,

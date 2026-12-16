@@ -551,6 +551,16 @@ def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
     assert eve.lab is None
 
 
+def test_legacy_preview_for_unsafe_filename_site_name(tmp_path):
+    service, _, eve, *_ = make(tmp_path, name="Café West", evidence=ownership())
+    preview = service.preview("TST1")
+    assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert preview["planes"]["eve"]["present"]
+    eve.lab = None
+    preview = service.preview("TST1")
+    assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+
+
 def test_ambiguous_site_and_legacy_eve_labs_refuse_preview(tmp_path):
     class AmbiguousEve(Eve):
         def inspect(self, code, site_name=None):
@@ -591,10 +601,35 @@ def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
     legacy.unlink()
     (tmp_path / "O'Brien.unl").write_text('<lab id="ob"/>')
     assert adapter.inspect("SPR1", "O'Brien")["file"] == str(tmp_path / "O'Brien.unl")
+    assert adapter.inspect("SPR1", "../Spring Taylor") is None
     with pytest.raises(ValueError, match="unsafe"):
-        adapter.inspect("SPR1", "../Spring Taylor")
+        adapter.inspect("../SPR1", "Café West")
     with pytest.raises(ValueError, match="unsafe"):
         adapter.remove_lab("SPR1", "other", str(tmp_path / "other.unl"), "Spring Taylor")
+
+
+def test_ssh_eve_legacy_lab_with_unsafe_filename_site_name(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    legacy = tmp_path / "SPR1.unl"
+    legacy.write_text('<lab id="expected"/>')
+    unexpected = tmp_path / "Café West.unl"
+    unexpected.write_text('<lab id="expected"/>')
+    inspected = adapter.inspect("SPR1", "Café West")
+    assert inspected["file"] == str(legacy)
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.remove_lab("SPR1", "expected", str(unexpected), "Café West")
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.remove_lab("../SPR1", "expected", str(legacy), "Café West")
+    adapter.remove_lab("SPR1", "expected", inspected["file"], "Café West")
+    assert not legacy.exists()
+    assert unexpected.exists()
 
 
 def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):
