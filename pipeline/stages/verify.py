@@ -420,6 +420,13 @@ def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
                 "start": str(block.get("start") or ""),
                 "end": str(block.get("end") or ""),
                 "gateway": str(block.get("gateway") or ""),
+                "dnsServers": block["dns"],
+                "dhcpHA": {
+                    "dhcpFailoverRole": block["role"],
+                    "ipAddress": block["own_ip"],
+                    "peerIpAddress": block["peer_ip"],
+                    "foRelationshipName": block["relationship"],
+                } if block["role"] else None,
             }
     overlays = _pc.business_intent_overlays(ctx)
     groups = [str(name) for name in
@@ -498,6 +505,25 @@ def preconfig_sections_verdict(ctx: BuildContext,
                         problems.append(
                             f"{want_dhcp['path']}[{field}]: expected "
                             f"{want!r}, observed {got!r}")
+
+                path = want_dhcp["path"]
+                got_dns = match.get("dnsServers")
+                if got_dns != want_dhcp["dnsServers"]:
+                    problems.append(
+                        f"{path}.dnsServers: expected "
+                        f"{want_dhcp['dnsServers']!r}, observed {got_dns!r}")
+                want_ha = want_dhcp["dhcpHA"]
+                if want_ha:
+                    got_ha = match.get("dhcpHA")
+                    if not isinstance(got_ha, dict):
+                        problems.append(f"{path}.dhcpHA: expected a failover mapping")
+                    else:
+                        for field, want in want_ha.items():
+                            got = got_ha.get(field)
+                            if got != want:
+                                problems.append(
+                                    f"{path}.dhcpHA.{field}: expected "
+                                    f"{want!r}, observed {got!r}")
 
         got_overlays = {
             str(o.get("name") or "") if isinstance(o, dict) else str(o)

@@ -1437,7 +1437,7 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
         ok([{ "id": 60, "tag": f"{ctx.code}-EC01",
              "configData": _section_blob(ctx)},
             { "id": 61, "tag": f"{ctx.code}-EC02",
-             "configData": _section_blob(ctx)}]),               # preconfig
+             "configData": _section_blob(ctx, "ec02")}]),               # preconfig
         ok([{"nePk": pk, "appExpressGroupName": group}
             for pk in ctx.ne_pks
             for group in ("common", "criticalapps",

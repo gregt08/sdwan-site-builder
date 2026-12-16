@@ -93,7 +93,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
-from ..ctx import Appliance, BuildContext
+from ..ctx import LAN_DNS, Appliance, BuildContext
 from . import StageIO, StageResult
 # [ZTP lane redesign 2026-12-09] the group recipe lives in ONE place —
 # orch_group owns the parent constants and the tree matcher, this stage
@@ -598,7 +598,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
     role: str | None = None
-    if cfg.get("ha_failover") and ctx.is_edge_ha:
+    if ctx.is_edge_ha and cfg.get("ha_failover") is not False:
         role = "primary" if appliance == "ec01" else "secondary"
     # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
     # IP — clients must be handed the VIP, not one member's own address,
@@ -616,7 +616,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
         "end": str(cfg.get("end") or (net.network_address + 200)),
         "gateway": gateway,
         "own_ip": own_ip,
-        "dns": [str(addr) for addr in (cfg.get("dns") or [])],
+        "dns": [str(addr) for addr in (cfg.get("dns") or LAN_DNS)],
         "default_lease": int(cfg.get("default_lease") or 3600),
         "maximum_lease": int(cfg.get("maximum_lease") or 7200),
         "role": role,

@@ -1475,3 +1475,20 @@ def test_app_express_groups_resolver_prefers_the_manifest() -> None:
     bare = make_ctx()
     bare.manifest.pop("app_express_groups", None)
     assert app_express_groups(bare) == list(APPEXPRESS_GROUPS)
+
+
+def test_preconfig_sections_rejects_missing_dns_and_failover() -> None:
+    import base64
+
+    ctx = make_ctx()
+    rows = _rows_for(ctx)
+    row = rows[0]
+    doc = yaml.safe_load(base64.b64decode(row["configData"]))
+    entry = doc["deploymentInfo"]["dhcpInfo"][0]
+    entry.pop("dnsServers", None)
+    entry.pop("dhcpHA", None)
+    row["configData"] = base64.b64encode(yaml.safe_dump(doc).encode()).decode()
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "fail"
+    assert "dnsServers" in obs[row["tag"]]
+    assert "dhcpHA" in obs[row["tag"]]

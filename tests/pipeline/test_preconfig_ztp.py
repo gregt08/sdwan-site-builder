@@ -1002,3 +1002,33 @@ def test_a_site_with_coordinates_passes_the_location_guard() -> None:
     ctx.manifest["site"] = dict(ctx.manifest.get("site") or {},
                                 lat=39.59, lng=-75.17)
     preconfig_ztp.require_site_location(ctx)      # does not raise
+
+
+def test_default_lan_dhcp_dns_and_mirrored_failover() -> None:
+    from pipeline.ctx import LAN_DNS
+
+    ctx = make_ctx("edge_ha")
+    assert "lan_dhcp" not in ctx.manifest
+    primary, secondary = [
+        yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        ["deploymentInfo"]["dhcpInfo"][0]
+        for appliance in ("ec01", "ec02")
+    ]
+    assert primary["dnsServers"] == secondary["dnsServers"] == LAN_DNS
+    first, second = primary["dhcpHA"], secondary["dhcpHA"]
+    assert first["dhcpFailoverRole"] == "primary"
+    assert second["dhcpFailoverRole"] == "secondary"
+    assert first["ipAddress"] == second["peerIpAddress"] == ctx.ec01_ip
+    assert second["ipAddress"] == first["peerIpAddress"] == ctx.ec02_ip
+    assert first["foRelationshipName"] == second["foRelationshipName"]
+
+
+def test_lan_dhcp_dns_override_and_failover_opt_out() -> None:
+    ctx = make_ctx("edge_ha", lan_dhcp={
+        "dns": ["192.0.2.9", "192.0.2.8"], "ha_failover": False,
+    })
+    for appliance in ctx.appliances:
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        entry = doc["deploymentInfo"]["dhcpInfo"][0]
+        assert entry["dnsServers"] == ["192.0.2.9", "192.0.2.8"]
+        assert "dhcpHA" not in entry

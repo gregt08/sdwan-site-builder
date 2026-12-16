@@ -94,6 +94,9 @@ DORA = "DDORA IP 192.168.25.100/24 GW 192.168.25.1\n\nVPCS> "
 FIVE = "\n".join(f"84 bytes from 1.1.1.1 icmp_seq={i} ttl=51 time=2.0 ms"
                  for i in range(1, 6)) + "\nVPCS> "
 
+DNS_INFO = "DNS         : 192.168.254.2  192.168.254.1\nVPCS> "
+HOSTNAME_PING = "www.google.com resolved to 1.1.1.1\n" + FIVE
+
 
 def _nodes(url: str = "telnet://192.168.1.151:42889") -> dict[str, Any]:
     return {"1": {"id": 1, "name": "ecv01", "template": "silveredge",
@@ -118,6 +121,8 @@ def test_a_lease_inside_the_lan_with_vip_gateway_and_pings_passes(
     ctx = make_ctx()
     console = fake_console({
         "ip dhcp": DORA,
+        "show ip": DNS_INFO,
+        "ping www.google.com": HOSTNAME_PING,
         f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
         f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
     })
@@ -167,6 +172,8 @@ def test_ping_shortfall_fails(fake_console, tmp_path) -> None:
     two = "\n".join(f"84 bytes from x icmp_seq={i}" for i in (1, 2)) + "\nVPCS> "
     ctx = make_ctx()
     fake_console({"ip dhcp": DORA,
+                  "show ip": DNS_INFO,
+                  "ping www.google.com": HOSTNAME_PING,
                   f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
                   f"ping {vpc_e2e.INTERNET_PROBE}": two})
     result = vpc_e2e.run(ctx, make_io(tmp_path))
@@ -220,6 +227,8 @@ def test_a_stopped_vpc_is_started_before_the_console_is_opened(
     monkeypatch.setattr(vpc_e2e, "open_console",
                         lambda host, port, **kw: FakeConsole({
                             "ip dhcp": DORA,
+                            "show ip": DNS_INFO,
+                            "ping www.google.com": HOSTNAME_PING,
                             f"ping {vpc_e2e.lan_gateway(make_ctx())}": FIVE,
                             f"ping {vpc_e2e.INTERNET_PROBE}": FIVE}))
     result = vpc_e2e.run(make_ctx(), make_io(tmp_path))
@@ -232,6 +241,8 @@ def test_console_refusal_is_retried_without_phantom_recovery(
     ctx = make_ctx()
     console = FakeConsole({
         "ip dhcp": DORA,
+        "show ip": DNS_INFO,
+        "ping www.google.com": HOSTNAME_PING,
         f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
         f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
     })
@@ -270,6 +281,8 @@ def test_phantom_vpc_is_reset_and_connects_on_the_new_port(
     ports: list[int] = []
     console = FakeConsole({
         "ip dhcp": DORA,
+        "show ip": DNS_INFO,
+        "ping www.google.com": HOSTNAME_PING,
         f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
         f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
     })
@@ -300,7 +313,10 @@ def test_phantom_vpc_is_reset_and_connects_on_the_new_port(
     assert stops == [3]
     assert starts == [3]
     assert ports == [59005, fresh_port]
-    assert console.sent == ["ip dhcp", "ping 192.168.25.1", "ping 1.1.1.1"]
+    assert console.sent == [
+        "ip dhcp", "show ip", "ping 192.168.25.1", "ping 1.1.1.1",
+        "ping www.google.com",
+    ]
     assert detail["initial_console_port"] == 59005
     assert detail["console_port"] == fresh_port
     assert detail["console_connect_attempts"] == 2
@@ -399,3 +415,40 @@ def test_non_refused_console_error_fails_immediately_without_recovery(
     assert attempts == 1
     assert detail["console_connect_attempts"] == 1
     assert detail["phantom_recovery"] is False
+
+
+@pytest.mark.parametrize("servers", [[], ["192.0.2.1"], ["192.0.2.1", "192.0.2.2"]])
+def test_parse_dns_line(servers) -> None:
+    line = "DNS         : " + "  ".join(servers)
+    assert vpc_e2e.parse_dns(line + "\r\nVPCS> ") == (servers, line)
+
+
+def test_parse_hostname_resolution() -> None:
+    assert vpc_e2e.parse_resolution(
+        "www.google.com resolved to 192.0.2.1\n" + FIVE, "www.google.com"
+    ) == "192.0.2.1"
+    assert vpc_e2e.parse_resolution(FIVE, "www.google.com") is None
+
+
+@pytest.mark.parametrize(("show_ip", "hostname_output", "problem"), [
+    ("DNS         :\nVPCS> ", "www.google.com resolved to 192.0.2.1\n" + FIVE,
+     "lease DNS"),
+    ("DNS         : 192.168.254.2  192.168.254.1\nVPCS> ", FIVE,
+     "did not resolve"),
+])
+def test_dns_acceptance_failure_writes_evidence(
+        fake_console, tmp_path, show_ip, hostname_output, problem) -> None:
+    ctx = make_ctx()
+    fake_console({
+        "ip dhcp": DORA,
+        "show ip": show_ip,
+        f"ping {vpc_e2e.lan_gateway(ctx)}": FIVE,
+        f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
+        "ping www.google.com": hostname_output,
+    })
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+    assert not result.ok
+    assert problem in result.summary
+    detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
+    assert detail["dns"]["line"] == show_ip.splitlines()[0]
+    assert detail["dns"]["resolve_output"] == hostname_output

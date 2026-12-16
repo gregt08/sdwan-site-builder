@@ -43,12 +43,13 @@ from __future__ import annotations
 import errno
 import ipaddress
 import inspect
+import re
 import time
 from typing import Any
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
-from .preconfig_ztp import lan_vip
+from .preconfig_ztp import _lan_dhcp, lan_vip
 
 STAGE = "vpc_e2e"
 
@@ -69,6 +70,7 @@ PING_READ_TIMEOUT_S = 45.0
 #: Where the "did traffic actually leave the box" probe points.  A public
 #: address only answers if the EC-V forwarded and NATed it out the WAN.
 INTERNET_PROBE = "1.1.1.1"
+HOSTNAME_PROBE = "www.google.com"
 
 VPC_PROMPT = "VPCS>"
 
@@ -239,6 +241,28 @@ def parse_dhcp(text: str) -> tuple[str, str] | None:
                 body.split("GW", 1)[1].split() else ""
         if addr:
             return addr, gw
+    return None
+
+
+def parse_dns(text: str) -> tuple[list[str], str | None]:
+    """Return the leased DNS servers and the source line from VPCS show ip."""
+    for line in text.splitlines():
+        label, separator, values = line.partition(":")
+        if separator and label.strip() == "DNS":
+            return values.split(), line
+    return [], None
+
+
+def parse_resolution(text: str, hostname: str) -> str | None:
+    """Read the address from the VPCS hostname resolution line."""
+    match = re.search(
+        rf"^[ \t]*{re.escape(hostname)}[ \t]+resolved to[ \t]+(\S+)",
+        text, re.MULTILINE | re.IGNORECASE)
+    if match:
+        try:
+            return str(ipaddress.ip_address(match[1]))
+        except ValueError:
+            return None
     return None
 
 
@@ -460,6 +484,13 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
             raise ValueError(
                 "the VPC's lease is wrong: " + "; ".join(problems))
 
+        dhcp = _lan_dhcp(ctx, "ec01")
+        if dhcp:
+            session.send_line("show ip")
+            servers, line = parse_dns(_read_until_prompt(session, DHCP_READ_TIMEOUT_S))
+            detail["dns"] = {"expected": dhcp["dns"], "servers": servers,
+                             "line": line}
+
         pings: dict[str, Any] = {}
         failures: list[str] = []
         for target in (lan_gateway(ctx), INTERNET_PROBE):
@@ -472,9 +503,27 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
                     f"ping {target}: {replies}/{sent} replies "
                     f"(need {PING_MIN_REPLIES})")
         detail["pings"] = pings
+        dns_failures: list[str] = []
+        if dhcp:
+            session.send_line(f"ping {HOSTNAME_PROBE}")
+            output = _read_until_prompt(session, PING_READ_TIMEOUT_S)
+            resolved = parse_resolution(output, HOSTNAME_PROBE)
+            replies, _ = parse_ping(output)
+            detail["dns"].update({"resolve_output": output, "resolved": resolved})
+            pings[HOSTNAME_PROBE] = {"replies": replies, "sent": PING_COUNT}
+            if servers != dhcp["dns"]:
+                dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
+                                    f"observed {servers!r}")
+            if resolved is None:
+                dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
+            if replies < PING_MIN_REPLIES:
+                dns_failures.append(f"ping {HOSTNAME_PROBE}: {replies}/{PING_COUNT} "
+                                    f"replies (need {PING_MIN_REPLIES})")
         if failures:
             raise ValueError("the VPC cannot reach the LAN/internet: "
-                             + "; ".join(failures))
+                             + "; ".join(failures + dns_failures))
+        if dns_failures:
+            raise ValueError("; ".join(dns_failures))
     finally:
         try:
             session.close()
