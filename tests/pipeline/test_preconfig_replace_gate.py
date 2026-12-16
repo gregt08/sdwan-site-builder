@@ -310,21 +310,21 @@ def _failed_apply_row(ctx: BuildContext, appliance: str, _id: int,
     return row
 
 
+def _canonical_apply_sections(ctx: BuildContext) -> list[dict[str, Any]]:
+    """The known-good apply section shape (live WAS1 rows 120/121,
+    2026-12-16): every required section for this manifest, all green."""
+    return [
+        {"name": name, "taskStatus": 2, "completionStatus": True}
+        for name in sorted(preconfig_ztp._required_apply_sections(ctx))
+    ]
+
+
 def _green_apply_row(ctx: BuildContext, appliance: str, _id: int,
                      yaml_text: str) -> dict[str, Any]:
     row = staged_row(ctx, appliance, _id, yaml_text)
     row["taskstatus"] = 2
     row["completionstatus"] = True
-    row["result"] = [
-        {"name": "Applying deployment configuration", "taskStatus": 2,
-         "completionStatus": True},
-        {"name": "Applying routes", "taskStatus": 2,
-         "completionStatus": True,
-         "result": "Finished applying local routes to appliance"},
-        {"name": "Applying VRRP", "taskStatus": 2,
-         "completionStatus": True,
-         "result": "Finished applying appliance VRRP."},
-    ]
+    row["result"] = _canonical_apply_sections(ctx)
     return row
 
 
@@ -661,3 +661,31 @@ def test_idless_never_applied_skip_remains_safe(tmp_path: Path) -> None:
 
     assert result.ok, result.summary
     assert fake.outcomes == []
+
+
+def test_populated_row_without_taskstatus_is_not_healthy() -> None:
+    """A row carrying result sections but no taskstatus cannot be proven
+    completed — it must read unhealthy, not green."""
+    ctx = make_ctx()
+    row = _green_apply_row(ctx, "ec01", 71, render(ctx))
+    del row["taskstatus"]
+    assert preconfig_ztp._row_apply_unhealthy(row)
+
+
+def test_unhealthy_recorded_apply_on_unapproved_appliance_fails_loudly(
+        tmp_path: Path) -> None:
+    """An unhealthy recorded apply cannot wait for discovery's autoApply:
+    the box is not in the approved list, so the lane must fail loudly
+    instead of finishing the stage as a skip."""
+    ctx = make_ctx()
+    ec01 = _failed_apply_row(ctx, "ec01", 71, render(ctx))
+    ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([ec01, ec02]), ok([]))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "not in the approved list" in result.summary
+    assert "remove the row" in result.summary
+    assert "preconfiguration/apply" not in " ".join(
+        call["url"] for call in fake.seen)

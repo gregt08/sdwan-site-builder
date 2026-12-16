@@ -215,15 +215,22 @@ def detail_of(tmp_path: Path) -> dict[str, Any]:
 #: the row shape is [U] — dicts with a name key is the pyedgeconnect
 #: reading).  No serial values anywhere: matching is by NAME here and
 #: by TAG in the create form.
+def _canonical_apply_sections() -> list[dict[str, Any]]:
+    """Known-good live apply section shape (WAS1 rows 120/121)."""
+    return [
+        {"name": name, "taskStatus": 2, "completionStatus": True}
+        for name in sorted(
+            preconfig_ztp._required_apply_sections(make_ctx()))
+    ]
+
+
 PRECONFIG_ROWS: list[dict[str, Any]] = [
     {"id": 71, "name": "Spring-Taylor-EC01",
      "taskstatus": 2, "completionstatus": True,
-     "result": [{"name": "Applying deployment configuration",
-                 "taskStatus": 2, "completionStatus": True}]},
+     "result": _canonical_apply_sections()},
     {"id": 72, "name": "Spring-Taylor-EC02",
      "taskstatus": 2, "completionstatus": True,
-     "result": [{"name": "Applying deployment configuration",
-                 "taskStatus": 2, "completionStatus": True}]},
+     "result": _canonical_apply_sections()},
 ]
 
 #: [2026-12-10 apply-health gate] the approved-row read the create path

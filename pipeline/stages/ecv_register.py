@@ -107,7 +107,8 @@ from typing import TYPE_CHECKING, Any
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
 from .eve_start import _NAME_RE
-from .preconfig_ztp import _apply_sections_healthy
+from .preconfig_ztp import (_apply_sections_healthy,
+                            _required_apply_sections)
 
 if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
     from ..http import CallLedger as CallLedgerLike
@@ -1109,7 +1110,8 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                     f"{row_ne} is not in the approved list yet"
                 )
                 continue
-            sections_healthy, section_note = _apply_sections_healthy(row)
+            sections_healthy, section_note = _apply_sections_healthy(
+                row, _required_apply_sections(ctx))
             if not sections_healthy:
                 lagging.append(
                     f"{appliance} ({hostname}): staged row "

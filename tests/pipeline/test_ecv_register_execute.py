@@ -558,8 +558,11 @@ def gate_world(ne_pks: tuple[str, ...] = ("19.NE", "20.NE"), *,
     staged = [
         {"id": 30 + i, "name": hostname, "tag": tag, "taskstatus": 2,
          "completionstatus": True, "nepk": ne_pk,
-         "result": [{"name": "Applying deployment configuration",
-                     "taskStatus": 2, "completionStatus": True}]}
+         "result": [
+             {"name": name, "taskStatus": 2, "completionStatus": True}
+             for name in sorted(
+                 preconfig_ztp._required_apply_sections(make_ctx()))
+         ]}
         for i, (hostname, tag, ne_pk) in enumerate(
             zip(HOSTNAMES, TAGS, ne_pks))
     ]

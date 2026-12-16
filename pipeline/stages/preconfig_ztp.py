@@ -1039,8 +1039,64 @@ def _staged_yaml(row: Any) -> str | None:
         return None
 
 
-def _apply_sections_healthy(row: dict[str, Any]) -> tuple[bool, str]:
+#: Known-good apply shape, captured read-only from the live Orchestrator
+#: (2026-12-16, WAS1 rows 120/121, Orchestrator 9.7.2.2): a healthy row
+#: reads taskstatus 2, completionstatus true and 11-12 result sections,
+#: each taskStatus 2 / completionStatus true.  The 11 section names
+#: present on BOTH healthy peers are the baseline evidence; EC01 carries
+#: one extra ("Add Appliance") for the initial add.  Required always:
+APPLY_CORE_SECTIONS = (
+    "Appliance Info",
+    "Applying Zones, interface labels, Segments and Zone indexes",
+    "Applying license",
+    "Applying deployment configuration",
+    "Rebooting Appliance",
+)
+#: ... plus these when the manifest asks for the feature (the known-good
+#: pair exercises all of them; a bare site legitimately omits them):
+APPLY_FEATURE_SECTIONS = {
+    "vrrp": "Applying VRRP",
+    "ids": "Applying IDS/IPS configuration",
+    "templates": "Associate Template",
+    "app_express_groups": "Adding appliance to selected appExpressGroups",
+}
+
+
+def _norm_section(name: Any) -> str:
+    return " ".join(str(name or "").split())
+
+
+def _required_apply_sections(ctx: BuildContext | None) -> set[str]:
+    """Sections a completed apply MUST carry, from the known-good capture.
+
+    Feature sections are required only when the manifest actually stages
+    that feature, so a standalone site without VRRP is not failed for a
+    missing VRRP section.
+    """
+    required = {_norm_section(name) for name in APPLY_CORE_SECTIONS}
+    if ctx is None:
+        return required
+    manifest = ctx.manifest or {}
+    vrrp = (manifest.get("vrrp") or {}).get("instances") or []
+    if any(isinstance(item, dict) and item.get("vip") for item in vrrp):
+        required.add(_norm_section(APPLY_FEATURE_SECTIONS["vrrp"]))
+    if manifest.get("advanced_security_license"):
+        required.add(_norm_section(APPLY_FEATURE_SECTIONS["ids"]))
+    if manifest.get("template_groups"):
+        required.add(_norm_section(APPLY_FEATURE_SECTIONS["templates"]))
+    if manifest.get("app_express_groups"):
+        required.add(_norm_section(
+            APPLY_FEATURE_SECTIONS["app_express_groups"]))
+    return required
+
+
+def _apply_sections_healthy(
+        row: dict[str, Any],
+        required: set[str] | frozenset[str] | None = None
+) -> tuple[bool, str]:
     """Judge the recorded apply sections and explain any failure."""
+    if required is None:
+        required = {_norm_section(name) for name in APPLY_CORE_SECTIONS}
     sections = row.get("result")
     if not isinstance(sections, list) or not sections:
         return False, (
@@ -1068,13 +1124,15 @@ def _apply_sections_healthy(row: dict[str, Any]) -> tuple[bool, str]:
                 f"incomplete section {name[:120]}: "
                 f"taskStatus={section.get('taskStatus')!r}, "
                 f"completionStatus={section.get('completionStatus')!r}")
-    if not any(section["name"] == "Applying deployment configuration"
-               for section in sections):
-        return False, "missing required section: Applying deployment configuration"
+    present = {_norm_section(section["name"]) for section in sections}
+    missing = sorted(set(required) - present)
+    if missing:
+        return False, "missing required apply section(s): " + ", ".join(missing)
     return True, "applied green: all sections completionStatus true"
 
 
-def _row_apply_unhealthy(row: Any) -> bool:
+def _row_apply_unhealthy(
+        row: Any, required: set[str] | frozenset[str] | None = None) -> bool:
     """[Live 2026-12-10, ORO1 rows 11/12] True when the row's recorded
     APPLY failed: the orch marks a completed-but-failed apply with
     ``completionstatus: False`` while ``taskstatus`` stays 2 — every
@@ -1095,11 +1153,13 @@ def _row_apply_unhealthy(row: Any) -> bool:
         # never applied (taskstatus 0/absent) vs in-progress or a
         # completed apply that recorded NOTHING
         return task is not None and task != 0
-    if task is not None and task != 2:
+    if task != 2:
+        # populated result without taskstatus 2 proves nothing: a row
+        # mid-apply or with unknown status is never healthy
         return True
     if row.get("completionstatus") is not True:
         return True
-    return not _apply_sections_healthy(row)[0]
+    return not _apply_sections_healthy(row, required)[0]
 
 
 def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
@@ -1121,7 +1181,8 @@ def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
     return by_host
 
 
-def _settle_apply(io: StageIO, preconfig_id: Any
+def _settle_apply(io: StageIO, preconfig_id: Any,
+                  required: set[str] | frozenset[str] | None = None
                   ) -> tuple[bool, str]:
     """Poll the preconfig row until its APPLY lands, then judge health.
 
@@ -1149,7 +1210,11 @@ def _settle_apply(io: StageIO, preconfig_id: Any
                 f"within {int(PRECONFIG_APPLY_BUDGET_S)}s — the action is "
                 f"still pending; re-run to re-check")
         time.sleep(PRECONFIG_APPLY_INTERVAL_S)
-    healthy, note = _apply_sections_healthy(row)
+    if row.get("taskstatus") != 2:
+        return False, (
+            f"row {preconfig_id} apply left taskstatus "
+            f"{row.get('taskstatus')!r} — not completed")
+    healthy, note = _apply_sections_healthy(row, required)
     if not healthy and note.startswith("failed section(s)"):
         return False, note
     if row.get("completionstatus") is False:
@@ -1395,6 +1460,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     # every section completionStatus true.  Rows on undiscovered boxes
     # wait for discovery's autoApply (the fresh-build path).
     apply_detail: list[dict[str, Any]] = []
+    required_sections = _required_apply_sections(ctx)
     skipped_rows = {
         entry["appliance"]: existing_rows[entry["name"].lower()]
         for entry in entries if entry["action"] == "skipped"
@@ -1403,7 +1469,8 @@ def _execute(ctx: BuildContext, io: StageIO,
         entry for entry in entries
         if entry["action"] == "skipped"
         and entry.get("preconfig_id") is None
-        and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
+        and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
+                                 required_sections)
     ]
     if idless_failed:
         names = ", ".join(
@@ -1417,12 +1484,14 @@ def _execute(ctx: BuildContext, io: StageIO,
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
         or (entry.get("content_verified") is True
-            and _row_apply_unhealthy(skipped_rows[entry["appliance"]]))
+            and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
+                                     required_sections))
     ]
     unreadable_failed = [
         entry for entry in entries
         if entry.get("content_verified") is False
-        and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
+        and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
+                                 required_sections)
     ]
     if unreadable_failed:
         names = ", ".join(
@@ -1441,7 +1510,8 @@ def _execute(ctx: BuildContext, io: StageIO,
         and entry.get("content_verified") is True
         and entry.get("preconfig_id") is not None
         and not skipped_rows[entry["appliance"]].get("result")
-        and not _row_apply_unhealthy(skipped_rows[entry["appliance"]])
+        and not _row_apply_unhealthy(skipped_rows[entry["appliance"]],
+                                     required_sections)
     ]
     if needs_apply or awaiting_apply:
         approved = _approved_ne_by_hostname(io)
@@ -1452,6 +1522,21 @@ def _execute(ctx: BuildContext, io: StageIO,
             preconfig_id = entry.get("preconfig_id")
             ne_pk = approved.get(str(entry["name"]).lower())
             if ne_pk is None:
+                # a FRESH row waits for discovery's autoApply, but a row
+                # whose recorded apply is unhealthy/incomplete cannot:
+                # the box is not in the approved list, so the lane can
+                # neither re-apply nor prove the config landed
+                recorded = skipped_rows.get(appliance)
+                if (recorded is not None
+                        and _row_apply_unhealthy(recorded,
+                                                 required_sections)):
+                    raise ValueError(
+                        f"staged preconfig for {appliance} "
+                        f"({entry['name']}) carries an unhealthy or "
+                        "incomplete recorded apply and the appliance is "
+                        "not in the approved list — cannot re-apply; "
+                        "remove the row in the orchestrator so it can be "
+                        "re-staged clean")
                 entry["apply"] = (
                     "skipped — appliance not discovered yet; autoApply "
                     "at discovery owns it (fresh-build path)")
@@ -1462,7 +1547,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                 params={"preconfigId": preconfig_id, "nePk": ne_pk},
                 timeout=300.0,
             )
-            healthy, note = _settle_apply(io, preconfig_id)
+            healthy, note = _settle_apply(io, preconfig_id,
+                                          required_sections)
             entry["apply"] = note
             apply_detail.append({
                 "appliance": appliance, "nePk": ne_pk,
