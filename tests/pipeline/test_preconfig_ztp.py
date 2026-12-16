@@ -941,6 +941,63 @@ def test_lan_dhcp_is_present_without_a_manifest_block() -> None:
     assert entry["dhcpType"] == "server"
 
 
+def test_lan_dhcp_defaults_to_the_two_site_dns_servers() -> None:
+    """[Greg 2026-12-16] a site with no ``lan_dhcp`` block (BER1's saved
+    manifest) hands out the shared lab DNS servers — in order."""
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+    assert entry["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
+
+
+def test_lan_dhcp_explicit_empty_dns_list_stays_empty() -> None:
+    """An explicit ``lan_dhcp.dns: []`` must NOT fall through to the
+    default: the baseline rendered no dnsServers for that manifest."""
+    ctx = make_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["lan_dhcp"] = {"dns": []}
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+    assert "dnsServers" not in entry
+
+
+def test_lan_dhcp_explicit_null_or_false_dns_stays_empty() -> None:
+    """Explicit null / false behave like the baseline: no dnsServers —
+    only an ABSENT ``dns`` key takes the LAN_DNS default."""
+    for value in (None, False):
+        ctx = make_ctx(deployment_lane="preconfig_ztp")
+        ctx.manifest["lan_dhcp"] = {"dns": value}
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+        entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+        assert "dnsServers" not in entry
+
+
+def test_lan_dhcp_block_without_dns_key_takes_the_default_on_both_peers() -> None:
+    """A present ``lan_dhcp`` block with no ``dns`` key takes the default —
+    on both peers of an HA pair and on a traditional HA site too."""
+    edge = make_ctx(deployment_lane="preconfig_ztp")
+    edge.manifest["lan_dhcp"] = {"start": "192.168.248.110"}
+    for appliance in ("ec01", "ec02"):
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(edge, appliance))
+        entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+        assert entry["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
+    trad = make_ctx("traditional_ha", deployment_lane="preconfig_ztp")
+    trad.manifest.pop("lan_dhcp", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(trad, "ec01"))
+    entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+    assert entry["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
+
+
+def test_lan_dhcp_dns_defaults_on_a_standalone_site_too() -> None:
+    """BER1 is standalone: same DHCP DNS default, no failover block."""
+    ctx = make_ctx("standalone", deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
+    assert entry["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
+    assert "dhcpHA" not in entry
+
+
 def test_lan_dhcp_hands_clients_the_vrrp_vip_as_gateway() -> None:
     ctx = make_ctx(deployment_lane="preconfig_ztp")
     ctx.manifest.pop("lan_dhcp", None)
