@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import base64
+import ipaddress
 import subprocess
 import time
 from pathlib import Path
@@ -16,6 +17,8 @@ from app.decommission import (ABSENT_VERIFIED, Adapters, DecommissionService,
                               _eve_process_survivors)
 from app import main
 from pipeline.http import HttpError, NotFound
+from pipeline.ctx import BuildContext
+from pipeline.stages import StageIO, eve_lab
 
 
 class Eve:
@@ -319,7 +322,7 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created",
                             eve=True) -> Path:
     """A build that died after ``preconfig_ztp`` (card t_28f33cac, site ACC1).
 
-    Only ``preconfig-execute.json`` (and, when *eve*, ``identity-map.json``)
+    Only ``preconfig-execute.json`` (and, when *eve*, the verified EVE artifacts)
     exist: ``orch_group`` / ``ecv_register`` never ran, so there is no group
     id, no appliance identity and no Mist evidence at all.  The group block
     the preconfig stage writes names the group from ``BuildContext.title``.
@@ -332,6 +335,7 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created",
             "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
                          "new_name": "Test-EC01", "new_uuid": "node-u"}],
         }))
+        (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
     detail = {"appliances": [
         {"appliance": "ec01", "name": "TST1-EC01", "tag": "TST1-EC01",
          "action": "created", "preconfig_id": 96},
@@ -554,6 +558,100 @@ def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
     service.run(job["job_id"])
     assert service.view(job["job_id"])["status"] == "done"
     assert eve.removed_file == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert eve.lab is None
+
+
+def _eve_context():
+    return BuildContext(
+        manifest={}, code="TST1", name="Test-Taylor", slug="test-taylor",
+        title="Test", lan_net=ipaddress.ip_network("192.168.248.0/24"),
+        lan_vlan=248, gateway="192.168.248.1", ec01_ip="192.168.248.2",
+        ec02_ip="192.168.248.3", deployment_type="edge_ha")
+
+
+def test_verified_identity_survives_later_dry_run_and_decommissions(
+        tmp_path, monkeypatch):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    ctx = _eve_context()
+    monkeypatch.setattr(eve_lab, "_execute", lambda *_: {
+        "skipped": "running", "running_check": {"live_process_lines": 1}})
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=build))
+    assert result.ok, result.summary
+    identity_path = build / "identity-map.json"
+    original = identity_path.read_bytes()
+    identity = json.loads(original)
+    eve.lab["lab_uuid"] = identity["lab_uuid"]
+    eve.lab["nodes"] = [
+        {"id": row["node_id"], "name": row["new_name"], "uuid": row.get("new_uuid")}
+        for row in identity["changes"] if "node_id" in row]
+
+    dry = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=build))
+    assert dry.ok and dry.artifacts == [ctx.lab_filename, "identity-map.dry-run.json"]
+    assert identity_path.read_bytes() == original
+    assert (build / "identity-map.dry-run.json").is_file()
+    assert run_confirmed(service)["status"] == "done"
+    assert eve.lab is None
+
+
+def test_failed_legacy_migration_keeps_decommission_ownership(tmp_path, monkeypatch):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    eve.lab["nodes"][0]["name"] = "Test-ecv01"
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    identity_path = build / "identity-map.json"
+    original = json.dumps({
+        "lab_uuid": "lab-u", "changes": [
+            {"node_id": "1", "new_name": "Test-ecv01", "new_uuid": "node-u"}],
+    }).encode()
+    identity_path.write_bytes(original)
+    (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
+
+    def refuse(*_):
+        raise ValueError("remove/archive the legacy lab")
+
+    monkeypatch.setattr(eve_lab, "_execute", refuse)
+    result = eve_lab.run(_eve_context(), StageIO(dry_run=False, out_dir=build))
+    assert not result.ok and "remove/archive the legacy lab" in result.summary
+    assert identity_path.read_bytes() == original
+    assert run_confirmed(service)["status"] == "done"
+    assert eve.lab is None
+
+
+@pytest.mark.parametrize("artifact", ["identity-map.json", "identity-map.dry-run.json"])
+def test_unexecuted_identity_is_not_ownership_evidence(tmp_path, artifact):
+    evidence = ownership()
+    del evidence["eve"]
+    service, log, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    (build / artifact).write_text(json.dumps({
+        "lab_uuid": "lab-u", "changes": [
+            {"node_id": "1", "new_name": "Test-EC01", "new_uuid": "node-u"}],
+    }))
+    preview = service.preview("TST1")
+    assert any("unproven ownership" in row["reason"] for row in preview["refusals"])
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert "eve.remove" not in log
+
+
+def test_newer_unexecuted_identity_does_not_shadow_verified_build(tmp_path):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    old = partial_build_artifacts(tmp_path)
+    newer = tmp_path / "builds" / "TST1-20260102T000000Z"
+    newer.mkdir()
+    (newer / "identity-map.json").write_text(json.dumps({
+        "lab_uuid": "wrong", "changes": []}))
+    assert (old / "eve-lab-execute.json").is_file()
+    assert run_confirmed(service)["status"] == "done"
     assert eve.lab is None
 
 
@@ -1239,6 +1337,7 @@ def build_artifacts(tmp_path: Path, *, portal_identity: bool) -> Path:
         "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
                      "new_name": "Test-EC01", "new_uuid": "node-u"}],
     }))
+    (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
     (build / "mist-site-execute.json").write_text(json.dumps({
         "site": {"name": "Test-Taylor", "site_id": "mist-site"},
         "inventory": {"site_id": "mist-site", "assigned": ["aabbccddee01"]},

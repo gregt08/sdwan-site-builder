@@ -6,6 +6,7 @@ cleanly when they are absent.  No network, no credentials: dry-run only.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -370,10 +371,11 @@ def test_site_mac_tokens_are_nonzero_distinct_and_deterministic() -> None:
         assert len(macs) == 3
         assert len(set(macs)) == len(macs)
         assert {mac.split(":")[3] for mac in macs} == {"01", "02", "05"}
-        site_tokens = {mac[-5:] for mac in macs}
+        site_tokens = {f"{mac.split(':')[2]}:{mac.split(':')[4]}" for mac in macs}
         assert len(site_tokens) == 1
         token = site_tokens.pop()
         assert token != "00:00"
+        assert all(mac.endswith(":00") for mac in macs)
         assert all(row["new_firstmac"] != row["old_firstmac"]
                    for row in plan["nodes"] if "new_firstmac" in row)
         if code == "ZERO69489":
@@ -381,6 +383,45 @@ def test_site_mac_tokens_are_nonzero_distinct_and_deterministic() -> None:
         else:
             tokens.add(token)
     assert len(tokens) == 2
+
+
+@pytest.mark.parametrize("deployment_type", list(LAB_TEMPLATES))
+def test_adjacent_site_tokens_have_disjoint_interface_pools(
+        deployment_type: str) -> None:
+    templates = [parse_lab(path) for path in LAB_TEMPLATES.values()]
+    source_macs = {node.get("firstmac").lower()
+                   for root in templates for node in root.iter("node")
+                   if node.get("firstmac")}
+    pool_size = max(int(node.get("ethernet") or 0)
+                    for root in templates for node in root.iter("node")) + 1
+    assert pool_size < 256
+    used = set()
+    for code, expected in (("AHQ", "19:77"), ("ANB", "19:78")):
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        assert f"{digest[:2]}:{digest[2:4]}" == expected
+        manifest = spring_manifest(deployment_type)
+        manifest["site"]["code"] = code
+        ctx = BuildContext.from_manifest(manifest)
+        assert ctx.site_mac_token == expected
+        for row in ctx.identity_plan()["nodes"]:
+            if "new_firstmac" not in row:
+                continue
+            base = row["new_firstmac"]
+            assert base.endswith(":00") and base not in source_macs
+            prefix = base[:-2]
+            pool = {f"{prefix}{offset:02x}" for offset in range(pool_size)}
+            assert not used.intersection(pool)
+            used.update(pool)
+
+
+def test_rerender_preserves_generated_identities(tmp_path: Path) -> None:
+    ctx = BuildContext.from_manifest(spring_manifest())
+    io = StageIO(dry_run=True, out_dir=tmp_path)
+    assert eve_lab.run(ctx, io).ok
+    paths = [tmp_path / ctx.lab_filename, tmp_path / "identity-map.dry-run.json"]
+    first = [path.read_bytes() for path in paths]
+    assert eve_lab.run(ctx, io).ok
+    assert [path.read_bytes() for path in paths] == first
 
 
 @pytest.mark.parametrize("override", [False, True])
@@ -603,7 +644,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
         "plan.json",
         "report.json",
         "Spring-Taylor.unl",
-        "identity-map.json",
+        "identity-map.dry-run.json",
         "eve-start-plan.json",
         "ecv-register-plan.json",
         "group-create.json",

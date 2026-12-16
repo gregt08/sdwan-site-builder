@@ -77,6 +77,8 @@ Base notes (verified live):
   recommended: add `paramiko` and use `EVE_HOST/EVE_USER/EVE_PASS` (already in SECRET_ENV; compose passthrough
   to be added). Alternative: EVE REST `POST /api/auth/login` + undocumented upload — not recommended for v1.
 - **Idempotency:** output is deterministic (uuid5/firstmac per code) → re-run is a byte-identical overwrite.
+  MAC bases use `52:01:<site-hi>:<node>:<site-lo>:00`, reserving the last octet for each node's interfaces.
+  Dry runs write `identity-map.dry-run.json`; only verified executes write the ownership `identity-map.json`.
   Semantics: if the target lab is currently running the upload is SKIPPED (a running lab is never
   overwritten, and the chain proceeds against the live lab — the orchestrator/Mist stages need it
   up); overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).

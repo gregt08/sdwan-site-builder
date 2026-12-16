@@ -21,7 +21,7 @@ Provenance (all values are the ones proven in the real builds):
 - nePk allocation starts at 19.NE — SPR1 took 19.NE/20.NE
   (``spr1/appexpress-body.json``).
 - Deterministic identity regeneration: uuid5 over ``<code>:node:<id>:uuid``
-  and firstmac ``52:01:00:NN:<site-hi>:<site-lo>`` — port of
+  and firstmac ``52:01:<site-hi>:NN:<site-lo>:00`` — port of
   ``sunnyvale-lab/transform_eve_identities.py`` (random uuid4 there; made
   deterministic here so repeated dry runs are byte-identical).
 """
@@ -461,11 +461,12 @@ class BuildContext:
         return str(uuid.uuid5(_UUID_NAMESPACE, f"{self.code}:node:{node_id}:uuid"))
 
     def new_firstmac(self, old_firstmac: str) -> str:
-        """Keep the first four source octets and stamp the two-octet site token."""
+        """Stamp the site token around the node octet, reserving an interface pool."""
         parts = old_firstmac.lower().split(":")
         if len(parts) != 6:
             raise ValueError(f"unexpected firstmac shape: {old_firstmac!r}")
-        return ":".join(parts[:4] + [self.site_mac_token])
+        site_hi, site_lo = self.site_mac_token.split(":")
+        return ":".join(parts[:2] + [site_hi, parts[3], site_lo, "00"])
 
     def identity_plan(self) -> dict[str, Any]:
         """Derive the EVE identity plan from the source lab (pure, offline).
@@ -478,7 +479,8 @@ class BuildContext:
         """
         rules: dict[str, Any] = {
             "uuid_rule": f"uuid5(<builder-ns>, '{self.code}:node:<id>:uuid')",
-            "firstmac_rule": "52:01:00:NN:<sha256(code) first 16 bits, zero mapped to 1>",
+            "firstmac_rule": "52:01:<site-hi>:NN:<site-lo>:00 "
+                             "(sha256(code) first 16 bits, zero mapped to 1)",
             "network_id_rule": "unchanged — never remap, never add bridges",
         }
         if not self.source_lab.is_file():

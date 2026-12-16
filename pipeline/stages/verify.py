@@ -205,7 +205,8 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "id": "lab-identity",
             "area": "lab",
             "check": "generated lab renamed, no source tokens, no bridge adds",
-            "how": f"inspect out/{ctx.lab_filename} + identity-map.json",
+            "how": f"inspect out/{ctx.lab_filename} + identity-map.dry-run.json "
+                   "(dry run) or identity-map.json (execute)",
             "expected": "0 source-token matches; network ids unchanged",
         },
     ]

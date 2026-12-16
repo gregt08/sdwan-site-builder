@@ -789,7 +789,10 @@ class DecommissionService:
             # and is always scoped to the current site instance.
             scoped_dirs = instance_dirs if not instance_error else []
             artifact_dirs = instance_dirs if not instance_error else all_dirs
-            _, identity = self._first_artifact(artifact_dirs, "identity-map.json")
+            # A plan alone is not evidence that these identities reached EVE.
+            executed_dirs = [directory for directory in artifact_dirs
+                             if (directory / "eve-lab-execute.json").is_file()]
+            _, identity = self._first_artifact(executed_dirs, "identity-map.json")
             mist = {}
             vex = {}
             _, group = self._first_artifact(artifact_dirs, "group-execute.json")

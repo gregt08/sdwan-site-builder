@@ -2,8 +2,9 @@
 
 Parses the source lab ``.unl``, renames every node/network with the site
 prefix, regenerates the lab uuid plus each qemu node's uuid/firstmac
-deterministically, and writes ``out/<SITE-NAME>.unl`` +
-``out/identity-map.json``.
+deterministically, and writes ``out/<SITE-NAME>.unl`` plus
+``out/identity-map.dry-run.json`` (dry run) or ``out/identity-map.json``
+(verified execute).
 
 Provenance:
 - Token rename rules and the node roster — ``spr1/transform-plan.json``
@@ -413,7 +414,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         f"-> {lab_artifact} (no bridge adds, no id remap)"
     )
     if io.dry_run:
-        artifacts.append(io.write_json("identity-map.json", identity_map))
+        artifacts.append(io.write_json("identity-map.dry-run.json", identity_map))
         # Byte-identical dry-run output: the live SSH wiring lives only in
         # the execute block below (issue #33 chunk 9, dry-run parity AC).
         return StageResult(STAGE, True, artifacts, summary)

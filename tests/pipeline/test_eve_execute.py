@@ -22,7 +22,7 @@ Covers the chunk-9 acceptance criteria:
    any connection attempt (missing key FILE refuses the same way);
 6. failure at call N — prior server interactions recorded, stage
    ``ok: False``, later stages skipped (build level);
-7. dry-run parity — byte-identical artifacts/summary, no calls, no
+7. dry-run parity — deterministic plan artifacts/summary, no calls, no
    connection attempt (even with EVE env unset);
 8. no secrets in records — EVE_HOST value and the key file CONTENT
    never reach a record, summary, or artifact.
@@ -1149,7 +1149,7 @@ def test_execute_build_failure_skips_later_stages(
 # -------------------------------------------------------- dry-run parity
 def test_dry_run_output_unchanged_no_connection(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC7: dry-run keeps the exact historical artifacts and summary, no
+    """Dry-run produces plan artifacts and the summary, no
     calls, no execute artifact — and makes NO connection attempt even
     though a live-looking seam is installed and EVE env is UNSET."""
     for name in eve_lab.EVE_ENV_VARS:
@@ -1160,12 +1160,13 @@ def test_dry_run_output_unchanged_no_connection(
     result = eve_lab.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert result.artifacts == [LAB_FILENAME, "identity-map.json"]
+    assert result.artifacts == [LAB_FILENAME, "identity-map.dry-run.json"]
     assert result.summary.startswith("transformed ")
     assert f"-> {LAB_FILENAME} (no bridge adds, no id remap)" in result.summary
     assert io.calls == []
     assert fake.connects == [] and fake.execs == [] and fake.puts == []
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
+    assert not (tmp_path / "out" / "identity-map.json").exists()
 
 
 def test_dry_run_with_env_set_still_never_connects(
@@ -1257,6 +1258,7 @@ def test_failed_migration_preserves_existing_identity_map(
     identity_path = out_dir / "identity-map.json"
     original_bytes = (json.dumps(legacy_map, indent=2) + "\n").encode()
     identity_path.write_bytes(original_bytes)
+    (out_dir / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
     fake = FakeEve(
         running=0, exists=False, remote_id=ctx.identity_plan()["lab_uuid"],
         fail={f"test -f {LABS_DIR}/WEST.unl": (0, "", "")})
@@ -1267,6 +1269,7 @@ def test_failed_migration_preserves_existing_identity_map(
     assert not result.ok
     assert "remove/archive the legacy lab" in result.summary
     assert identity_path.read_bytes() == original_bytes
+    assert not (out_dir / "identity-map.dry-run.json").exists()
     # Ownership consumers still see the prior generation's appliance names.
     preserved = json.loads(identity_path.read_text(encoding="utf-8"))
     assert [change["new_name"] for change in preserved["changes"]] == [
