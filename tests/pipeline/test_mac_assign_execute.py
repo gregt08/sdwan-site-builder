@@ -73,6 +73,10 @@ NODE_PORTS: dict[str, int] = {
     "Spring-Taylor-ec01": 51701,
     "Spring-Taylor-ec02": 51702,
 }
+LAB_NODE_PORTS: dict[str, int] = {
+    "Spring-Taylor-ecv01": 51701,
+    "Spring-Taylor-ecv02": 51702,
+}
 
 #: The bare-box pool read off eth0..eth3 (live ec01 shape).
 POOL: list[str] = [
@@ -219,9 +223,12 @@ class FakeSsh:
     """The ssh seam fake: one full qemu_wrapper ps answer."""
 
     def __init__(self, *, ports: dict[str, int] | None = None,
-                 empty: bool = False) -> None:
-        self.ports = dict(ports) if ports is not None else dict(NODE_PORTS)
+                 empty: bool = False,
+                 lines: list[tuple[str, int]] | None = None) -> None:
+        self.ports = dict(ports) if ports is not None \
+            else dict(LAB_NODE_PORTS)
         self.empty = empty
+        self.lines = list(lines) if lines is not None else None
         self.calls: list[str] = []
 
     def __call__(self, command: str, *,
@@ -229,10 +236,12 @@ class FakeSsh:
         self.calls.append(command)
         if self.empty:
             return 0, "", ""
+        entries = self.lines if self.lines is not None \
+            else list(self.ports.items())
         lines = "".join(
             f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
             f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
-            for name, port in self.ports.items())
+            for name, port in entries)
         return 0, lines, ""
 
 
@@ -1449,3 +1458,138 @@ def test_standalone_runs_console_flow(
     assert entry["rebooted"] is True and entry["verified"] is True
     assert entry["macs"] == dict(zip(targets, POOL[:3]))
     assert "skip_reason" not in entry
+
+
+def test_traditional_ha_runs_both_console_flows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Traditional HA assigns, saves, reboots, and verifies both appliances."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    manifest = spring_manifest()
+    manifest["deployment_type"] = "traditional_ha"
+    manifest["edge_ha"] = False
+    ctx = BuildContext.from_manifest(manifest)
+    targets = ["mgmt0", "lan0", "wan0"]
+    scripts: dict[str, list[list[str]]] = {}
+    for node in ("Spring-Taylor-ec01", "Spring-Taylor-ec02"):
+        scripts[node] = [
+            login_script(node) + [
+                drain_prompt(node),
+                show_interfaces(node, macs_for(targets="unassigned")),
+                f"{node}(config)#",
+                *[mac_write_reply(node) for _ in targets],
+                f"{node}(config)#",
+                reboot_banner(node),
+            ],
+            [f"{node} login:"],
+            login_script(node) + [
+                drain_prompt(node),
+                show_interfaces(node, macs_for(targets="assigned")),
+            ],
+        ]
+    console = make_console(scripts)
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert result.summary == (
+        "console mac_assign: ec01: 3 set + reboot + verified; "
+        "ec02: 3 set + reboot + verified"
+    )
+    assert console.consumed()
+    assert [port for _host, port in console.opens] == [
+        51701, 51701, 51701, 51702, 51702, 51702,
+    ]
+    assert all(session.closed for session in console.sessions)
+    for i, node in enumerate(("Spring-Taylor-ec01", "Spring-Taylor-ec02")):
+        set_session = console.sessions[i * 3]
+        assert set_session.sent == [
+            "", "admin", "admin", "enable", "", "show interfaces",
+            "configure terminal",
+            *[f"interface {name} mac address {POOL[index]}"
+              for index, name in enumerate(targets)],
+            "write memory", "reboot noconfirm",
+        ]
+        assert console.sessions[i * 3 + 1].sent == [""]
+        assert console.sessions[i * 3 + 2].sent == [
+            "", "admin", "admin", "enable", "", "show interfaces",
+        ]
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert sleeps == [0.0] * 12
+    entries = mac_detail(tmp_path)["interface_macs"]
+    assert [entry["appliance"] for entry in entries] == ["ec01", "ec02"]
+    for entry in entries:
+        assert entry["targets"] == targets
+        assert entry["pool_slots"] == ["eth0", "eth1", "eth2", "eth3"]
+        assert [write["ifname"] for write in entry["writes"]] == targets
+        assert [write["mac"] for write in entry["writes"]] == POOL[:3]
+        assert entry["rebooted"] is True and entry["verified"] is True
+        assert entry["macs"] == dict(zip(targets, POOL[:3]))
+
+
+def test_discovery_uses_exact_site_node_name(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A longer foreign site name must never satisfy this site's role."""
+    ctx = make_ctx()
+    node_name = mac_assign._resolve_lab_node_names(ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[
+        (f"North-{node_name}", 51000),
+        (node_name, 51701),
+    ])
+    install_seams(monkeypatch, ssh=ssh)
+    ledger = CallLedger()
+
+    ports = mac_assign._discover_ports(
+        ctx, ledger, lambda _before: None, ["ec01"], required=["ec01"])
+
+    assert ports == {"ec01": 51701}
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ledger.records[-1]["ok"] is True
+
+
+def test_discovery_rejects_multiple_exact_node_ports(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambiguous exact-node ports fail rather than selecting the first."""
+    ctx = make_ctx()
+    node_name = mac_assign._resolve_lab_node_names(ctx, ["ec01"])["ec01"]
+    ssh = FakeSsh(lines=[(node_name, 51701), (node_name, 51799)])
+    install_seams(monkeypatch, ssh=ssh)
+    ledger = CallLedger()
+
+    with pytest.raises(ValueError, match="multiple running.*51701.*51799"):
+        mac_assign._discover_ports(
+            ctx, ledger, lambda _before: None, ["ec01"], required=["ec01"])
+
+    assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
+    assert ledger.records[-1]["ok"] is True
+
+
+def test_named_interfaces_over_pool_limit_fail_before_transport(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Named interfaces beyond four physical slots fail before console use."""
+    ctx = make_ctx()
+    ctx.manifest["interfaces"] = [{"role": "lan"}, {"role": "wan"}]
+    required = ["lan0", "wan0", "lan1", "wan2", "wan1"]
+
+    def named_deployment(_ctx: BuildContext, _appliance: str
+                         ) -> dict[str, Any]:
+        return {"modeIfs": [{"ifName": name} for name in required]}
+
+    monkeypatch.setattr(mac_assign, "build_deployment", named_deployment)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok is False
+    assert "Spring-Taylor" in result.summary
+    assert "lan1" in result.summary and "wan2" in result.summary
+    assert "four-slot HW-address pool (eth0..eth3)" in result.summary
+    assert io.calls == []
+    plan = io.read_json("mac-assign.json")
+    assert plan["target_slot_policy"]["max_targets"] == 4
+    assert plan["target_slot_policy"]["pool_interfaces"] == [
+        "eth0", "eth1", "eth2", "eth3",
+    ]
+    assert len(plan["target_slot_policy"]["targets_by_appliance"]["ec01"]) == 6

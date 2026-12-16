@@ -240,14 +240,42 @@ def _parse_show_interfaces(text: str, names: tuple[str, ...]
     return found
 
 
-def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
-    """``mgmt0`` plus the deployment's own distinct ifNames (ORO1:
-    lan0, wan0, wan1) — the SAME target set the orch-proxy beat used."""
-    targets = ["mgmt0"]
+def _target_candidates(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    """Return all required interfaces in their stable positional order."""
+    names: list[str] = []
     for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
-        if name and name not in targets:
-            targets.append(name)
+        if name and name not in names:
+            names.append(name)
+
+    if not ctx.manifest.get("interfaces"):
+        # Preserve the physical slot order for the established legacy
+        # deployment shapes, regardless of how modeIfs happens to be emitted.
+        names = (["lan0", "wan0", "wan1"] if ctx.is_edge_ha
+                 else ["lan0", "wan0"])
+    else:
+        # Keep the existing named slots stable; additional manifest
+        # interfaces consume only the remaining slots.
+        fixed = ["lan0", "wan0", "wan1"]
+        names = [name for name in fixed if name in names] + [
+            name for name in names if name not in fixed
+        ]
+    return ["mgmt0", *names]
+
+
+def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    """Targets mapped positionally onto the four physical eth slots."""
+    targets = _target_candidates(ctx, appliance)
+    if len(targets) > len(POOL_IFS):
+        requested = ", ".join(targets)
+        raise ValueError(
+            f"mac_assign set phase failed for {appliance}: site "
+            f"{ctx.name!r} requires interfaces [{requested}] "
+            f"({len(targets)} targets), but the four-slot "
+            "HW-address pool (eth0..eth3) "
+            "supports at most four targets including mgmt0; reduce the "
+            "deployment's named interfaces to fit eth0..eth3"
+        )
     return targets
 
 
@@ -543,6 +571,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             "hostname": ctx.hostnames[appliance],
             "console_port": port,
             "targets": list(targets),
+            "pool_slots": list(POOL_IFS),
             "pool": pool,
             "current_macs": {t: current[t] or "Unassigned" for t in targets},
             "assigned": not missing,
@@ -663,6 +692,41 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
 
 # ------------------------------------------------------- port discovery
+def _resolve_lab_node_names(
+        ctx: BuildContext, appliances: list[Appliance]
+        ) -> dict[Appliance, str]:
+    """Resolve role names from this site's transformed lab node list."""
+    plan = ctx.identity_plan()
+    entries = plan.get("nodes") if plan.get("available") else None
+    if not isinstance(entries, list):
+        raise ValueError(
+            f"mac_assign set phase failed for {', '.join(appliances)}: "
+            f"cannot resolve exact node names from site {ctx.code}.unl "
+            "(the site lab identity plan is unavailable)"
+        )
+
+    resolved: dict[Appliance, str] = {}
+    for appliance in appliances:
+        pattern = _NAME_RE.get(appliance)
+        matches = {
+            str(entry.get("new_name") or "")
+            for entry in entries
+            if isinstance(entry, dict)
+            and pattern is not None
+            and pattern.search(str(entry.get("new_name") or ""))
+        }
+        matches.discard("")
+        if len(matches) != 1:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: cannot "
+                f"resolve one exact node name from site {ctx.code}.unl "
+                f"(candidates: {', '.join(sorted(matches)) or 'none'}); "
+                "refusing to guess a console"
+            )
+        resolved[appliance] = next(iter(matches))
+    return resolved
+
+
 def _discover_ports(ctx: BuildContext, ledger: Any,
                     _adopt: Any, appliances: list[Appliance] | None = None,
                     *, required: list[Appliance] | None = None
@@ -703,28 +767,39 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             f"(exit {status}) on the EVE host: {command} :: "
             f"{scrub((err or out)[:300])}"
         )
-    ports: dict[Appliance, int] = {}
+    node_names = _resolve_lab_node_names(ctx, targets)
+    matching_ports: dict[Appliance, set[int]] = {
+        appliance: set() for appliance in targets
+    }
+    by_name = {
+        name.casefold(): appliance for appliance, name in node_names.items()
+    }
     for line in out.splitlines():
         name_match = _PS_NAME_RE.search(line)
         port_match = _PORT_RE.search(line)
         if not name_match or not port_match:
             continue
-        name = name_match.group(1)
-        for appliance in targets:
-            pattern = _NAME_RE.get(appliance)
-            if (pattern is not None
-                    and ports.get(appliance) is None
-                    and pattern.search(name)
-                    and ctx.name.lower() in name.lower()):
-                ports[appliance] = int(port_match.group(1))
+        appliance = by_name.get(name_match.group(1).casefold())
+        if appliance is not None:
+            matching_ports[appliance].add(int(port_match.group(1)))
+
+    ports: dict[Appliance, int] = {}
+    for appliance, found in matching_ports.items():
+        if len(found) == 1:
+            ports[appliance] = next(iter(found))
+        elif len(found) > 1:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: exact "
+                f"EVE node {node_names[appliance]!r} has multiple running "
+                f"qemu_wrapper console ports {sorted(found)} in ps — "
+                "refusing to guess which console to use"
+            )
     for appliance in needed:
         if ports.get(appliance) is None:
-            pattern = _NAME_RE.get(appliance)
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: no running "
-                f"qemu_wrapper console line matches it (site "
-                f"{ctx.name!r}, node name pattern "
-                f"{pattern.pattern if pattern else appliance!r}) in ps — "
+                f"qemu_wrapper console line matches exact EVE node "
+                f"{node_names[appliance]!r} (site {ctx.name!r}) in ps — "
                 "the node is not running: run eve_start first (console "
                 "ports are re-read from ps every run and never cached)"
             )
@@ -807,6 +882,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
 
+    # Refuse unsupported interface shapes before the enrollment request,
+    # EVE ps read, or any console connection.
+    for appliance in ctx.appliances:
+        _targets(ctx, appliance)
+
     ledger = CallLedger()
 
     def _adopt(before: int) -> None:
@@ -869,6 +949,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "hostname": planned,
                     "console_port": ports.get(appliance),
                     "targets": _targets(ctx, appliance),
+                    "pool_slots": list(POOL_IFS),
                     "pool": [],
                     "current_macs": {},
                     "assigned": True,
@@ -918,6 +999,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     return {
         "stage": STAGE,
         "site": ctx.code,
+        "target_slot_policy": {
+            "pool_interfaces": list(POOL_IFS),
+            "max_targets": len(POOL_IFS),
+            "targets_by_appliance": {
+                appliance: _target_candidates(ctx, appliance)
+                for appliance in ctx.appliances
+            },
+        },
         "console": {
             "port_discovery": (
                 "ps -eo args | grep qemu_wrapper -> -t <node name> "
@@ -932,6 +1021,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                          "(per missing target)",
                          "write memory", "reboot noconfirm",
                          "show interfaces (verify after re-login)"],
+            "target_slots": {
+                "interfaces": list(POOL_IFS),
+                "max_targets": len(POOL_IFS),
+            },
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
@@ -967,11 +1060,21 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "budget) -> re-login -> `show interfaces` verify"
         ),
         "targets": (
-            "mgmt0 + the deployment's own distinct ifNames (ORO1: lan0, "
-            "wan0, wan1); FIXED positional map mgmt0=eth0, lan0=eth1, "
-            "wan0=eth2, wan1=eth3 — a target that already carries a "
-            "valid MAC keeps its value and never shifts the others"
+            "mgmt0 + the deployment's required distinct ifNames in stable "
+            "slot order; maximum four targets total, including mgmt0. "
+            "FIXED positional map mgmt0=eth0, lan0=eth1, wan0=eth2, "
+            "wan1=eth3 — a target that already carries a valid MAC keeps "
+            "its value and never shifts the others. Over-limit manifests "
+            "fail before console access and name the requested interfaces."
         ),
+        "target_slot_policy": {
+            "pool_interfaces": list(POOL_IFS),
+            "max_targets": len(POOL_IFS),
+            "targets_by_appliance": {
+                appliance: _target_candidates(ctx, appliance)
+                for appliance in ctx.appliances
+            },
+        },
         "console": {
             "port_discovery": (
                 "ps -eo args | grep qemu_wrapper -> -t <node name> "
@@ -983,6 +1086,10 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
+            "target_slots": {
+                "interfaces": list(POOL_IFS),
+                "max_targets": len(POOL_IFS),
+            },
         },
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "
                 "2026-12-11); 2026-12-08 live evidence: Unassigned MACs "
