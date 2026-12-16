@@ -86,6 +86,7 @@ No network: the artifacts are the request bodies a live run would POST.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import time
 from pathlib import Path
@@ -248,14 +249,89 @@ def ids_ips_mode(ctx: BuildContext) -> str:
     )
 
 
+def _dhcp_lan_vip(ctx: BuildContext, iface_name: str) -> str:
+    """The LAN VIP the DHCP server on ``iface_name`` may advertise.
+
+    Single source for the LAN DHCP gateway choice inside ``_lan_dhcp``.
+    :func:`lan_dhcp_gateway` exposes the same value to ``vpc_e2e`` so its
+    expected lease gateway matches what the renderer advertises.
+
+    Standalone sites keep the baseline choice (first lan-side VIP).  An HA
+    pair requires a VIP that matches THIS DHCP interface: an instance
+    naming an interface must be on that interface; one naming a VLAN must
+    render on that exact interface (``_vrrp_entries`` renders it on
+    ``lan0.<vlan>``); a BARE instance renders on ``lan0`` so it only
+    matches a DHCP server on ``lan0``.  An explicit match always beats a
+    bare one, an ineligible VIP (a peer's own LAN IP) never shadows a
+    later eligible match, and a VIP equal to a peer's own LAN IP is not a
+    shared address — it yields no VIP.
+    """
+    instances = [
+        inst for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or [])
+        if isinstance(inst, dict)
+        and str(inst.get("side") or "lan").lower() == "lan"
+        and inst.get("vip")
+    ]
+    if not (ctx.is_edge_ha or ctx.is_traditional_ha):
+        return str(instances[0]["vip"]) if instances else ""
+    # Compare by parsed IPv4 address (whitespace/canonical form can differ
+    # between the manifest and validation), and only a usable host address
+    # inside the site LAN can serve as the shared gateway — a peer's own
+    # LAN IP, the network address or the broadcast address never qualifies.
+    def _parse(value: Any) -> ipaddress.IPv4Address | None:
+        try:
+            ip = ipaddress.ip_address(str(value or "").strip())
+        except ValueError:
+            return None
+        return ip if ip.version == 4 else None
+
+    peer_ips = {ip for ip in (_parse(ctx.ec01_ip), _parse(ctx.ec02_ip))
+                if ip is not None}
+    cfg_block = ctx.manifest.get("lan_dhcp")
+    cfg_block = cfg_block if isinstance(cfg_block, dict) else {}
+    try:
+        net = ipaddress.ip_network(
+            str(cfg_block.get("network") or ctx.lan_net), strict=False)
+    except ValueError:
+        net = ctx.lan_net
+    # The shared gateway must stay OUTSIDE the dynamic lease pool: a VIP
+    # inside start..end could be leased to a client and conflict with the
+    # gateway.
+    pool_start = _parse(cfg_block.get("start") or (net.network_address + 100))
+    pool_end = _parse(cfg_block.get("end") or (net.network_address + 200))
+
+    def _kind(inst: dict[str, Any]) -> bool | None:
+        if inst.get("interface"):
+            return str(inst["interface"]) == iface_name
+        if inst.get("vlan") not in (None, ""):
+            return iface_name == f"lan0.{inst['vlan']}"
+        return None
+
+    def _eligible(inst: dict[str, Any]) -> bool:
+        ip = _parse(inst.get("vip"))
+        if ip is None or ip not in net:
+            return False
+        if ip in (net.network_address, net.broadcast_address, *peer_ips):
+            return False
+        if pool_start is not None and pool_end is not None:
+            if int(pool_start) <= int(ip) <= int(pool_end):
+                return False
+        return True
+
+    explicit = next((inst for inst in instances
+                     if _kind(inst) is True and _eligible(inst)), None)
+    bare = (next((inst for inst in instances
+                  if _kind(inst) is None and _eligible(inst)), None)
+            if iface_name == "lan0" else None)
+    chosen = explicit or bare
+    return str(_parse(chosen["vip"])) if chosen else ""
+
+
 def lan_vip(ctx: BuildContext) -> str:
     """The site's LAN virtual IP — the FIRST lan-side VRRP instance's
     ``vip`` (empty when the manifest carries none).
 
-    Single source for every "what gateway did the LAN hand out" read:
-    ``verify.expected_preconfig_contract`` asserts the staged VRRP entry
-    against it and ``vpc_e2e`` gates the DHCP lease's gateway on it.  The
-    caller owns its fallback (the lan gateway) — this function never
+    The caller owns its fallback (the lan gateway) — this function never
     guesses one, because a manifest with no lan instance must read as
     "no VIP configured", not as some other address.
     """
@@ -265,6 +341,23 @@ def lan_vip(ctx: BuildContext) -> str:
                 and str(inst.get("side") or "lan").lower() == "lan"):
             return str(inst.get("vip") or "")
     return ""
+
+
+def lan_dhcp_gateway(ctx: BuildContext) -> str:
+    """The gateway a LAN DHCP client must receive: the renderer's own
+    ``dhcpInfo`` gateway when DHCP is enabled (interface-matched VIP for
+    an HA pair, else EC01's LAN IP), falling back to the LAN VIP and then
+    ``lan.gateway`` when no DHCP server is rendered.
+
+    ``vpc_e2e`` gates the lease's gateway on this so its expectation can
+    never drift from ``_lan_dhcp``.
+    """
+    if not (ctx.is_edge_ha or ctx.is_traditional_ha):
+        return lan_vip(ctx) or str(ctx.gateway or "")
+    block = _lan_dhcp(ctx, "ec01")
+    if block and block.get("gateway"):
+        return str(block["gateway"])
+    return lan_vip(ctx) or str(ctx.gateway or "")
 
 
 class PreconfigRenderError(RuntimeError):
@@ -571,7 +664,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     module claimed the validator rejected ``dhcpInfo``; that 400 was a
     PLACEMENT error (the block was nested under an interface entry).
 
-    Manifest shape (all optional except ``enabled``)::
+    Manifest shape (every key optional — an omitted ``enabled`` means on)::
 
         "lan_dhcp": {
           "enabled": true,
@@ -582,8 +675,28 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
           "dns": ["1.1.1.1", "8.8.8.8"],
           "default_lease": 3600,
           "maximum_lease": 7200,
-          "ha_failover": true              # Edge HA pair -> dhcpHA
+          "ha_failover": true              # HA pair -> dhcpHA (default on)
         }
+
+    DHCP placement on an HA pair (Greg/Morpheus 2026-12-16):
+
+    * [Greg 2026-12-16] DHCP and VRRP work the SAME way in traditional HA
+      and Edge HA — the models differ only in how WAN connectivity is
+      shared.  Any HA pair therefore shares the SAME pool as a mirrored
+      ``dhcpHA`` failover pair by DEFAULT (EC01 primary, EC02 secondary,
+      reciprocal peer addresses, one shared foRelationshipName) when an
+      eligible shared LAN VIP exists.  ``ha_failover: false`` opts out:
+      EC01 is then the only DHCP server and EC02 renders no ``dhcpInfo``
+      (two uncoordinated servers on one pool would hand out duplicate
+      leases).  Standalone is unchanged.
+    * An HA failover pair requires a shared LAN VIP for THIS DHCP
+      interface (an instance interface must match; a VLAN instance
+      matches only ``lan0.<vlan>``; a bare LAN VIP renders on ``lan0`` so
+      it matches only a DHCP server on ``lan0``; explicit beats bare, and
+      an ineligible VIP never shadows a later eligible one) that is a
+      THIRD address — a VIP equal to a peer's own LAN IP, inside the pool,
+      or the network/broadcast address is not a shared address, so it
+      neither enables failover nor becomes the gateway.
     """
     # [Greg 2026-12-13] the LAN hands out addresses as part of the site
     # standard: an absent ``lan_dhcp`` block means ENABLED with defaults,
@@ -597,18 +710,40 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     net = ctx.lan_net
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
-    role: str | None = None
-    if cfg.get("ha_failover") and ctx.is_edge_ha:
-        role = "primary" if appliance == "ec01" else "secondary"
+    iface_name = str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}")
     # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
     # IP — clients must be handed the VIP, not one member's own address,
     # otherwise a failover takes the default gateway with it.
-    gateway = own_ip
-    for inst in (ctx.manifest.get("vrrp") or {}).get("instances") or []:
-        if isinstance(inst, dict) and str(inst.get("side") or "lan").lower() == "lan":
-            if inst.get("vip"):
-                gateway = str(inst["vip"])
-                break
+    # [Greg 2026-12-16] DHCP and VRRP behave IDENTICALLY in traditional HA
+    # and Edge HA — the two deployment models differ only in how WAN
+    # connectivity is shared.  So one HA path covers both types; only a
+    # standalone single box keeps its own baseline behaviour.
+    role: str | None = None
+    if ctx.is_edge_ha or ctx.is_traditional_ha:
+        lan_vip_ip = _dhcp_lan_vip(ctx, iface_name)
+        gateway = lan_vip_ip or own_ip
+        # Any HA pair shares the pool as a mirrored dhcpHA pair by default.
+        # ``ha_failover: false`` opts out; failover needs an eligible shared
+        # LAN VIP for the DHCP interface, and only ``lan0.<lan_vlan>``
+        # carries the peer addresses, so an overridden DHCP interface
+        # cannot use dhcpHA.
+        failover_opt = cfg.get("ha_failover")
+        failover_wanted = (failover_opt is not False
+                           and iface_name == f"lan0.{ctx.lan_vlan}")
+        if failover_wanted and lan_vip_ip:
+            role = "primary" if appliance == "ec01" else "secondary"
+        if appliance == "ec02" and role is None:
+            # No failover pair: EC01 is the only DHCP server (a second
+            # uncoordinated server on the same pool duplicates leases).
+            return None
+    else:
+        gateway = own_ip
+        for inst in (ctx.manifest.get("vrrp") or {}).get("instances") or []:
+            if (isinstance(inst, dict)
+                    and str(inst.get("side") or "lan").lower() == "lan"):
+                if inst.get("vip"):
+                    gateway = str(inst["vip"])
+                    break
     return {
         "interface": str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}"),
         "network": str(cfg.get("network") or net),
@@ -725,7 +860,7 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         # orch_extras association still covers it).
         "business_intent_overlays": business_intent_overlays(ctx),
         "deployment_mode": DEPLOYMENT_MODE,
-        # LAN-side DHCP server (preconfig dhcpInfo; Edge HA -> dhcpHA)
+        # LAN-side DHCP server (preconfig dhcpInfo; HA pair -> dhcpHA)
         "lan_dhcp": _lan_dhcp(ctx, appliance),
         # shared-VIP VRRP (manifest.vrrp) and AppExpress group association
         "vrrp_entries": _vrrp_entries(ctx, appliance),

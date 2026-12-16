@@ -585,17 +585,17 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
     """
     ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp", lan_dhcp={
         "enabled": True,
-        "interface": "lan0.228",
-        "network": "192.168.228.0/24",
-        "start": "192.168.228.100",
-        "end": "192.168.228.200",
+        "interface": "lan0.248",
+        "network": "192.168.248.0/24",
+        "start": "192.168.248.100",
+        "end": "192.168.248.200",
         "dns": ["1.1.1.1", "8.8.8.8"],
         "default_lease": 3600,
         "maximum_lease": 7200,
         "ha_failover": True,
     }, vrrp={
-        "instances": [{"side": "lan", "vlan": 228,
-                       "vip": "192.168.228.1", "group": 228}],
+        "instances": [{"side": "lan", "vlan": 248,
+                       "vip": "192.168.248.1", "group": 248}],
         "ec01_priority": 200, "ec02_priority": 128,
     })
     ec01 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
@@ -604,17 +604,17 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
     d2 = ec02["deploymentInfo"]
     assert "dhcpInfo" in d1, "dhcpInfo must be a sibling of deploymentInterfaces/haConfig"
     entry1, entry2 = d1["dhcpInfo"][0], d2["dhcpInfo"][0]
-    assert entry1["dhcpInterfaceName"] == "lan0.228"
+    assert entry1["dhcpInterfaceName"] == "lan0.248"
     assert entry1["dhcpType"] == "server"
-    assert entry1["startIpAddress"] == "192.168.228.100"
-    assert entry1["endIpAddress"] == "192.168.228.200"
+    assert entry1["startIpAddress"] == "192.168.248.100"
+    assert entry1["endIpAddress"] == "192.168.248.200"
     assert entry1["dnsServers"] == ["1.1.1.1", "8.8.8.8"]
     assert entry1["dhcpHA"]["dhcpFailoverRole"] == "primary"
     assert entry2["dhcpHA"]["dhcpFailoverRole"] == "secondary"
     # mirrored peer addresses + one shared relationship name
     # with VRRP in the manifest the DHCP gateway is the SHARED VIP on both
     # peers, so the failover peer addresses are the members' own IPs
-    assert entry1["gatewayIpAddress"] == entry2["gatewayIpAddress"] == "192.168.228.1"
+    assert entry1["gatewayIpAddress"] == entry2["gatewayIpAddress"] == "192.168.248.1"
     assert entry1["dhcpHA"]["ipAddress"] != entry2["dhcpHA"]["ipAddress"]
     assert entry1["dhcpHA"]["peerIpAddress"] == entry2["dhcpHA"]["ipAddress"]
     assert entry2["dhcpHA"]["peerIpAddress"] == entry1["dhcpHA"]["ipAddress"]
@@ -996,6 +996,266 @@ def test_lan_dhcp_dns_defaults_on_a_standalone_site_too() -> None:
     entry = ((doc.get("deploymentInfo") or {}).get("dhcpInfo") or [])[0]
     assert entry["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
     assert "dhcpHA" not in entry
+
+
+def _san1_like_ctx(deployment_type: str = "traditional_ha", **overrides: Any):
+    """SAN1-shaped traditional HA site: one shared LAN VIP (.1) with own
+    addresses .2/.3, VLAN 250."""
+    lan = {"cidr": "192.168.250.0/24", "vlan": 250,
+           "gateway": "192.168.250.1", "ec01_ip": "192.168.250.2",
+           "ec02_ip": "192.168.250.3"}
+    vrrp = {"instances": [{"side": "lan", "vlan": 250,
+                           "vip": "192.168.250.1", "group": 250}],
+            "ec01_priority": 200, "ec02_priority": 128}
+    kwargs: dict[str, Any] = {"deployment_lane": "preconfig_ztp",
+                              "lan": lan, "vrrp": vrrp}
+    kwargs.update(overrides)
+    return make_ctx(deployment_type, **kwargs)
+
+
+def test_traditional_ha_gets_mirrored_dhcp_failover_by_default() -> None:
+    """[Greg 2026-12-16] a traditional HA pair (SAN1) shares the pool with
+    a mirrored dhcpHA failover pair by default — same pool, reciprocal
+    peer addresses, one shared foRelationshipName, shared VIP gateway."""
+    ctx = _san1_like_ctx()
+    ctx.manifest.pop("lan_dhcp", None)
+    ec01 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    ec02 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    e1 = ec01["deploymentInfo"]["dhcpInfo"][0]
+    e2 = ec02["deploymentInfo"]["dhcpInfo"][0]
+    for e in (e1, e2):
+        assert e["dhcpInterfaceName"] == "lan0.250"
+        assert e["startIpAddress"] == "192.168.250.100"
+        assert e["endIpAddress"] == "192.168.250.200"
+        assert e["gatewayIpAddress"] == "192.168.250.1"
+        assert e["dnsServers"] == ["192.168.254.2", "192.168.254.1"]
+    assert e1["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert e2["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    assert e1["dhcpHA"]["ipAddress"] == "192.168.250.2"
+    assert e1["dhcpHA"]["peerIpAddress"] == "192.168.250.3"
+    assert e2["dhcpHA"]["ipAddress"] == "192.168.250.3"
+    assert e2["dhcpHA"]["peerIpAddress"] == "192.168.250.2"
+    assert (e1["dhcpHA"]["foRelationshipName"]
+            == e2["dhcpHA"]["foRelationshipName"]
+            == "dhcp-failover-lan0-250")
+
+
+def test_edge_ha_gets_dhcp_failover_by_default_without_manifest_flag() -> None:
+    """[Greg 2026-12-16] DHCP/VRRP behave the same in edge HA and traditional
+    HA — the models differ only in WAN sharing.  Edge HA therefore also gets
+    mirrored dhcpHA failover by default without an ha_failover key."""
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    e1 = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    e2 = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec02"))["deploymentInfo"]["dhcpInfo"][0]
+    assert e1["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert e2["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    assert e1["dhcpHA"]["foRelationshipName"] == e2["dhcpHA"]["foRelationshipName"]
+
+
+@pytest.mark.parametrize("deployment_type", ["edge_ha", "traditional_ha"])
+def test_ha_failover_false_opts_out_to_a_single_server(deployment_type: str) -> None:
+    """``ha_failover: false`` leaves EC01 as the only DHCP server: no dhcpHA
+    on EC01 and no dhcpInfo at all on EC02 (no duplicate leases)."""
+    ctx = (_san1_like_ctx() if deployment_type == "traditional_ha"
+           else make_ctx("edge_ha", deployment_lane="preconfig_ztp"))
+    ctx.manifest["lan_dhcp"] = {"ha_failover": False}
+    e1 = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpHA" not in e1
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_failover_requires_a_shared_lan_vip() -> None:
+    """No LAN VIP -> no coordinated pair: EC01 serves alone (own IP as
+    gateway, no dhcpHA) and EC02 renders no DHCP server."""
+    ctx = make_ctx("traditional_ha", deployment_lane="preconfig_ztp")
+    ctx.manifest.pop("lan_dhcp", None)
+    e1 = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpHA" not in e1
+    assert e1["gatewayIpAddress"] == ctx.ec01_ip
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_failover_requires_the_vip_to_be_a_third_address() -> None:
+    """A VIP equal to a peer's own LAN IP is not a shared address: it
+    neither forms a failover pair nor becomes the advertised gateway."""
+    for vip in ("192.168.250.2", "192.168.250.3"):
+        ctx = _san1_like_ctx(
+            vrrp={"instances": [{"side": "lan", "vlan": 250,
+                                 "vip": vip, "group": 250}]})
+        ctx.manifest.pop("lan_dhcp", None)
+        e1 = yaml.safe_load(
+            preconfig_ztp.render_preconfig(ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+        doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+        assert "dhcpHA" not in e1
+        assert e1["gatewayIpAddress"] == "192.168.250.2"
+        assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_other_interface_vip_is_ignored_in_favour_of_the_dhcp_vlan_vip() -> None:
+    """A LAN VIP on another VLAN listed FIRST must not be adopted: the
+    DHCP interface's own VLAN VIP is chosen (and enables failover on it)."""
+    ctx = _san1_like_ctx(
+        vrrp={"instances": [
+            {"side": "lan", "vlan": 251, "vip": "192.168.250.4", "group": 251},
+            {"side": "lan", "vlan": 250, "vip": "192.168.250.1", "group": 250},
+        ]})
+    ctx.manifest.pop("lan_dhcp", None)
+    for appliance in ("ec01", "ec02"):
+        e = yaml.safe_load(preconfig_ztp.render_preconfig(
+            ctx, appliance))["deploymentInfo"]["dhcpInfo"][0]
+        assert e["gatewayIpAddress"] == "192.168.250.1"
+        assert e["dhcpHA"]["dhcpFailoverRole"] == (
+            "primary" if appliance == "ec01" else "secondary")
+    assert preconfig_ztp.lan_dhcp_gateway(ctx) == "192.168.250.1"
+
+
+def test_shared_vip_inside_the_lease_pool_is_not_eligible() -> None:
+    """A VIP inside the dynamic pool (default .100-.200) is not a usable
+    shared gateway: it neither enables failover nor becomes the advertised
+    gateway; EC01 serves alone."""
+    ctx = _san1_like_ctx(
+        vrrp={"instances": [{"side": "lan", "vlan": 250,
+                             "vip": "192.168.250.150", "group": 250}]})
+    ctx.manifest.pop("lan_dhcp", None)
+    e1 = yaml.safe_load(preconfig_ztp.render_preconfig(
+        ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpHA" not in e1
+    assert e1["gatewayIpAddress"] == "192.168.250.2"
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_failover_not_enabled_when_dhcp_interface_is_not_the_lan_interface() -> None:
+    """dhcpHA binds the peers' LAN addresses, which live on lan0.<vlan>.
+    An overridden DHCP interface (lan0.251 while lan.vlan is 250) cannot
+    carry failover: no dhcpHA, EC01 serves alone, EC02 renders no DHCP."""
+    ctx = _san1_like_ctx()
+    ctx.manifest["lan_dhcp"] = {"interface": "lan0.251"}
+    e1 = yaml.safe_load(preconfig_ztp.render_preconfig(
+        ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert e1["dhcpInterfaceName"] == "lan0.251"
+    assert "dhcpHA" not in e1
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_shared_vip_must_be_a_usable_host_address() -> None:
+    """A VIP with surrounding whitespace equal to a peer's IP, the network
+    address or the broadcast address is not an eligible shared gateway:
+    no failover pair forms and the address is never advertised."""
+    for vip in ("192.168.250.3 ", "192.168.250.0", "192.168.250.255"):
+        ctx = _san1_like_ctx(
+            vrrp={"instances": [{"side": "lan", "vlan": 250,
+                                 "vip": vip, "group": 250}]})
+        ctx.manifest.pop("lan_dhcp", None)
+        e1 = yaml.safe_load(preconfig_ztp.render_preconfig(
+            ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+        doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+        assert "dhcpHA" not in e1
+        assert e1["gatewayIpAddress"] == "192.168.250.2"
+        assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_vlan_vrrp_instance_does_not_match_a_plain_lan0_dhcp_server() -> None:
+    """VLAN 250's VRRP renders on lan0.250, so an explicit DHCP server on
+    plain lan0 must not adopt its VIP nor enable failover on it."""
+    ctx = _san1_like_ctx()
+    ctx.manifest["lan_dhcp"] = {"interface": "lan0"}
+    e1 = yaml.safe_load(preconfig_ztp.render_preconfig(
+        ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert e1["dhcpInterfaceName"] == "lan0"
+    assert "dhcpHA" not in e1
+    assert e1["gatewayIpAddress"] == "192.168.250.2"
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+
+def test_ineligible_vip_does_not_shadow_a_later_eligible_match() -> None:
+    """An interface-matching VRRP instance holding a peer's own LAN IP is
+    skipped in favour of a later eligible VIP on the same interface."""
+    ctx = _san1_like_ctx(
+        vrrp={"instances": [
+            {"side": "lan", "vlan": 250, "vip": "192.168.250.2", "group": 230},
+            {"side": "lan", "vlan": 250, "vip": "192.168.250.10", "group": 250},
+        ]})
+    ctx.manifest.pop("lan_dhcp", None)
+    for appliance in ("ec01", "ec02"):
+        e = yaml.safe_load(preconfig_ztp.render_preconfig(
+            ctx, appliance))["deploymentInfo"]["dhcpInfo"][0]
+        assert e["gatewayIpAddress"] == "192.168.250.10"
+        assert e["dhcpHA"]["dhcpFailoverRole"] == (
+            "primary" if appliance == "ec01" else "secondary")
+    assert preconfig_ztp.lan_dhcp_gateway(ctx) == "192.168.250.10"
+
+
+def test_bare_lan_vrrp_instance_does_not_match_a_vlan_dhcp_server() -> None:
+    """A bare LAN VRRP instance (no interface, no vlan) renders on lan0 in
+    _vrrp_entries, so it cannot serve a DHCP server on lan0.250 — and it
+    must not shadow a later instance explicitly bound to that VLAN."""
+    bare_only = _san1_like_ctx(
+        vrrp={"instances": [{"side": "lan", "vip": "192.168.250.1", "group": 250}]})
+    bare_only.manifest.pop("lan_dhcp", None)
+    e1 = yaml.safe_load(preconfig_ztp.render_preconfig(
+        bare_only, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    doc2 = yaml.safe_load(preconfig_ztp.render_preconfig(bare_only, "ec02"))
+    assert "dhcpHA" not in e1
+    assert e1["gatewayIpAddress"] == "192.168.250.2"
+    assert "dhcpInfo" not in (doc2.get("deploymentInfo") or {})
+
+    shadowed = _san1_like_ctx(
+        vrrp={"instances": [
+            {"side": "lan", "vip": "192.168.250.1", "group": 250},
+            {"side": "lan", "vlan": 250, "vip": "192.168.250.9", "group": 250},
+        ]})
+    shadowed.manifest.pop("lan_dhcp", None)
+    e = yaml.safe_load(preconfig_ztp.render_preconfig(
+        shadowed, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    assert e["gatewayIpAddress"] == "192.168.250.9"
+    assert e["dhcpHA"]["dhcpFailoverRole"] == "primary"
+
+
+def test_vpc_e2e_expected_gateway_matches_rendered_dhcp_gateway() -> None:
+    """vpc_e2e's expected gateway must equal the renderer's dhcpInfo
+    gateway for every shape — including a bare LAN VRRP instance that
+    does not match a lan0.250 DHCP server (clients get EC01's own IP)."""
+    from pipeline.stages import vpc_e2e
+    cases = [_san1_like_ctx(), _san1_like_ctx()]
+    cases[1] = _san1_like_ctx(
+        vrrp={"instances": [{"side": "lan", "vip": "192.168.250.1", "group": 250}]})
+    for ctx in cases:
+        ctx.manifest.pop("lan_dhcp", None)
+        rendered = yaml.safe_load(preconfig_ztp.render_preconfig(
+            ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]["gatewayIpAddress"]
+        assert vpc_e2e.lan_gateway(ctx) == rendered
+
+
+def test_vpc_e2e_ping_target_stays_independent_of_the_dhcp_gateway() -> None:
+    """The reachability probe keeps the baseline target (LAN VIP, else
+    lan.gateway) even when DHCP advertises EC01's own IP."""
+    from pipeline.stages import vpc_e2e
+    ctx = _san1_like_ctx(
+        vrrp={"instances": [{"side": "lan", "vip": "192.168.250.1", "group": 250}]})
+    ctx.manifest.pop("lan_dhcp", None)
+    assert vpc_e2e.lan_gateway(ctx) == "192.168.250.2"
+    assert vpc_e2e.ping_target(ctx) == "192.168.250.1"
+
+
+def test_standalone_keeps_the_baseline_first_lan_vip_selection() -> None:
+    """Non-HA sites are unchanged by the HA VIP matching rules."""
+    ctx = make_ctx("standalone", deployment_lane="preconfig_ztp")
+    ctx.manifest["vrrp"] = {"instances": [
+        {"side": "lan", "vlan": 999, "vip": "192.168.248.1", "group": 999}]}
+    e = yaml.safe_load(preconfig_ztp.render_preconfig(
+        ctx, "ec01"))["deploymentInfo"]["dhcpInfo"][0]
+    assert e["gatewayIpAddress"] == "192.168.248.1"
+    assert "dhcpHA" not in e
 
 
 def test_lan_dhcp_hands_clients_the_vrrp_vip_as_gateway() -> None:

@@ -48,7 +48,7 @@ from typing import Any
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
-from .preconfig_ztp import lan_vip
+from .preconfig_ztp import lan_dhcp_gateway, lan_vip
 
 STAGE = "vpc_e2e"
 
@@ -273,7 +273,18 @@ def lease_problems(lease: str, gateway: str, net: ipaddress.IPv4Network,
 
 
 def lan_gateway(ctx: BuildContext) -> str:
-    """The gateway a site client must receive: the LAN VIP, else lan.gateway."""
+    """The gateway a site client must receive — the renderer's own
+    ``dhcpInfo`` gateway (``preconfig_ztp.lan_dhcp_gateway``), else the LAN
+    VIP, then ``lan.gateway``.  Deriving it from the renderer's resolver
+    keeps the lease check from drifting from what DHCP advertises."""
+    return lan_dhcp_gateway(ctx)
+
+
+def ping_target(ctx: BuildContext) -> str:
+    """The LAN reachability probe target — the baseline selection (LAN
+    VIP, else ``lan.gateway``), kept independent of the DHCP lease
+    gateway so the ping check never turns into a check of the box's own
+    LAN IP."""
     return lan_vip(ctx) or str(ctx.gateway or "")
 
 
@@ -342,7 +353,7 @@ def _plan(ctx: BuildContext) -> dict[str, Any]:
         "expectations": {
             "lease_inside": str(ctx.lan_net),
             "gateway": lan_gateway(ctx) or "<no LAN VIP or gateway>",
-            "ping": [lan_gateway(ctx) or "<gateway>", INTERNET_PROBE],
+            "ping": [ping_target(ctx) or "<gateway>", INTERNET_PROBE],
             "min_replies": f"{PING_MIN_REPLIES}/{PING_COUNT}",
         },
         "budgets": {"console_connect_s": CONSOLE_CONNECT_BUDGET_S,
@@ -462,7 +473,7 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
 
         pings: dict[str, Any] = {}
         failures: list[str] = []
-        for target in (lan_gateway(ctx), INTERNET_PROBE):
+        for target in (ping_target(ctx), INTERNET_PROBE):
             if not target:
                 continue
             replies, sent = _ping(session, target)

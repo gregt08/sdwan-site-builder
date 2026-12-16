@@ -141,6 +141,23 @@ def test_a_lease_with_the_wrong_gateway_fails(fake_console, tmp_path) -> None:
     assert "not the LAN VIP" in result.summary
 
 
+def test_lease_gateway_and_ping_target_may_differ(fake_console, tmp_path) -> None:
+    """A no-VIP render advertises EC01's own LAN IP as DHCP gateway while
+    the reachability probe keeps the baseline LAN VIP/lan.gateway target:
+    the lease must be accepted and the probe must use the baseline target."""
+    ctx = make_ctx(deployment_type="traditional_ha", vrrp={"instances": [
+        {"side": "lan", "vlan": 99, "vip": "192.168.25.9", "group": 99}]})
+    assert vpc_e2e.lan_gateway(ctx) == "192.168.25.2"
+    assert vpc_e2e.ping_target(ctx) == "192.168.25.9"
+    fake_console({
+        "ip dhcp": "DDORA IP 192.168.25.100/24 GW 192.168.25.2\n\nVPCS> ",
+        "ping 192.168.25.9": FIVE,
+        "ping 1.1.1.1": FIVE,
+    })
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+    assert result.ok, result.summary
+
+
 def test_a_lab_without_a_vpc_node_skips_instead_of_failing(
         monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(vpc_e2e, "eve_nodes",
