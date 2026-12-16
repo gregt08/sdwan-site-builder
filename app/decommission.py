@@ -400,10 +400,13 @@ class SshEveAdapter:
             if status == 0:
                 labs = [parse(path, self._exec(f"cat {shlex.quote(path)}"))
                         for path in (site_path, legacy_path)]
-                matches = [lab for lab in labs
-                           if expected_lab_uuid and lab["lab_uuid"] == expected_lab_uuid]
-                if len(matches) == 1:
-                    return matches[0]
+                if expected_lab_uuid is not None:
+                    matches = [lab for lab in labs
+                               if lab["lab_uuid"] == expected_lab_uuid]
+                    if len(matches) == 1:
+                        return matches[0]
+                    if not matches:
+                        return None
                 raise ValueError(
                     f"ambiguous EVE labs: both {site_path} and {legacy_path} "
                     "exist; resolve (archive/remove one) before decommissioning")
@@ -420,7 +423,11 @@ class SshEveAdapter:
         if status:
             raise RuntimeError(f"EVE command exit {status}: {scrub(err)}")
         path, _, xml = out.partition("\n")
-        return parse(path, xml)
+        lab = parse(path, xml)
+        if (expected_lab_uuid is not None
+                and lab["lab_uuid"] != expected_lab_uuid):
+            return None
+        return lab
 
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "") -> list[dict[str, Any]]:

@@ -500,6 +500,7 @@ class FakeEve:
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
         self.running = running
         self.exists = exists
+        self.published = False
         self.reap_ok = reap_ok
         self.remote_id = remote_id or make_ctx().identity_plan()["lab_uuid"]
         self.sha = sha
@@ -541,8 +542,14 @@ class _FakeSession:
             pids = " ".join(str(900000 + i) for i in range(eve.running))
             rest = 0 if eve.reap_ok else eve.running
             return 0, f"{pids} \n{rest}\n", ""
+        if command.startswith("python3 -c "):
+            eve.published = True
+            return 0, "", ""
+        if command.startswith("rm -f -- "):
+            eve.published = False
+            return 0, "", ""
         if command.startswith("test -f"):
-            return (0, "", "") if eve.exists else (1, "", "")
+            return (0, "", "") if eve.exists or eve.published else (1, "", "")
         if command.startswith("cat "):
             return 0, f'<lab id="{eve.remote_id}" name="x"/>', ""
         if command.startswith("sha256sum"):
@@ -868,11 +875,10 @@ def test_execute_absent_file_no_backup_skip_reason(
 # ------------------------------------------------------------- readback
 def test_execute_readback_mismatch_fails(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC4: sha256 readback mismatch -> stage fails, summary names the
-    mismatch; no 'verified' flag (no execute artifact at all)."""
+    """A first upload with a bad checksum is removed only after UUID readback."""
     set_eve_env(monkeypatch, tmp_path)
     wrong = "ab" * 32
-    fake = FakeEve(sha=wrong)
+    fake = FakeEve(exists=False, sha=wrong)
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
@@ -883,9 +889,131 @@ def test_execute_readback_mismatch_fails(
     assert REMOTE in result.summary
     assert wrong in result.summary
     assert local_sha(tmp_path / "out") in result.summary
+    assert "installed lab was rolled back" in result.summary
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
-    # every server interaction itself succeeded — the comparison failed
-    assert [call["ok"] for call in io.calls] == [True] * 9
+    assert not (tmp_path / "out" / "identity-map.json").exists()
+    commands = [command for command, _, _ in fake.execs]
+    publish_index = next(i for i, command in enumerate(commands)
+                         if command.startswith("python3 -c "))
+    cat_index = commands.index(f"cat {REMOTE}")
+    remove_index = commands.index(f"rm -f -- {REMOTE}")
+    verify_index = commands.index(f"test -f {REMOTE}", remove_index + 1)
+    assert publish_index < cat_index < remove_index < verify_index
+    assert [command for command in commands if command.startswith("rm -f")] == [
+        f"rm -f -- {REMOTE}"]
+    assert all(call["ok"] for call in io.calls)
+
+
+def test_execute_first_upload_chown_failure_rolls_back_after_uuid_check(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(exists=False, fail={
+        "chown ": (1, "", "permission denied")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+
+    result = eve_lab.run(make_ctx(), io)
+
+    assert not result.ok
+    assert "permission denied" in result.summary
+    assert "installed lab was rolled back" in result.summary
+    assert result.artifacts == [LAB_FILENAME]
+    assert fake.published is False
+    commands = [command for command, _, _ in fake.execs]
+    publish_index = next(i for i, command in enumerate(commands)
+                         if command.startswith("python3 -c "))
+    cat_index = commands.index(f"cat {REMOTE}")
+    remove_index = commands.index(f"rm -f -- {REMOTE}")
+    assert publish_index < cat_index < remove_index
+    assert not any(command.startswith("rm -f") for command in commands[:cat_index])
+    assert not (tmp_path / "out" / "identity-map.json").exists()
+    assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_execute_existing_lab_postpublish_failure_restores_backup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        restore_fails: bool) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    failures = {"chown ": (1, "", "permission denied")}
+    if restore_fails:
+        failures[f"cp -p {REMOTE}.bak-"] = (1, "", "restore failed")
+    fake = FakeEve(fail=failures)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(
+        make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
+    commands = [command for command, _, _ in fake.execs]
+    backup_copies = [command for command in commands
+                     if command.startswith(f"cp -p {REMOTE}")]
+    assert len(backup_copies) == 2
+    assert backup_copies[0].startswith(f"cp -p {REMOTE} {REMOTE}.bak-")
+    assert backup_copies[1].startswith(f"cp -p {REMOTE}.bak-")
+    assert not any(command.startswith("rm -f") for command in commands)
+    assert not result.ok
+    if restore_fails:
+        assert "recovery record written for lab UUID " + \
+            make_ctx().identity_plan()["lab_uuid"] in result.summary
+        assert execute_detail(tmp_path)["sha256_verified"] is False
+    else:
+        assert "installed lab was rolled back" in result.summary
+        assert result.artifacts == [LAB_FILENAME]
+        assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
+
+
+def test_execute_first_upload_uuid_mismatch_refuses_rollback(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(
+        exists=False, remote_id="foreign-lab",
+        fail={"chown ": (1, "", "permission denied")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(
+        make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
+    assert not result.ok
+    assert "does not match this build UUID" in result.summary
+    assert "recovery record written for lab UUID " + \
+        make_ctx().identity_plan()["lab_uuid"] in result.summary
+    commands = [command for command, _, _ in fake.execs]
+    assert f"cat {REMOTE}" in commands
+    assert not any(command.startswith("rm -f") for command in commands)
+    assert fake.published is True
+    recovery = execute_detail(tmp_path)
+    assert recovery["lab_uuid"] == make_ctx().identity_plan()["lab_uuid"]
+    assert recovery["sha256_verified"] is False
+
+
+def test_execute_failed_first_upload_rollback_writes_exact_uuid_recovery(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(exists=False, fail={
+        "chown ": (1, "", "permission denied"),
+        "rm -f --": (1, "", "read-only"),
+    })
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(
+        make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
+    local_id = make_ctx().identity_plan()["lab_uuid"]
+    assert not result.ok
+    assert "recovery record written for lab UUID " + local_id in result.summary
+    assert result.artifacts == [
+        LAB_FILENAME, "identity-map.json", "eve-lab-execute.json"]
+    identity = json.loads(
+        (tmp_path / "out" / "identity-map.json").read_text())
+    execute = execute_detail(tmp_path)
+    assert identity["lab_uuid"] == local_id
+    assert identity["changes"]
+    assert execute == {
+        "publish_recovery": True,
+        "dest": REMOTE,
+        "lab_uuid": local_id,
+        "error": execute["error"],
+        "sha256_verified": False,
+    }
+    assert "rollback failed" in execute["error"]
+    assert fake.published is True
 
 
 def test_execute_readback_unreadable_output_refuses(

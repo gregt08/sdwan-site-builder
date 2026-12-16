@@ -424,6 +424,21 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
 
     try:
         detail = _execute(ctx, io, io.out_dir / lab_artifact)
+    except PublishRecoveryError as exc:
+        detail = {
+            "publish_recovery": True,
+            "dest": exc.dest,
+            "lab_uuid": exc.lab_uuid,
+            "error": exc.error,
+            "sha256_verified": False,
+        }
+        artifacts.append(io.write_json("identity-map.json", identity_map))
+        artifacts.append(io.write_json("eve-lab-execute.json", detail))
+        return StageResult(
+            STAGE, False, artifacts,
+            f"{type(exc).__name__}: {exc}; recovery record written for "
+            f"lab UUID {exc.lab_uuid}",
+        )
     except (HttpCallError, ValueError) as exc:
         # Every server interaction up to the failure is already recorded
         # in io.calls; the mapped error text rides the summary, the
@@ -475,6 +490,16 @@ class _ParamikoSession:
 
     def close(self) -> None:
         self._client.close()
+
+
+class PublishRecoveryError(ValueError):
+    """Post-publish rollback failed; ownership evidence must be retained."""
+
+    def __init__(self, dest: str, lab_uuid: str, error: str):
+        self.dest = dest
+        self.lab_uuid = lab_uuid
+        self.error = error
+        super().__init__(error)
 
 
 def _ssh_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
@@ -672,6 +697,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         return status, out
 
     backup: dict[str, Any]
+    published = False
     try:
         # 1 ---- running check (read-only; NOTHING may write before it)
         # Empirical evidence (2026-12-07, bare-metal EVE host, read-only
@@ -788,23 +814,55 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             raise ValueError(f"sftp upload failed: {scrub(exc)}") from exc
         ledger.finish(seq, status="uploaded", ok=True)
         _exec(_publish_command(tmp_path, remote_path, local_id))
+        published = True
 
-        # 4 ---- install perms (EVE serves the lab as www-data, mode 644)
-        _exec(f"chown www-data:www-data {shlex.quote(remote_path)}")
-        _exec(f"chmod 644 {shlex.quote(remote_path)}")
+        try:
+            # 4 ---- install perms (EVE serves the lab as www-data, mode 644)
+            _exec(f"chown www-data:www-data {shlex.quote(remote_path)}")
+            _exec(f"chmod 644 {shlex.quote(remote_path)}")
 
-        # 5 ---- sha256 readback: mismatch is a loud failure, never silent
-        _, out = _exec(f"sha256sum {shlex.quote(remote_path)}")
-        remote_sha = _sha256_from(out)
-        local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
-        if remote_sha != local_sha:
+            # 5 ---- sha256 readback: mismatch is a loud failure, never silent
+            _, out = _exec(f"sha256sum {shlex.quote(remote_path)}")
+            remote_sha = _sha256_from(out)
+            local_sha = hashlib.sha256(local_lab.read_bytes()).hexdigest()
+            if remote_sha != local_sha:
+                raise ValueError(
+                    f"sha256 readback MISMATCH for {remote_path}: uploaded "
+                    f"{local_sha} but the server now holds {remote_sha} — the "
+                    "lab file on the EVE host is NOT what this build rendered; "
+                    "refusing to mark verified"
+                )
+        except Exception as original:
+            if not published:
+                raise
+            try:
+                if backup["performed"]:
+                    _exec(f"cp -p {shlex.quote(backup['path'])} "
+                          f"{shlex.quote(remote_path)}")
+                else:
+                    _, installed_xml = _exec(f"cat {shlex.quote(remote_path)}")
+                    installed_id = _remote_lab_id(installed_xml)
+                    if installed_id != local_id:
+                        raise ValueError(
+                            f"rollback refused: installed lab UUID "
+                            f"{installed_id!r} does not match this build "
+                            f"UUID {local_id!r}; refusing to delete {remote_path}")
+                    _exec(f"rm -f -- {shlex.quote(remote_path)}")
+                    status, _ = _exec(
+                        f"test -f {shlex.quote(remote_path)}",
+                        ok_when=lambda code: code in (0, 1))
+                    if status == 0:
+                        raise ValueError(
+                            f"rollback failed: {remote_path} is still present")
+            except Exception as rollback_error:
+                raise PublishRecoveryError(
+                    remote_path, local_id,
+                    f"{type(original).__name__}: {original}; "
+                    f"rollback failed: {rollback_error}",
+                ) from original
             raise ValueError(
-                f"sha256 readback MISMATCH for {remote_path}: uploaded "
-                f"{local_sha} but the server now holds {remote_sha} — the "
-                "lab file on the EVE host is NOT what this build rendered; "
-                "refusing to mark verified (the pre-upload backup, if "
-                "any, is untouched)"
-            )
+                f"{type(original).__name__}: {original}; installed lab was "
+                f"rolled back from {remote_path}") from original
     finally:
         client.close()
 

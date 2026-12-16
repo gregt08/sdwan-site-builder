@@ -641,6 +641,33 @@ def test_unexecuted_identity_is_not_ownership_evidence(tmp_path, artifact):
     assert "eve.remove" not in log
 
 
+def test_publish_recovery_artifacts_are_execute_backed_ownership(tmp_path):
+    service, *_ = make(tmp_path, evidence={})
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    identity = {
+        "lab_uuid": "recovery-u",
+        "changes": [{"node_id": "1", "new_name": "Test-EC01",
+                     "new_uuid": "node-recovery"}],
+    }
+    (build / "identity-map.json").write_text(json.dumps(identity))
+    (build / "eve-lab-execute.json").write_text(json.dumps({
+        "publish_recovery": True,
+        "dest": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
+        "lab_uuid": "recovery-u",
+        "error": "rollback failed",
+        "sha256_verified": False,
+    }))
+
+    evidence = service._evidence("TST1", service._manifest("TST1"))
+
+    assert evidence["eve"] == {
+        "lab_uuid": "recovery-u",
+        "nodes": [{"id": "1", "name": "Test-EC01",
+                   "uuid": "node-recovery"}],
+    }
+
+
 def test_newer_unexecuted_identity_does_not_shadow_verified_build(tmp_path):
     evidence = ownership()
     del evidence["eve"]
@@ -716,8 +743,7 @@ def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
         adapter.inspect("SPR1", "Spring Taylor")
     assert adapter.inspect("SPR1", "Spring Taylor", "expected")["file"] == str(legacy)
     assert adapter.inspect("SPR1", "Spring Taylor", "changed")["file"] == str(site)
-    with pytest.raises(ValueError, match="ambiguous EVE labs"):
-        adapter.inspect("SPR1", "Spring Taylor", "neither")
+    assert adapter.inspect("SPR1", "Spring Taylor", "neither") is None
     site.write_text('<lab id="expected"/>')
     with pytest.raises(ValueError, match="ambiguous EVE labs"):
         adapter.inspect("SPR1", "Spring Taylor", "expected")
@@ -805,6 +831,79 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
     assert legacy.exists()
     assert eve.stem_calls and set(eve.stem_calls) == {("", "West Campus")}
     assert [row["pid"] for row in eve.proc_rows] == [102]
+
+
+def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
+        tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path / "labs")
+    Path(adapter.LABS).mkdir()
+    foreign = Path(adapter.LABS) / "TST1.unl"
+    foreign_bytes = b'<lab id="foreign"><node id="99"/></lab>\n'
+    foreign.write_bytes(foreign_bytes)
+
+    class RuntimeEve(Eve):
+        def __init__(self, log):
+            super().__init__(log)
+            self.proc_rows = [
+                {"pid": 101, "ppid": 1,
+                 "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu_wrapper",
+                 "argv": ["qemu_wrapper", "-t", "West Campus-ec01"]},
+                {"pid": 102, "ppid": 1,
+                 "cwd": "/opt/unetlab/tmp/2/foreign/1",
+                 "name": "qemu_wrapper",
+                 "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+            ]
+            self.mount_rows = ["/opt/unetlab/tmp/2/lab-u/1"]
+            self.remove_lab_calls = []
+
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            self.log.append("eve.read")
+            return adapter.inspect(code, site_name, expected_lab_uuid)
+
+        def process_survivors(self, stem, lab_uuid, name_stem=""):
+            self.log.append("eve.read-processes")
+            return _eve_process_survivors(
+                self.proc_rows, stem,
+                f"/opt/unetlab/tmp/2/{lab_uuid}" if lab_uuid else "",
+                999, (name_stem,) if name_stem else ())
+
+        def stop_node_process(self, pid):
+            self.log.append(f"eve.stop:{pid}")
+            self.proc_rows = [row for row in self.proc_rows
+                              if row["pid"] != pid]
+
+        def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
+            self.remove_lab_calls.append(lab_file)
+            return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
+
+    eve = RuntimeEve([])
+    service, _, _, mist, *_ = make(
+        tmp_path, name="West Campus", evidence=ownership(), eve=eve)
+    mist.site_rows[0]["name"] = "West Campus"
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["present"] is False
+    assert preview["planes"]["eve"]["lab_file"].endswith("/West Campus.unl")
+    assert preview["planes"]["eve"]["lab_file"] != str(foreign)
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+
+    assert service.view(job["job_id"])["status"] == "done"
+    assert [row["pid"] for row in eve.proc_rows] == [102]
+    assert eve.runtime is False
+    assert eve.mount_rows == []
+    assert eve.remove_lab_calls == []
+    assert foreign.read_bytes() == foreign_bytes
 
 
 def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):
