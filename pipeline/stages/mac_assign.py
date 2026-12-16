@@ -38,9 +38,9 @@ day — this is ground truth, not a derivation):
 - **Save** with ``write memory`` (silent success at ``(config)#``),
   then **reboot** with ``reboot noconfirm``: the console shows
   ``Rebooting - This may take some time...`` then ``System shutdown
-  initiated -- logging off.`` and the SAME port returns to ``login:``
-  in ~60-120 s (INTERNAL reboot — the qemu process persists, the port
-  never changes).
+  initiated -- logging off.`` and the SAME console session returns to
+  ``login:`` in ~60-120 s (INTERNAL reboot — the qemu process persists,
+  the port never changes).
 - **Readback**: re-login -> ``enable`` -> ``show interfaces`` -> every
   target block's ``HW address:`` must be a valid MAC (``_MAC_RE``),
   never ``Unassigned``.
@@ -123,7 +123,6 @@ TARGET_SLOTS = {"mgmt0": 0, "lan0": 1, "wan0": 2, "wan1": 3}
 #: the box answers ``login:`` again in ~60-120 s.  Poll the SAME port
 #: within this budget; expiry fails LOUDLY naming the box and the phase.
 REBOOT_WAIT_BUDGET_S = 300.0
-REBOOT_WAIT_INTERVAL_S = 10.0
 
 #: A newly started EC-V can report running in EVE for several minutes
 #: before its console reaches getty.  Keep each probe short; this is a
@@ -135,7 +134,7 @@ BOOT_POLL_READ_TIMEOUT_S = 5.0
 #: The reboot banner ECOS prints when ``reboot noconfirm`` is accepted
 #: (live: ``Rebooting - This may take some time...`` then ``System
 #: shutdown initiated -- logging off.``) — read once, then the port is
-#: polled for ``login:``.
+#: waited on for ``login:``.
 REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
 
 #: [LIVE — run 4ab5556e, 2026-12-12] the read budget for ONE
@@ -255,10 +254,12 @@ def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
     targets = ["mgmt0"]
     for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
-        if name not in TARGET_SLOTS or name in targets:
+        if name not in TARGET_SLOTS:
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: unsupported "
-                f"or duplicate deployment interface {name!r}")
+                f"deployment interface {name!r}")
+        if name in targets:
+            continue
         targets.append(name)
     if len(targets) > 4:
         raise ValueError(f"mac_assign set phase failed for {appliance}: "
@@ -496,47 +497,12 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             return raw
 
 
-def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
-    """Poll the SAME console port for ``login:`` after ``reboot noconfirm``.
-
-    An EC reboot is internal (qemu and its console port persist), so
-    the port is re-opened every :data:`REBOOT_WAIT_INTERVAL_S` until the
-    box is back at ``login:`` — normally ~60-120 s.  Budget expiry
-    raises a ValueError NAMING the box and the ``reboot`` phase.
-    """
-    deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
-    last = "never connected"
-    while True:
-        session = None
-        found = False
-        try:
-            session = ecv_register.open_console(host, port)
-            # an idle getty prints its prompt ONCE — a bare newline
-            # reprints whatever the guest tty is at.
-            session.send_line("")
-            first = session.read_until_any([LOGIN_PROMPT],
-                                           CONSOLE_READ_TIMEOUT_S)
-            found = LOGIN_PROMPT in first
-        except Exception as exc:
-            # silence / refused / reset mid-shutdown: retry until the
-            # budget; the tail is redacted the same way login does.
-            last = (f"{type(exc).__name__}: "
-                    + (_console_tail(exc) or "console silent"))
-        finally:
-            _close(session)
-        if found:
-            return
-        if time.monotonic() >= deadline:
-            raise ValueError(
-                f"mac_assign reboot phase failed for {appliance} "
-                f"(port {port}): the console never came back to "
-                f"`{LOGIN_PROMPT}` within {REBOOT_WAIT_BUDGET_S:.0f}s of "
-                f"`reboot noconfirm` (last: {last}) — the reboot is "
-                "INTERNAL (the qemu process and the console port stay "
-                "up), so a box that never answers is stuck mid-shutdown: "
-                "check qemu on the EVE host"
-            )
-        time.sleep(REBOOT_WAIT_INTERVAL_S)
+def _wait_for_login(session: Any, port: int, appliance: Appliance) -> None:
+    """Wait for ``login:`` on the existing console after reboot."""
+    phase = "reboot"
+    _send(session, "", appliance, port, phase)
+    _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
+          timeout=REBOOT_WAIT_BUDGET_S)
 
 
 # ----------------------------------------------------- the console flow
@@ -703,9 +669,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _pace()
         _send(session, "reboot noconfirm", appliance, port, phase)
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
-        _close(session)
-        session = None
-        _wait_for_login(host, port, appliance)
+        _wait_for_login(session, port, appliance)
 
         # ---- readback: re-login -> show interfaces -> verify --------
         # [ec01 proof] the verify NEVER re-derives the pool: once a
@@ -714,8 +678,15 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # ``written`` — the SET phase's RECORDED map, carried across the
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
-        session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance)
+        _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
+        _read(session, appliance, port, phase,
+              prompts=[ecv_register.PASSWORD_PROMPT])
+        _send(session, ecv_register.CONSOLE_PASSWORD, appliance, port, phase)
+        _read(session, appliance, port, phase,
+              prompts=[ecv_register.PROMPT_OP])
+        _send(session, "enable", appliance, port, phase)
+        _read(session, appliance, port, phase,
+              prompts=[ecv_register.PROMPT_PRIV])
         phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
@@ -1023,7 +994,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                          "write memory", "reboot noconfirm",
                          "show interfaces (verify after re-login)"],
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
-            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
             "post_join": ("GET /appliance enrollment is a hard zero-console "
@@ -1052,8 +1022,8 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "HW-address pool + every target's current HW address) -> "
             "[only when a target is Unassigned] `configure terminal` -> "
             "`interface <ifname> mac address <pool-mac>` per missing "
-            "target -> `write memory` -> `reboot noconfirm` -> poll the "
-            f"SAME console port for `login:` ({REBOOT_WAIT_BUDGET_S:.0f}s "
+            "target -> `write memory` -> `reboot noconfirm` -> wait on the "
+            f"SAME console session for `login:` ({REBOOT_WAIT_BUDGET_S:.0f}s "
             "budget) -> re-login -> `show interfaces` verify"
         ),
         "targets": (
@@ -1071,7 +1041,6 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
                       "configure terminal -> (config)# (ecv_register's "
                       "credentials and landmarks)"),
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
-            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
         },
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "

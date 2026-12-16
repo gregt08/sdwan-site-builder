@@ -97,18 +97,6 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
     monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
-    original = mac_assign.build_deployment
-
-    def deployment(ctx: BuildContext, appliance: str) -> dict[str, Any]:
-        payload = original(ctx, appliance)
-        seen: set[str] = set()
-        payload["modeIfs"] = [
-            row for row in payload["modeIfs"]
-            if not (row["ifName"] in seen or seen.add(row["ifName"]))
-        ]
-        return payload
-
-    monkeypatch.setattr(mac_assign, "build_deployment", deployment)
 
 
 # ------------------------------------------------------------- fixtures
@@ -288,14 +276,13 @@ class FakeSession:
 class FakeConsole:
     """The open_console seam fake: scripted SESSIONS per port.
 
-    mac_assign opens a port up to THREE times per appliance (login, the
-    post-reboot ``login:`` probe, the re-login), so each open pops the
-    NEXT session script instead of replaying one.
+    Each appliance should use exactly one session, including the
+    post-reboot login and readback.
     """
 
-    def __init__(self, scripts: dict[int, list[list[str]]] | None = None
+    def __init__(self, scripts: dict[int, list[list[Any]]] | None = None
                  ) -> None:
-        self.scripts: dict[int, list[list[str]]] = {
+        self.scripts: dict[int, list[list[Any]]] = {
             port: [list(s) for s in sessions]
             for port, sessions in (scripts or {}).items()
         }
@@ -637,11 +624,9 @@ def mac_write_reply(node: str) -> str:
 
 def set_sessions(node: str, *, before: str,
                  after: str, stale_first_chunk: bool = False
-                 ) -> list[list[str]]:
-    """Three sessions for one appliance that needs MAC writes: the
-    login+set flow, the post-reboot ``login:`` probe, the re-login +
-    verify read.  Each login is followed by the stale-prompt drain
-    read (bare-newline nudge + read) before ``show interfaces``.
+                 ) -> list[list[Any]]:
+    """One session for the login+set flow, reboot wait, re-login and
+    verify read. Each login is followed by the stale-prompt drain read.
 
     ``stale_first_chunk`` scripts the drain's off-by-one (runs
     196a7580 / d390059d): the FIRST ``show interfaces`` read answers
@@ -657,8 +642,7 @@ def set_sessions(node: str, *, before: str,
         f"interface {name} mac address {POOL[i]}"
         for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
     ]
-    return [
-        login_script(node) + [
+    return [login_script(node) + [
             drain_prompt(node),                             # the drain
             *([f"{node} # "] if stale_first_chunk else []),  # stale P2
             show_interfaces(node, macs_for(targets=before)),  # one read
@@ -666,16 +650,16 @@ def set_sessions(node: str, *, before: str,
             *[mac_write_reply(node) for _ in writes],         # the writes
             f"{node}(config)#",                               # write memory
             reboot_banner(node),                              # reboot
-        ],
-        [f"{node} login:"],                                  # the probe
-        login_script(node) + [
+            f"{node} login:",                                # same-session wait
+            "Password:",
+            f"{node} > ",
+            f"{node} # ",
             drain_prompt(node),                             # the drain
             show_interfaces(node, macs_for(targets=after)),   # verify
-        ],
-    ]
+        ]]
 
 
-def fast_sessions(node: str) -> list[list[str]]:
+def fast_sessions(node: str) -> list[list[Any]]:
     """One session: login + the drain + the single read that proves the
     fast path."""
     return [login_script(node) + [
@@ -684,14 +668,14 @@ def fast_sessions(node: str) -> list[list[str]]:
     ]]
 
 
-def rejected_login_sessions(count: int = 4) -> list[list[str]]:
+def rejected_login_sessions(count: int = 4) -> list[list[Any]]:
     """A visible credential verdict: password accepted as input, then
     ECOS prints ``Login incorrect`` and returns to ``login:``."""
     return [["box login:", "Password:", "Login incorrect\nbox login:"]
             for _ in range(count)]
 
 
-def make_console(scripts: dict[str, list[list[str]]]) -> FakeConsole:
+def make_console(scripts: dict[str, list[list[Any]]]) -> FakeConsole:
     """Node-name keyed session scripts -> the port-keyed fake."""
     return FakeConsole({NODE_PORTS[node]: sessions
                         for node, sessions in scripts.items()})
@@ -726,7 +710,6 @@ def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
     # production budgets are pinned even after the timeout test patches them
     assert PRODUCTION_REBOOT_BUDGET_S == 300.0
     assert PRODUCTION_BOOT_BUDGET_S == 600.0
-    assert mac_assign.REBOOT_WAIT_INTERVAL_S == 10.0
 
 
 def test_cold_boot_prompt_timeout_refuses_without_retry(
@@ -811,7 +794,7 @@ def test_execute_full_set_save_reboot_verify(
     assert ssh.calls == []
 
     # ---- EXACT console line sequence per appliance ------------------
-    for session in console.sessions[::3]:
+    for session in console.sessions:
         assert session.sent == [
             "",                                # the connect nudge
             "admin", "admin",                  # factory login
@@ -823,43 +806,26 @@ def test_execute_full_set_save_reboot_verify(
               for i, name in enumerate(TARGETS)],
             "write memory",                    # save (silent at config)
             "reboot noconfirm",                # internal reboot
-        ]
-    for session in console.sessions[1::3]:
-        assert session.sent == [""]            # the login: probe
-    for session in console.sessions[2::3]:
-        assert session.sent == [
-            "", "admin", "admin", "enable",    # re-login ladder
+            "",                                # same-session login wait
+            "admin", "admin", "enable",
             "",                                # the stale-prompt drain
             "show interfaces",                 # the verify read
         ]
 
     # ---- read budgets: ONLY the two show interfaces reads carry the
     # 180 s streaming cap (live: ~37 KB at ~400 B/s = 90-100 s); the
-    # login ladder, the drain, the config replies and the reboot
-    # banner keep ecv_register's shared 20 s per-read budget.  The
-    # show reads get `remaining` of that budget (deadline minus now),
-    # i.e. 180.0 minus the elapsed microseconds — asserted as a range.
-    for session in console.sessions[::3]:
-        # 4 login reads + the drain, then the show read, then
-        # configure, 4 writes, write memory and the reboot banner
-        # all at 20 s (13 reads total)
-        assert len(session.read_timeouts) == 13
+    # Login, drain, config and reboot-banner reads keep the shared 20 s
+    # cap; the same-session reboot wait uses the reboot budget.
+    for session in console.sessions:
+        assert len(session.read_timeouts) == 19
         assert 170.0 <= session.read_timeouts[5] <= 180.0
+        assert session.read_timeouts[13] == mac_assign.REBOOT_WAIT_BUDGET_S
+        assert 170.0 <= session.read_timeouts[18] <= 180.0
         assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 5)] == [20.0] * 11
-    for session in console.sessions[1::3]:
-        assert session.read_timeouts == [20.0]      # the login: probe
-    for session in console.sessions[2::3]:
-        # 4 login reads + the drain, then the verify show read
-        assert len(session.read_timeouts) == 6
-        assert 170.0 <= session.read_timeouts[5] <= 180.0
-        assert [t for i, t in enumerate(session.read_timeouts)
-                if i != 5] == [20.0] * 5
+                if i not in (0, 5, 13, 18)] == [20.0] * 15
     assert all(session.closed for session in console.sessions)
-    # three opens per appliance: login, the login: probe, the re-login
-    assert [port for _host, port in console.opens] == \
-        [51701] * 3 + [51702] * 3
+    assert [port for _host, port in console.opens] == [51701, 51702]
 
     # ---- ledger: one credential read + one telnet per box
     calls = io.calls
@@ -921,7 +887,7 @@ def test_execute_partial_state_writes_only_the_missing_three(
 
     assert result.ok, result.summary
     assert console.consumed()
-    for session in console.sessions[::3]:
+    for session in console.sessions:
         assert session.sent == [
             "", "admin", "admin", "enable",
             "",                                # the stale-prompt drain
@@ -932,6 +898,9 @@ def test_execute_partial_state_writes_only_the_missing_three(
             "interface wan1 mac address 52:01:00:01:16:03",
             "write memory",
             "reboot noconfirm",
+            "",
+            "admin", "admin", "enable",
+            "", "show interfaces",
         ]
     # configure + 3 writes + save + reboot = 6 per box
     assert sleeps == [0.0] * 12
@@ -1257,7 +1226,7 @@ def test_show_read_skips_a_stale_prompt_chunk(
     assert console.consumed()
     # The stale chunk costs an EXTRA READ and never an extra SEND: the
     # loop re-reads the same stream instead of re-sending the command.
-    for session in console.sessions[::3]:
+    for session in console.sessions:
         assert session.sent == [
             "", "admin", "admin", "enable",
             "",                                # the stale-prompt drain
@@ -1267,22 +1236,21 @@ def test_show_read_skips_a_stale_prompt_chunk(
               for i, name in enumerate(TARGETS)],
             "write memory",
             "reboot noconfirm",
+            "",                                # same-session login wait
+            "admin", "admin", "enable",
+            "", "show interfaces",
         ]
         # 4 login + drain + STALE chunk + real dump + configure + 4
-        # writes + write memory + banner = 14 reads.  Both show reads
-        # carry the REMAINING 180 s budget (deadline minus now); every
-        # other read keeps the shared 20 s budget.
-        assert len(session.read_timeouts) == 14
+        # writes + save + banner = 14 reads; then same-session wait,
+        # re-login, drain and verify.
+        assert len(session.read_timeouts) == 20
         assert all(170.0 <= t <= 180.0
                    for t in session.read_timeouts[5:7])
+        assert session.read_timeouts[14] == mac_assign.REBOOT_WAIT_BUDGET_S
+        assert 170.0 <= session.read_timeouts[19] <= 180.0
         assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 5, 6)] == [20.0] * 11
-    for session in console.sessions[2::3]:
-        assert len(session.read_timeouts) == 6
-        assert 170.0 <= session.read_timeouts[5] <= 180.0
-        assert [t for i, t in enumerate(session.read_timeouts)
-                if i != 5] == [20.0] * 5
+                if i not in (0, 5, 6, 14, 19)] == [20.0] * 15
 
     # past the pool guard: 4 writes per box, then save + reboot
     assert sleeps == [0.0] * 14
@@ -1337,18 +1305,16 @@ def test_pool_short_refuses_before_configure(
 
 def test_reboot_timeout_names_the_box_and_phase(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A console that never returns to ``login:`` after
-    ``reboot noconfirm`` fails LOUDLY in the ``reboot`` phase, naming
-    the box and the port (budget 0 -> iteration 1, no spinning)."""
+    """A silent post-reboot read fails in-phase without reconnecting."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.0)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.01)
+    session = set_sessions("Spring-Taylor-ec01", before="unassigned",
+                           after="assigned")[0]
+    reboot_index = session.index(reboot_banner("Spring-Taylor-ec01"))
+    session[reboot_index + 1] = TimeoutError("silent post-reboot session")
     console = FakeConsole({
-        51701: [
-            set_sessions("Spring-Taylor-ec01", before="unassigned",
-                         after="assigned")[0],   # login + set + reboot
-            [],                                  # the probe: dead silent
-        ],
+        51701: [session],
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
@@ -1357,10 +1323,10 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert result.ok is False
     assert "mac_assign reboot phase failed for ec01" in result.summary
     assert "port 51701" in result.summary
-    assert "reboot noconfirm" in result.summary
-    assert "INTERNAL" in result.summary
     # the set/save/reboot console writes all landed before the wait
-    assert console.sessions[0].sent[-1] == "reboot noconfirm"
+    assert console.sessions[0].sent[-2:] == ["reboot noconfirm", ""]
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
         ["GET", "TELNET"]
@@ -1379,7 +1345,11 @@ def test_verify_failure_names_the_box_and_phase(
     broken_after["lan0"] = "Unassigned"
     sessions = set_sessions("Spring-Taylor-ec01", before="unassigned",
                             after="assigned")
-    sessions[2] = login_script("Spring-Taylor-ec01") + [
+    session = sessions[0]
+    reboot_index = session.index(reboot_banner("Spring-Taylor-ec01"))
+    sessions[0] = session[:reboot_index + 1] + [
+        "Spring-Taylor-ec01 login:", "Password:",
+        "Spring-Taylor-ec01 > ", "Spring-Taylor-ec01 # ",
         drain_prompt("Spring-Taylor-ec01"),
         show_interfaces("Spring-Taylor-ec01", broken_after),
     ]
@@ -1436,9 +1406,9 @@ def test_cold_deployments_use_live_url_and_canonical_gap(
     assert not ssh.calls
     assert console.opens == [
         ("live-console.example", NODE_PORTS[f"Spring-Taylor-{appliance}"] + 100)
-        for appliance in ctx.appliances for _ in range(3)]
+        for appliance in ctx.appliances]
     assert map_reads == [ctx.code] * len(ctx.appliances)
-    for session in console.sessions[::3]:
+    for session in console.sessions:
         writes = [line for line in session.sent if line.startswith("interface ")]
         assert writes == [f"interface {name} mac address {POOL[slot]}"
                           for name, slot in (("mgmt0", 0), ("lan0", 1),
@@ -1496,8 +1466,7 @@ def test_cold_identity_refuses_before_console(
 
 
 @pytest.mark.parametrize("names", [
-    ["lan0", "custom"], ["lan0", "lan0"], ["mgmt0"],
-    ["lan0", "wan0", "wan1", "wan1"],
+    ["lan0", "custom"], ["custom"],
 ])
 def test_cold_invalid_targets_refuse_before_transport(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: list[str]) -> None:
@@ -1508,20 +1477,41 @@ def test_cold_invalid_targets_refuse_before_transport(
                         lambda ctx: pytest.fail("unexpected EVE API"))
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
     assert not result.ok
-    assert "unsupported or duplicate" in result.summary
+    assert "unsupported deployment interface" in result.summary
     assert not ssh.calls and not console.opens
 
 
-def test_base_edge_ha_duplicate_wan1_refuses(
+def test_cold_targets_deduplicate_mgmt0_and_valid_names(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mac_assign, "build_deployment", lambda ctx, appliance: {
+        "modeIfs": [{"ifName": name} for name in
+                    ("mgmt0", "lan0", "wan1", "mgmt0", "wan1")]})
+    assert mac_assign._cold_targets(make_ctx(), "ec01") == [
+        "mgmt0", "lan0", "wan1"]
+
+
+def test_real_edge_ha_builder_deduplicates_wan1_on_fresh_targets(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from pipeline.stages.orch_deploy import build_deployment
 
-    ssh, console = install_seams(monkeypatch)
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
     monkeypatch.setattr(mac_assign, "build_deployment", build_deployment)
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
-    assert not result.ok
-    assert "duplicate deployment interface 'wan1'" in result.summary
-    assert not ssh.calls and not console.opens
+    assert result.ok, result.summary
+    assert not ssh.calls
+    assert [port for _host, port in console.opens] == [51701, 51702]
+    detail = mac_detail(tmp_path)
+    for entry in detail["interface_macs"]:
+        assert entry["targets"] == TARGETS
+        assert [write["ifname"] for write in entry["writes"]] == TARGETS
+        assert entry["writes"][-1]["mac"] == POOL[3]
+        assert entry["verified"] is True
 
 
 def test_cold_connection_failure_only_attempts_once(
