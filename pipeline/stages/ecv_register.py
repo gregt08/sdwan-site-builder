@@ -1846,7 +1846,7 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 raise _console_failure(exc, appliance, port,
                                        account=account) from exc
 
-        # ---- login + the first read, with a bounded transient retry
+        # ---- pre-write sequence, with a bounded transient retry
         # [LIVE — run 7ec22e73, 00:46:02] mac_assign's verify read
         # REAL post-reboot MACs at ~00:45:40 and this stage opened the
         # SAME port 22 s later, inside the box's post-reboot console
@@ -1856,28 +1856,49 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
         # `sptest@ecos-build-2:unknown'`).  A transient console STATE —
         # the box was probed stable at `login:` minutes later — so
         # re-login FRESH and re-read, up to LOGIN_ATTEMPTS times,
-        # LOGIN_RETRY_INTERVAL_S apart.  Everything else (the
-        # credential refusal, an Unrecognized-command refusal, the
-        # settle verdict) fails on the spot, exactly as before.
+        # LOGIN_RETRY_INTERVAL_S apart.  _console_login owns credential
+        # classification; after it succeeds, any console interaction
+        # failure in this pre-write sequence is a lost session (even if
+        # the timeout tail contains `login:`).  Non-console failures,
+        # including a registration-command refusal, still fail on the
+        # spot.
         attempt = 0
         retry_started = time.monotonic()
+        cleared_previous_tag: str | None = None
+        cleared_stale_registration = False
         while True:
             attempt += 1
+            post_authentication = False
             try:
                 session, login_evidence, shell_prompt = _console_login(
                     host, port, appliance)
+                post_authentication = True
                 # ---- pre-check (idempotency flavor 2): is the tag set?
                 _pace()
                 _send("show system registration")
                 pre_registered, pre_matches, pre_observed = \
                     _registration_state(_read(), tag)
+
+                _pace()
+                _send("configure terminal")
+                _read()
+                if pre_registered and pre_observed:
+                    # Clear a different or stale same-tag registration.
+                    _pace()
+                    if cleared_previous_tag is None:
+                        cleared_previous_tag = pre_observed
+                    cleared_stale_registration |= pre_matches
+                    _send("no system registration")
+                    _read()
                 break
             except Exception as exc:
                 transient = (
-                    isinstance(exc, ValueError)
+                    post_authentication
+                    and isinstance(exc, ValueError)
                     and str(exc).startswith(
                         f"console interaction with {appliance} "
-                        f"(port {port}) failed:"))
+                        f"(port {port}) failed:")
+                )
                 if not transient:
                     raise
                 if attempt >= LOGIN_ATTEMPTS:
@@ -1902,9 +1923,9 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             "console_prompt_evidence": shell_prompt,
             "registered": False,
             "tag_matches": False,
-            "cleared_previous_tag": None,
+            "cleared_previous_tag": cleared_previous_tag,
         }
-        if pre_matches:
+        if pre_matches or cleared_stale_registration:
             # [ALP1 fc9e9697, 2026-12-10] STALE console registration: the
             # console tag survives an Orchestrator-row deletion (the
             # poisoned-row recovery is delete + re-register), while no
@@ -1914,24 +1935,13 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             # tagsList — live evidence: 35.NE/Alpharetta-Taylor-EC01)
             # and the discovery gate can never match, so the poll burns
             # its whole budget.  Take the documented clear path instead
-            # of skipping: the pre_registered/pre_observed block below
+            # of skipping: the pre_registered/pre_observed block above
             # wipes the stale registration and re-registers WITH the
             # tag (a fresh registration assigns a new nePk and
             # re-attaches it).
             entry["stale_console_registration"] = True
 
         # ---- registration write (R5-R7) --------------------------------
-        _pace()
-        _send("configure terminal")
-        _read()
-        if pre_registered and pre_observed:
-            # A DIFFERENT tag — or the stale same-tag case above — the
-            # documented clear path first (spec §4): `no system
-            # registration`, then re-set.
-            _pace()
-            _send("no system registration")
-            _read()
-            entry["cleared_previous_tag"] = pre_observed
         _pace()
         # Built in-process, sent, never logged: the echoed line is
         # dropped from every capture (echo suppression, spec R6).
@@ -2021,7 +2031,7 @@ CONSOLE_SETTLE_BUDGET_S = 600.0
 CONSOLE_SETTLE_INTERVAL_S = 15.0
 
 
-def _is_transient_no_prompt(exc: BaseException) -> bool:
+def _is_transient_no_prompt(exc: BaseException | None) -> bool:
     """True for the TRANSIENT no-output/no-prompt class, false for a
     credential verdict.
 
@@ -2111,7 +2121,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 # whatever prompt the guest tty is at.
                 session.send_line("")
                 first = session.read_until_any(
-                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_PRIV],
+                    [LOGIN_PROMPT, PROMPT_OP, PROMPT_CONF, PROMPT_PRIV],
                     CONSOLE_READ_TIMEOUT_S)
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
@@ -2138,7 +2148,13 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             time.sleep(CONSOLE_SETTLE_INTERVAL_S)
             continue
         try:
-            if PROMPT_OP in first:
+            if PROMPT_CONF in first:
+                session.send_line("exit")
+                shell_prompt = session.read_until(
+                    PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
+                return session, first.strip()[:120], \
+                    shell_prompt.strip()[:120]
+            elif PROMPT_OP in first:
                 # Already authenticated at OPERATOR level: an earlier
                 # session's login persists on the guest tty (live
                 # evidence: a failed attempt left the console at
