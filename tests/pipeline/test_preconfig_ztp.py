@@ -887,7 +887,7 @@ def test_stages_filter_selects_declarative_stages_in_wizard_lane(
     assert report["deployment_lane"] == "wizard"
     assert report["stages_run"] == ["preconfig_ztp", "mist_switch_template"]
     assert {"preconfig-ec01.yaml", "mist-switch-template.json"} <= produced
-    assert "SPR1.unl" not in produced  # not the default set
+    assert "Spring-Taylor.unl" not in produced  # not the default set
 
 
 def test_manifest_defaults_give_every_site_vrrp_and_appexpress() -> None:

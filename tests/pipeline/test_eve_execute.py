@@ -65,7 +65,8 @@ PROVIDER_ENV: dict[str, str] = {
 }
 
 LABS_DIR = "/opt/unetlab/labs/Lab"
-REMOTE = f"{LABS_DIR}/SPR1.unl"
+LAB_FILENAME = "Spring-Taylor.unl"
+REMOTE = f"{LABS_DIR}/{LAB_FILENAME}"
 
 #: wizard-order stages after this one: skipped when the stage fails.
 def _blob(ctx: BuildContext, appliance: str = "ec01") -> str:
@@ -128,11 +129,11 @@ def test_stale_generation_refuses_before_any_provider_call(tmp_path: Path) -> No
     generation = eve_lab.vex_node_evidence(ctx, tmp_path)
     vca._write_adoption_proof(
         ctx, io, generation, site_id="site-214", mac="020004000214")
-    tree = ElementTree(parse_lab(tmp_path / f"{ctx.code}.unl"))
+    tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
     vex = next(node for node in tree.getroot().iter("node")
                if node.get("name") == ctx.vex_hostname)
     vex.set("uuid", "stale-generation")
-    write_lab(tree, tmp_path / f"{ctx.code}.unl")
+    write_lab(tree, tmp_path / ctx.lab_filename)
 
     class NeverCall:
         out_dir = tmp_path
@@ -172,13 +173,13 @@ def test_invalidation_helper_removes_proof_and_names_reason(tmp_path: Path) -> N
 
 def test_trunk_neighbour_cross_check_refuses_named_evidence(tmp_path: Path) -> None:
     ctx, _io = _render_generation(tmp_path)
-    tree = ElementTree(parse_lab(tmp_path / f"{ctx.code}.unl"))
+    tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
     vex = next(node for node in tree.getroot().iter("node")
                if node.get("name") == ctx.vex_hostname)
     trunk = next(interface for interface in vex.iter("interface")
                  if interface.get("name") == "ge-0/0/0")
     trunk.set("network_id", "4")
-    write_lab(tree, tmp_path / f"{ctx.code}.unl")
+    write_lab(tree, tmp_path / ctx.lab_filename)
     with pytest.raises(ValueError, match="trunk-neighbour evidence refused.*ge-0/0/0"):
         eve_lab.vex_node_evidence(ctx, tmp_path)
 
@@ -434,7 +435,7 @@ def execute_detail(tmp_path: Path) -> dict[str, Any]:
 
 
 def local_sha(out_dir: Path) -> str:
-    return hashlib.sha256((out_dir / "SPR1.unl").read_bytes()).hexdigest()
+    return hashlib.sha256((out_dir / LAB_FILENAME).read_bytes()).hexdigest()
 
 
 # ------------------------------------------------------------ happy path
@@ -475,7 +476,7 @@ def test_execute_happy_path_exact_sequence(
     # one SFTP interaction: the local artifact to a tmp remote name
     assert len(fake.puts) == 1
     put_local, tmp_name = fake.puts[0]
-    assert put_local == str(tmp_path / "out" / "SPR1.unl")
+    assert put_local == str(tmp_path / "out" / LAB_FILENAME)
     assert re.fullmatch(re.escape(REMOTE) + r"\.tmp-\d{8}T\d{6}Z",
                         tmp_name)
 
@@ -500,7 +501,7 @@ def test_execute_happy_path_exact_sequence(
     detail = execute_detail(tmp_path)
     assert detail["code"] == "SPR1"
     assert detail["dest"] == REMOTE
-    assert detail["bytes"] == (tmp_path / "out" / "SPR1.unl").stat().st_size
+    assert detail["bytes"] == (tmp_path / "out" / LAB_FILENAME).stat().st_size
     assert detail["sha256"] == local_sha(tmp_path / "out")
     assert detail["sha256_verified"] is True
     assert re.fullmatch(re.escape(REMOTE) + r"\.bak-\d{8}T\d{6}Z",
@@ -566,7 +567,7 @@ def test_execute_running_lab_skips_upload_zero_writes(
     assert "upload skipped, a running lab is never overwritten" \
         in detail["reason"]
     # dry-run-style artifacts stay on disk
-    assert (tmp_path / "out" / "SPR1.unl").exists()
+    assert (tmp_path / "out" / LAB_FILENAME).exists()
     assert (tmp_path / "out" / "identity-map.json").exists()
 
 
@@ -736,7 +737,7 @@ def test_execute_failure_at_call_n_records_prior_interactions(
     assert calls[2]["status"] == "exit 1"
     assert calls[2]["error"] == "Read-only file system"
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
-    assert (tmp_path / "out" / "SPR1.unl").exists()   # dry-run artifacts
+    assert (tmp_path / "out" / LAB_FILENAME).exists()   # dry-run artifacts
 
 
 # ------------------------------------------------- build-level (run_build)
@@ -843,7 +844,7 @@ def test_execute_build_happy_path_report(
     assert all(call["method"] == "GET" for call in report["calls"][8:])
     stage = report["stages"][0]
     assert stage["ok"] is True
-    assert stage["artifacts"] == ["SPR1.unl", "identity-map.json",
+    assert stage["artifacts"] == [LAB_FILENAME, "identity-map.json",
                                   "eve-lab-execute.json"]
     assert "sha256 verified" in stage["summary"]
     assert "eve-lab-execute.json" in report["artifacts"]
@@ -909,9 +910,9 @@ def test_dry_run_output_unchanged_no_connection(
     result = eve_lab.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert result.artifacts == ["SPR1.unl", "identity-map.json"]
+    assert result.artifacts == [LAB_FILENAME, "identity-map.json"]
     assert result.summary.startswith("transformed ")
-    assert "-> SPR1.unl (no bridge adds, no id remap)" in result.summary
+    assert f"-> {LAB_FILENAME} (no bridge adds, no id remap)" in result.summary
     assert io.calls == []
     assert fake.connects == [] and fake.execs == [] and fake.puts == []
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()

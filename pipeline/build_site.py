@@ -106,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", required=True,
                         help="path to a schema-v2 manifest JSON")
     parser.add_argument("--source-lab", default=None,
-                        help="source EVE .unl (default: proven Yoder-Taylor lab)")
+                        help="source EVE .unl (default: template for deployment type)")
     parser.add_argument("--out", required=True, help="output directory")
     parser.add_argument("--stages", default=None,
                         help=f"comma-list of stages to run (default: the "

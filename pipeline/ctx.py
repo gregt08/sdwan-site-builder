@@ -43,6 +43,12 @@ Appliance = Literal["ec01", "ec02"]
 #: and CI — working on machines without the volatile scratch dir.
 SCRATCH_SPR1 = Path("/root/.hermes/cache/scratch/spr1")
 FIXTURE_SPR1 = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "spr1"
+LAB_TEMPLATES_DIR = Path(__file__).resolve().parent / "lab_templates"
+LAB_TEMPLATES: dict[str, Path] = {
+    "edge_ha": LAB_TEMPLATES_DIR / "EdgeHA Site.unl",
+    "standalone": LAB_TEMPLATES_DIR / "Single Appliance Site.unl",
+    "traditional_ha": LAB_TEMPLATES_DIR / "Traditional HA Site.unl",
+}
 
 
 def _ref(name: str) -> Path:
@@ -55,7 +61,6 @@ def _ref(name: str) -> Path:
     return FIXTURE_SPR1 / name
 
 
-DEFAULT_SOURCE_LAB = _ref("Yoder-Taylor.unl")
 DEFAULT_SRC_DEPLOYMENT_EC01 = _ref("src-deployment-yoder-ec01.json")
 DEFAULT_SRC_DEPLOYMENT_EC02 = _ref("src-deployment-yoder-ec02.json")
 DEFAULT_IDS_BASELINE = _ref("ids-state-body.json")
@@ -230,12 +235,12 @@ class BuildContext:
     ec01_ip: str
     ec02_ip: str | None
     deployment_type: str
+    source_lab: Path = field(default=None)  # type: ignore[assignment]
     wan_links: tuple[WanLink, ...] = DEFAULT_WAN_LINKS
     ha_links: tuple[HaLink, ...] = DEFAULT_HA_LINKS
     label_ids: dict[str, str] = field(
         default_factory=lambda: dict(WAN_LABEL_IDS)
     )
-    source_lab: Path = DEFAULT_SOURCE_LAB
     src_deployment_ec01: Path = DEFAULT_SRC_DEPLOYMENT_EC01
     src_deployment_ec02: Path = DEFAULT_SRC_DEPLOYMENT_EC02
     ids_baseline: Path | None = DEFAULT_IDS_BASELINE
@@ -269,6 +274,10 @@ class BuildContext:
     manifest_path: Path | None = None
     writeback_snapshot: Snapshot | None = None
 
+    def __post_init__(self) -> None:
+        if self.source_lab is None:
+            self.source_lab = LAB_TEMPLATES[self.deployment_type]
+
     # ---------------------------------------------------------- derived
     @property
     def appliances(self) -> list[Appliance]:
@@ -286,6 +295,11 @@ class BuildContext:
     @property
     def is_standalone(self) -> bool:
         return self.deployment_type == "standalone"
+
+    @property
+    def lab_filename(self) -> str:
+        """EVE lab artifact name (site name, not the site-code identifier)."""
+        return f"{self.name}.unl"
 
     @property
     def lane(self) -> str:
@@ -399,6 +413,7 @@ class BuildContext:
             (lab_name.lower(), site_name.lower()),
             (src_title, dst_title),
             (src_title.lower(), dst_title.lower()),
+            ("sitename", site_name),
         ]
         # Longest first so 'Yoder-Taylor' wins over 'Yoder'.
         return sorted(set(pairs), key=lambda pair: len(pair[0]), reverse=True)

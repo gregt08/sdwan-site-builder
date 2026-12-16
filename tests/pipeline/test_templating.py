@@ -16,13 +16,23 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline import build_site  # noqa: E402
-from pipeline.ctx import BuildContext  # noqa: E402
+from pipeline.ctx import (  # noqa: E402
+    BuildContext,
+    LAB_TEMPLATES,
+)
+from pipeline.eve_xml import parse_lab  # noqa: E402
 from pipeline.manifest import (  # noqa: E402
     ManifestError,
     load_manifest,
     validate_manifest,
 )
-from pipeline.stages import StageIO, console_plan, mist_site, orch_deploy  # noqa: E402
+from pipeline.stages import (  # noqa: E402
+    StageIO,
+    console_plan,
+    eve_lab,
+    mist_site,
+    orch_deploy,
+)
 
 # Reference payloads from the REAL Spring-Taylor build, committed as
 # fixtures (they are non-secret deployment JSON/XML) so CI — and any
@@ -213,6 +223,92 @@ def test_standalone_rejects_ec02_ip(tmp_path: Path) -> None:
     manifest["lan"]["ec02_ip"] = "192.168.248.3"  # must be null when standalone
     errors, _ = validate_manifest(manifest)
     assert "lan.ec02_ip" in errors
+
+
+@pytest.mark.parametrize("deployment_type", [
+    "edge_ha", "standalone", "traditional_ha",
+])
+def test_deployment_type_selects_its_default_template(
+        deployment_type: str) -> None:
+    ctx = BuildContext.from_manifest(spring_manifest(deployment_type))
+    assert ctx.source_lab == LAB_TEMPLATES[deployment_type]
+    assert ctx.lab_filename == "Spring-Taylor.unl"
+
+
+@pytest.mark.parametrize(
+    "deployment_type,expected_network_ids",
+    [
+        ("standalone", {"1", "2", "3", "4", "5", "6"}),
+        ("traditional_ha", {"1", "2", "3", "4", "5", "6", "8"}),
+        ("edge_ha", {"1", "2", "3", "4", "5", "6", "7", "8"}),
+    ],
+)
+def test_default_templates_render_without_identity_or_topology_drift(
+        tmp_path: Path, deployment_type: str,
+        expected_network_ids: set[str]) -> None:
+    ctx = BuildContext.from_manifest(spring_manifest(deployment_type))
+    source_bytes = ctx.source_lab.read_bytes()
+    source_uuid = parse_lab(ctx.source_lab).get("id")
+    io = StageIO(dry_run=True, out_dir=tmp_path)
+    result = eve_lab.run(ctx, io)
+    assert result.ok, result.summary
+
+    lab_path = tmp_path / ctx.lab_filename
+    root = parse_lab(lab_path)
+    nodes = list(root.iter("node"))
+    networks = list(root.iter("network"))
+    expected_names = {
+        f"{ctx.name}-ec01", f"{ctx.name}-vEX", f"{ctx.name}-Docker",
+        f"{ctx.name}-VPC", f"{ctx.name}-Firefox",
+    }
+    if not ctx.is_standalone:
+        expected_names.add(f"{ctx.name}-ec02")
+    assert {node.get("name") for node in nodes} == expected_names
+    assert len(nodes) == (5 if ctx.is_standalone else 6)
+    assert {network.get("id") for network in networks} == expected_network_ids
+    assert len(networks) == len(expected_network_ids)
+    assert all("sitename" not in (node.get("name") or "").casefold()
+               for node in nodes)
+    assert all("sitename" not in (network.get("name") or "").casefold()
+               for network in networks)
+    assert all(
+        not ((network.get("name") or "").startswith("Net-")
+             and "Spring-Taylor" not in (network.get("name") or ""))
+        for network in networks
+    )
+    assert root.get("name") == ctx.name
+    assert "Single Appliance Site" not in lab_path.read_text(encoding="utf-8")
+    assert "Traditional HA Site" not in lab_path.read_text(encoding="utf-8")
+    assert "EdgeHA Site" not in lab_path.read_text(encoding="utf-8")
+    assert ctx.source_lab.read_bytes() == source_bytes
+
+    evidence = eve_lab.vex_node_evidence(ctx, tmp_path)
+    expected_trunks = {"ge-0/0/0"}
+    expected_neighbours = {"ge-0/0/0": f"{ctx.name}-ec01"}
+    if not ctx.is_standalone:
+        expected_trunks.add("ge-0/0/1")
+        expected_neighbours["ge-0/0/1"] = f"{ctx.name}-ec02"
+    assert set(evidence["trunk_neighbours"]) == expected_trunks
+    assert evidence["trunk_neighbours"] == expected_neighbours
+
+    plan = ctx.identity_plan()
+    assert root.get("id") == plan["lab_uuid"]
+    assert root.get("id") != source_uuid
+    for node in nodes:
+        planned = next(row for row in plan["nodes"]
+                       if row["id"] == node.get("id"))
+        if "new_uuid" in planned:
+            assert node.get("uuid") == planned["new_uuid"]
+            assert node.get("uuid") != planned["old_uuid"]
+        if "new_firstmac" in planned:
+            assert node.get("firstmac") == planned["new_firstmac"]
+            assert node.get("firstmac") != planned["old_firstmac"]
+
+
+def test_explicit_source_lab_override_is_preserved() -> None:
+    ctx = BuildContext.from_manifest(
+        spring_manifest("standalone"), source_lab=SOURCE_LAB)
+    assert ctx.source_lab == SOURCE_LAB
 
 
 # ------------------------------------------------------- golden payload parity
@@ -411,7 +507,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
     expected = {
         "plan.json",
         "report.json",
-        "SPR1.unl",
+        "Spring-Taylor.unl",
         "identity-map.json",
         "eve-start-plan.json",
         "ecv-register-plan.json",
@@ -455,7 +551,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
     assert plan["identity"]["available"] is True
     assert plan["ne_pks"] == {"ec01": "19.NE", "ec02": "20.NE"}
 
-    lab_text = (out / "SPR1.unl").read_text(encoding="utf-8")
+    lab_text = (out / "Spring-Taylor.unl").read_text(encoding="utf-8")
     assert "Yoder" not in lab_text and "yoder" not in lab_text
     assert lab_text.count("<network ") == 8  # no bridge adds
 
@@ -474,7 +570,7 @@ def test_dry_run_stage_filter(tmp_path: Path) -> None:
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["stages_run"] == ["orch_deploy", "verify"]
     assert (out / "deploy-ec01.json").is_file()
-    assert not (out / "SPR1.unl").exists()
+    assert not (out / "Spring-Taylor.unl").exists()
 
 
 def test_bad_manifest_cli_rejected(tmp_path: Path) -> None:

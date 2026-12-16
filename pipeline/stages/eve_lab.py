@@ -2,7 +2,8 @@
 
 Parses the source lab ``.unl``, renames every node/network with the site
 prefix, regenerates the lab uuid plus each qemu node's uuid/firstmac
-deterministically, and writes ``out/<CODE>.unl`` + ``out/identity-map.json``.
+deterministically, and writes ``out/<SITE-NAME>.unl`` +
+``out/identity-map.json``.
 
 Provenance:
 - Token rename rules and the node roster — ``spr1/transform-plan.json``
@@ -42,7 +43,7 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
   grep read 0 while a lab was live.  [Amended 2026-12-07 per Greg: skip,
   never refuse, and never overwrite.]
 - **Backup:** an existing remote lab is copied aside server-side
-  (``cp -p <CODE>.unl <CODE>.unl.bak-<UTCstamp>``) before writing; the
+  (``cp -p <SITE-NAME>.unl <SITE-NAME>.unl.bak-<UTCstamp>``) before writing; the
   backup path rides the stage detail.
 - **Upload:** SFTP to a tmp name, then a server-side atomic ``mv``, then
   ``chown www-data:www-data`` + ``chmod 644`` (the proven install shape).
@@ -67,7 +68,7 @@ from typing import Any
 
 from xml.etree.ElementTree import ElementTree
 
-from ..ctx import BuildContext
+from ..ctx import BuildContext, LAB_TEMPLATES_DIR
 from ..eve_xml import parse_lab, write_lab
 from . import StageIO, StageResult
 
@@ -120,7 +121,7 @@ def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> 
 
 def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
     """Read and validate this generation's vEX identity from its lab file."""
-    lab_path = Path(out_dir) / f"{ctx.code}.unl"
+    lab_path = Path(out_dir) / ctx.lab_filename
     if not lab_path.is_file():
         raise ValueError(
             f"missing lab-generation evidence for node {ctx.vex_hostname}: "
@@ -165,15 +166,18 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
         )
     trunk_neighbours: dict[str, str] = {}
     all_nodes = list(root.iter("node"))
-    for port, appliance in (("ge-0/0/0", "ec01"), ("ge-0/0/1", "ec02")):
+    trunks = [("ge-0/0/0", "ec01")]
+    if not ctx.is_standalone:
+        trunks.append(("ge-0/0/1", "ec02"))
+    for port, appliance in trunks:
         interfaces = [interface for interface in node.iter("interface")
                       if interface.get("name") == port]
         network_id = str(interfaces[0].get("network_id") or "") \
             if len(interfaces) == 1 else ""
-        marker = f"ecv{appliance[-2:]}"
+        marker = re.compile(rf"(?:ecv|ec){appliance[-2:]}(?:$|[^0-9])")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
-             if marker in str(row.get("new_name") or "").casefold()), None)
+             if marker.search(str(row.get("new_name") or "").casefold())), None)
         expected_name = str((expected_row or {}).get("new_name") or "")
         neighbours = [candidate.get("name") or "" for candidate in all_nodes
                       if candidate is not node
@@ -204,7 +208,7 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
 
 
 def run(ctx: BuildContext, io: StageIO) -> StageResult:
-    """Transform the source lab into ``out/<CODE>.unl``."""
+    """Transform the source lab into ``out/<SITE-NAME>.unl``."""
     if not ctx.source_lab.is_file():
         return StageResult(STAGE, False, [], f"source lab missing: {ctx.source_lab}")
 
@@ -308,7 +312,10 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(STAGE, False, [], "regenerated uuids are not unique")
     if seen_macs and len(set(seen_macs)) != len(seen_macs):
         return StageResult(STAGE, False, [], "regenerated firstmacs are not unique")
-    for sibling in sorted(ctx.source_lab.parent.glob("*.unl")):
+    source_is_template = ctx.source_lab.parent.resolve() == LAB_TEMPLATES_DIR.resolve()
+    siblings = [] if source_is_template else sorted(
+        ctx.source_lab.parent.glob("*.unl"))
+    for sibling in siblings:
         if sibling == ctx.source_lab or not sibling.is_file():
             continue
         text = sibling.read_text(encoding="utf-8", errors="replace").lower()
@@ -320,7 +327,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
                 )
 
     # ------------------------------------------------------------ output
-    lab_artifact = f"{ctx.code}.unl"
+    lab_artifact = ctx.lab_filename
     proof_path = adoption_proof_path(ctx, io.out_dir)
     if proof_path.is_file():
         try:
@@ -533,7 +540,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
             "refusing to connect (set EVE_SSH_KEY to the ssh private key "
             "PATH, readable by the app container)"
         )
-    remote_path = f"{LABS_DIR}/{ctx.code}.unl"
+    remote_path = f"{LABS_DIR}/{ctx.lab_filename}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     try:
@@ -595,8 +602,8 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         # a code-only grep read 0 while six live processes matched the
         # name stem, and the 05:15 run overwrote a running lab's file
         # (identical bytes + backup, harmless once — never again).  Grep
-        # BOTH, case-insensitive: the code matches the .unl file/UI, the
-        # name matches qemu_wrapper -t <name>-<node> process args.]
+        # BOTH, case-insensitive: the code identifies site-specific
+        # wrappers, the name matches qemu_wrapper -t <name>-<node> args.]
         _, out = _exec(
             f"ps aux | grep -iF -e {shlex.quote(ctx.code)} "
             f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l"
@@ -621,7 +628,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                     "skipped": "running",
                     "running_check": {"live_process_lines": running},
                     "reason": (
-                        f"lab {ctx.code}.unl is RUNNING on the EVE host "
+                        f"lab {ctx.lab_filename} is RUNNING on the EVE host "
                         f"({running} live process line(s) reference the "
                         f"{ctx.code} stem) — upload skipped, a running lab "
                         "is never overwritten; the Orchestrator/Mist stages "
