@@ -23,11 +23,15 @@ class Eve:
         self.survivors = list(survivors or [])
         self.runtime = True
         self.mount_rows = []
+        self.site_lab = None
+        self.removed_file = None
         self.lab = {"file": "/opt/unetlab/labs/Lab/TST1.unl", "lab_uuid": "lab-u",
                     "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}]}
 
-    def inspect(self, code):
+    def inspect(self, code, site_name=None):
         self.log.append("eve.read")
+        if site_name and self.site_lab:
+            return self.site_lab
         return self.lab
 
     def process_survivors(self, stem, lab_uuid, name_stem=""):
@@ -40,10 +44,15 @@ class Eve:
     def mounts(self, lab_uuid): self.log.append("eve.read-mounts"); return list(self.mount_rows)
     def unmount_lab(self, lab_uuid): self.log.append("eve.unmount"); self.mount_rows = []
 
-    def remove_lab(self, code, lab_uuid):
+    def remove_lab(self, code, lab_uuid, site_name=None):
         self.log.append("eve.remove")
         if not self.sticky:
-            self.lab = None
+            if site_name and self.site_lab:
+                self.removed_file = self.site_lab["file"]
+                self.site_lab = None
+            else:
+                self.removed_file = self.lab["file"] if self.lab else None
+                self.lab = None
         if self.crash:
             self.crash = False
             raise RuntimeError("simulated crash after remove")
@@ -502,6 +511,68 @@ def test_verified_order_and_record_last(tmp_path):
     assert log.index("mist.delete-site") < log.index("app.delete")
     between = log[log.index("orch.delete-appliance") + 1:log.index("orch.delete-group")]
     assert between.count("orch.read-appliances") >= 2
+
+
+def test_site_name_eve_lab_is_previewed_and_removed(tmp_path):
+    eve = Eve([])
+    eve.lab = None
+    eve.site_lab = {
+        "file": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
+        "lab_uuid": "lab-u",
+        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
+    }
+    service, _, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == eve.site_lab["file"]
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert eve.removed_file == "/opt/unetlab/labs/Lab/Test-Taylor.unl"
+    assert eve.site_lab is None
+
+
+def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
+    service, _, eve, *_ = make(tmp_path, evidence=ownership())
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert eve.removed_file == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert eve.lab is None
+
+
+def test_site_name_eve_lab_is_preferred_over_legacy_lab(tmp_path):
+    eve = Eve([])
+    eve.site_lab = {
+        "file": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
+        "lab_uuid": "lab-u",
+        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
+    }
+    eve.lab = {
+        "file": "/opt/unetlab/labs/Lab/TST1.unl",
+        "lab_uuid": "other-lab",
+        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
+    }
+    service, _, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == eve.site_lab["file"]
+    assert preview["planes"]["eve"]["lab_uuid"] == "lab-u"
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["planes"]["eve"]["state"] == "failed"
+    assert eve.removed_file == "/opt/unetlab/labs/Lab/Test-Taylor.unl"
+    assert eve.site_lab is None
+    assert eve.lab["file"] == "/opt/unetlab/labs/Lab/TST1.unl"
 
 
 def discovery(row_id="disc-1", serial="SERIAL-1", tag="TST1-EC01"):
@@ -1931,6 +2002,8 @@ def test_partial_build_without_eve_evidence_verifies_lab_absent(tmp_path):
     service, log, *_ = _partial_service(tmp_path, eve_evidence=False)
     preview = service.preview("TST1")
     assert preview["planes"]["eve"]["absence"] == ABSENT_VERIFIED
+    assert preview["planes"]["eve"]["lab_file"] == \
+        "/opt/unetlab/labs/Lab/Test-Taylor.unl"
     job = service.start("TST1", "TST1", actor="tester", background=False)
     service.run(job["job_id"])
     assert service.view(job["job_id"])["status"] == "done"

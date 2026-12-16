@@ -83,13 +83,14 @@ def _jsonable(value: Any) -> Any:
 
 
 class EveAdapter(Protocol):
-    def inspect(self, code: str) -> dict[str, Any] | None: ...
+    def inspect(self, code: str, site_name: str | None = None) -> dict[str, Any] | None: ...
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "") -> list[dict[str, Any]]: ...
     def stop_node_process(self, pid: int) -> Any: ...
     def mounts(self, lab_uuid: str) -> list[str]: ...
     def unmount_lab(self, lab_uuid: str) -> Any: ...
-    def remove_lab(self, code: str, lab_uuid: str) -> Any: ...
+    def remove_lab(self, code: str, lab_uuid: str,
+                   site_name: str | None = None) -> Any: ...
     def remove_runtime(self, lab_uuid: str) -> Any: ...
     def runtime_exists(self, lab_uuid: str) -> bool: ...
 
@@ -361,15 +362,23 @@ class SshEveAdapter:
             raise RuntimeError(f"EVE command exit {status}: {scrub(err or out)}")
         return out
 
-    def inspect(self, code: str) -> dict[str, Any] | None:
-        path = f"{self.LABS}/{code}.unl"
-        status, out, _ = self.client.exec(
-            f"test -f {shlex.quote(path)} && sed -n '1,240p' {shlex.quote(path)}",
-            timeout=30)
+    def inspect(self, code: str, site_name: str | None = None) -> dict[str, Any] | None:
+        if not _SAFE_ID.fullmatch(code) or (site_name and
+                                             not _SAFE_ID.fullmatch(site_name)):
+            raise ValueError("unsafe EVE identifier")
+        legacy_path = f"{self.LABS}/{code}.unl"
+        site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
+        command = (
+            f"if [ -f {shlex.quote(site_path)} ]; then path={shlex.quote(site_path)}; "
+            f"elif [ -f {shlex.quote(legacy_path)} ]; then path={shlex.quote(legacy_path)}; "
+            "else exit 1; fi; printf '%s\\n' \"$path\"; sed -n '1,240p' \"$path\""
+        )
+        status, out, _ = self.client.exec(command, timeout=30)
         if status:
             return None
         from defusedxml import ElementTree
-        root = ElementTree.fromstring(out)
+        path, _, xml = out.partition("\n")
+        root = ElementTree.fromstring(xml)
         return {"file": path, "lab_uuid": root.get("id"),
                 "nodes": [{"id": n.get("id"), "name": n.get("name"),
                            "uuid": n.get("uuid")} for n in root.iter("node")]}
@@ -441,10 +450,19 @@ class SshEveAdapter:
                "{ printf 'mounts remain: %s\\n' \"$remaining\" >&2; exit 1; }")
         return self._exec(cmd)
 
-    def remove_lab(self, code: str, lab_uuid: str) -> Any:
-        if not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid):
+    def remove_lab(self, code: str, lab_uuid: str,
+                   site_name: str | None = None) -> Any:
+        if (not _SAFE_ID.fullmatch(code) or not _SAFE_ID.fullmatch(lab_uuid) or
+                (site_name and not _SAFE_ID.fullmatch(site_name))):
             raise ValueError("unsafe EVE identifier")
-        return self._exec(f"rm -f -- {shlex.quote(f'{self.LABS}/{code}.unl')}")
+        legacy_path = f"{self.LABS}/{code}.unl"
+        site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
+        command = (
+            f"if [ -f {shlex.quote(site_path)} ]; then "
+            f"rm -f -- {shlex.quote(site_path)}; else "
+            f"rm -f -- {shlex.quote(legacy_path)}; fi"
+        )
+        return self._exec(command)
 
     def remove_runtime(self, lab_uuid: str) -> Any:
         if not _SAFE_ID.fullmatch(lab_uuid):
@@ -1277,7 +1295,7 @@ class DecommissionService:
 
         prefixes = self._site_tag_prefixes(code, manifest)
         # Live reads only; preview never invokes a mutating adapter method.
-        live_eve = read("eve", code, self.adapters.eve.inspect, code)
+        live_eve = read("eve", code, self.adapters.eve.inspect, code, name)
         ev_eve = evidence.get("eve") or {}
         eve_absence = None
         eve_absence_readback = None
@@ -1289,7 +1307,7 @@ class DecommissionService:
                        "unproven ownership: live EVE lab exists without build evidence")
             else:
                 survivors = read("eve", code, self.adapters.eve.process_survivors,
-                                 code, "")
+                                 code, "", name)
                 if "eve" not in unreadable and survivors:
                     refuse("eve", code,
                            "unproven ownership: live EVE node processes exist without build evidence")
@@ -1577,7 +1595,7 @@ class DecommissionService:
             "code": code, "site_name": name, "generated_at": utcnow(),
             "expires_in_seconds": PREVIEW_TTL_SECONDS,
             "planes": {
-                "eve": {"lab_file": (live_eve or {}).get("file", f"/opt/unetlab/labs/Lab/{code}.unl"),
+                "eve": {"lab_file": (live_eve or {}).get("file", f"/opt/unetlab/labs/Lab/{name}.unl"),
                         "lab_uuid": ev_eve.get("lab_uuid"),
                         "nodes": (live_eve or {}).get("nodes", ev_eve.get("nodes", [])),
                         "present": live_eve is not None,
@@ -1890,7 +1908,7 @@ class DecommissionService:
             name_stem = str(preview.get("site_name") or "")
             if target.get("absence") == ABSENT_VERIFIED:
                 live = self._call(job, plane, "reverify-lab-absence-before-write",
-                                  self.adapters.eve.inspect, code)
+                                  self.adapters.eve.inspect, code, name_stem)
                 survivors = self._call(job, plane,
                     "reverify-process-absence-before-write",
                     self.adapters.eve.process_survivors, code, "", name_stem)
@@ -1906,7 +1924,7 @@ class DecommissionService:
                     not _SAFE_ID.fullmatch(str(target.get("lab_uuid") or ""))):
                 raise ValueError("unsafe or missing recorded EVE identity")
             live = self._call(job, plane, "read-lab-before",
-                              self.adapters.eve.inspect, code)
+                              self.adapters.eve.inspect, code, name_stem)
             state["before_count"] = int(live is not None)
             survivors = self._call(job, plane, "read-process-survivors-before",
                                    self.adapters.eve.process_survivors, code, lab_uuid,
@@ -1942,7 +1960,7 @@ class DecommissionService:
             self._step(job, "eve-mounts", "done")
             if live is not None:
                 self._call(job, plane, "remove-lab", self.adapters.eve.remove_lab,
-                           code, lab_uuid)
+                           code, lab_uuid, name_stem)
             self._step(job, "eve-lab", "done" if live is not None else "skipped: already absent")
             if self._call(job, plane, "read-runtime-before",
                           self.adapters.eve.runtime_exists, lab_uuid):
@@ -2262,7 +2280,8 @@ class DecommissionService:
         if plane == "eve":
             lab_uuid = str(target.get("lab_uuid") or "")
             lab_absent = self._call(job, plane, "verify-lab-absent",
-                                    self.adapters.eve.inspect, code) is None
+                                    self.adapters.eve.inspect, code,
+                                    str(job["preview"].get("site_name") or "")) is None
             survivors = self._call(job, plane, "verify-processes-absent",
                                    self.adapters.eve.process_survivors, code, lab_uuid,
                                    str(job["preview"].get("site_name") or ""))
