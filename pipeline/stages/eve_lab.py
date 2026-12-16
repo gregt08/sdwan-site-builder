@@ -121,10 +121,14 @@ def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> 
     return True
 
 
-def _role_matches(name: str, prefix: str, marker: Any, strict: Any) -> bool:
+def _role_matches(name: str, prefix: str, marker: Any) -> bool:
     if name.startswith(prefix):
-        return bool(marker.search(name[len(prefix):]))
-    return bool(strict.fullmatch(name))
+        name = name[len(prefix):]
+    else:
+        title_prefix = prefix.split("-", 1)[0] + "-"
+        if name.startswith(title_prefix):
+            name = name[len(title_prefix):]
+    return bool(marker.search(name))
 
 
 def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
@@ -184,14 +188,12 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
             if len(interfaces) == 1 else ""
         role = rf"(?:ecv|ec){appliance[-2:]}"
         prefix = ctx.name.casefold() + "-"
-        # Strip the site prefix first so a site like EC02-West cannot match;
-        # Legacy overrides can place other tokens on either side of the role.
+        # Strip site and abbreviated title prefixes before looking for a role.
         marker = re.compile(rf"(?<![a-z0-9]){role}(?![a-z0-9])")
-        strict = re.compile(rf"(?:.*-)?{role}")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
              if _role_matches(str(row.get("new_name") or "").casefold(),
-                              prefix, marker, strict)), None)
+                              prefix, marker)), None)
         expected_name = str((expected_row or {}).get("new_name") or "")
         neighbours = [candidate.get("name") or "" for candidate in all_nodes
                       if candidate is not node
@@ -696,6 +698,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         )
         running = _running_count(out)
         orphans: dict[str, Any] | None = None
+        foreign_legacy = False
         status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
                           ok_when=lambda code: code in (0, 1))
         site_exists = status == 0
@@ -713,6 +716,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                             "bootable site-name lab would be missing or "
                             "duplicated); remove/archive the legacy lab before "
                             "building the site-name lab")
+                    foreign_legacy = True
         if site_exists:
             _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
             remote_id = _remote_lab_id(remote_xml)
@@ -736,6 +740,11 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                 ),
             }
         if running:
+            if foreign_legacy:
+                raise ValueError(
+                    f"foreign legacy EVE lab {legacy_path} occupies the code "
+                    "path and matching processes are running — refusing to "
+                    "reap processes whose ownership cannot be established")
             # Orphaned node processes of a deleted lab hold its taps and
             # console ports (ALP1 2026-12-12) — reap, then upload normally.
             orphans = _reap_orphan_nodes(ctx, _exec, scrub)

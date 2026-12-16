@@ -213,11 +213,15 @@ def test_trunk_neighbour_role_is_a_suffix(tmp_path: Path, old_names: bool) -> No
     }
 
 
-@pytest.mark.parametrize("placement", ["before", "after", "underscore"])
+@pytest.mark.parametrize("placement", ["before", "after", "underscore", "no-prefix"])
 def test_trunk_neighbour_accepts_override_names(tmp_path: Path, placement: str) -> None:
-    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    manifest = spring_manifest()
+    if placement == "no-prefix":
+        manifest["site"]["name"] = "EC02-West"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
     assert eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path)).ok
-    names = {role: (f"Spring-Taylor-primary-ecv{role[-2:]}" if placement == "before"
+    names = {role: (f"access-ecv{role[-2:]}-primary" if placement == "no-prefix"
+                    else f"Spring-Taylor-primary-ecv{role[-2:]}" if placement == "before"
                     else f"Spring-Taylor-ecv{role[-2:]}{'_backup' if placement == 'underscore' else '-primary'}")
              for role in ("ec01", "ec02")}
     plan = ctx.identity_plan()
@@ -1185,6 +1189,21 @@ def test_legacy_lab_without_site_lab_refuses_before_reap_or_upload(
     assert result.ok is False
     assert "remove/archive the legacy lab" in result.summary
     assert not any("kill " in cmd or cmd.startswith(("mv ", "P=$("))
+                   for cmd, _, _ in fake.execs)
+    assert fake.puts == []
+
+
+def test_foreign_legacy_lab_with_running_processes_refuses_reaping(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(running=2, exists=False, remote_id="another-site",
+                   fail={f"test -f {LABS_DIR}/SPR1.unl": (0, "", "")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert not result.ok
+    assert "foreign legacy EVE lab" in result.summary
+    assert "refusing to reap" in result.summary
+    assert not any("kill " in cmd or cmd.startswith("P=$(")
                    for cmd, _, _ in fake.execs)
     assert fake.puts == []
 

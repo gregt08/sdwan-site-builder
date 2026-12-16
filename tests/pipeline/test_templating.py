@@ -246,6 +246,21 @@ def test_template_substitutes_placeholder_for_site_name(tmp_path: Path, name: st
                for node in parse_lab(tmp_path / ctx.lab_filename).iter("node"))
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_site_name_containing_placeholder_is_substituted_once(
+        tmp_path: Path, override: bool) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "sitename-West"
+    ctx = BuildContext.from_manifest(
+        manifest, **({"source_lab": SOURCE_LAB} if override else {}))
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+    names = {node.get("name") for node in parse_lab(tmp_path / ctx.lab_filename).iter("node")}
+    assert "sitename-West-vEX" in names
+    assert ("sitename-west-ecv01" if override else "sitename-West-ec01") in names
+    assert eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]
+
+
 def test_template_rejects_missing_sitename_substitution(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manifest = spring_manifest("standalone")

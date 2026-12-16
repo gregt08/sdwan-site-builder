@@ -436,10 +436,15 @@ class BuildContext:
 
     @staticmethod
     def apply_tokens(text: str, tokens: list[tuple[str, str]]) -> str:
+        replacements: dict[str, str] = {}
         for old, new in tokens:
-            if old:
-                text = text.replace(old, new)
-        return text
+            if old and old not in replacements:
+                replacements[old] = new
+        if not replacements:
+            return text
+        pattern = re.compile("|".join(
+            re.escape(old) for old in sorted(replacements, key=len, reverse=True)))
+        return pattern.sub(lambda match: replacements[match.group()], text)
 
     @property
     def site_byte(self) -> str:

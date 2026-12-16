@@ -72,6 +72,13 @@ def _eve_lab_path(labs: str, code: str, site_name: str | None) -> str:
     return f"{labs}/{name}.unl"
 
 
+def _eve_process_stems(code: str, site_name: str, lab_file: str) -> tuple[str, str]:
+    site_file = _eve_lab_path("", code, site_name).rsplit("/", 1)[-1]
+    if site_file != f"{code}.unl" and lab_file.rsplit("/", 1)[-1] == site_file:
+        return "", site_file[:-4]
+    return code, site_name
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -417,7 +424,8 @@ class SshEveAdapter:
 
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "") -> list[dict[str, Any]]:
-        if (not _SAFE_ID.fullmatch(lab_stem) or
+        if ((lab_stem and not _SAFE_ID.fullmatch(lab_stem)) or
+                (not lab_stem and not name_stem) or
                 (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
             raise ValueError("unsafe EVE lab identity")
         cwd_read = ("cwd=$(readlink \"/proc/$pid/cwd\" 2>/dev/null) || cwd=; "
@@ -1974,9 +1982,11 @@ class DecommissionService:
             state["before_count"] = int(live is not None)
             if live is not None and str(live.get("lab_uuid") or "") != lab_uuid:
                 raise RuntimeError("EVE lab UUID changed; refusing teardown")
+            process_stem, process_name = _eve_process_stems(
+                code, name_stem, str(target.get("lab_file") or ""))
             survivors = self._call(job, plane, "read-process-survivors-before",
-                                   self.adapters.eve.process_survivors, code, lab_uuid,
-                                   name_stem)
+                                   self.adapters.eve.process_survivors, process_stem, lab_uuid,
+                                   process_name)
             state["processes_before"] = survivors
             state["process_count_before"] = len(survivors)
             state["before_count"] += len(survivors)
@@ -1984,8 +1994,8 @@ class DecommissionService:
                 self._call(job, plane, "stop-node-process",
                            self.adapters.eve.stop_node_process, int(row["pid"]))
             after_stop = self._call(job, plane, "read-process-survivors-after-stop",
-                                    self.adapters.eve.process_survivors, code, lab_uuid,
-                                    name_stem)
+                                    self.adapters.eve.process_survivors, process_stem, lab_uuid,
+                                    process_name)
             state["processes_after"] = after_stop
             state["process_count_after"] = len(after_stop)
             if after_stop:
@@ -2334,9 +2344,13 @@ class DecommissionService:
                 target.get("absence") != ABSENT_VERIFIED
                 and live.get("file") != target.get("lab_file")
                 and str(live.get("lab_uuid") or "") != lab_uuid))
+            name_stem = str(job["preview"].get("site_name") or "")
+            process_stem, process_name = (
+                (code, name_stem) if target.get("absence") == ABSENT_VERIFIED
+                else _eve_process_stems(code, name_stem, str(target.get("lab_file") or "")))
             survivors = self._call(job, plane, "verify-processes-absent",
-                                   self.adapters.eve.process_survivors, code, lab_uuid,
-                                   str(job["preview"].get("site_name") or ""))
+                                   self.adapters.eve.process_survivors, process_stem,
+                                   lab_uuid, process_name)
             if target.get("absence") == ABSENT_VERIFIED:
                 ok = lab_absent and not survivors
                 count = int(not lab_absent) + len(survivors)

@@ -668,14 +668,34 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
     legacy.write_text('<lab id="other"/>')
 
     class FileEve(Eve):
+        def __init__(self, log):
+            super().__init__(log)
+            self.proc_rows = [
+                {"pid": 101, "ppid": 1, "cwd": "/", "name": "python3",
+                 "argv": ["qemu_wrapper", "-t", "West Campus-ec01"]},
+                {"pid": 102, "ppid": 1, "cwd": "/", "name": "python3",
+                 "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+            ]
+            self.stem_calls = []
+
         def inspect(self, code, site_name=None, expected_lab_uuid=None):
             return adapter.inspect(code, site_name, expected_lab_uuid)
 
         def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
             return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
 
+        def process_survivors(self, stem, lab_uuid, name_stem=""):
+            self.stem_calls.append((stem, name_stem))
+            return _eve_process_survivors(
+                self.proc_rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+                (name_stem,))
+
+        def stop_node_process(self, pid):
+            self.proc_rows = [row for row in self.proc_rows if row["pid"] != pid]
+
+    eve = FileEve([])
     service, _, _, mist, *_ = make(tmp_path, name="West Campus", evidence=ownership(),
-                                    eve=FileEve([]))
+                                    eve=eve)
     mist.site_rows[0]["name"] = "West Campus"
     preview = service.preview("TST1")
     assert preview["refusals"] == []
@@ -685,6 +705,8 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
     assert service.view(job["job_id"])["status"] == "done"
     assert not site.exists()
     assert legacy.exists()
+    assert eve.stem_calls and set(eve.stem_calls) == {("", "West Campus")}
+    assert [row["pid"] for row in eve.proc_rows] == [102]
 
 
 def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):
@@ -1963,6 +1985,8 @@ def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
     assert "cwd=${cwd% (deleted)}" in command
+    assert adapter.process_survivors("", "lab-u", "West Campus") == [
+        {"pid": 102, "name": "qemu-system-x86_64"}]
 
 
 def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
