@@ -19,6 +19,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from pipeline.ctx import LAN_DNS
+
 from . import builds, geocode, geocode
 from . import decommission, storage
 from . import instances as site_instances
@@ -160,9 +162,10 @@ def api_options() -> dict[str, Any]:
     fetches this after render) always gets a usable answer.
     """
     try:
-        return OPTIONS.snapshot(data_dir())
+        return {**OPTIONS.snapshot(data_dir()), "lan_dhcp_dns_default": LAN_DNS}
     except Exception:  # noqa: BLE001 - options must never 500 the form
         return {
+            "lan_dhcp_dns_default": LAN_DNS,
             "generated_utc": None,
             "ttl_seconds": OPTIONS.ttl,
             "sources": {name: {"source": name, "status": "offline",

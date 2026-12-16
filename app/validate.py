@@ -675,6 +675,15 @@ def validate_submission(
         errs: dict[str, list[str]] = {}
         warns: dict[str, list[str]] = {}
 
+        if site.lan_dhcp:
+            for entry in site.lan_dhcp.dns:
+                try:
+                    ipaddress.IPv4Address(entry)
+                except ipaddress.AddressValueError:
+                    errs.setdefault("lan_dhcp.dns", []).append(
+                        f"lan_dhcp.dns entry {entry!r} must be an IPv4 address"
+                    )
+
         # ---------------------------------------------------------- identity
         if not site.name.strip():
             errs["name"] = ["Site name is required"]

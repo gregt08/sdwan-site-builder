@@ -11,7 +11,7 @@ import ipaddress
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ------------------------------------------------------------------ constants
 COUNTRIES: list[str] = [
@@ -165,6 +165,19 @@ class InterfaceInput(BaseModel):
     vip: str = ""
 
 
+class LanDhcpInput(BaseModel):
+    dns: list[str] = Field(default_factory=list)
+
+    @field_validator("dns", mode="before")
+    @classmethod
+    def _dns_from_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.split(",") if value.strip() else []
+        if isinstance(value, list):
+            return [entry.strip() if isinstance(entry, str) else entry for entry in value]
+        return value
+
+
 class SiteInput(BaseModel):
     """One client-site spec as posted by the form / API client."""
 
@@ -235,6 +248,7 @@ class SiteInput(BaseModel):
     #: ``ecos_version`` on every save (no schema field), erasing a pin
     #: patched into the stored manifest by hand.
     ecos_version: str = ""
+    lan_dhcp: LanDhcpInput | None = None
 
     #: Per-appliance Cloud Portal tags (issue #33 chunk-3 contract): the
     #: execute-only manifest key ``appliance_tags`` maps each appliance
@@ -586,6 +600,8 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
         # manifest it always did.
         **({"ecos_version": site.ecos_version.strip()}
            if site.ecos_version.strip() else {}),
+        **({"lan_dhcp": {"dns": site.lan_dhcp.dns}}
+           if site.lan_dhcp and site.lan_dhcp.dns else {}),
         "base_license_tier": {
             "display": site.base_license_tier,
             "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),
@@ -761,6 +777,8 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         # present ONLY when set.
         **({"ecos_version": site.ecos_version.strip()}
            if site.ecos_version.strip() else {}),
+        **({"lan_dhcp": {"dns": site.lan_dhcp.dns}}
+           if site.lan_dhcp and site.lan_dhcp.dns else {}),
         "base_license_tier": {
             "display": site.base_license_tier,
             "bandwidth": TIER_BANDWIDTH.get(site.base_license_tier, 1000000000),

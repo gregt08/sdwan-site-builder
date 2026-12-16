@@ -193,6 +193,58 @@ def test_a_city_only_site_never_reaches_the_build(client: TestClient):
     assert client.get("/api/sites/RVB1/manifest").status_code == 404
 
 
+# ------------------------------------------------------------- LAN DHCP DNS
+@pytest.mark.parametrize("interface_mode", [False, True])
+def test_lan_dhcp_dns_round_trips(client: TestClient, interface_mode: bool):
+    dns = ["10.20.30.40", "10.20.30.41"]
+    spec = site(lan_dhcp={"dns": dns, "other": "ignored"})
+    if interface_mode:
+        spec["interfaces"] = [
+            {"role": "lan", "cidr": spec["lan_cidr"], "vlan": spec["vlan"],
+             "vrrp": True, "vip": "192.168.40.1"},
+            {"role": "wan", "vlan": 92, "cidr": "192.168.92.0/24",
+             "label": "LOCAL_INET"},
+        ]
+    response = save(client, spec)
+    assert response.status_code == 200, response.text
+    assert client.get("/api/sites/RVB1/manifest").json()["lan_dhcp"] == {"dns": dns}
+
+
+@pytest.mark.parametrize("dns", ["  ", []])
+def test_blank_lan_dhcp_dns_keeps_manifest_shape(client: TestClient, dns):
+    response = save(client, site(lan_dhcp={"dns": dns}))
+    assert response.status_code == 200, response.text
+    assert list(client.get("/api/sites/RVB1/manifest").json()) == MANIFEST_KEYS
+
+
+@pytest.mark.parametrize("bad_entry", ["300.20.30.40", "::1", "10.20.30.40/24"])
+def test_invalid_lan_dhcp_dns_names_field_and_value(client: TestClient, bad_entry: str):
+    response = save(client, site(lan_dhcp={"dns": ["10.20.30.40", bad_entry]}))
+    assert response.status_code == 400, response.text
+    message, = response.json()["errors"]["0"]["lan_dhcp.dns"]
+    assert "lan_dhcp.dns" in message and repr(bad_entry) in message
+
+
+def test_lan_dhcp_dns_survives_edit_resave(client: TestClient):
+    response = save(client, site(lan_dhcp={"dns": "10.20.30.40, 10.20.30.41"}))
+    assert response.status_code == 200, response.text
+    manifest = client.get("/api/sites/RVB1/manifest").json()
+    assert manifest["lan_dhcp"] == {"dns": ["10.20.30.40", "10.20.30.41"]}
+    edit = client.put("/api/sites/RVB1", json={
+        "sites": [site(notes="Edited", lan_dhcp=manifest["lan_dhcp"])],
+    })
+    assert edit.status_code == 200, edit.text
+    assert client.get("/api/sites/RVB1/manifest").json()["lan_dhcp"] == manifest["lan_dhcp"]
+
+
+def test_options_exposes_lan_dhcp_dns_default(client: TestClient):
+    from pipeline.ctx import LAN_DNS
+
+    response = client.get("/api/options")
+    assert response.status_code == 200, response.text
+    assert response.json()["lan_dhcp_dns_default"] == LAN_DNS
+
+
 # ------------------------------------------------------- ECOS version pin
 def test_ecos_version_pin_persists_through_save(client: TestClient):
     """[ALP1 live 2026-12-11] the pin must survive the save path — before

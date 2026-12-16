@@ -305,7 +305,7 @@ const BAR_DEFAULTS = {
 
 /* Live option state filled by loadOptions() (never blocks first paint). */
 const OPT = { loaded: false, sources: {}, options: {}, static: {},
-              occupied: [], next_free: [] };
+              occupied: [], next_free: [], lan_dhcp_dns_default: [] };
 let SAVED_CODES = new Set();
 
 /** Live list for [source][key], else the static fallback (issue #17). */
@@ -405,6 +405,7 @@ function newSite(){
     wan_ec01: d.wan_ec01, wan_ec02: d.wan_ec02, notes: "",
     // ECOS version pin (execute-only): blank = keep lab image version
     ecos: "",
+    lanDhcpDns: "",
     // per-appliance Cloud Portal tags (issue #33 chunk-3): execute-only
     // manifest key, emitted only when at least one tag is set
     tag1: "", tag2: "",
@@ -620,6 +621,7 @@ function cardHTML(s, i){
       ${sel("ids_mode", optList("orchestrator", "ids_modes", IDS_MODES), s.ids_mode, "IDS/IPS mode")}
       ${sel("base_license_tier", optList("orchestrator", "license_tiers", TIERS), s.tier, "Base license tier")}
       ${g("ecos_version", `<label>ECOS version pin <span class="ovr" title="Optional full build string exactly as GET /release spells it (e.g. 9.7.2.1_110353). Pins the preconfig's applianceInfo.softwareVersion so the Orchestrator upgrades fresh appliances at approval, and mist_site waits out the upgrade before joining. Leave blank to keep the lab image version.">execute only</span></label><input type="text" data-field="ecos_version" value="${esc(s.ecos || "")}" placeholder="9.7.2.1_110353" autocomplete="off">`)}
+      ${g("lan_dhcp.dns", `<label>LAN DHCP DNS servers</label><input type="text" data-field="lan_dhcp.dns" value="${esc(s.lanDhcpDns)}" placeholder="${esc(OPT.lan_dhcp_dns_default.join(", "))}" aria-label="LAN DHCP DNS servers (comma-separated)" autocomplete="off">`)}
       ${chk("advanced_security_license", s.adv, "Advanced Security license")}
       ${chk("hpe_sse", s.hpe_sse, "HPE SSE association")}
       ${chk("mist_onboarding", s.mist, "Mist onboarding")}
@@ -935,6 +937,7 @@ function handleFieldEvent(el){
     case "ids_mode": s.ids_mode = el.value; break;
     case "base_license_tier": s.tier = el.value; break;
     case "ecos_version": s.ecos = el.value; break;
+    case "lan_dhcp.dns": s.lanDhcpDns = el.value; break;
     case "notes": s.notes = el.value; break;
     default: return;
   }
@@ -1072,6 +1075,7 @@ function payloadOf(s){
     // derives the lan block from the first LAN row), and vrrp.instances is
     // sent empty so the server derives it from the per-row toggles.
     const multi = ifaces.length > 0;
+    const dns = s.lanDhcpDns.trim();
     const out = {
       name: String(s.name).trim(),
       code: String(s.code).trim(),
@@ -1104,6 +1108,7 @@ function payloadOf(s){
       region: s.region,
       base_license_tier: s.tier,
       wan_labels: { ec01: toArray(s.wan_ec01), ec02: toArray(s.wan_ec02) },
+      ...(dns ? { lan_dhcp: { dns: dns.split(",").map(entry => entry.trim()) } } : {}),
       ...(s.ecos && s.ecos.trim() ? { ecos_version: s.ecos.trim() } : {})
     };
     if (multi) out.interfaces = ifaces.map(row => {
@@ -1303,6 +1308,7 @@ async function loadOptions(){
   OPT.sources = data.sources || {};
   OPT.options = data.options || {};
   OPT.static = data.static || {};
+  OPT.lan_dhcp_dns_default = data.lan_dhcp_dns_default || [];
   OPT.occupied = data.occupied || [];
   OPT.lan_complete = data.lan_complete;
   OPT.next_free = data.next_free || [];
@@ -1801,6 +1807,7 @@ function manifestToSite(m){
     region: m.region || "NorthAmerica",
     tier: (m.base_license_tier && m.base_license_tier.display) || "Unlimited",
     ecos: m.ecos_version || "",
+    lanDhcpDns: (m.lan_dhcp?.dns || []).join(", "),
     wan_ec01: ((m.wan_labels || {}).ec01 || []).slice(),
     wan_ec02: ((m.wan_labels || {}).ec02 || []).slice(),
     notes: mSite.notes || "",
