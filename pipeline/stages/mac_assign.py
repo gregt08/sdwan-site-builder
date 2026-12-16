@@ -87,7 +87,7 @@ import ipaddress
 import re
 import socket
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..ctx import Appliance, BuildContext
@@ -367,24 +367,75 @@ def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
 
 
 def _listener_argv_matches(argv: list[str], port: int, name: str,
-                           uuid: str) -> bool:
+                           uuid: str, executable: str) -> bool:
     def pair(flag: str, value: str) -> bool:
         return any(argv[i] == flag and argv[i + 1] == value
                    for i in range(len(argv) - 1))
 
     if not argv or not pair("-uuid", uuid):
         return False
+    executable = executable.removesuffix(" (deleted)")
     return (
-        (argv[0] == "/opt/unetlab/wrappers/qemu_wrapper"
+        (executable == "/opt/unetlab/wrappers/qemu_wrapper"
+         and argv[0] == "/opt/unetlab/wrappers/qemu_wrapper"
          and pair("-t", name) and pair("-C", str(port)))
-        or (argv[0].rsplit("/", 1)[-1] == "qemu-system-x86_64"
+        or (executable.rsplit("/", 1)[-1] == "qemu-system-x86_64"
+            and argv[0].rsplit("/", 1)[-1] == "qemu-system-x86_64"
             and pair("-name", name)))
+
+
+def _destination_addresses(host: str) -> set[
+        ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    literal = host.strip("[]")
+    try:
+        return {ipaddress.ip_address(literal)}
+    except ValueError:
+        try:
+            return {ipaddress.IPv4Address(socket.inet_aton(literal))}
+        except OSError:
+            pass
+    addresses = set()
+    for family, _type, _proto, _canonname, sockaddr in socket.getaddrinfo(
+            literal, None, type=socket.SOCK_STREAM):
+        if family == socket.AF_INET:
+            addresses.add(ipaddress.IPv4Address(sockaddr[0]))
+        elif family == socket.AF_INET6:
+            addresses.add(ipaddress.IPv6Address(sockaddr[0].split("%", 1)[0]))
+    return addresses
+
+
+def _listener_endpoint_matches(family: str, endpoint: str, port: int,
+                               destinations: set[
+                                   ipaddress.IPv4Address | ipaddress.IPv6Address]
+                               ) -> bool:
+    address, sep, listener_port = endpoint.rpartition(":")
+    address = address.removeprefix("[").removesuffix("]")
+    if not sep or listener_port != str(port):
+        return False
+    if family == "4":
+        if not any(item.version == 4 for item in destinations):
+            return False
+        if address in ("*", "0.0.0.0"):
+            return True
+    elif family == "6":
+        if not any(item.version == 6 for item in destinations):
+            return False
+        if address in ("*", "::"):
+            return True
+    else:
+        return False
+    try:
+        local = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return local.version == int(family) and local in destinations
 
 
 def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
                           host: str, port: int, name: str, uuid: str) -> None:
     """Refuse unless a process LISTENing on ``port`` carries the planned
-    node name + uuid as exact argv elements (one SSH command, no retry)."""
+    node executable, name + uuid as exact argv elements, and a
+    destination-family-compatible bind (one SSH command, no retry)."""
     from ..http import ConfigMissingError, scrub
 
     def refuse(reason: str) -> ValueError:
@@ -400,15 +451,26 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
         raise refuse(f"EVE SSH configuration unavailable: {scrub(exc)}") from exc
     if _endpoint_host(host) != _endpoint_host(ssh_host.strip("[]")):
         raise refuse("console URL host does not match the EVE SSH host")
+    try:
+        destinations = _destination_addresses(host)
+    except OSError as exc:
+        raise refuse(f"console URL host address lookup failed: {scrub(exc)}") from exc
+    if not destinations:
+        raise refuse("console URL host has no resolved IP addresses")
     command = (
-        f"lines=$(ss -H -ltnp 'sport = :{int(port)}') || exit $?; "
+        "for family in 4 6; do "
+        f"if [ \"$family\" = 4 ]; then lines=$(ss -H -ltnp4 "
+        f"'sport = :{int(port)}') || exit $?; "
+        f"else lines=$(ss -H -ltnp6 'sport = :{int(port)}') || exit $?; fi; "
         "printf '%s\\n' \"$lines\" | "
         "while read -r state recv send local peer process; do "
         "for p in $(printf '%s\\n' \"$process\" | "
         "grep -o 'pid=[0-9]*' | cut -d= -f2); do "
-        "printf '%s %s ' \"$local\" \"$p\"; "
-        "od -An -v -tx1 /proc/$p/cmdline 2>/dev/null | tr -d ' \\n'; "
-        "echo; done; done")
+        "printf '%s %s %s ' \"$family\" \"$local\" \"$p\"; "
+        "readlink -n \"/proc/$p/exe\" 2>/dev/null | "
+        "od -An -v -tx1 | tr -d ' \\n'; printf ' '; "
+        "od -An -v -tx1 \"/proc/$p/cmdline\" 2>/dev/null | "
+        "tr -d ' \\n'; echo; done; done; done")
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
     _adopt(before)
@@ -425,26 +487,24 @@ def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
     listeners = 0
     for line in str(out).splitlines():
         fields = line.split()
-        if len(fields) != 3:
+        if len(fields) != 5:
             continue
-        endpoint, pid, hexed = fields
+        family, endpoint, pid, executable_hex, cmdline_hex = fields
         if not pid.isdigit():
             continue
         listeners += 1
-        address, sep, listener_port = endpoint.rpartition(":")
-        address = address.removeprefix("[").removesuffix("]")
-        if (not sep or listener_port != str(port)
-                or (address not in ("*", "0.0.0.0", "::")
-                    and _endpoint_host(address) != _endpoint_host(host))):
+        if not _listener_endpoint_matches(family, endpoint, port, destinations):
             continue
         try:
-            raw = bytes.fromhex(hexed.strip())
+            executable = bytes.fromhex(executable_hex).decode(
+                "utf-8", errors="replace")
+            raw = bytes.fromhex(cmdline_hex)
         except ValueError:
             continue
         if not raw.endswith(b"\0"):
             continue  # truncated cmdline cannot prove ownership
         argv = raw[:-1].decode("utf-8", errors="replace").split("\0")
-        if _listener_argv_matches(argv, port, name, uuid):
+        if _listener_argv_matches(argv, port, name, uuid, executable):
             return
     if not listeners:
         raise refuse("no process is listening on the console port")
@@ -662,7 +722,10 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
 # ----------------------------------------------------- the console flow
 def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        host: str, port: int, ledger: Any,
-                       _adopt: Any, *, cold: bool = False) -> dict[str, Any]:
+                       _adopt: Any, *, cold: bool = False,
+                       targets: list[str] | None = None,
+                       listener_check: Callable[[], None] | None = None
+                       ) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
     One telnet record per appliance (``path`` = host:port, scrubbed),
@@ -673,7 +736,9 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
     try:
-        detail = _console_flow(ctx, appliance, host, port, cold=cold)
+        detail = _console_flow(ctx, appliance, host, port, cold=cold,
+                               targets=targets,
+                               listener_check=listener_check)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -688,19 +753,25 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 
 
 def _console_flow(ctx: BuildContext, appliance: Appliance,
-                  host: str, port: int, *, cold: bool = False) -> dict[str, Any]:
+                  host: str, port: int, *, cold: bool = False,
+                  targets: list[str] | None = None,
+                  listener_check: Callable[[], None] | None = None
+                  ) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
     Fast path: every target already carries a valid MAC -> ONE read,
     ZERO writes, no save, no reboot, no sleeps.
     """
-    targets = tuple(_cold_targets(ctx, appliance) if cold
-                    else _targets(ctx, appliance))
+    targets = tuple(targets if targets is not None else
+                    (_cold_targets(ctx, appliance) if cold
+                     else _targets(ctx, appliance)))
     phase = "set"
     session = None
     try:
         if cold:
             try:
+                if listener_check is not None:
+                    listener_check()
                 session = ecv_register.open_console(host, port)
                 session.send_line("")
                 ready = session.read_until_any(
@@ -850,6 +921,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _send(session, "enable", appliance, port, phase)
             _read(session, appliance, port, phase,
                   prompts=[ecv_register.PROMPT_PRIV])
+            if listener_check is not None:
+                listener_check()
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)
@@ -1049,8 +1122,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             return {"stage": STAGE, "site": ctx.code,
                     "skipped": "not edge_ha — all appliances enrolled"}
         enrolled = set()
-    for appliance in cold:
-        _cold_targets(ctx, appliance)
+    cold_targets = {appliance: _cold_targets(ctx, appliance)
+                    for appliance in cold}
     discovered_rows: list[dict[str, Any]] = []
     approved_rows: list[dict[str, Any]] = []
     if enrolled:
@@ -1142,10 +1215,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         else:
             cold_host, cold_port, cold_name, cold_uuid = _cold_console_endpoint(
                 ctx, appliance)
-            _verify_cold_listener(ledger, _adopt, appliance, cold_host, cold_port,
-                                  cold_name, cold_uuid)
+            def listener_check() -> None:
+                _verify_cold_listener(ledger, _adopt, appliance, cold_host,
+                                      cold_port, cold_name, cold_uuid)
+
             detail = _assign_on_console(
-                ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True)
+                ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
+                targets=cold_targets[appliance],
+                listener_check=listener_check)
             if detail.get("rebooted") and detail.get("verified"):
                 # The box is now booting with its FINAL MACs and will register
                 # under a new serial: remember it so ecv_register retires the

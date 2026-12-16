@@ -65,7 +65,7 @@ ORCH_BASE = "https://orch.example/gms/rest"
 #: Obviously-fake EVE ssh transport env — a PATH, never a value; the
 #: ledger record scrubs the host into ``<EVE_HOST>``.
 EVE_ENV: dict[str, str] = {
-    "EVE_HOST": "eve-host-fake-macassign",
+    "EVE_HOST": "192.0.2.10",
     "EVE_SSH_USER": "root",
     "EVE_SSH_KEY": "/keys/fake-ed25519-macassign",
 }
@@ -227,35 +227,57 @@ def wrapper_cmdline(row: dict[str, Any], port: int) -> bytes:
         "-name", row["new_name"], "-uuid", row["new_uuid"])
 
 
+def listener_record(pid: str, raw: bytes, executable: str | None = None
+                    ) -> tuple[str, str, bytes]:
+    argv0 = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+    return pid, executable or argv0, raw
+
+
 class FakeSsh:
     """The ssh seam fake: one full qemu_wrapper ps answer."""
 
     def __init__(self, *, ports: dict[str, int] | None = None,
                  empty: bool = False,
-                 listeners: list[tuple[str, bytes]] | None = None,
-                 bind: str = "*") -> None:
+                 listeners: list[tuple[str, str, bytes]] | None = None,
+                 listeners_after: list[tuple[str, str, bytes]] | None = None,
+                 bind: str = "*", family: str = "4") -> None:
         self.ports = dict(ports) if ports is not None else dict(NODE_PORTS)
         self.empty = empty
         self.listeners = listeners  # None -> the intended wrapper listener
+        self.listeners_after = listeners_after
         self.bind = bind
+        self.family = family
         self.calls: list[str] = []  # ps discovery only
         self.listener_calls: list[str] = []
 
     def _listener_answer(self, command: str) -> str:
         port = int(command.split("sport = :")[1].split("'")[0])
-        if self.listeners is not None:
-            return "".join(f"{self.bind}:{port} {pid} {raw.hex()}\n"
-                           for pid, raw in self.listeners)
+        listeners = self.listeners
+        if len(self.listener_calls) > 1 and self.listeners_after is not None:
+            listeners = self.listeners_after
+        if listeners is not None:
+            bind = self.bind
+            if ":" in bind and not bind.startswith("["):
+                bind = f"[{bind}]"
+            return "".join(
+                f"{self.family} {bind}:{port} {pid} "
+                f"{executable.encode().hex()} {raw.hex()}\n"
+                for pid, executable, raw in listeners)
         rows = [row for row in make_ctx().identity_plan()["nodes"]
                 if row.get("new_uuid")]
         match = [row for row in rows
                  if row["new_name"].lower().endswith(f"ecv0{port % 10}")]
-        return "".join(f"{self.bind}:{port} 4242 {wrapper_cmdline(row, port).hex()}\n"
-                       for row in match)
+        bind = self.bind
+        if ":" in bind and not bind.startswith("["):
+            bind = f"[{bind}]"
+        return "".join(
+            f"{self.family} {bind}:{port} 4242 "
+            f"{'/opt/unetlab/wrappers/qemu_wrapper'.encode().hex()} "
+            f"{wrapper_cmdline(row, port).hex()}\n" for row in match)
 
     def __call__(self, command: str, *,
                  timeout: float = 90.0) -> tuple[int, str, str]:
-        if command.startswith("lines=$(ss -H -ltnp "):
+        if "ss -H -ltnp" in command:
             self.listener_calls.append(command)
             return 0, self._listener_answer(command), ""
         self.calls.append(command)
@@ -656,7 +678,7 @@ def mac_write_reply(node: str) -> str:
 
 def set_sessions(node: str, *, before: str,
                  after: str, stale_first_chunk: bool = False,
-                 cold: bool = True
+                 cold: bool = True, targets: list[str] = TARGETS
                  ) -> list[list[Any]]:
     """Cold login+set/reboot/verify uses one session; enrolled recovery
     uses separate set, reboot-poll and verify sessions.
@@ -673,7 +695,7 @@ def set_sessions(node: str, *, before: str,
     current = macs_for(targets=before)
     writes = [
         f"interface {name} mac address {POOL[i]}"
-        for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
+        for i, name in enumerate(targets) if current[name] == "Unassigned"
     ]
     set_script = login_script(node) + [
             drain_prompt(node),                             # the drain
@@ -831,7 +853,7 @@ def test_execute_full_set_save_reboot_verify(
     assert console.consumed()
 
     assert not ssh.calls
-    assert len(ssh.listener_calls) == 2
+    assert len(ssh.listener_calls) == 4
 
     # ---- EXACT console line sequence per appliance ------------------
     for session in console.sessions:
@@ -870,13 +892,14 @@ def test_execute_full_set_save_reboot_verify(
     # ---- ledger: enrollment read, listener check and telnet per box
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "SSH-EXEC", "TELNET", "SSH-EXEC", "TELNET"]
+        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC",
+         "TELNET", "SSH-EXEC", "SSH-EXEC"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
     assert calls[0]["provider"] == "orch"
     assert all(call["provider"] == "eve" for call in calls[1:])
-    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[2]["status"] == "macs-set"
+    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[1]["status"] == "macs-set"
     assert calls[4]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
@@ -988,9 +1011,9 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET", "SSH-EXEC", "TELNET"]
+        ["GET", "TELNET", "SSH-EXEC", "TELNET", "SSH-EXEC"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "fast-path", "exit 0", "fast-path"]
+        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1291,7 +1314,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "fast-path", "exit 0", "fast-path"]
+        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -1397,10 +1420,10 @@ def test_pool_short_refuses_before_configure(
     assert sleeps == []
     # the failed telnet is recorded and redacted
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["ok"] is False
-    assert io.calls[2]["status"] == "console-failed"
-    assert "set phase" in (io.calls[2]["error"] or "")
+        ["GET", "TELNET", "SSH-EXEC"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
+    assert "set phase" in (io.calls[1]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -1429,9 +1452,9 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["ok"] is False
-    assert io.calls[2]["status"] == "console-failed"
+        ["GET", "TELNET", "SSH-EXEC"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -1464,9 +1487,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "TELNET"]
-    assert io.calls[2]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[2]["error"] or "")
+        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
+    assert io.calls[1]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[1]["error"] or "")
 
 
 def test_cold_post_reboot_password_timeout_is_verify_failure(
@@ -1581,7 +1604,8 @@ def test_standalone_unnamed_ec_identity(
     console = FakeConsole({51701: sessions})
     ssh, console = install_seams(
         monkeypatch, console=console,
-        ssh=FakeSsh(listeners=[("77", wrapper_cmdline(row, 51701))]))
+        ssh=FakeSsh(listeners=[listener_record(
+            "77", wrapper_cmdline(row, 51701))]))
     node = {"id": 17, "name": row["new_name"], "template": "silveredge",
             "url": f"telnet://{EVE_ENV['EVE_HOST']}:51701"}
     if problem == "id":
@@ -1839,11 +1863,31 @@ def test_cold_alternate_numeric_ipv4_console_endpoint_refuses_before_console(
 
 
 def run_cold_with_listeners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                            listeners: list[tuple[str, bytes]], *, bind: str = "*"
+                            listeners: list[tuple[str, str, bytes]], *,
+                            bind: str = "*", family: str = "4",
+                            host: str | None = None,
+                            listeners_after: list[
+                                tuple[str, str, bytes]] | None = None
                             ) -> tuple[Any, FakeSsh, FakeConsole]:
-    console = make_console({"Spring-Taylor-ec01": fast_sessions("Spring-Taylor-ec01")})
+    patch_sleep(monkeypatch)
+    console = make_console({"Spring-Taylor-ec01": set_sessions(
+        "Spring-Taylor-ec01", before="unassigned", after="assigned",
+        targets=TARGETS[:3])})
     ssh, console = install_seams(
-        monkeypatch, ssh=FakeSsh(listeners=listeners, bind=bind), console=console)
+        monkeypatch, ssh=FakeSsh(listeners=listeners,
+                                 listeners_after=listeners_after,
+                                 bind=bind, family=family), console=console)
+    if host is not None:
+        monkeypatch.setenv("EVE_HOST", host)
+        live_map = eve_start.live_lab_node_map
+
+        def alternate_host(ctx: BuildContext) -> dict[str, Any]:
+            nodes = live_map(ctx)
+            node_host = f"[{host}]" if ":" in host else host
+            nodes["1"]["url"] = f"telnet://{node_host}:51701"
+            return nodes
+
+        monkeypatch.setattr(eve_start, "live_lab_node_map", alternate_host)
     manifest = spring_manifest()
     manifest.update(deployment_type="traditional_ha", edge_ha=False)
     ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
@@ -1861,30 +1905,106 @@ def test_cold_listener_new_pid_still_passes_with_one_open(
     row = intended_row()
     qemu = argv_bytes("qemu-system-x86_64", "-name", row["new_name"],
                       "-uuid", row["new_uuid"])
+    builder = mac_assign.build_deployment
+    built_for: list[str] = []
+
+    def count_builds(ctx: BuildContext, appliance: str) -> Any:
+        built_for.append(appliance)
+        return builder(ctx, appliance)
+
+    monkeypatch.setattr(mac_assign, "build_deployment", count_builds)
     result, ssh, console = run_cold_with_listeners(
-        tmp_path, monkeypatch,
-        [("9001", argv_bytes("sh", "-c", "x")), ("31337", qemu)])
+        tmp_path, monkeypatch, [listener_record("1111", qemu)],
+        listeners_after=[listener_record("2222", qemu)])
     assert result.ok, result.summary
-    assert len(ssh.listener_calls) == 1
+    assert len(ssh.listener_calls) == 2
+    assert all("ss -H -ltnp4" in command
+               and "ss -H -ltnp6" in command
+               and "readlink -n" in command
+               for command in ssh.listener_calls)
     assert len(console.opens) == 1
+    assert built_for.count("ec01") == 1
+    assert console.sessions[0].sent.count("show interfaces") == 2
 
 
-@pytest.mark.parametrize("bind", ["*", "0.0.0.0", "[::]",
-                                  EVE_ENV["EVE_HOST"].upper()])
+@pytest.mark.parametrize("bind", ["*", "0.0.0.0", EVE_ENV["EVE_HOST"]])
 def test_cold_listener_accepts_reachable_bind(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind: str) -> None:
     result, ssh, console = run_cold_with_listeners(
-        tmp_path, monkeypatch, [("5", wrapper_cmdline(intended_row(), 51701))],
+        tmp_path, monkeypatch, [listener_record(
+            "5", wrapper_cmdline(intended_row(), 51701))],
         bind=bind)
     assert result.ok, result.summary
-    assert len(ssh.listener_calls) == 1
+    assert len(ssh.listener_calls) == 2
     assert len(console.opens) == 1
+
+
+@pytest.mark.parametrize(("host", "family", "bind"), [
+    ("2001:db8::1", "6", "::"),
+    ("2001:db8::1", "6", "[2001:db8::1]"),
+])
+def test_cold_listener_accepts_matching_ipv6_bind(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str,
+        family: str, bind: str) -> None:
+    record = listener_record("5", wrapper_cmdline(intended_row(), 51701))
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch, [record], bind=bind, family=family, host=host)
+    assert result.ok, result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+
+
+def test_cold_listener_accepts_deleted_wrapper_executable(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    row = intended_row()
+    ssh, _ = install_seams(monkeypatch, ssh=FakeSsh(listeners=[
+        listener_record("5", wrapper_cmdline(row, 51701),
+                       executable="/opt/unetlab/wrappers/qemu_wrapper (deleted)")
+    ]))
+    mac_assign._verify_cold_listener(
+        CallLedger(), lambda before: None, "ec01", EVE_ENV["EVE_HOST"],
+        51701, row["new_name"], row["new_uuid"])
+    assert len(ssh.listener_calls) == 1
+
+
+def test_cold_listener_rechecks_before_readback(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row = intended_row()
+    good = listener_record("1111", wrapper_cmdline(row, 51701))
+    foreign = listener_record(
+        "2222", wrapper_cmdline(
+            {"new_name": "Other-ECV01", "new_uuid": row["new_uuid"]}, 51701))
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch, [good], listeners_after=[foreign])
+    assert not result.ok
+    assert "mac_assign listener phase failed for ec01" in result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+    assert console.sessions[0].sent.count("show interfaces") == 1
+
+
+@pytest.mark.parametrize(("host", "family", "bind"), [
+    ("192.0.2.10", "6", "[::]"),
+    ("2001:db8::1", "4", "0.0.0.0"),
+])
+def test_cold_listener_rejects_cross_family_wildcard(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str,
+        family: str, bind: str) -> None:
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch,
+        [listener_record("5", wrapper_cmdline(intended_row(), 51701))],
+        bind=bind, family=family, host=host)
+    assert not result.ok
+    assert "mac_assign listener phase failed for ec01" in result.summary
+    assert len(ssh.listener_calls) == 1
+    assert not console.opens
 
 
 def test_cold_listener_rejects_wrong_bind_before_console(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result, ssh, console = run_cold_with_listeners(
-        tmp_path, monkeypatch, [("5", wrapper_cmdline(intended_row(), 51701))],
+        tmp_path, monkeypatch, [listener_record(
+            "5", wrapper_cmdline(intended_row(), 51701))],
         bind="192.0.2.99")
     assert not result.ok
     assert "mac_assign listener phase failed for ec01" in result.summary
@@ -1896,8 +2016,10 @@ def test_cold_listener_does_not_combine_different_process_bindings(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ssh, console = install_seams(monkeypatch)
     row = intended_row()
-    answer = (f"192.0.2.99:51701 5 {wrapper_cmdline(row, 51701).hex()}\n"
-              f"*:51701 6 {argv_bytes('other').hex()}\n")
+    exe = "/opt/unetlab/wrappers/qemu_wrapper".encode().hex()
+    answer = (f"4 192.0.2.99:51701 5 {exe} "
+              f"{wrapper_cmdline(row, 51701).hex()}\n"
+              f"4 *:51701 6 {exe} {argv_bytes('other').hex()}\n")
     monkeypatch.setattr(ecv_register, "ssh_exec",
                         lambda command: (0, answer, ""))
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
@@ -1927,8 +2049,9 @@ def test_cold_listener_normalizes_numeric_hosts(
         bind: str) -> None:
     row = intended_row()
     ssh, _ = install_seams(
-        monkeypatch, ssh=FakeSsh(listeners=[("5", wrapper_cmdline(row, 51701))],
-                                 bind=bind))
+        monkeypatch, ssh=FakeSsh(
+            listeners=[listener_record("5", wrapper_cmdline(row, 51701))],
+            bind=bind, family="6" if ":" in ssh_host else "4"))
     monkeypatch.setenv("EVE_HOST", ssh_host)
     mac_assign._verify_cold_listener(
         CallLedger(), lambda before: None, "ec01", url_host, 51701,
@@ -1956,31 +2079,38 @@ def test_cold_console_host_mismatch_refuses_before_listener(
 
 @pytest.mark.parametrize("case", [
     "no_listener", "foreign_name", "foreign_uuid", "spoofed_substring",
-    "partial_argv", "spoofed_executable", "wrapper_wrong_path", "qemu_suffix",
+    "partial_argv", "spoofed_executable", "spoofed_wrapper_exe",
+    "spoofed_qemu_exe",
+    "wrapper_wrong_path", "qemu_suffix",
     "wrapper_qemu_flags", "qemu_wrapper_flags"])
 def test_cold_listener_ownership_refuses_before_console(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     row = intended_row()
     name, uuid = row["new_name"], row["new_uuid"]
     good = wrapper_cmdline(row, 51701)
-    listeners: list[tuple[str, bytes]] = {
+    listeners: list[tuple[str, str, bytes]] = {
         "no_listener": [],
-        "foreign_name": [("5", wrapper_cmdline(
+        "foreign_name": [listener_record("5", wrapper_cmdline(
             {"new_name": "Other-ECV01", "new_uuid": uuid}, 51701))],
-        "foreign_uuid": [("5", wrapper_cmdline(
+        "foreign_uuid": [listener_record("5", wrapper_cmdline(
             {"new_name": name, "new_uuid": "deadbeef"}, 51701))],
-        "spoofed_substring": [("5", argv_bytes(
+        "spoofed_substring": [listener_record("5", argv_bytes(
             "sh", "-c", f"x -t {name} -C 51701 -name {name} -uuid {uuid}"))],
-        "partial_argv": [("5", good[:-1])],  # missing final NUL
-        "spoofed_executable": [("5", argv_bytes(
+        "partial_argv": [listener_record("5", good[:-1])],  # missing final NUL
+        "spoofed_executable": [listener_record("5", argv_bytes(
             "sh", "-t", name, "-C", "51701", "-name", name, "-uuid", uuid))],
-        "wrapper_wrong_path": [("5", argv_bytes(
+        "spoofed_wrapper_exe": [listener_record(
+            "5", good, executable="/bin/sh")],
+        "spoofed_qemu_exe": [listener_record(
+            "5", argv_bytes("qemu-system-x86_64", "-name", name,
+                            "-uuid", uuid), executable="/bin/sh")],
+        "wrapper_wrong_path": [listener_record("5", argv_bytes(
             "/tmp/qemu_wrapper", "-t", name, "-C", "51701", "-uuid", uuid))],
-        "qemu_suffix": [("5", argv_bytes(
+        "qemu_suffix": [listener_record("5", argv_bytes(
             "qemu-system-x86_64-fake", "-name", name, "-uuid", uuid))],
-        "wrapper_qemu_flags": [("5", argv_bytes(
+        "wrapper_qemu_flags": [listener_record("5", argv_bytes(
             "/opt/unetlab/wrappers/qemu_wrapper", "-name", name, "-uuid", uuid))],
-        "qemu_wrapper_flags": [("5", argv_bytes(
+        "qemu_wrapper_flags": [listener_record("5", argv_bytes(
             "/usr/bin/qemu-system-x86_64", "-t", name, "-C", "51701",
             "-uuid", uuid))],
     }[case]
@@ -2125,6 +2255,6 @@ def test_mixed_non_edge_ha_only_processes_cold_appliance(
     assert [port for _, port in console.opens] == [51702]
     assert console.consumed()
     assert [entry["appliance"] for entry in mac_detail(tmp_path)["interface_macs"]] == ["ec02"]
-    assert [call["method"] for call in io.calls] == ["GET", "SSH-EXEC", "TELNET"]
+    assert [call["method"] for call in io.calls] == ["GET", "TELNET", "SSH-EXEC"]
 
 
