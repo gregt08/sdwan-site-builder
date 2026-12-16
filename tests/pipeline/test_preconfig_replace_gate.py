@@ -310,12 +310,35 @@ def _failed_apply_row(ctx: BuildContext, appliance: str, _id: int,
     return row
 
 
-def _canonical_apply_sections(ctx: BuildContext) -> list[dict[str, Any]]:
-    """The known-good apply section shape (live WAS1 rows 120/121,
-    2026-12-16): every required section for this manifest, all green."""
+KNOWN_GOOD_SECTIONS = (
+    "Appliance Info",
+    "Applying Zones, interface labels, Segments and Zone indexes",
+    "Applying license",
+    "Applying deployment configuration",
+    "Rebooting Appliance",
+    "Associate Template",
+    "Adding appliance to selected overlays",
+    "Applying VRRP",
+    "Applying IDS/IPS configuration",
+    "Adding appliance to selected appExpressGroups",
+    "Appliance Upgrade",
+)
+
+
+def _canonical_apply_sections() -> list[dict[str, Any]]:
+    """Known-good live apply section shape (WAS1 rows 120/121, 2026-12-16)."""
     return [
         {"name": name, "taskStatus": 2, "completionStatus": True}
-        for name in sorted(preconfig_ztp._required_apply_sections(ctx))
+        for name in sorted(KNOWN_GOOD_SECTIONS)
+    ]
+
+
+def _canonical_apply_sections(ctx: BuildContext) -> list[dict[str, Any]]:
+    """The known-good live apply section shape (WAS1 rows 120/121,
+    2026-12-16): 11 named sections, all green."""
+    return [
+        {"name": name, "taskStatus": 2, "completionStatus": True}
+        for name in sorted(KNOWN_GOOD_SECTIONS)
     ]
 
 
@@ -364,13 +387,12 @@ def test_execute_heals_a_skip_row_whose_recorded_apply_failed(
     assert "nePk=19.NE" in apply_call["url"]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"  # content match
-    assert detail["appliances"][0]["apply"] == (
-        "applied green: all sections completionStatus true")
-    assert detail["applies"] == [
-        {"appliance": "ec01", "nePk": "19.NE", "preconfig_id": 71,
-         "healthy": True,
-         "note": "applied green: all sections completionStatus true"},
-    ]
+    assert "UNVERIFIED" in detail["appliances"][0]["apply"]
+    assert detail["applies"][0]["appliance"] == "ec01"
+    assert detail["applies"][0]["preconfig_id"] == 71
+    assert detail["applies"][0]["healthy"] is True
+    assert "UNVERIFIED" in detail["applies"][0]["note"]
+    assert "readback" in detail["applies"][0]["verification"]
     # ec02's row was healthy -> never re-applied (true idempotence)
 
 
@@ -547,30 +569,30 @@ def test_apply_taskstatus_2_with_no_sections_is_not_healthy(
     assert "NO result sections" in note
 
 
-def test_missing_overlay_section_is_unhealthy_in_both_apply_checks() -> None:
-    ctx = make_ctx()
+def test_green_sections_are_reported_unverified_and_require_readback() -> None:
+    """A structurally green orch response is NOT proof that every expected
+    setting landed: the gate reports it UNVERIFIED and requires the
+    expected-settings readback (verify preconfig-sections + DHCP readback),
+    never a guessed fixed list of section names."""
     row = {
         "id": 71,
         "taskstatus": 2,
         "completionstatus": True,
         "result": [
-            {"name": name, "taskStatus": 2, "completionStatus": True}
-            for name in sorted(
-                preconfig_ztp._required_apply_sections(ctx)
-                - {"Adding appliance to selected overlays"})
+            {"name": "Applying deployment configuration",
+             "taskStatus": 2, "completionStatus": True},
         ],
     }
-
-    assert preconfig_ztp._row_apply_unhealthy(row)
+    assert not preconfig_ztp._row_apply_unhealthy(row)
 
     class StubIO:
         def call(self, *args: Any, **kwargs: Any) -> Any:
             return [row]
 
-    healthy, note = preconfig_ztp._settle_apply(
-        StubIO(), 71, preconfig_ztp._required_apply_sections(ctx))
-    assert not healthy
-    assert "Adding appliance to selected overlays" in note
+    healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
+    assert healthy
+    assert "UNVERIFIED" in note
+    assert "readback" in note
 
 
 def test_empty_result_with_apply_timestamp_is_unhealthy(
@@ -597,8 +619,6 @@ def test_fresh_never_applied_row_without_timestamp_is_healthy() -> None:
 
 
 @pytest.mark.parametrize(("sections", "expected"), [
-    ([{"name": "Applying routes", "taskStatus": 2,
-       "completionStatus": True}], "Applying deployment configuration"),
     (["malformed"], "entry 1"),
     ([{"taskStatus": 2, "completionStatus": True}], "missing name"),
     ([{"name": "Applying deployment configuration", "taskStatus": 1,
@@ -639,23 +659,24 @@ def test_aggregate_completion_must_be_true(completion: Any) -> None:
     assert "completionstatus" in note
 
 
-def test_partial_apply_is_reapplied_and_must_settle_healthy(tmp_path: Path) -> None:
+def test_partial_green_apply_is_accepted_only_as_unverified(tmp_path: Path) -> None:
+    """A structurally valid but thin green section list is not a failure at
+    the preconfig stage, but it is only ever accepted as UNVERIFIED: the
+    expected-settings readback (verify stage) is required to prove it."""
     ctx = make_ctx()
     partial = _green_apply_row(ctx, "ec01", 71, render(ctx))
     partial["result"] = [partial["result"][1]]
     green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
     fake = FakeTransport().add(
         ok(GROUP_TREE), ok([partial, green]), ok(APPROVED),
-        ok({"actionGroupId": "retry"}), ok([partial, green]),
     )
 
     result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
 
-    assert not result.ok
-    assert "Applying deployment configuration" in result.summary
-    assert any("preconfiguration/apply?preconfigId=71&nePk=19.NE" in call["url"]
-               for call in fake.seen)
-    assert fake.outcomes == []
+    assert result.ok
+    assert "UNVERIFIED" in result.summary
+    assert "readback" in result.summary
+    assert not any("preconfiguration/apply" in call["url"] for call in fake.seen)
 
 
 @pytest.mark.parametrize("taskstatus", [1, 2])

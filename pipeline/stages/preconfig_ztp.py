@@ -1039,65 +1039,24 @@ def _staged_yaml(row: Any) -> str | None:
         return None
 
 
-#: Known-good apply shape, captured read-only from the live Orchestrator
-#: (2026-12-16, WAS1 rows 120/121, Orchestrator 9.7.2.2): a healthy row
-#: reads taskstatus 2, completionstatus true and 11-12 result sections,
-#: each taskStatus 2 / completionStatus true.  The 11 section names
-#: present on BOTH healthy peers are the baseline evidence; EC01 carries
-#: one extra ("Add Appliance") for the initial add.  Required always:
-APPLY_CORE_SECTIONS = (
-    "Appliance Info",
-    "Applying Zones, interface labels, Segments and Zone indexes",
-    "Applying license",
-    "Applying deployment configuration",
-    "Rebooting Appliance",
-    "Adding appliance to selected overlays",
-)
-#: ... plus these when the manifest asks for the feature (the known-good
-#: pair exercises all of them; a bare site legitimately omits them):
-APPLY_FEATURE_SECTIONS = {
-    "vrrp": "Applying VRRP",
-    "ids": "Applying IDS/IPS configuration",
-    "templates": "Associate Template",
-    "app_express_groups": "Adding appliance to selected appExpressGroups",
-}
+#: [live read-only capture 2026-12-16, WAS1 rows 120/121, Orch 9.7.2.2]
+#: a green apply row reads taskstatus 2 / completionstatus true with a
+#: non-empty result list of well-formed sections (name, taskStatus 2,
+#: completionStatus true).  The Orchestrator exposes NO expected-section
+#: list for an apply, so this gate deliberately does NOT guess a fixed
+#: list of section names: it only demands a structurally complete green
+#: response, and anything that only the response can claim — that every
+#: expected device setting actually landed — is reported as UNVERIFIED
+#: and must be proven by the readback of expected settings in the
+#: ``verify`` stage (preconfig-sections + DHCP expectation readback,
+#: which compare the stored preconfig against the renderer).
 
 
-def _norm_section(name: Any) -> str:
-    return " ".join(str(name or "").split())
-
-
-def _required_apply_sections(ctx: BuildContext | None) -> set[str]:
-    """Sections a completed apply MUST carry, from the known-good capture.
-
-    Feature sections are required only when the manifest actually stages
-    that feature, so a standalone site without VRRP is not failed for a
-    missing VRRP section.
-    """
-    required = {_norm_section(name) for name in APPLY_CORE_SECTIONS}
-    if ctx is None:
-        return required
-    manifest = ctx.manifest or {}
-    vrrp = (manifest.get("vrrp") or {}).get("instances") or []
-    if any(isinstance(item, dict) and item.get("vip") for item in vrrp):
-        required.add(_norm_section(APPLY_FEATURE_SECTIONS["vrrp"]))
-    if manifest.get("advanced_security_license"):
-        required.add(_norm_section(APPLY_FEATURE_SECTIONS["ids"]))
-    if manifest.get("template_groups"):
-        required.add(_norm_section(APPLY_FEATURE_SECTIONS["templates"]))
-    if manifest.get("app_express_groups"):
-        required.add(_norm_section(
-            APPLY_FEATURE_SECTIONS["app_express_groups"]))
-    return required
-
-
-def _apply_sections_healthy(
-        row: dict[str, Any],
-        required: set[str] | frozenset[str] | None = None
-) -> tuple[bool, str]:
-    """Judge the recorded apply sections and explain any failure."""
-    if required is None:
-        required = {_norm_section(name) for name in APPLY_CORE_SECTIONS}
+def _apply_sections_healthy(row: dict[str, Any]) -> tuple[bool, str]:
+    """Judge the recorded apply sections structurally and explain any
+    failure.  A structurally green response is NOT proof that every
+    expected device setting landed: it is returned as unverified and the
+    readback of expected settings (verify stage) is required to prove it."""
     sections = row.get("result")
     if not isinstance(sections, list) or not sections:
         return False, (
@@ -1125,15 +1084,13 @@ def _apply_sections_healthy(
                 f"incomplete section {name[:120]}: "
                 f"taskStatus={section.get('taskStatus')!r}, "
                 f"completionStatus={section.get('completionStatus')!r}")
-    present = {_norm_section(section["name"]) for section in sections}
-    missing = sorted(set(required) - present)
-    if missing:
-        return False, "missing required apply section(s): " + ", ".join(missing)
-    return True, "applied green: all sections completionStatus true"
+    return True, (
+        "orch-reported green — UNVERIFIED: the orchestrator response "
+        "cannot prove completion; expected-settings readback required "
+        "(verify preconfig-sections + DHCP readback)")
 
 
-def _row_apply_unhealthy(
-        row: Any, required: set[str] | frozenset[str] | None = None) -> bool:
+def _row_apply_unhealthy(row: Any) -> bool:
     """[Live 2026-12-10, ORO1 rows 11/12] True when the row's recorded
     APPLY failed: the orch marks a completed-but-failed apply with
     ``completionstatus: False`` while ``taskstatus`` stays 2 — every
@@ -1166,7 +1123,7 @@ def _row_apply_unhealthy(
         return True
     if row.get("completionstatus") is not True:
         return True
-    return not _apply_sections_healthy(row, required)[0]
+    return not _apply_sections_healthy(row)[0]
 
 
 def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
@@ -1188,8 +1145,7 @@ def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
     return by_host
 
 
-def _settle_apply(io: StageIO, preconfig_id: Any,
-                  required: set[str] | frozenset[str] | None = None
+def _settle_apply(io: StageIO, preconfig_id: Any
                   ) -> tuple[bool, str]:
     """Poll the preconfig row until its APPLY lands, then judge health.
 
@@ -1221,7 +1177,7 @@ def _settle_apply(io: StageIO, preconfig_id: Any,
         return False, (
             f"row {preconfig_id} apply left taskstatus "
             f"{row.get('taskstatus')!r} — not completed")
-    healthy, note = _apply_sections_healthy(row, required)
+    healthy, note = _apply_sections_healthy(row)
     if not healthy and note.startswith("failed section(s)"):
         return False, note
     if row.get("completionstatus") is False:
@@ -1390,6 +1346,13 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "(list-gate)" if stale_yaml is not None else
                 "preconfig with the same name exists (list-gate; row "
                 "carries no configData to diff)")
+            if (stale_yaml is not None and stale.get("result")
+                    and not _row_apply_unhealthy(stale)):
+                entry["apply"] = (
+                    "skipped — recorded apply orch-reported green "
+                    "(UNVERIFIED: the orchestrator response cannot prove "
+                    "completion; expected-settings readback required in "
+                    "verify)")
         else:
             entry["action"] = "created"
         entries.append(entry)
@@ -1467,7 +1430,6 @@ def _execute(ctx: BuildContext, io: StageIO,
     # every section completionStatus true.  Rows on undiscovered boxes
     # wait for discovery's autoApply (the fresh-build path).
     apply_detail: list[dict[str, Any]] = []
-    required_sections = _required_apply_sections(ctx)
     skipped_rows = {
         entry["appliance"]: existing_rows[entry["name"].lower()]
         for entry in entries if entry["action"] == "skipped"
@@ -1477,7 +1439,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         if entry["action"] == "skipped"
         and entry.get("preconfig_id") is None
         and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
-                                 required_sections)
+)
     ]
     if idless_failed:
         names = ", ".join(
@@ -1491,14 +1453,12 @@ def _execute(ctx: BuildContext, io: StageIO,
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
         or (entry.get("content_verified") is True
-            and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
-                                     required_sections))
+            and _row_apply_unhealthy(skipped_rows[entry["appliance"]]))
     ]
     unreadable_failed = [
         entry for entry in entries
         if entry.get("content_verified") is False
-        and _row_apply_unhealthy(skipped_rows[entry["appliance"]],
-                                 required_sections)
+        and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
     if unreadable_failed:
         names = ", ".join(
@@ -1517,8 +1477,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         and entry.get("content_verified") is True
         and entry.get("preconfig_id") is not None
         and not skipped_rows[entry["appliance"]].get("result")
-        and not _row_apply_unhealthy(skipped_rows[entry["appliance"]],
-                                     required_sections)
+        and not _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
     if needs_apply or awaiting_apply:
         approved = _approved_ne_by_hostname(io)
@@ -1535,8 +1494,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # neither re-apply nor prove the config landed
                 recorded = skipped_rows.get(appliance)
                 if (recorded is not None
-                        and _row_apply_unhealthy(recorded,
-                                                 required_sections)):
+                        and _row_apply_unhealthy(recorded)):
                     raise ValueError(
                         f"staged preconfig for {appliance} "
                         f"({entry['name']}) carries an unhealthy or "
@@ -1554,12 +1512,14 @@ def _execute(ctx: BuildContext, io: StageIO,
                 params={"preconfigId": preconfig_id, "nePk": ne_pk},
                 timeout=300.0,
             )
-            healthy, note = _settle_apply(io, preconfig_id,
-                                          required_sections)
+            healthy, note = _settle_apply(io, preconfig_id)
             entry["apply"] = note
             apply_detail.append({
                 "appliance": appliance, "nePk": ne_pk,
                 "preconfig_id": preconfig_id, "healthy": healthy,
+                "verification": ("unverified — orchestrator-reported green; "
+                                 "expected-settings readback required "
+                                 "(verify stage)"),
                 "note": note,
             })
             if not healthy:
@@ -1598,18 +1558,28 @@ def _execute_summary(detail: dict[str, Any]) -> str:
                    if entry["action"] == "replaced")
     skipped = len(entries) - created - replaced
     if replaced and not created:
-        return (f"content refresh: {replaced} preconfig(s) REPLACED "
+        base = (f"content refresh: {replaced} preconfig(s) REPLACED "
                 f"(staged content or autoApply flag differed from the "
                 f"render), {skipped} skipped (list-gate)")
-    if replaced:
-        return (f"execute: {created} preconfig(s) staged, {replaced} "
+    elif replaced:
+        base = (f"execute: {created} preconfig(s) staged, {replaced} "
                 f"REPLACED (content changed), {skipped} skipped "
                 f"(list-gate)")
-    if not created:
+    elif not created:
         if detail["applies"]:
-            return (f"apply recovery: {len(detail['applies'])} preconfig(s) "
+            base = (f"apply recovery: {len(detail['applies'])} preconfig(s) "
                     f"re-applied, {skipped} skipped (list-gate)")
-        return (f"idempotent re-run: {skipped} preconfig(s) already "
-                f"staged (list-gate), 0 POSTs")
-    return (f"execute: {created} preconfig(s) staged by tag, "
-            f"{skipped} skipped (list-gate)")
+        else:
+            base = (f"idempotent re-run: {skipped} preconfig(s) already "
+                    f"staged (list-gate), 0 POSTs")
+    else:
+        base = (f"execute: {created} preconfig(s) staged by tag, "
+                f"{skipped} skipped (list-gate)")
+    unverified = bool(detail["applies"]) or any(
+        "UNVERIFIED" in str(entry.get("apply") or "")
+        for entry in entries)
+    if unverified:
+        base += ("; UNVERIFIED — the orchestrator reports green but "
+                 "cannot prove completion; expected-settings readback "
+                 "required (verify stage)")
+    return base

@@ -215,12 +215,26 @@ def detail_of(tmp_path: Path) -> dict[str, Any]:
 #: the row shape is [U] — dicts with a name key is the pyedgeconnect
 #: reading).  No serial values anywhere: matching is by NAME here and
 #: by TAG in the create form.
+KNOWN_GOOD_SECTIONS = (
+    "Appliance Info",
+    "Applying Zones, interface labels, Segments and Zone indexes",
+    "Applying license",
+    "Applying deployment configuration",
+    "Rebooting Appliance",
+    "Associate Template",
+    "Adding appliance to selected overlays",
+    "Applying VRRP",
+    "Applying IDS/IPS configuration",
+    "Adding appliance to selected appExpressGroups",
+    "Appliance Upgrade",
+)
+
+
 def _canonical_apply_sections() -> list[dict[str, Any]]:
-    """Known-good live apply section shape (WAS1 rows 120/121)."""
+    """Known-good live apply section shape (WAS1 rows 120/121, 2026-12-16)."""
     return [
         {"name": name, "taskStatus": 2, "completionStatus": True}
-        for name in sorted(
-            preconfig_ztp._required_apply_sections(make_ctx()))
+        for name in sorted(KNOWN_GOOD_SECTIONS)
     ]
 
 
