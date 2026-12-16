@@ -209,6 +209,27 @@ def test_trunk_neighbour_role_is_a_suffix(tmp_path: Path, old_names: bool) -> No
     }
 
 
+def test_trunk_neighbour_accepts_override_names_with_role_suffix(tmp_path: Path) -> None:
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    assert eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path)).ok
+    names = {"ec01": "Spring-Taylor-ecv01-primary",
+             "ec02": "Spring-Taylor-ecv02-primary"}
+    plan = ctx.identity_plan()
+    tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
+    for row in plan["nodes"]:
+        for role, new in names.items():
+            if row["new_name"].casefold().endswith(role.replace("ec", "ecv")):
+                for node in tree.getroot().iter("node"):
+                    if node.get("name") == row["new_name"]:
+                        node.set("name", new)
+                row["new_name"] = new
+    write_lab(tree, tmp_path / ctx.lab_filename)
+    ctx.identity_plan = lambda: plan
+    evidence = eve_lab.vex_node_evidence(ctx, tmp_path)
+    assert evidence["trunk_neighbours"] == {
+        "ge-0/0/0": names["ec01"], "ge-0/0/1": names["ec02"]}
+
+
 @pytest.mark.parametrize("symlink", [False, True])
 def test_source_lab_cannot_be_destination(tmp_path: Path, symlink: bool) -> None:
     out = tmp_path / "out"
@@ -405,10 +426,12 @@ class FakeEve:
 
     def __init__(self, *, running: int = 0, exists: bool = True,
                  sha: str | None = None, reap_ok: bool = True,
+                 remote_id: str | None = None,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
         self.running = running
         self.exists = exists
         self.reap_ok = reap_ok
+        self.remote_id = remote_id or make_ctx().identity_plan()["lab_uuid"]
         self.sha = sha
         self.fail = fail or {}
         self.connects: list[tuple[str, str, str]] = []
@@ -449,6 +472,8 @@ class _FakeSession:
             return 0, f"{pids} \n{rest}\n", ""
         if command.startswith("test -f"):
             return (0, "", "") if eve.exists else (1, "", "")
+        if command.startswith("cat "):
+            return 0, f'<lab id="{eve.remote_id}" name="x"/>', ""
         if command.startswith("sha256sum"):
             if eve.sha is not None:
                 digest = eve.sha
@@ -506,6 +531,7 @@ def test_execute_happy_path_exact_sequence(
         "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
         "| grep -v grep | wc -l",
         f"test -f {REMOTE}",
+        f"cat {REMOTE}",
         f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>",
         f"mv {REMOTE}.tmp-<STAMP> {REMOTE}",
         f"chown www-data:www-data {REMOTE}",
@@ -525,19 +551,19 @@ def test_execute_happy_path_exact_sequence(
 
     # ---- ledger: same record shape as the HTTP stages ------------------
     calls = io.calls
-    assert [call["seq"] for call in calls] == list(range(1, 9))
+    assert [call["seq"] for call in calls] == list(range(1, 10))
     assert [call["method"] for call in calls] == [
-        "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SFTP-PUT",
+        "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SFTP-PUT",
         "SSH-EXEC", "SSH-EXEC", "SSH-EXEC", "SSH-EXEC",
     ]
     assert [call["status"] for call in calls] == [
-        "exit 0", "exit 0", "exit 0", "uploaded",
+        "exit 0", "exit 0", "exit 0", "exit 0", "uploaded",
         "exit 0", "exit 0", "exit 0", "exit 0",
     ]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "eve_lab" for call in calls)
     assert all(call["provider"] == "eve" for call in calls)
-    assert no_stamp(calls[2]["path"]) == \
+    assert no_stamp(calls[3]["path"]) == \
         f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>"
 
     # ---- execute-only artifact -----------------------------------------
@@ -678,7 +704,7 @@ def test_execute_readback_mismatch_fails(
     assert local_sha(tmp_path / "out") in result.summary
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
     # every server interaction itself succeeded — the comparison failed
-    assert [call["ok"] for call in io.calls] == [True] * 8
+    assert [call["ok"] for call in io.calls] == [True] * 9
 
 
 def test_execute_readback_unreadable_output_refuses(
@@ -776,9 +802,9 @@ def test_execute_failure_at_call_n_records_prior_interactions(
     assert fake.puts == []            # the upload never happened
     assert fake.closed == 1
     calls = io.calls
-    assert [call["ok"] for call in calls] == [True, True, False]
-    assert calls[2]["status"] == "exit 1"
-    assert calls[2]["error"] == "Read-only file system"
+    assert [call["ok"] for call in calls] == [True, True, True, False]
+    assert calls[3]["status"] == "exit 1"
+    assert calls[3]["error"] == "Read-only file system"
     assert not (tmp_path / "out" / "eve-lab-execute.json").exists()
     assert (tmp_path / "out" / LAB_FILENAME).exists()   # dry-run artifacts
 
@@ -880,11 +906,11 @@ def test_execute_build_happy_path_report(
     # 8 eve ssh interactions + the read-only verify GETs (the ecv
     # check skips: the chunk-9 manifest carries no appliance_macs;
     # -2: the VRRP reads verify no longer makes)
-    assert report["landed_calls"] == 22
+    assert report["landed_calls"] == 23
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 8 + ["verify"] * 14   # incl. the section readbacks
-    assert all(call["method"] == "GET" for call in report["calls"][8:])
+        ["eve_lab"] * 9 + ["verify"] * 14   # incl. the section readbacks
+    assert all(call["method"] == "GET" for call in report["calls"][9:])
     stage = report["stages"][0]
     assert stage["ok"] is True
     assert stage["artifacts"] == [LAB_FILENAME, "identity-map.json",
@@ -896,7 +922,7 @@ def test_execute_build_happy_path_report(
     assert "15 check(s): 13 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.execs) == 7 and len(fake.puts) == 1
+    assert len(fake.execs) == 8 and len(fake.puts) == 1
     # AC8: no EVE host VALUE, no key CONTENT in the report
     report_text = json.dumps(report)
     assert EVE_ENV["EVE_HOST"] not in report_text
@@ -930,11 +956,11 @@ def test_execute_build_failure_skips_later_stages(
     stage = report["stages"][0]
     assert stage["ok"] is False
     assert stage["summary"].startswith("ValueError:")
-    assert report["landed_calls"] == 2
+    assert report["landed_calls"] == 3
     assert report["failed_calls"] == 1
     assert report["stages_skipped"] == STAGES_AFTER_EVE
-    assert [call["seq"] for call in report["calls"]] == [1, 2, 3]
-    assert [call["ok"] for call in report["calls"]] == [True, True, False]
+    assert [call["seq"] for call in report["calls"]] == [1, 2, 3, 4]
+    assert [call["ok"] for call in report["calls"]] == [True, True, True, False]
     report_text = json.dumps(report)
     assert EVE_ENV["EVE_HOST"] not in report_text
 
@@ -1006,7 +1032,6 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert "kill -TERM $P" in reaper and "kill -9 $Q" in reaper
     assert "-e SPR1 -e Spring-Taylor" in reaper
     # upload path unchanged: probe(absent) -> mv -> perms -> sha readback
-    assert f"test -f {REMOTE}" in exec_cmds[4:]
     assert f"mv {REMOTE}.tmp-<STAMP> {REMOTE}" in exec_cmds
     assert f"sha256sum {REMOTE}" in exec_cmds
     assert len(fake.puts) == 1
@@ -1017,15 +1042,29 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert "skipped" not in detail
 
 
-def test_running_legacy_lab_is_not_reaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_lab_without_site_lab_refuses_before_reap_or_upload(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch, tmp_path)
     fake = FakeEve(running=2, exists=False,
                    fail={f"test -f {LABS_DIR}/SPR1.unl": (0, "", "")})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
-    assert result.ok, result.summary
-    assert execute_detail(tmp_path)["skipped"] == "running"
-    assert not any("kill " in cmd for cmd, _, _ in fake.execs)
+    assert result.ok is False
+    assert "remove/archive the legacy lab" in result.summary
+    assert not any("kill " in cmd or cmd.startswith(("mv ", "P=$("))
+                   for cmd, _, _ in fake.execs)
+    assert fake.puts == []
+
+
+def test_other_sites_lab_at_target_refuses_without_backup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(remote_id="00000000-0000-0000-0000-000000000000")
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok is False
+    assert "site-name collision" in result.summary
+    assert not any(cmd.startswith(("cp ", "mv ")) for cmd, _, _ in fake.execs)
     assert fake.puts == []
 
 
@@ -1082,3 +1121,24 @@ def test_ssh_env_shapes() -> None:
     assert eve_lab._ssh_env({"EVE_HOST": " h ", "EVE_SSH_USER": "root",
                              "EVE_SSH_KEY": "/keys/id_ed"}) == \
         ("h", "root", "/keys/id_ed")
+
+
+def test_lab_filename_rule_shared_with_decommission_and_rejects_slash() -> None:
+    from app.decommission import _SAFE_SITE_NAME
+    manifest = spring_manifest()
+    for name in ("O'Brien", "Spring Taylor"):
+        manifest["site"]["name"] = name
+        assert BuildContext.from_manifest(
+            manifest, source_lab=SOURCE_LAB).lab_filename == f"{name}.unl"
+        assert _SAFE_SITE_NAME.fullmatch(name)
+    manifest["site"]["name"] = "../evil/x"
+    with pytest.raises(ValueError, match="unsafe site name"):
+        BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB).lab_filename
+
+
+def test_site_named_like_placeholder_passes_token_guard(tmp_path: Path) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "sitename-west"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary

@@ -551,31 +551,14 @@ def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
     assert eve.lab is None
 
 
-def test_site_name_eve_lab_is_preferred_over_legacy_lab(tmp_path):
-    eve = Eve([])
-    eve.site_lab = {
-        "file": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
-        "lab_uuid": "lab-u",
-        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
-    }
-    eve.lab = {
-        "file": "/opt/unetlab/labs/Lab/TST1.unl",
-        "lab_uuid": "other-lab",
-        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
-    }
-    service, _, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+def test_ambiguous_site_and_legacy_eve_labs_refuse_preview(tmp_path):
+    class AmbiguousEve(Eve):
+        def inspect(self, code, site_name=None):
+            raise ValueError("ambiguous EVE labs: resolve before decommissioning")
 
+    service, _, *_ = make(tmp_path, evidence=ownership(), eve=AmbiguousEve([]))
     preview = service.preview("TST1")
-    assert preview["refusals"] == []
-    assert preview["planes"]["eve"]["lab_file"] == eve.site_lab["file"]
-    assert preview["planes"]["eve"]["lab_uuid"] == "lab-u"
-
-    job = service.start("TST1", "TST1", actor="tester", background=False)
-    service.run(job["job_id"])
-    assert service.view(job["job_id"])["planes"]["eve"]["state"] == "failed"
-    assert eve.removed_file == "/opt/unetlab/labs/Lab/Test-Taylor.unl"
-    assert eve.site_lab is None
-    assert eve.lab["file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert any("ambiguous EVE labs" in str(r) for r in preview["refusals"])
 
 
 def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
@@ -602,6 +585,12 @@ def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
     with pytest.raises(RuntimeError, match="UUID changed"):
         adapter.remove_lab("SPR1", "other", inspected["file"], "Spring Taylor")
     assert site.exists()
+    legacy.write_text('<lab id="expected"/>')
+    with pytest.raises(ValueError, match="ambiguous EVE labs"):
+        adapter.inspect("SPR1", "Spring Taylor")
+    legacy.unlink()
+    (tmp_path / "O'Brien.unl").write_text('<lab id="ob"/>')
+    assert adapter.inspect("SPR1", "O'Brien")["file"] == str(tmp_path / "O'Brien.unl")
     with pytest.raises(ValueError, match="unsafe"):
         adapter.inspect("SPR1", "../Spring Taylor")
     with pytest.raises(ValueError, match="unsafe"):

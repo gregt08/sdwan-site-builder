@@ -61,7 +61,7 @@ STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
 ABSENT_VERIFIED = "absent (verified live)"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
-_SAFE_SITE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.: -]{0,127}")
+from pipeline.ctx import _LAB_NAME as _SAFE_SITE_NAME
 
 
 def utcnow() -> str:
@@ -369,6 +369,14 @@ class SshEveAdapter:
             raise ValueError("unsafe EVE identifier")
         legacy_path = f"{self.LABS}/{code}.unl"
         site_path = f"{self.LABS}/{site_name}.unl" if site_name else legacy_path
+        if site_path != legacy_path:
+            status, _, _ = self.client.exec(
+                f"test -f {shlex.quote(site_path)} && test -f {shlex.quote(legacy_path)}",
+                timeout=30)
+            if status == 0:
+                raise ValueError(
+                    f"ambiguous EVE labs: both {site_path} and {legacy_path} "
+                    "exist; resolve (archive/remove one) before decommissioning")
         command = (
             f"if [ -f {shlex.quote(site_path)} ]; then path={shlex.quote(site_path)}; "
             f"elif [ -f {shlex.quote(legacy_path)} ]; then path={shlex.quote(legacy_path)}; "

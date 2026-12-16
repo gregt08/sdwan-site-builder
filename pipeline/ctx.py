@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
 import uuid
 from app.storage import Snapshot
 from dataclasses import dataclass, field
@@ -49,6 +50,19 @@ LAB_TEMPLATES: dict[str, Path] = {
     "standalone": LAB_TEMPLATES_DIR / "Single Appliance Site.unl",
     "traditional_ha": LAB_TEMPLATES_DIR / "Traditional HA Site.unl",
 }
+
+
+_LAB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.: '-]{0,127}")
+
+
+def validate_lab_name(name: str) -> str:
+    """Single rule for a site name used as an EVE ``<name>.unl`` filename."""
+    if not isinstance(name, str) or not _LAB_NAME.fullmatch(name):
+        raise ValueError(
+            f"unsafe site name {name!r} for an EVE lab filename: only letters, "
+            "digits, spaces, hyphens, underscores, dots, colons and "
+            "apostrophes are allowed (no path separators or control characters)")
+    return name
 
 
 def _ref(name: str) -> Path:
@@ -299,7 +313,7 @@ class BuildContext:
     @property
     def lab_filename(self) -> str:
         """EVE lab artifact name (site name, not the site-code identifier)."""
-        return f"{self.name}.unl"
+        return f"{validate_lab_name(self.name)}.unl"
 
     @property
     def lane(self) -> str:

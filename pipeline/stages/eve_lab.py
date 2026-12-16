@@ -119,6 +119,12 @@ def invalidate_adoption_proof(ctx: BuildContext, out_dir: Path, reason: str) -> 
     return True
 
 
+def _role_matches(name: str, prefix: str, marker: Any, strict: Any) -> bool:
+    if name.startswith(prefix):
+        return bool(marker.fullmatch(name[len(prefix):]))
+    return bool(strict.fullmatch(name))
+
+
 def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
     """Read and validate this generation's vEX identity from its lab file."""
     lab_path = Path(out_dir) / ctx.lab_filename
@@ -174,10 +180,16 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
                       if interface.get("name") == port]
         network_id = str(interfaces[0].get("network_id") or "") \
             if len(interfaces) == 1 else ""
-        marker = re.compile(rf"(?:ecv|ec){appliance[-2:]}$")
+        role = rf"(?:ecv|ec){appliance[-2:]}"
+        prefix = ctx.name.casefold() + "-"
+        # Strip the site prefix first so a site like EC02-West cannot match;
+        # legacy override names (<site>-ecv01-primary) keep a role suffix.
+        marker = re.compile(rf"{role}(?:-[a-z0-9]+)*")
+        strict = re.compile(rf"(?:.*-)?{role}")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
-             if marker.search(str(row.get("new_name") or "").casefold())), None)
+             if _role_matches(str(row.get("new_name") or "").casefold(),
+                              prefix, marker, strict)), None)
         expected_name = str((expected_row or {}).get("new_name") or "")
         neighbours = [candidate.get("name") or "" for candidate in all_nodes
                       if candidate is not node
@@ -300,11 +312,14 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     if not any("LAB-CORE" in (n.get("name") or "") for n in root.iter("network")):
         return StageResult(STAGE, False, [], "LAB-CORE network missing after transform")
 
-    src_tokens = {old for old, _ in tokens if old}
     for element in list(root.iter("node")) + list(root.iter("network")):
         name = element.get("name") or ""
-        for token in src_tokens:
-            if token in name:
+        residue = name
+        for _, replacement in sorted(tokens, key=lambda t: -len(t[1])):
+            if replacement:
+                residue = residue.replace(replacement, "")
+        for token, _ in tokens:
+            if token and token in residue:
                 return StageResult(
                     STAGE, False, [],
                     f"source token {token!r} remains in {name!r}",
@@ -518,6 +533,14 @@ def _reap_orphan_nodes(ctx: Any, exec_fn: Any, scrub: Any) -> dict[str, Any]:
     return detail
 
 
+def _remote_lab_id(xml_text: str) -> str | None:
+    from defusedxml import ElementTree
+    try:
+        return ElementTree.fromstring(xml_text).get("id")
+    except Exception:
+        return None
+
+
 def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     """Live ssh upload for this stage (issue #33 chunk 9).
 
@@ -612,42 +635,50 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         )
         running = _running_count(out)
         orphans: dict[str, Any] | None = None
+        status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
+                          ok_when=lambda code: code in (0, 1))
+        site_exists = status == 0
+        if not site_exists:
+            legacy_path = f"{LABS_DIR}/{ctx.code}.unl"
+            if legacy_path != remote_path:
+                lstatus, _ = _exec(f"test -f {shlex.quote(legacy_path)}",
+                                   ok_when=lambda code: code in (0, 1))
+                if lstatus == 0:
+                    raise ValueError(
+                        f"legacy EVE lab {legacy_path} exists but "
+                        f"{remote_path} does not — refusing to upload (a "
+                        "bootable site-name lab would be missing or "
+                        "duplicated); remove/archive the legacy lab before "
+                        "building the site-name lab")
+        if running and site_exists:
+            return {
+                "code": ctx.code,
+                "dest": remote_path,
+                "skipped": "running",
+                "running_check": {"live_process_lines": running},
+                "reason": (
+                    f"lab {ctx.lab_filename} is RUNNING on the EVE host "
+                    f"({running} live process line(s) reference the "
+                    f"{ctx.code} stem) — upload skipped, a running lab "
+                    "is never overwritten; the Orchestrator/Mist stages "
+                    "expect the lab up"
+                ),
+            }
         if running:
-            # [2026-12-12 live ALP1] The stem grep also catches ORPHANED
-            # node processes left behind when a lab file was DELETED —
-            # ALP1's vEX wrappers were still up 27 h after its .unl was
-            # gone, so the stage declared "RUNNING", skipped the upload,
-            # and the next stage 404'd ("Lab does not exist").  Corroborate
-            # with the FILE: a lab that no longer exists has nothing to
-            # protect, and its strays hold this lab's deterministic taps
-            # and console ports — reap them, then upload normally.
-            status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
-                              ok_when=lambda code: code in (0, 1))
-            if status != 0:
-                legacy_path = f"{LABS_DIR}/{ctx.code}.unl"
-                if legacy_path != remote_path:
-                    status, _ = _exec(f"test -f {shlex.quote(legacy_path)}",
-                                      ok_when=lambda code: code in (0, 1))
-            if status == 0:
-                return {
-                    "code": ctx.code,
-                    "dest": remote_path,
-                    "skipped": "running",
-                    "running_check": {"live_process_lines": running},
-                    "reason": (
-                        f"lab {ctx.lab_filename} is RUNNING on the EVE host "
-                        f"({running} live process line(s) reference the "
-                        f"{ctx.code} stem) — upload skipped, a running lab "
-                        "is never overwritten; the Orchestrator/Mist stages "
-                        "expect the lab up"
-                    ),
-                }
+            # Orphaned node processes of a deleted lab hold its taps and
+            # console ports (ALP1 2026-12-12) — reap, then upload normally.
             orphans = _reap_orphan_nodes(ctx, _exec, scrub)
 
         # 2 ---- backup the existing lab BEFORE any write (AC ordering)
-        status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
-                          ok_when=lambda code: code in (0, 1))
-        if status == 0:
+        if site_exists:
+            _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
+            local_id = parse_lab(local_lab).get("id")
+            remote_id = _remote_lab_id(remote_xml)
+            if not local_id or remote_id != local_id:
+                raise ValueError(
+                    f"site-name collision: {remote_path} belongs to a "
+                    f"different lab (id {remote_id!r}, this build "
+                    f"{local_id!r}) — refusing to back up or overwrite it")
             backup_path = f"{remote_path}.bak-{stamp}"
             _exec(f"cp -p {shlex.quote(remote_path)} "
                   f"{shlex.quote(backup_path)}")
