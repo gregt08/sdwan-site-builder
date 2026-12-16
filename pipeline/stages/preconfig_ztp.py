@@ -1126,6 +1126,34 @@ def _row_apply_unhealthy(row: Any) -> bool:
     return not _apply_sections_healthy(row)[0]
 
 
+def _row_apply_in_flight(row: Any) -> bool:
+    """True when the recorded apply STARTED (taskstatus 1, or apply
+    timestamps present) or its state is UNKNOWN (no taskstatus): the lane
+    must never send a second APPLY for such a row — discovery's own rule
+    is to poll a started row, not re-apply it."""
+    if not isinstance(row, dict):
+        return False
+    task = row.get("taskstatus")
+    if task in (1, "1"):
+        return True
+    if task in (None, "", 0, "0"):
+        # a clean fresh row (no taskstatus/0, no results, no timestamps)
+        # is never-applied; ANY recorded evidence with a non-terminal or
+        # missing status means the state is unknown -> never re-apply
+        started = row.get("starttime") not in (None, 0, "0", "")
+        ended = row.get("endtime") not in (None, 0, "0", "")
+        return bool(row.get("result") or started or ended)
+    return False
+
+
+def _row_apply_reapplicable(row: Any) -> bool:
+    """Re-apply ONLY a definitively finished, unhealthy apply
+    (taskstatus 2).  In-progress or unknown-state rows are polled."""
+    if not isinstance(row, dict):
+        return False
+    return row.get("taskstatus") == 2 and _row_apply_unhealthy(row)
+
+
 def _approved_ne_by_hostname(io: StageIO) -> dict[str, str]:
     """Approved-row nePk lookup by lowercase hostname ([live proven
     shape] GET /appliance/approved rows carry applianceInfo.hostname).
@@ -1446,18 +1474,29 @@ def _execute(ctx: BuildContext, io: StageIO,
             f"{entry['appliance']} ({entry['name']})" for entry in idless_failed)
         raise ValueError(
             f"staged preconfig for {names} has no id and its apply is "
-            "unhealthy or in progress — remove the row in the orchestrator "
-            "so it can be re-staged clean.")
+            "unhealthy or in progress — refusing any write: no second "
+            "APPLY is sent and the row must NOT be deleted while "
+            "unidentified or mid-apply; wait for the apply to settle "
+            "(discovery polls a started row) and inspect it in the "
+            "orchestrator.")
+    in_flight = [
+        entry for entry in entries
+        if entry["action"] == "skipped"
+        and _row_apply_in_flight(skipped_rows[entry["appliance"]])
+    ]
+    in_flight_appliances = {entry["appliance"] for entry in in_flight}
     needs_apply = [
         entry for entry in entries
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
         or (entry.get("content_verified") is True
-            and _row_apply_unhealthy(skipped_rows[entry["appliance"]]))
+            and entry["appliance"] not in in_flight_appliances
+            and _row_apply_reapplicable(skipped_rows[entry["appliance"]]))
     ]
     unreadable_failed = [
         entry for entry in entries
         if entry.get("content_verified") is False
+        and entry["appliance"] not in in_flight_appliances
         and _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
     if unreadable_failed:
@@ -1476,9 +1515,22 @@ def _execute(ctx: BuildContext, io: StageIO,
         if entry["action"] == "skipped"
         and entry.get("content_verified") is True
         and entry.get("preconfig_id") is not None
+        and entry["appliance"] not in in_flight_appliances
         and not skipped_rows[entry["appliance"]].get("result")
         and not _row_apply_unhealthy(skipped_rows[entry["appliance"]])
     ]
+    for entry in in_flight:
+        recorded = skipped_rows.get(entry["appliance"]) or {}
+        entry["apply"] = (
+            "pending — prior apply is still running or its state is "
+            f"unknown (taskstatus {recorded.get('taskstatus')!r}); no "
+            "second APPLY sent — discovery polls a started row; "
+            "UNVERIFIED until expected-settings readback (verify stage) "
+            "proves the settings")
+        entry["verification"] = (
+            "unverified — prior apply in progress or state unknown; no "
+            "second APPLY sent; expected-settings readback required "
+            "(verify stage)")
     if needs_apply or awaiting_apply:
         approved = _approved_ne_by_hostname(io)
         needs_apply.extend(entry for entry in awaiting_apply
@@ -1575,11 +1627,17 @@ def _execute_summary(detail: dict[str, Any]) -> str:
     else:
         base = (f"execute: {created} preconfig(s) staged by tag, "
                 f"{skipped} skipped (list-gate)")
-    unverified = bool(detail["applies"]) or any(
+    pending_rows = sum(
+        1 for entry in entries
+        if "pending" in str(entry.get("apply") or ""))
+    unverified = bool(detail["applies"]) or pending_rows or any(
         "UNVERIFIED" in str(entry.get("apply") or "")
         for entry in entries)
     if unverified:
-        base += ("; UNVERIFIED — the orchestrator reports green but "
-                 "cannot prove completion; expected-settings readback "
-                 "required (verify stage)")
+        extra = (f"{pending_rows} row(s) pending — prior apply in "
+                 "progress or state unknown; no second APPLY sent; "
+                 if pending_rows else "")
+        base += ("; " + extra + "UNVERIFIED — the orchestrator cannot "
+                 "prove completion; expected-settings readback required "
+                 "(verify stage)")
     return base

@@ -501,6 +501,7 @@ def test_undecodable_skipped_row_with_failed_apply_is_not_reapplied(
     whose YAML cannot be read is never pushed, even after a failed apply."""
     ctx = make_ctx()
     ec01 = staged_row(ctx, "ec01", 71, None)
+    ec01["taskstatus"] = 2
     ec01["result"] = [{"completionStatus": False}]
     ec01["completionstatus"] = False
     ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
@@ -539,17 +540,22 @@ def test_an_interrupted_apply_never_reports_healthy(
     never["taskstatus"] = 0
     assert preconfig_ztp._row_apply_unhealthy(never) is False
 
-    # end to end: box already discovered, EC01's row mid-apply -> the
-    # stage re-applies and, the row never reaching a green completion,
-    # FAILS loudly instead of reporting healthy
+    # end to end: box already discovered, EC01's row mid-apply -> NO
+    # second APPLY is sent (discovery polls a started row); the row stays
+    # pending / UNVERIFIED and never reports healthy
     green02 = _green_apply_row(ctx, "ec02", 72, fresh02)
     fake = FakeTransport().add(
         ok(GROUP_TREE), ok([partial, green02]), ok(APPROVED),
-        ok({"actionGroupId": "resume"}), ok([partial, green02]),
     )
     result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
-    assert result.ok is False
-    assert "did not reach taskstatus 2" in result.summary or "UNHEALTHY" in result.summary
+    assert result.ok is True
+    assert "UNVERIFIED" in result.summary
+    assert "pending" in result.summary
+    assert not any("preconfiguration/apply" in call["url"]
+                   for call in fake.seen)
+    detail = detail_of(tmp_path)
+    assert "pending" in detail["appliances"][0]["apply"]
+    assert detail["appliances"][0]["verification"].startswith("unverified")
 
 
 def test_apply_taskstatus_2_with_no_sections_is_not_healthy(
@@ -679,7 +685,7 @@ def test_partial_green_apply_is_accepted_only_as_unverified(tmp_path: Path) -> N
     assert not any("preconfiguration/apply" in call["url"] for call in fake.seen)
 
 
-@pytest.mark.parametrize("taskstatus", [1, 2])
+@pytest.mark.parametrize("taskstatus", [2])
 def test_unhealthy_empty_apply_is_retried_only_once(
         tmp_path: Path, taskstatus: int) -> None:
     ctx = make_ctx()
@@ -715,7 +721,8 @@ def test_idless_in_progress_skip_fails_loudly(
 
     assert not result.ok
     assert "ec01" in result.summary and ctx.hostnames["ec01"] in result.summary
-    assert "no id" in result.summary and "remove the row" in result.summary
+    assert "no id" in result.summary and "must NOT be deleted" in result.summary
+    assert "remove the row" not in result.summary
     assert fake.outcomes == []
 
 
@@ -761,8 +768,10 @@ def test_unhealthy_recorded_apply_on_unapproved_appliance_fails_loudly(
         call["url"] for call in fake.seen)
 
 
-def test_started_empty_apply_on_unapproved_appliance_fails_loudly(
+def test_started_empty_apply_on_unapproved_appliance_stays_pending(
         tmp_path: Path) -> None:
+    """A started/unfinished row is never re-applied and never advises a
+    delete: it stays pending / UNVERIFIED with no APPLY sent."""
     ctx = make_ctx()
     ec01 = staged_row(ctx, "ec01", 71, render(ctx))
     ec01.update(taskstatus=0, result=[], starttime="1797390000000")
@@ -771,8 +780,58 @@ def test_started_empty_apply_on_unapproved_appliance_fails_loudly(
 
     result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
 
-    assert not result.ok
-    assert "not in the approved list" in result.summary
-    assert "incomplete recorded apply" in result.summary
+    assert result.ok
+    assert "UNVERIFIED" in result.summary and "pending" in result.summary
+    assert "remove the row" not in result.summary
     assert "preconfiguration/apply" not in " ".join(
         call["url"] for call in fake.seen)
+    detail = detail_of(tmp_path)
+    assert "pending" in detail["appliances"][0]["apply"]
+
+
+def test_in_progress_row_with_known_id_sends_no_second_apply(
+        tmp_path: Path) -> None:
+    """Discovery polls a started row; the preconfig lane must not send a
+    second APPLY for an identical staged row whose prior apply is still
+    running (taskstatus 1) — it stays pending / UNVERIFIED."""
+    ctx = make_ctx()
+    row = staged_row(ctx, "ec01", 71, render(ctx))
+    row["taskstatus"] = 1
+    row["starttime"] = "1797390000000"
+    row["result"] = [{"name": "Applying routes", "taskStatus": 2,
+                      "completionStatus": True}]
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([row, green]), ok(APPROVED))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok
+    assert "UNVERIFIED" in result.summary and "pending" in result.summary
+    assert not any("preconfiguration/apply" in call["url"]
+                   for call in fake.seen)
+    detail = detail_of(tmp_path)
+    assert "pending" in detail["appliances"][0]["apply"]
+    assert detail["applies"] == []
+
+
+def test_unknown_state_row_with_known_id_sends_no_second_apply(
+        tmp_path: Path) -> None:
+    """A populated row with NO taskstatus is an unknown state, not proof
+    of anything: never healthy, and never a second APPLY — pending /
+    UNVERIFIED only."""
+    ctx = make_ctx()
+    row = staged_row(ctx, "ec01", 71, render(ctx))
+    row["result"] = [{"name": "Applying deployment configuration",
+                      "taskStatus": 2, "completionStatus": True}]
+    green = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([row, green]), ok(APPROVED))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok
+    assert "UNVERIFIED" in result.summary and "pending" in result.summary
+    assert not any("preconfiguration/apply" in call["url"]
+                   for call in fake.seen)
+    detail = detail_of(tmp_path)
+    assert "pending" in detail["appliances"][0]["apply"]
+    assert detail["applies"] == []
