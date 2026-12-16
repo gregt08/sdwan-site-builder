@@ -165,6 +165,17 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
         )
     trunk_neighbours: dict[str, str] = {}
     all_nodes = list(root.iter("node"))
+    if ctx.deployment_type == "standalone":
+        unexpected_ec02 = next(
+            (candidate for candidate in all_nodes
+             if is_ec02_node_name(candidate.get("name") or "")),
+            None,
+        )
+        if unexpected_ec02 is not None:
+            raise ValueError(
+                "standalone lab contains unexpected EC02 node "
+                f"{(unexpected_ec02.get('name') or '')!r}"
+            )
     for port, appliance in (("ge-0/0/0", "ec01"), ("ge-0/0/1", "ec02")):
         if appliance not in ctx.appliances:
             continue

@@ -385,6 +385,20 @@ def test_standalone_lab_omits_ec02_but_preserves_topology(tmp_path: Path) -> Non
     assert set(eve_lab.vex_node_evidence(ctx, tmp_path)["trunk_neighbours"]) == {"ge-0/0/0"}
 
 
+def test_standalone_evidence_rejects_lab_containing_ec02(tmp_path: Path) -> None:
+    ha_ctx = make_ctx()
+    result = eve_lab.run(ha_ctx, StageIO(dry_run=True, out_dir=tmp_path))
+    assert result.ok, result.summary
+
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    standalone_ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+
+    with pytest.raises(ValueError, match="unexpected EC02"):
+        eve_lab.vex_node_evidence(standalone_ctx, tmp_path)
+
+
 @pytest.mark.parametrize("deployment_type", ["edge_ha", "traditional_ha"])
 def test_ha_lab_retains_both_ecs_and_trunks(tmp_path: Path, deployment_type: str) -> None:
     manifest = spring_manifest()
@@ -425,6 +439,25 @@ def test_standalone_omits_ec02_by_name_not_id_and_ignores_its_collisions(
     assert result.ok, result.summary
     assert all(node.get("id") != "42" for node in parse_lab(out / f"{ctx.code}.unl").iter("node"))
     assert all(row["id"] != "42" for row in ctx.identity_plan()["nodes"])
+
+
+def test_standalone_retains_ec02_text_in_non_ec02_node_name(tmp_path: Path) -> None:
+    tree = ElementTree(parse_lab(SOURCE_LAB))
+    ec02 = next(node for node in tree.getroot().iter("node")
+                if "ecv02" in (node.get("name") or "").casefold())
+    ec02.set("name", "EC02-Lab-ECV01")
+    source = tmp_path / "source.unl"
+    write_lab(tree, source)
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    ctx = BuildContext.from_manifest(manifest, source_lab=source)
+
+    assert any(row["id"] == ec02.get("id") for row in ctx.identity_plan()["nodes"])
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert any(node.get("id") == ec02.get("id")
+               for node in parse_lab(tmp_path / "out" / f"{ctx.code}.unl").iter("node"))
 
 
 def test_standalone_still_rejects_unexpected_nodes(

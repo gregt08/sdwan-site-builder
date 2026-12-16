@@ -41,7 +41,7 @@ Appliance = Literal["ec01", "ec02"]
 
 def is_ec02_node_name(name: str) -> bool:
     """Recognize the EC02 role in an EVE node name."""
-    return bool(re.search(r"(?:^|[^a-z0-9])ecv?02(?:$|[^a-z0-9])", name, re.IGNORECASE))
+    return bool(re.search(r"(?:^|[^a-z0-9])ecv?02$", name, re.IGNORECASE))
 
 
 #: Reference material shipped with the proven builds. Scratch (the live
