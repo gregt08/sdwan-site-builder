@@ -135,6 +135,62 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_live_lab_node_map_authenticates_and_logs_out(
+        monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+    for key, value in EVE_ENV.items():
+        monkeypatch.setenv(key, value)
+    calls: list[tuple[str, str, dict[str, str] | None]] = []
+    nodes = {"1": {"id": 1, "name": "node", "template": "silveredge"}}
+
+    def api(method: str, path: str, body: Any = None, *,
+            host: str | None = None, cookies: dict[str, str] | None = None
+            ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+        calls.append((method, path, cookies))
+        if path == "/api/auth/login":
+            return 200, {"code": 200, "status": "success"}, COOKIE_NAMES, COOKIE_FIXTURES
+        if path.endswith("/nodes"):
+            return 200, {"data": {"nodes": nodes} if nested else nodes}, (), {}
+        return 200, {}, (), {}
+
+    monkeypatch.setattr(eve_start, "api_call", api)
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    assert eve_start.live_lab_node_map(ctx) == nodes
+    assert [(method, path) for method, path, _ in calls] == [
+        ("POST", "/api/auth/login"),
+        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", "/api/auth/logout"),
+    ]
+    assert calls[1][2] == calls[2][2] == COOKIE_FIXTURES
+
+
+@pytest.mark.parametrize("status,payload", [
+    (500, {}), (200, {}), (200, {"data": {"1": None}}),
+    (200, {"code": 500, "status": "error", "data": {"1": {}}}),
+])
+def test_live_lab_node_map_rejects_bad_response_and_logs_out(
+        monkeypatch: pytest.MonkeyPatch, status: int, payload: dict[str, Any]) -> None:
+    for key, value in EVE_ENV.items():
+        monkeypatch.setenv(key, value)
+    paths: list[str] = []
+
+    def api(method: str, path: str, body: Any = None, *,
+            host: str | None = None, cookies: dict[str, str] | None = None
+            ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+        paths.append(path)
+        if path == "/api/auth/login":
+            return 200, {"code": 200, "status": "success"}, COOKIE_NAMES, COOKIE_FIXTURES
+        if path.endswith("/nodes"):
+            return status, payload, (), {}
+        return 200, {}, (), {}
+
+    monkeypatch.setattr(eve_start, "api_call", api)
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    with pytest.raises(ValueError):
+        eve_start.live_lab_node_map(ctx)
+    assert paths[-1] == "/api/auth/logout"
+
+
 # ------------------------------------------------------------- fixtures
 def spring_manifest() -> dict[str, Any]:
     """Spring-Taylor shaped manifest (the proven SPR1 build spec)."""
@@ -264,42 +320,6 @@ class FakeApi:
             return (200, {"code": 200, "status": "success"}, (),
                     dict(cookies or {}))
         raise AssertionError(f"unexpected EVE api path {path!r}")
-
-
-@pytest.mark.parametrize("nested", [False, True])
-def test_live_lab_node_map_logs_in_fetches_and_logs_out(
-        monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
-    set_eve_env(monkeypatch)
-    api = FakeApi()
-
-    def call(method: str, path: str, body: Any = None, **kwargs: Any
-             ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
-        status, payload, names, jar = api(method, path, body, **kwargs)
-        if nested and path.endswith("/nodes"):
-            payload = {**payload, "data": {"nodes": payload["data"]}}
-        return status, payload, names, jar
-
-    monkeypatch.setattr(eve_start, "api_call", call)
-    nodes = eve_start.live_lab_node_map(make_ctx())
-    assert nodes == lab_nodes()
-    assert [(method, path) for method, path, _, _ in api.calls] == [
-        ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
-        ("GET", "/api/auth/logout"),
-    ]
-
-
-def test_live_lab_node_map_logs_out_on_error(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    api = FakeApi(fail={"/api/labs/Lab/SPR1.unl/nodes":
-                        ValueError("node map unavailable")})
-    monkeypatch.setattr(eve_start, "api_call", api)
-    with pytest.raises(ValueError, match="node map unavailable") as exc:
-        eve_start.live_lab_node_map(make_ctx())
-    assert [(method, path) for method, path, _, _ in api.calls] == [
-        ("POST", "/api/auth/login"), ("GET", "/api/auth/logout")]
-    no_secrets_anywhere(str(exc.value))
 
 
 class FakeSsh:

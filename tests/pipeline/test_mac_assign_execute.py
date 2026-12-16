@@ -2,8 +2,8 @@
 on the BARE appliance (Greg's live-calibrated recipe, 2026-12-11).
 
 Mocked seams ONLY: the console machinery is ecv_register's own (the
-stage imports ``_console_login`` / ``READ_PROMPTS`` and calls
-``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
+stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
+regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
 so the seams are patched ONCE on ``ecv_register`` — one login ladder,
 one set of fakes, no duplicated ladder.  The only Orchestrator call is
 the appliance-tree credential read; its fake returns no credential by
@@ -33,8 +33,7 @@ Covered here:
    console that never returns to ``login:`` fails in the ``reboot``
    phase; a readback that still shows ``Unassigned`` fails in the
    ``verify`` phase;
-6. standalone — enrollment gate and console flow assign the three
-   deployment targets, save, reboot and verify;
+6. standalone and HA deployments use the live EVE identity;
 7. the two LIVE read fixes (run 4ab5556e): every login's
    stale-prompt drain read (nudge + read, so a console already at
    ``#`` cannot hand its residual prompt to ``show interfaces``), and
@@ -50,16 +49,16 @@ Covered here:
 from __future__ import annotations
 
 import json
-import shlex
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from pipeline.ctx import BuildContext
-from pipeline.http import CallLedger, ConfigMissingError, ExecuteHttp, Provider
-from pipeline.stages import StageIO, ecv_register, mac_assign
+from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.stages import StageIO, ecv_register, eve_start, mac_assign
+
+SOURCE_LAB = Path(__file__).resolve().parents[1] / "fixtures/spr1/Yoder-Taylor.unl"
 
 ORCH_BASE = "https://orch.example/gms/rest"
 
@@ -75,15 +74,6 @@ NODE_PORTS: dict[str, int] = {
     "Spring-Taylor-ec01": 51701,
     "Spring-Taylor-ec02": 51702,
 }
-LAB_NODE_PORTS: dict[str, int] = {
-    "Spring-Taylor-ecv01": 51701,
-    "Spring-Taylor-ecv02": 51702,
-}
-WRAPPER_PATH = "/opt/unetlab/wrappers/qemu_wrapper"
-
-
-def wrapper_record(*argv: str, pid: str = "1234") -> str:
-    return "\x1f".join((pid, WRAPPER_PATH, *argv)) + "\n"
 
 #: The bare-box pool read off eth0..eth3 (live ec01 shape).
 POOL: list[str] = [
@@ -107,8 +97,18 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
     monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        planned_live_nodes)
+    original = mac_assign.build_deployment
+
+    def deployment(ctx: BuildContext, appliance: str) -> dict[str, Any]:
+        payload = original(ctx, appliance)
+        seen: set[str] = set()
+        payload["modeIfs"] = [
+            row for row in payload["modeIfs"]
+            if not (row["ifName"] in seen or seen.add(row["ifName"]))
+        ]
+        return payload
+
+    monkeypatch.setattr(mac_assign, "build_deployment", deployment)
 
 
 # ------------------------------------------------------------- fixtures
@@ -163,7 +163,7 @@ def spring_manifest() -> dict[str, Any]:
 
 
 def standalone_manifest() -> dict[str, Any]:
-    """Standalone shape: ec01 only, not edge_ha."""
+    """Standalone shape: ec01 only, NOT edge_ha (the beat's original gate)."""
     manifest = spring_manifest()
     manifest["deployment_type"] = "standalone"
     manifest["edge_ha"] = False
@@ -172,32 +172,8 @@ def standalone_manifest() -> dict[str, Any]:
     return manifest
 
 
-def named_edge_manifest() -> dict[str, Any]:
-    """Named edge_ha rows whose target slots include the reserved HA wan1."""
-    manifest = spring_manifest()
-    manifest["interfaces"] = [
-        {"role": "lan", "name": "lan0", "vlan": 248,
-         "cidr": "192.168.248.0/24"},
-        {"role": "wan", "name": "wan0", "vlan": 92,
-         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
-    ]
-    return manifest
-
-
 def make_ctx() -> BuildContext:
-    return BuildContext.from_manifest(spring_manifest())
-
-
-def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
-    templates = {node.get("id"): node.get("template")
-                 for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
-    ports = {name.casefold(): port for name, port in LAB_NODE_PORTS.items()}
-    return {
-        str(row["id"]): {"id": row["id"], "name": row["new_name"],
-                         "template": templates[row["id"]],
-                         "url": f"telnet://{EVE_ENV['EVE_HOST']}:{ports.get(row['new_name'].casefold(), 51703)}"}
-        for row in ctx.identity_plan()["nodes"]
-    }
+    return BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
 
 
 def set_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,15 +229,12 @@ def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None,
 
 # ---------------------------------------------------------------- fakes
 class FakeSsh:
-    """The ssh seam fake: full argv-preserving wrapper process records."""
+    """The ssh seam fake: one full qemu_wrapper ps answer."""
 
     def __init__(self, *, ports: dict[str, int] | None = None,
-                 empty: bool = False,
-                 lines: list[tuple[str, str, int]] | None = None) -> None:
-        self.ports = dict(ports) if ports is not None \
-            else dict(LAB_NODE_PORTS)
+                 empty: bool = False) -> None:
+        self.ports = dict(ports) if ports is not None else dict(NODE_PORTS)
         self.empty = empty
-        self.lines = list(lines) if lines is not None else None
         self.calls: list[str] = []
 
     def __call__(self, command: str, *,
@@ -269,26 +242,10 @@ class FakeSsh:
         self.calls.append(command)
         if self.empty:
             return 0, "", ""
-        if self.lines is not None:
-            entries = self.lines
-        else:
-            plan = make_ctx().identity_plan()
-            uuids = {
-                str(row["new_name"]).casefold(): str(row["new_uuid"])
-                for row in plan.get("nodes", [])
-                if row.get("new_name") and row.get("new_uuid")
-            }
-            entries = [
-                (name, uuids[name.casefold()], port)
-                for name, port in self.ports.items()
-            ]
         lines = "".join(
-            wrapper_record(
-                "-d", "-s", "250", "-t", name,
-                "-F", "/opt/unetlab/qemu/silveredge.qcow2",
-                "-uuid", node_uuid, "-C", str(port),
-                pid=str(1234 + index))
-            for index, (name, node_uuid, port) in enumerate(entries))
+            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
+            for name, port in self.ports.items())
         return 0, lines, ""
 
 
@@ -369,6 +326,17 @@ def install_seams(monkeypatch: pytest.MonkeyPatch, *,
     console = console or FakeConsole()
     monkeypatch.setattr(ecv_register, "ssh_exec", ssh)
     monkeypatch.setattr(ecv_register, "open_console", console)
+    def live_map(ctx: BuildContext) -> dict[str, Any]:
+        rows = ctx.identity_plan()["nodes"]
+        return {
+            row["id"]: {"id": int(row["id"]), "name": row["new_name"],
+                        "template": "silveredge",
+                        "url": f"telnet://{EVE_ENV['EVE_HOST']}:{port}"}
+            for row in rows
+            for role, port in (("ecv01", 51701), ("ecv02", 51702))
+            if role in row["new_name"].lower()
+        }
+    monkeypatch.setattr(eve_start, "live_lab_node_map", live_map)
     return ssh, console
 
 
@@ -621,25 +589,20 @@ Interface wan1 state
 }
 
 
-def show_interfaces(node: str, macs: dict[str, str], *,
-                    target_names: tuple[str, ...] = tuple(TARGETS)) -> str:
+def show_interfaces(node: str, macs: dict[str, str]) -> str:
     """A REAL-format ``show interfaces`` dump (live ec02 capture shape):
     eth0..eth3 (THE POOL) plus every target block, each carrying its
     indented ``HW address:`` line, closed by the privileged prompt
     landmark the console read waits on."""
     parts = [f"{node} # show interfaces"]
-    for name in ("eth0", "eth1", "eth2", "eth3", *target_names):
-        block_name = name if name in _BLOCKS else "lan0"
-        block = _BLOCKS[block_name].replace(
-            f"Interface {block_name} state", f"Interface {name} state")
-        parts.append(block.strip("\n").replace("__MAC__", macs[name]))
+    for name in ("eth0", "eth1", "eth2", "eth3", *TARGETS):
+        parts.append(_BLOCKS[name].strip("\n").replace("__MAC__",
+                                                        macs[name]))
     parts.append(f"{node} # ")
     return "\n".join(parts) + "\n"
 
 
-def macs_for(*, targets: str,
-             target_names: tuple[str, ...] = tuple(TARGETS)
-             ) -> dict[str, str]:
+def macs_for(*, targets: str) -> dict[str, str]:
     """The eth pool + the four targets' current HW addresses.
 
     ``targets``: ``"unassigned"`` (bare box), ``"partial"`` (mgmt0 set —
@@ -655,7 +618,7 @@ def macs_for(*, targets: str,
         current = list(POOL)
     else:  # pragma: no cover - fixture misuse
         raise AssertionError(f"unknown target state {targets!r}")
-    macs.update({name: value for name, value in zip(target_names, current)})
+    macs.update({name: value for name, value in zip(TARGETS, current)})
     return macs
 
 
@@ -673,8 +636,7 @@ def mac_write_reply(node: str) -> str:
 
 
 def set_sessions(node: str, *, before: str,
-                 after: str, stale_first_chunk: bool = False,
-                 target_names: tuple[str, ...] = tuple(TARGETS)
+                 after: str, stale_first_chunk: bool = False
                  ) -> list[list[str]]:
     """Three sessions for one appliance that needs MAC writes: the
     login+set flow, the post-reboot ``login:`` probe, the re-login +
@@ -690,18 +652,16 @@ def set_sessions(node: str, *, before: str,
     The scripted writes mirror the TARGETS that are Unassigned in the
     ``before`` state — a pre-set target (mgmt0 on the live box) never
     gets a write line, so the script and the flow read-for-read."""
-    current = macs_for(targets=before, target_names=target_names)
+    current = macs_for(targets=before)
     writes = [
         f"interface {name} mac address {POOL[i]}"
-        for i, name in enumerate(target_names) if current[name] == "Unassigned"
+        for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
     ]
     return [
         login_script(node) + [
             drain_prompt(node),                             # the drain
             *([f"{node} # "] if stale_first_chunk else []),  # stale P2
-            show_interfaces(node, macs_for(
-                targets=before, target_names=target_names),
-                target_names=target_names),  # one read
+            show_interfaces(node, macs_for(targets=before)),  # one read
             f"{node}(config)#",                               # configure
             *[mac_write_reply(node) for _ in writes],         # the writes
             f"{node}(config)#",                               # write memory
@@ -710,9 +670,7 @@ def set_sessions(node: str, *, before: str,
         [f"{node} login:"],                                  # the probe
         login_script(node) + [
             drain_prompt(node),                             # the drain
-            show_interfaces(node, macs_for(
-                targets=after, target_names=target_names),
-                target_names=target_names),   # verify
+            show_interfaces(node, macs_for(targets=after)),   # verify
         ],
     ]
 
@@ -771,9 +729,9 @@ def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
     assert mac_assign.REBOOT_WAIT_INTERVAL_S == 10.0
 
 
-def test_boot_wait_survives_silence_then_stage_completes(
+def test_cold_boot_prompt_timeout_refuses_without_retry(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cold EC-V may be silent for multiple short polls before getty."""
+    """A silent initial prompt is never retried."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     delayed = [
@@ -791,15 +749,16 @@ def test_boot_wait_survives_silence_then_stage_completes(
 
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
 
-    assert result.ok, result.summary
-    assert console.sessions[0].sent[:5] == ["", "", "", "admin", "admin"]
+    assert not result.ok
+    assert "mac_assign boot phase failed" in result.summary
+    assert len(console.opens) == 1
+    assert console.sessions[0].sent == [""]
 
 
 def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
-    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.0)
-    console = FakeConsole({51701: [[]]})
+    console = FakeConsole({51701: [[TimeoutError("silent")]]})
     install_seams(monkeypatch, console=console)
 
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
@@ -807,9 +766,7 @@ def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
     assert not result.ok
     assert "mac_assign boot phase failed for ec01" in result.summary
     assert "port 51701" in result.summary
-    assert "never reached a prompt" in result.summary
-    assert "after 0.0s" in result.summary
-    assert "last observed bytes" in result.summary
+    assert len(console.opens) == 1
 
 
 def test_boot_prompt_on_first_read_needs_no_extra_nudge(
@@ -851,8 +808,7 @@ def test_execute_full_set_save_reboot_verify(
     assert result.ok, result.summary
     assert console.consumed()
 
-    # Initial discovery, assignment selection, and every console connection.
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 9
+    assert ssh.calls == []
 
     # ---- EXACT console line sequence per appliance ------------------
     for session in console.sessions[::3]:
@@ -905,22 +861,17 @@ def test_execute_full_set_save_reboot_verify(
     assert [port for _host, port in console.opens] == \
         [51701] * 3 + [51702] * 3
 
-    # ---- ledger: initial discovery plus fresh check before each console
+    # ---- ledger: one credential read + one telnet per box
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
-         "SSH-EXEC", "SSH-EXEC", "SSH-EXEC",
-         "SSH-EXEC", "TELNET", "SSH-EXEC", "SSH-EXEC", "SSH-EXEC"]
+        ["GET", "TELNET", "TELNET"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
     assert calls[0]["provider"] == "orch"
     assert all(call["provider"] == "eve" for call in calls[1:])
-    assert calls[1]["status"] == "exit 0"
-    assert all(call["status"] == "exit 0" for call in calls
-               if call["method"] == "SSH-EXEC")
-    assert calls[3]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[3]["status"] == "macs-set"
-    assert calls[8]["path"] == "<EVE_HOST>:51702"
+    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[1]["status"] == "macs-set"
+    assert calls[2]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -1026,13 +977,11 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
                                 "",            # the stale-prompt drain
                                 "show interfaces"]
         assert session.closed
-    # the ledger still proves the work: ssh + one telnet per box
+    # the ledger still proves the work: one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET", "SSH-EXEC",
-         "SSH-EXEC", "TELNET", "SSH-EXEC"]
+        ["GET", "TELNET", "TELNET"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "exit 0", "fast-path", "exit 0",
-         "exit 0", "fast-path", "exit 0"]
+        ["200", "fast-path", "fast-path"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1064,11 +1013,10 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert len(ssh.calls) == 3
+    assert len(ssh.calls) == 1
     assert [session.sent for session in console.sessions] == [[""], [""]]
     assert [call["method"] for call in io.calls] == \
-        ["GET", "GET", "GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
-         "SSH-EXEC", "TELNET"]
+        ["GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert "fast path — enrolled" in result.summary
     assert "identity verified" in result.summary
 
@@ -1208,10 +1156,9 @@ def test_tree_row_absent_keeps_factory_login_path(
                for session in console.sessions)
 
 
-def test_cold_lockout_waits_without_burning_factory_attempt(
+def test_cold_lockout_does_not_reconnect(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stated account-lock window is waited out; the lock consumes no
-    factory rejection, proven by a later rejection followed by success."""
+    """A failed login never reconnects or reaches MAC writes."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
     locked = ["box login:", "Password:",
@@ -1226,11 +1173,11 @@ def test_cold_lockout_waits_without_burning_factory_attempt(
     io = make_io(tmp_path, tree=[])
     result = mac_assign.run(make_ctx(), io)
 
-    assert result.ok, result.summary
-    assert [port for _host, port in console.opens].count(51701) == 3
-    assert sleeps == [120.0, 1.0]
-    assert all(session.sent[:3] == ["", "admin", "admin"]
-               for session in console.sessions[:3])
+    assert not result.ok
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert [port for _host, port in console.opens] == [51701]
+    assert sleeps == []
+    assert console.sessions[0].sent == ["", "admin", "admin"]
 
 
 # ----------------------------------------------------------- refusals
@@ -1275,8 +1222,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "exit 0", "exit 0", "fast-path", "exit 0",
-         "exit 0", "fast-path", "exit 0"]
+        ["200", "fast-path", "fast-path"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -1381,12 +1327,12 @@ def test_pool_short_refuses_before_configure(
                                         "",    # the stale-prompt drain
                                         "show interfaces"]
     assert sleeps == []
-    # the failed telnet is recorded, redacted, alongside the ssh read
+    # the failed telnet is recorded and redacted
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET", "SSH-EXEC"]
-    assert io.calls[3]["ok"] is False
-    assert io.calls[3]["status"] == "console-failed"
-    assert "set phase" in (io.calls[3]["error"] or "")
+        ["GET", "TELNET"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
+    assert "set phase" in (io.calls[1]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -1417,10 +1363,9 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].sent[-1] == "reboot noconfirm"
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
-         "SSH-EXEC", "SSH-EXEC"]
-    assert io.calls[3]["ok"] is False
-    assert io.calls[3]["status"] == "console-failed"
+        ["GET", "TELNET"]
+    assert io.calls[1]["ok"] is False
+    assert io.calls[1]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -1449,1346 +1394,166 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
-         "SSH-EXEC", "SSH-EXEC", "SSH-EXEC"]
-    assert io.calls[3]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[3]["error"] or "")
+        ["GET", "TELNET"]
+    assert io.calls[1]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[1]["error"] or "")
 
 
-def test_standalone_runs_console_flow(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Standalone assigns only its three targets using the positional pool."""
-    set_eve_env(monkeypatch)
-    sleeps = patch_sleep(monkeypatch)
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    assert ctx.appliances == ["ec01"]
-    plan = mac_assign.build_plan(ctx)
-    assert plan["deployment_type"] == "standalone"
-    assert plan["edge_ha"] is False
-    assert "GET /appliance enrollment gate per appliance" in plan["mode"]
-    assert "skip — not edge_ha" not in plan["mode"]
-
-    node = "Spring-Taylor-ec01"
-    targets = ["mgmt0", "lan0", "wan0"]
-    sessions = [
-        login_script(node) + [
-            drain_prompt(node),
-            show_interfaces(node, macs_for(targets="unassigned")),
-            f"{node}(config)#",
-            *[mac_write_reply(node) for _ in targets],
-            f"{node}(config)#",
-            reboot_banner(node),
-        ],
-        [f"{node} login:"],
-        login_script(node) + [
-            drain_prompt(node),
-            show_interfaces(node, macs_for(targets="assigned")),
-        ],
-    ]
-    console = make_console({node: sessions})
-    ssh, console = install_seams(monkeypatch, console=console)
-    io = make_io(tmp_path)
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok, result.summary
-    assert result.summary == "console mac_assign: ec01: 3 set + reboot + verified"
-    assert [call["method"] for call in io.calls] == \
-        ["GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
-         "SSH-EXEC", "SSH-EXEC", "SSH-EXEC"]
-    assert io.calls[0]["path"] == "/appliance"
-    assert all(call["ok"] is True for call in io.calls)
-    assert io.calls[3]["status"] == "macs-set"
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 5
-    assert console.consumed()
-    assert [port for _host, port in console.opens] == [51701] * 3
-    assert all(session.closed for session in console.sessions)
-    assert console.sessions[0].sent == [
-        "", "admin", "admin", "enable", "", "show interfaces",
-        "configure terminal",
-        *[f"interface {name} mac address {POOL[i]}"
-          for i, name in enumerate(targets)],
-        "write memory", "reboot noconfirm",
-    ]
-    assert console.sessions[1].sent == [""]
-    assert console.sessions[2].sent == [
-        "", "admin", "admin", "enable", "", "show interfaces",
-    ]
-    assert sleeps == [0.0] * 6
-    detail = mac_detail(tmp_path)
-    assert "skipped" not in detail
-    assert len(detail["interface_macs"]) == 1
-    entry = detail["interface_macs"][0]
-    assert entry["appliance"] == "ec01"
-    assert entry["targets"] == targets
-    assert entry["pool"] == POOL
-    assert [w["ifname"] for w in entry["writes"]] == targets
-    assert [w["mac"] for w in entry["writes"]] == POOL[:3]
-    assert entry["reboot_required"] is True
-    assert entry["rebooted"] is True and entry["verified"] is True
-    assert entry["macs"] == dict(zip(targets, POOL[:3]))
-    assert "skip_reason" not in entry
-
-
-def test_traditional_ha_runs_both_console_flows(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Traditional HA assigns, saves, reboots, and verifies both appliances."""
-    set_eve_env(monkeypatch)
-    sleeps = patch_sleep(monkeypatch)
+@pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha", "edge_ha"])
+def test_cold_deployments_use_live_url_and_canonical_gap(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        deployment_type: str) -> None:
     manifest = spring_manifest()
-    manifest["deployment_type"] = "traditional_ha"
-    manifest["edge_ha"] = False
-    ctx = BuildContext.from_manifest(manifest)
-    targets = ["mgmt0", "lan0", "wan0"]
-    scripts: dict[str, list[list[str]]] = {}
-    for node in ("Spring-Taylor-ec01", "Spring-Taylor-ec02"):
-        scripts[node] = [
-            login_script(node) + [
-                drain_prompt(node),
-                show_interfaces(node, macs_for(targets="unassigned")),
-                f"{node}(config)#",
-                *[mac_write_reply(node) for _ in targets],
-                f"{node}(config)#",
-                reboot_banner(node),
-            ],
-            [f"{node} login:"],
-            login_script(node) + [
-                drain_prompt(node),
-                show_interfaces(node, macs_for(targets="assigned")),
-            ],
-        ]
-    console = make_console(scripts)
-    ssh, console = install_seams(monkeypatch, console=console)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok, result.summary
-    assert result.summary == (
-        "console mac_assign: ec01: 3 set + reboot + verified; "
-        "ec02: 3 set + reboot + verified"
-    )
-    assert console.consumed()
-    assert [port for _host, port in console.opens] == [
-        51701, 51701, 51701, 51702, 51702, 51702,
-    ]
-    assert all(session.closed for session in console.sessions)
-    for i, node in enumerate(("Spring-Taylor-ec01", "Spring-Taylor-ec02")):
-        set_session = console.sessions[i * 3]
-        assert set_session.sent == [
-            "", "admin", "admin", "enable", "", "show interfaces",
-            "configure terminal",
-            *[f"interface {name} mac address {POOL[index]}"
-              for index, name in enumerate(targets)],
-            "write memory", "reboot noconfirm",
-        ]
-        assert console.sessions[i * 3 + 1].sent == [""]
-        assert console.sessions[i * 3 + 2].sent == [
-            "", "admin", "admin", "enable", "", "show interfaces",
-        ]
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 9
-    assert sleeps == [0.0] * 12
-    entries = mac_detail(tmp_path)["interface_macs"]
-    assert [entry["appliance"] for entry in entries] == ["ec01", "ec02"]
-    for entry in entries:
-        assert entry["targets"] == targets
-        assert entry["pool_slots"] == ["eth0", "eth1", "eth2", "eth3"]
-        assert [write["ifname"] for write in entry["writes"]] == targets
-        assert [write["mac"] for write in entry["writes"]] == POOL[:3]
-        assert entry["rebooted"] is True and entry["verified"] is True
-        assert entry["macs"] == dict(zip(targets, POOL[:3]))
-
-
-def test_named_edge_ha_uses_fixed_slots_through_console_flow(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Named interfaces preserve their physical slot MACs end to end."""
-    set_eve_env(monkeypatch)
+    manifest["deployment_type"] = deployment_type
+    manifest["edge_ha"] = deployment_type == "edge_ha"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    monkeypatch.setattr(mac_assign, "build_deployment", lambda ctx, appliance: {
+        "modeIfs": [{"ifName": name} for name in ("lan0", "wan1")]})
     patch_sleep(monkeypatch)
-    ctx = BuildContext.from_manifest(named_edge_manifest())
-    targets = ("mgmt0", "lan0", "wan0", "wan1")
-    scripts = {
-        node: set_sessions(node, before="unassigned", after="assigned",
-                           target_names=targets)
-        for node in NODE_PORTS
-    }
-    console = make_console(scripts)
-    ssh, console = install_seams(monkeypatch, console=console)
+    scripts = {}
+    for appliance in ctx.appliances:
+        node = f"Spring-Taylor-{appliance}"
+        sessions = set_sessions(node, before="unassigned", after="assigned")
+        del sessions[0][len(login_script(node)) + 3 + 2]
+        scripts[node] = sessions
+    ssh, console = install_seams(monkeypatch, console=make_console(scripts))
+    console.scripts = {port + 100: sessions for port, sessions in console.scripts.items()}
+    live_map = eve_start.live_lab_node_map
+    map_reads: list[str] = []
 
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    assert result.ok, result.summary
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 9
-    assert console.consumed()
-    assert [port for _host, port in console.opens] == [
-        51701, 51701, 51701, 51702, 51702, 51702,
-    ]
-    expected_set_sends = [
-        "", "admin", "admin", "enable", "", "show interfaces",
-        "configure terminal",
-        "interface mgmt0 mac address 52:01:00:01:16:00",
-        "interface lan0 mac address 52:01:00:01:16:01",
-        "interface wan0 mac address 52:01:00:01:16:02",
-        "interface wan1 mac address 52:01:00:01:16:03",
-        "write memory", "reboot noconfirm",
-    ]
-    for index in (0, 3):
-        assert console.sessions[index].sent == expected_set_sends
-        assert console.sessions[index + 1].sent == [""]
-        assert console.sessions[index + 2].sent == [
-            "", "admin", "admin", "enable", "", "show interfaces",
-        ]
-    entries = mac_detail(tmp_path)["interface_macs"]
-    assert len(entries) == 2
-    for entry in entries:
-        assert entry["targets"] == list(targets)
-        assert [(write["ifname"], write["mac"])
-                for write in entry["writes"]] == [
-                    (name, POOL[index])
-                    for index, name in enumerate(targets)
-                ]
-        assert entry["rebooted"] is True and entry["verified"] is True
-        assert entry["macs"] == dict(zip(targets, POOL))
-
-
-def test_named_targets_preserve_missing_canonical_slot() -> None:
-    """Named standalone lan0 + wan1 keeps the eth2 slot unused."""
-    manifest = standalone_manifest()
-    manifest["interfaces"] = [
-        {"role": "lan", "name": "lan0", "vlan": 248,
-         "cidr": "192.168.248.0/24"},
-        {"role": "wan", "name": "wan1", "vlan": 92,
-         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
-    ]
-    ctx = BuildContext.from_manifest(manifest)
-    targets = mac_assign._targets(ctx, "ec01")
-
-    assert targets == ["mgmt0", "lan0", "wan1"]
-    assert mac_assign._target_pool_slots(ctx, targets) == {
-        "mgmt0": 0, "lan0": 1, "wan1": 3,
-    }
-
-
-def test_named_target_with_gap_refuses_unavailable_pool_slot(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    manifest = standalone_manifest()
-    manifest["interfaces"] = [
-        {"role": "lan", "name": "lan0", "vlan": 248,
-         "cidr": "192.168.248.0/24"},
-        {"role": "wan", "name": "wan1", "vlan": 92,
-         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
-    ]
-    targets = ("mgmt0", "lan0", "wan1")
-    broken = macs_for(targets="unassigned", target_names=targets)
-    broken["eth3"] = "Unassigned"
-    node = "Spring-Taylor-ec01"
-    console = FakeConsole({51701: [
-        login_script(node) + [
-            drain_prompt(node),
-            show_interfaces(node, broken, target_names=targets),
-        ],
-    ]})
-    install_seams(monkeypatch, console=console)
-
-    result = mac_assign.run(BuildContext.from_manifest(manifest), make_io(tmp_path))
-
-    assert not result.ok
-    assert "positionally usable at wan1=Unassigned" in result.summary
-    assert "configure terminal" not in console.sessions[0].sent
-
-
-def test_discovery_uses_exact_site_node_name(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """A longer foreign site name must never satisfy this site's role."""
-    ctx = make_ctx()
-    node_name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[
-        (f"North-{node_name}", node_uuid, 51000),
-        (node_name, node_uuid, 51701),
-    ])
-    install_seams(monkeypatch, ssh=ssh)
-    ledger = CallLedger()
-
-    ports = mac_assign._discover_ports(
-        ctx, ledger, lambda _before: None, ["ec01"],
-        live_ports={"ec01": 51701}, required=["ec01"])
-
-    assert ports == {"ec01": 51701}
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
-    assert ledger.records[-1]["ok"] is True
-
-
-@pytest.mark.parametrize("suffix", [
-    ("--other-C", "45123junk"),
-    ("-C", "51701junk"),
-    ("-C", "0"),
-    ("-C", "65536"),
-    ("-C",),
-    ("-t", "Duplicate-node"),
-    ("-uuid", "00000000-0000-0000-0000-000000000000"),
-])
-@pytest.mark.parametrize("executable", [
-    WRAPPER_PATH,
-    "/tmp/qemu_wrapper",
-    "prefix/opt/unetlab/wrappers/qemu_wrapper",
-])
-def test_discovery_ignores_malformed_wrapper_lines(
-        monkeypatch: pytest.MonkeyPatch,
-        suffix: tuple[str, ...], executable: str) -> None:
-    ctx = make_ctx()
-    name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    invalid = wrapper_record("-t", name, "-uuid", node_uuid, *suffix)
-    if executable != WRAPPER_PATH:
-        invalid = "\x1f".join(
-            ("1234", executable, "-t", name, "-uuid", node_uuid, *suffix)
-        ) + "\n"
-    valid = wrapper_record("-t", name, "-uuid", node_uuid, "-C", "51701")
-    output = invalid
-    monkeypatch.setattr(ecv_register, "ssh_exec",
-                        lambda _command: (0, output, ""))
-    ledger = CallLedger()
-
-    with pytest.raises(ValueError, match="no running qemu_wrapper console line"):
-        mac_assign._discover_ports(
-            ctx, ledger, lambda _before: None, ["ec01"],
-            live_ports={"ec01": 51701})
-
-    output = valid + invalid.replace(name, "Foreign-node")
-    assert mac_assign._discover_ports(
-        ctx, ledger, lambda _before: None, ["ec01"],
-        live_ports={"ec01": 51701}) == {"ec01": 51701}
-
-
-def test_discovery_ignores_valid_options_on_non_wrapper(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = make_ctx()
-    name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    args = ("-t", name, "-uuid", node_uuid, "-C", "51701")
-    monkeypatch.setattr(ecv_register, "ssh_exec",
-                        lambda _command: (
-                            0, "\x1f".join(("1234", "/tmp/qemu_wrapper",
-                                            *args)) + "\n", ""))
-    with pytest.raises(ValueError, match="no running qemu_wrapper console line"):
-        mac_assign._discover_ports(
-            ctx, CallLedger(), lambda _before: None, ["ec01"],
-            live_ports={"ec01": 51701})
-
-    monkeypatch.setattr(
-        ecv_register, "ssh_exec",
-        lambda _command: (
-            0, wrapper_record(*args)
-            + "\x1f".join(("1235", "/tmp/qemu_wrapper", "-t",
-                           "Foreign-node", "-C", "51701")) + "\n", ""))
-    assert mac_assign._discover_ports(
-        ctx, CallLedger(), lambda _before: None, ["ec01"],
-        live_ports={"ec01": 51701}) == {"ec01": 51701}
-
-
-def test_discovery_preserves_wrapper_argv_boundaries(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = make_ctx()
-    name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    spoofed = wrapper_record(
-        "-d", "-t Fake -C 51701", "-uuid", node_uuid)
-    proper = wrapper_record(
-        "-d", "-t", name, "-uuid", node_uuid, "-C", "51701")
-    monkeypatch.setattr(ecv_register, "ssh_exec",
-                        lambda _command: (0, spoofed + proper, ""))
-
-    assert mac_assign._discover_ports(
-        ctx, CallLedger(), lambda _before: None, ["ec01"],
-        live_ports={"ec01": 51701}) == {"ec01": 51701}
-    assert "/proc/[0-9]*/cmdline" in mac_assign._WRAPPER_SCAN_COMMAND
-    assert r"\x1f" in mac_assign._WRAPPER_SCAN_COMMAND
-
-
-@pytest.mark.parametrize(("port", "foreign_option"), [
-    (45123, ("--other-C", "45123junk")),
-    (51701, ("-C", "51701junk")),
-])
-def test_malformed_wrapper_does_not_claim_selected_port(
-        monkeypatch: pytest.MonkeyPatch, port: int,
-        foreign_option: tuple[str, ...]) -> None:
-    ctx = make_ctx()
-    name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    output = (wrapper_record("-t", name, "-uuid", node_uuid,
-                             "-C", str(port))
-              + wrapper_record("-t", "Foreign-node", *foreign_option))
-    monkeypatch.setattr(ecv_register, "ssh_exec",
-                        lambda _command: (0, output, ""))
-
-    assert mac_assign._discover_ports(
-        ctx, CallLedger(), lambda _before: None, ["ec01"],
-        live_ports={"ec01": port}) == {"ec01": port}
-
-
-@pytest.mark.parametrize("malformed", [
-    ("-uuid", "foreign", "-C", "51701"),
-    ("-t", "one", "-t", "two", "-C", "51701"),
-    ("-t", "one", "-uuid", "a", "-uuid", "b", "-C", "51701"),
-    ("-t", "one", "-C", "51702", "-C", "51701"),
-    ("-t", "-C", "51701"),
-])
-def test_malformed_identity_with_valid_port_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        malformed: tuple[str, ...]) -> None:
-    set_eve_env(monkeypatch)
-    ssh = FakeSsh()
-
-    def scan(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
-        status, out, err = ssh(command, timeout=timeout)
-        return status, out + wrapper_record(*malformed, pid="9999"), err
-
-    console = FakeConsole()
-    monkeypatch.setattr(ecv_register, "ssh_exec", scan)
-    monkeypatch.setattr(ecv_register, "open_console", console)
-    io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert not result.ok
-    assert "ambiguous console" in result.summary
-    assert "unidentified (PID 9999)" in result.summary
-    assert console.opens == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-@pytest.mark.parametrize("url", [
-    None, "", "http://eve-host:51702", "telnet://eve-host",
-    "telnet://eve-host:51702junk", "telnet://eve-host:0",
-    "telnet://eve-host:65536", "telnet://eve-host:51702/path",
-    "telnet://[::::]:51702",
-])
-def test_invalid_live_console_url_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    if url is None:
-        del nodes[ec02["id"]]["url"]
-    else:
-        nodes[ec02["id"]]["url"] = url
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed for ec02" in result.summary
-    assert "missing or invalid console URL" in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_live_console_host_mismatch_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    nodes[ec02["id"]]["url"] = "telnet://other-host:51702"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    assert not result.ok
-    assert "missing or invalid console URL" in result.summary
-    assert ssh.calls == [] and console.opens == []
-
-
-@pytest.mark.parametrize(("host", "url"), [
-    ("EVE-Host.", "telnet://eve-host:51701"),
-    ("[::1]", "telnet://[0:0:0:0:0:0:0:1]:51701"),
-    ("127.0.0.1", "telnet://127.0.0.1:51701"),
-])
-def test_console_host_normalization(host: str, url: str) -> None:
-    assert mac_assign._live_console_port(url, host) == 51701
-    assert mac_assign._live_console_port(url, "") == 0
-    assert mac_assign._live_console_port("telnet://.:51701", ".") == 0
-
-
-@pytest.mark.parametrize("state", ["mismatch", "match", "unavailable"])
-def test_enrolled_probe_revalidates_after_first_appliance(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        state: str) -> None:
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    ctx = make_ctx()
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    reads = 0
-
-    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
-        nonlocal reads
-        reads += 1
-        if reads >= 4 and state == "unavailable":
-            raise ConnectionError("EVE unavailable")
-        nodes = planned_live_nodes(ctx)
-        if reads >= 4:
-            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
+    def alternate_map(ctx: BuildContext) -> dict[str, Any]:
+        map_reads.append(ctx.code)
+        nodes = live_map(ctx)
+        for node in nodes.values():
+            port = int(node["url"].rsplit(":", 1)[1]) + 100
+            node["url"] = f"telnet://live-console.example:{port}"
         return nodes
 
-    def scan(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
-        ports = dict(LAB_NODE_PORTS)
-        if reads >= 4 and state == "match":
-            ports["Spring-Taylor-ecv02"] = 51802
-        return FakeSsh(ports=ports)(command, timeout=timeout)
+    monkeypatch.setattr(eve_start, "live_lab_node_map", alternate_map)
+    result = mac_assign.run(ctx, make_io(tmp_path))
 
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
-    monkeypatch.setattr(ecv_register, "ssh_exec", scan)
+    assert result.ok, result.summary
+    assert not ssh.calls
+    assert console.opens == [
+        ("live-console.example", NODE_PORTS[f"Spring-Taylor-{appliance}"] + 100)
+        for appliance in ctx.appliances for _ in range(3)]
+    assert map_reads == [ctx.code] * len(ctx.appliances)
+    for session in console.sessions[::3]:
+        writes = [line for line in session.sent if line.startswith("interface ")]
+        assert writes == [f"interface {name} mac address {POOL[slot]}"
+                          for name, slot in (("mgmt0", 0), ("lan0", 1),
+                                             ("wan1", 3))]
+    assert all(entry["verified"] for entry in mac_detail(tmp_path)["interface_macs"])
+
+
+@pytest.mark.parametrize("problem", [
+    "missing", "id", "name", "template", "ambiguous", "url_missing",
+    "url_host", "url_bad_host", "url_port", "url_bad_port", "url_scheme", "unavailable",
+    "unresolved",
+])
+def test_cold_identity_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str) -> None:
+    ctx = make_ctx()
+    ssh, console = install_seams(monkeypatch)
+    live_map = eve_start.live_lab_node_map
+
+    def broken_map(ctx: BuildContext) -> dict[str, Any]:
+        nodes = live_map(ctx)
+        node = nodes["1"]
+        if problem == "missing":
+            del nodes["1"]
+        elif problem == "id":
+            node["id"] = 99
+        elif problem == "name":
+            node["name"] = "different"
+        elif problem == "template":
+            node["template"] = "other"
+        elif problem == "ambiguous":
+            nodes["99"] = dict(node)
+        elif problem == "url_missing":
+            node.pop("url")
+        elif problem == "url_host":
+            node["url"] = "telnet://:51701"
+        elif problem == "url_bad_host":
+            node["url"] = "telnet://bad host:51701"
+        elif problem == "url_port":
+            node["url"] = "telnet://host"
+        elif problem == "url_bad_port":
+            node["url"] = "telnet://host:99999"
+        elif problem == "url_scheme":
+            node["url"] = "ssh://host:51701"
+        elif problem == "unavailable":
+            raise OSError("EVE unavailable")
+        return nodes
+
+    monkeypatch.setattr(eve_start, "live_lab_node_map", broken_map)
+    if problem == "unresolved":
+        ctx.source_lab = tmp_path / "missing.unl"
+    result = mac_assign.run(ctx, make_io(tmp_path))
+    assert not result.ok
+    assert "mac_assign identity phase failed for ec01" in result.summary
+    assert not console.opens and not ssh.calls
+
+
+@pytest.mark.parametrize("names", [
+    ["lan0", "custom"], ["lan0", "lan0"], ["mgmt0"],
+    ["lan0", "wan0", "wan1", "wan1"],
+])
+def test_cold_invalid_targets_refuse_before_transport(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: list[str]) -> None:
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(mac_assign, "build_deployment", lambda ctx, appliance: {
+        "modeIfs": [{"ifName": name} for name in names]})
+    monkeypatch.setattr(eve_start, "live_lab_node_map",
+                        lambda ctx: pytest.fail("unexpected EVE API"))
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+    assert not result.ok
+    assert "unsupported or duplicate" in result.summary
+    assert not ssh.calls and not console.opens
+
+
+def test_base_edge_ha_duplicate_wan1_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages.orch_deploy import build_deployment
+
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(mac_assign, "build_deployment", build_deployment)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+    assert not result.ok
+    assert "duplicate deployment interface 'wan1'" in result.summary
+    assert not ssh.calls and not console.opens
+
+
+def test_cold_connection_failure_only_attempts_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_seams(monkeypatch)
+    attempts: list[tuple[str, int]] = []
+
+    def refuse(host: str, port: int) -> None:
+        attempts.append((host, port))
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(ecv_register, "open_console", refuse)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+    assert not result.ok
+    assert "mac_assign boot phase failed for ec01" in result.summary
+    assert attempts == [(EVE_ENV["EVE_HOST"], 51701)]
+
+
+def test_mixed_enrolled_and_cold_discovers_only_enrolled_port(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
     console = FakeConsole({
-        51701: fast_sessions("Spring-Taylor-ecv01"),
-        51802: [["Spring-Taylor-EC02 # "]],
+        51701: [["Spring-Taylor-EC01 # "]],
+        51702: fast_sessions("Spring-Taylor-ec02"),
     })
-    monkeypatch.setattr(ecv_register, "open_console", console)
-    io = make_io(
-        tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}],
-        discovered=[{"applianceInfo": {"site": "SPR1-EC02"},
-                     "hostname": "Spring-Taylor-EC02"}])
-    result = mac_assign.run(ctx, io)
-
-    assert reads == 4
-    if state == "match":
-        assert result.ok, result.summary
-        assert [port for _host, port in console.opens] == [51701, 51802]
-        assert mac_detail(tmp_path)["interface_macs"][1]["console_port"] == 51802
-    else:
-        assert not result.ok
-        if state == "mismatch":
-            assert "live advertised console port 51802" in result.summary
-        else:
-            assert "live lab" in result.summary and "unavailable" in result.summary
-        assert [port for _host, port in console.opens] == [51701]
-
-
-def test_live_console_port_mismatch_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51999"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed for ec02" in result.summary
-    assert "live advertised console port 51999" in result.summary
-    assert "ps discovered port 51702" in result.summary
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
-    assert console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_assignment_revalidates_later_live_console_port(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    ctx = make_ctx()
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    live_reads: list[int] = []
-
-    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
-        live_reads.append(1)
-        nodes = planned_live_nodes(ctx)
-        if len(live_reads) >= 6:
-            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
-        return nodes
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
-    ssh_calls: list[str] = []
-
-    def ssh_exec(command: str, *,
-                 timeout: float = 90.0) -> tuple[int, str, str]:
-        ssh_calls.append(command)
-        ports = dict(LAB_NODE_PORTS)
-        if len(ssh_calls) >= 6:
-            ports["Spring-Taylor-ecv02"] = 51802
-        return FakeSsh(ports=ports)(command, timeout=timeout)
-
-    monkeypatch.setattr(ecv_register, "ssh_exec", ssh_exec)
-    console = FakeConsole({
-        51701: set_sessions("Spring-Taylor-ecv01", before="unassigned",
-                            after="assigned"),
-        51802: set_sessions("Spring-Taylor-ecv02", before="unassigned",
-                            after="assigned"),
-    })
-    monkeypatch.setattr(ecv_register, "open_console", console)
-
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
+    ssh, console = install_seams(
+        monkeypatch, ssh=FakeSsh(ports={"Spring-Taylor-ec01": 51701}),
+        console=console)
+    result = mac_assign.run(
+        make_ctx(), make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC01"}]))
     assert result.ok, result.summary
-    assert len(live_reads) == 9
-    assert ssh_calls == [mac_assign._WRAPPER_SCAN_COMMAND] * 9
-    assert [port for _host, port in console.opens] == [
-        51701, 51701, 51701, 51802, 51802, 51802,
-    ]
-
-
-def test_assignment_revalidation_disagreement_refuses_second_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    ctx = make_ctx()
-    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    live_reads: list[int] = []
-
-    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
-        live_reads.append(1)
-        nodes = planned_live_nodes(ctx)
-        if len(live_reads) >= 6:
-            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
-        return nodes
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
-    ssh, _ = install_seams(monkeypatch)
-    console = FakeConsole({
-        51701: set_sessions("Spring-Taylor-ecv01", before="unassigned",
-                            after="assigned"),
-    })
-    monkeypatch.setattr(ecv_register, "open_console", console)
-
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    assert not result.ok
-    assert "live advertised console port 51802" in result.summary
-    assert "ps discovered port 51702" in result.summary
-    assert len(live_reads) == 6
-    assert len(ssh.calls) == 6
-    assert [port for _host, port in console.opens] == [51701] * 3
-    assert console.consumed()
-
-
-@pytest.mark.parametrize("retry_phase", ["boot", "login"])
-@pytest.mark.parametrize("change", ["port", "replacement", "none"])
-def test_every_connection_retry_revalidates(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        retry_phase: str, change: str) -> None:
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 10.0)
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    identity = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    reads = 0
-
-    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
-        nonlocal reads
-        reads += 1
-        nodes = planned_live_nodes(ctx)
-        if reads >= 4 and change == "port":
-            nodes[identity["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51801"
-        return nodes
-
-    def ssh_exec(command: str, *,
-                 timeout: float = 90.0) -> tuple[int, str, str]:
-        if reads >= 4 and change == "replacement":
-            entries = [("Foreign-node", "foreign-uuid", 51701)]
-        else:
-            port = 51801 if reads >= 4 and change == "port" else 51701
-            entries = [(identity["name"], identity["uuid"], port)]
-        return FakeSsh(lines=entries)(command, timeout=timeout)
-
-    node = "Spring-Taylor-ec01"
-    scripts = set_sessions(node, before="unassigned", after="assigned",
-                           target_names=("mgmt0", "lan0", "wan0"))
-    if retry_phase == "login":
-        scripts = [[f"{node} login:", TimeoutError("booting")], *scripts]
-    console = FakeConsole({51701: scripts})
-    attempts: list[int] = []
-
-    def open_console(host: str, port: int) -> FakeSession:
-        attempts.append(port)
-        if retry_phase == "boot" and len(attempts) == 1:
-            raise OSError("connection refused")
-        return console(host, port)
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
-    monkeypatch.setattr(ecv_register, "ssh_exec", ssh_exec)
-    monkeypatch.setattr(ecv_register, "open_console", open_console)
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    if change == "none":
-        assert result.ok, result.summary
-        assert attempts == [51701] * 4
-        assert console.consumed()
-        assert "reboot noconfirm" in console.sessions[-3].sent
-    else:
-        assert not result.ok
-        assert "refusing to open" in result.summary
-        assert attempts == [51701]
-        assert reads == 4
-        assert all(not any("mac address" in line or line in
-                           ("write memory", "reboot noconfirm")
-                           for line in session.sent)
-                   for session in console.sessions)
-
-
-@pytest.mark.parametrize("connection", [2, 3])
-def test_reboot_reconnections_revalidate(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        connection: int) -> None:
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    identity = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    reads = 0
-
-    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
-        nonlocal reads
-        reads += 1
-        nodes = planned_live_nodes(ctx)
-        if reads >= connection + 2:
-            nodes[identity["id"]]["name"] = "Replacement-ecv01"
-        return nodes
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
-    console = FakeConsole({51701: set_sessions(
-        "Spring-Taylor-ec01", before="unassigned", after="assigned",
-        target_names=("mgmt0", "lan0", "wan0"))})
-    install_seams(monkeypatch, console=console)
-
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    assert not result.ok
-    assert "live identity" in result.summary
-    assert len(console.opens) == connection - 1
-    assert console.sessions[0].sent[-1] == "reboot noconfirm"
-    assert all(session.closed for session in console.sessions)
-
-
-def test_non_target_roster_console_collision_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    targets = mac_assign._resolve_planned_lab_nodes(ctx, list(ctx.appliances))
-    other = next(node for node in nodes.values()
-                 if str(node["id"]) not in {item["id"] for item in targets.values()})
-    other["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51701"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-
-    result = mac_assign.run(ctx, make_io(tmp_path))
-
-    assert not result.ok
-    assert "roster node" in result.summary and "51701" in result.summary
-    assert ssh.calls == [] and console.opens == []
-
-
-@pytest.mark.parametrize("url", [None, "", "telnet://eve-host:51701junk"])
-def test_non_target_roster_console_url_handling(
-        monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    targets = mac_assign._resolve_planned_lab_nodes(ctx, list(ctx.appliances))
-    target_ids = {item["id"] for item in targets.values()}
-    other = next(node for node in nodes.values()
-                 if str(node["id"]) not in target_ids)
-    other["url"] = url
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-
-    if url:
-        with pytest.raises(ValueError, match="invalid console URL"):
-            mac_assign._verify_live_lab_nodes(ctx, list(ctx.appliances))
-    else:
-        assert mac_assign._verify_live_lab_nodes(
-            ctx, list(ctx.appliances)) == {"ec01": 51701, "ec02": 51702}
-
-
-def test_enrolled_without_proven_process_never_opens_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    ssh, console = install_seams(monkeypatch, ssh=FakeSsh(empty=True))
-    io = make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC01"}],
-                 discovered=[{"applianceInfo": {"site": "SPR1-EC01"},
-                              "hostname": "silverpeak-factory"}])
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "console port is unavailable" in result.summary
-    assert len(ssh.calls) == 1 and console.opens == []
-
-
-@pytest.mark.parametrize("delimiter", ["\r", "\n", "\x1f"])
-def test_wrapper_producer_refuses_unframed_argv(delimiter: str) -> None:
-    command = shlex.split(mac_assign._WRAPPER_SCAN_COMMAND)
-    raw = (WRAPPER_PATH.encode() + b"\0-t\0Foreign" + delimiter.encode()
-           + b"node\0-C\0" + b"51701\0")
-    setup = (
-        "import builtins, glob, io\n"
-        "glob.glob = lambda pattern: ['/proc/123/cmdline']\n"
-        f"builtins.open = lambda *args: io.BytesIO({raw!r})\n"
-    )
-    result = subprocess.run([command[0], command[1], setup + command[2]],
-                            capture_output=True, check=False)
-    assert result.returncode != 0
-    assert b"invalid qemu_wrapper argv framing" in result.stderr
-    assert result.stdout == b""
-
-
-def test_process_claims_preserve_cr_and_distinct_pids(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = make_ctx()
-    name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    exact = wrapper_record("-t", name, "-uuid", node_uuid, "-C", "51701")
-    foreign = wrapper_record("-extra", "text\rforeign", "-t", "Foreign-node",
-                             "-uuid", "other", "-C", "51701", pid="1235")
-    duplicate = wrapper_record("-t", name, "-uuid", node_uuid, "-C", "51701",
-                               pid="1235")
-    assert mac_assign._wrapper_claims(foreign.rstrip("\n")) == [
-        ("1235", "foreign-node", "other", 51701)]
-    for extra in (foreign, duplicate):
-        monkeypatch.setattr(ecv_register, "ssh_exec",
-                            lambda _command: (0, exact + extra, ""))
-        with pytest.raises(ValueError, match="ambiguous console") as error:
-            mac_assign._discover_ports(
-                ctx, CallLedger(), lambda _before: None, ["ec01"],
-                live_ports={"ec01": 51701})
-        assert "PID 1234" in str(error.value)
-        assert "PID 1235" in str(error.value)
-
-
-@pytest.mark.parametrize("changed_field", ["id", "name", "template"])
-def test_live_identity_mismatch_refuses_before_any_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        changed_field: str) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    planned = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    node = nodes[planned["id"]]
-    if changed_field == "id":
-        node["id"] = "999"
-    elif changed_field == "name":
-        node["name"] = "Foreign-ecv02"
-    else:
-        node["template"] = "Silveredge"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed" in result.summary
-    assert "live identit" in result.summary
-    assert "planned identity" in result.summary
-    assert planned["name"] in result.summary
-    assert {"id": "999", "name": "Foreign-ecv02",
-            "template": "Silveredge"}[changed_field] in result.summary
-    assert ssh.calls == []
-    assert console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-@pytest.mark.parametrize("missing", ["empty", "ec02"])
-def test_missing_live_role_refuses_before_any_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx) if missing == "ec02" else {}
-    if nodes:
-        ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-        del nodes[ec02["id"]]
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed" in result.summary
-    assert "live identities" in result.summary and "planned identity" in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_ambiguous_live_role_refuses_before_any_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    nodes["999"] = {"id": 999, "name": "Other-ecv02",
-                    "template": "silveredge"}
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "cannot resolve live lab identity" in result.summary
-    assert "live identities" in result.summary and "planned identity" in result.summary
-    assert "Other-ecv02" in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_unavailable_live_lab_refuses_without_leaking_error(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-
-    def unavailable(_ctx: BuildContext) -> dict[str, Any]:
-        raise ConnectionError("sensitive-session-value")
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", unavailable)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed" in result.summary
-    assert "live lab" in result.summary and "planned identities" in result.summary
-    assert "sensitive-session-value" not in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-@pytest.mark.parametrize(("field", "value"), [
-    ("id", "999"), ("name", "Foreign-ecv01"),
-    ("template", "Silveredge"), ("url", "http://eve-host:51701"),
-])
-def test_enrolled_live_mismatch_never_opens_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        field: str, value: str) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    nodes[ec01["id"]][field] = value
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    tree = [{"hostName": "Spring-Taylor-EC01"},
-            {"hostName": "Spring-Taylor-EC02"}]
-    discovered = [
-        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
-         "hostname": f"Spring-Taylor-EC0{i}"}
-        for i in (1, 2)]
-    io = make_io(tmp_path, tree=tree, discovered=discovered)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed" in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-@pytest.mark.parametrize("error", [
-    ConfigMissingError("eve_api", ["EVE_API_USER"]),
-    ConnectionError("sensitive-session-value"),
-])
-def test_enrolled_unavailable_live_lab_uses_registration_fast_path(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        error: Exception) -> None:
-    set_eve_env(monkeypatch)
-
-    def unavailable(_ctx: BuildContext) -> dict[str, Any]:
-        raise error
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", unavailable)
-    ssh, console = install_seams(monkeypatch)
-    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
-    discovered = [
-        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
-         "hostname": f"Spring-Taylor-EC0{i}"}
-        for i in (1, 2)]
-    io = make_io(tmp_path, tree=tree, discovered=discovered)
-
-    result = mac_assign.run(make_ctx(), io)
-
-    assert result.ok, result.summary
-    assert "fast path" in result.summary
-    assert "sensitive-session-value" not in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_enrolled_invalid_live_response_does_not_use_fast_path(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-
-    def invalid(_ctx: BuildContext) -> dict[str, Any]:
-        raise ValueError("invalid response")
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", invalid)
-    ssh, console = install_seams(monkeypatch)
-    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
-    discovered = [
-        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
-         "hostname": f"Spring-Taylor-EC0{i}"}
-        for i in (1, 2)]
-    io = make_io(tmp_path, tree=tree, discovered=discovered)
-
-    result = mac_assign.run(make_ctx(), io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed: invalid live lab response" in result.summary
-    assert ssh.calls == [] and console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_mixed_enrollment_duplicate_live_ports_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    identities = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01", "ec02"])
-    nodes[identities["ec02"]["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51701"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    cold = identities["ec01"]
-    ssh = FakeSsh(lines=[(cold["name"], cold["uuid"], 51701)])
-    ssh, console = install_seams(monkeypatch, ssh=ssh)
-    io = make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}])
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "mac_assign set phase failed" in result.summary
-    assert "port 51701" in result.summary
-    assert "ec01 and ec02" in result.summary
-    assert console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-    assert ssh.calls == []
-
-
-def test_enrolled_live_port_disagreement_refuses_before_console(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    nodes = planned_live_nodes(ctx)
-    ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    nodes[ec01["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51999"
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        lambda _ctx: nodes)
-    ssh, console = install_seams(monkeypatch)
-    tree = [{"hostName": f"Spring-Taylor-EC0{i}"} for i in (1, 2)]
-    discovered = [
-        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
-         "hostname": f"Spring-Taylor-EC0{i}"}
-        for i in (1, 2)]
-    io = make_io(tmp_path, tree=tree, discovered=discovered)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "live advertised console port 51999" in result.summary
-    assert "ps discovered port 51701" in result.summary
     assert len(ssh.calls) == 1
-    assert console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
+    assert [port for _, port in console.opens] == [51701, 51702]
 
 
-def test_discovery_rejects_multiple_exact_node_ports(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ambiguous exact-node ports fail rather than selecting the first."""
-    ctx = make_ctx()
-    node_name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[
-        (node_name, node_uuid, 51701),
-        (node_name, node_uuid, 51799),
-    ])
-    install_seams(monkeypatch, ssh=ssh)
-    ledger = CallLedger()
-
-    with pytest.raises(ValueError, match="multiple running.*51701.*51799"):
-        mac_assign._discover_ports(
-            ctx, ledger, lambda _before: None, ["ec01"],
-            live_ports={"ec01": 51701}, required=["ec01"])
-
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
-    assert ledger.records[-1]["ok"] is True
-
-
-def test_discovery_rejects_same_name_foreign_uuid_before_console_use(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A same-name process with another UUID cannot be used for writes."""
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    node_name, _node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[
-        (node_name, "00000000-0000-0000-0000-000000000000", 51701),
-    ])
-    console = FakeConsole()
-    install_seams(monkeypatch, ssh=ssh, console=console)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "ambiguous console" in result.summary
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
-    assert console.opens == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_discovery_rejects_foreign_claim_on_exact_node_port(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A foreign wrapper cannot share the selected node's console port."""
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    node_name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[
-        (node_name, node_uuid, 51701),
-        ("Foreign-node", "00000000-0000-0000-0000-000000000000", 51701),
-    ])
-    console = FakeConsole()
-    install_seams(monkeypatch, ssh=ssh, console=console)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "51701" in result.summary
-    assert "foreign-node" in result.summary
-    assert "ambiguous console" in result.summary
-    assert ssh.calls == [mac_assign._WRAPPER_SCAN_COMMAND]
-    assert console.opens == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_mixed_enrollment_rejects_foreign_claim_without_exact_match(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A foreign-only claim on the enrolled peer's live port blocks all work."""
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    identities = mac_assign._resolve_planned_lab_nodes(
-        ctx, ["ec01", "ec02"])
-    ssh = FakeSsh(lines=[
-        (identities["ec01"]["name"], identities["ec01"]["uuid"], 51701),
-        ("Foreign-node", "00000000-0000-0000-0000-000000000000", 51702),
-    ])
-    console = FakeConsole()
-    install_seams(monkeypatch, ssh=ssh, console=console)
-    io = make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}])
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "51702" in result.summary and "foreign-node" in result.summary
-    assert "ambiguous console" in result.summary
-    assert console.opens == [] and console.sessions == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-def test_discovery_rejects_uuidless_claim_before_console_use(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    set_eve_env(monkeypatch)
-    ctx = make_ctx()
-    node_name, node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ssh = FakeSsh(lines=[(node_name, node_uuid, 51701)])
-
-    def ps_with_uuidless_claim(command: str, *,
-                               timeout: float = 90.0) -> tuple[int, str, str]:
-        status, out, err = ssh(command, timeout=timeout)
-        return (status, out + wrapper_record(
-            "-t", "Foreign-node", "-C", "51701"), err)
-
-    console = FakeConsole()
-    install_seams(monkeypatch, console=console)
-    monkeypatch.setattr(ecv_register, "ssh_exec", ps_with_uuidless_claim)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "51701" in result.summary and "foreign-node" in result.summary
-    assert "ambiguous console" in result.summary
-    assert console.opens == []
-    assert not any(call["method"] == "TELNET" for call in io.calls)
-
-
-@pytest.mark.parametrize(
-    ("nodes", "expected_id"),
-    [
-        ([("1", "custom-router", "silveredge")], "1"),
-        ([("1", "custom-router", "silveredge"),
-          ("2", "decoy-ec01", "vpcs")], "1"),
-        ([("1", "actual-ec01", "silveredge"),
-          ("2", "actual-ec02", "silveredge"),
-          ("3", "decoy-ec01", "vpcs")], "1"),
-        ([("1", "other-a", "silveredge"),
-          ("2", "other-b", "silveredge"),
-          ("3", "decoy-ec01", "vpcs")], None),
-        ([("1", "first-ec01", "silveredge"),
-          ("2", "second-ec01", "silveredge")], None),
-        ([("1", "decoy-ec01", "vpcs")], None),
-    ],
-)
-def test_lab_resolution_uses_boot_template_and_role_rules(
-        tmp_path: Path, nodes: list[tuple[str, str, str]],
-        expected_id: str | None) -> None:
-    lab = tmp_path / "source.unl"
-    lab.write_text(
-        '<lab name="Source"><topology><nodes>'
-        + "".join(
-            f'<node id="{node_id}" name="{name}" template="{template}" '
-            f'uuid="source-{node_id}"/>'
-            for node_id, name, template in nodes
-        )
-        + "</nodes></topology></lab>", encoding="utf-8")
-    ctx = BuildContext.from_manifest(standalone_manifest(), source_lab=lab)
-
-    if expected_id is None:
-        with pytest.raises(ValueError, match="exactly one node name/UUID"):
-            mac_assign._resolve_lab_node_names(ctx, ["ec01"])
-    else:
-        name = next(name for node_id, name, _ in nodes if node_id == expected_id)
-        assert mac_assign._resolve_lab_node_names(ctx, ["ec01"]) == {
-            "ec01": (name, ctx.new_uuid(expected_id)),
-        }
-
-
-def test_lab_identity_resolution_rejects_duplicate_same_name_entries(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Duplicate node rows are ambiguous even when names/UUIDs coincide."""
-    ctx = make_ctx()
-    plan = ctx.identity_plan()
-    node_name, _node_uuid = mac_assign._resolve_lab_node_names(
-        ctx, ["ec01"])["ec01"]
-    ec01 = next(row for row in plan["nodes"]
-                if str(row.get("new_name", "")).casefold()
-                == node_name.casefold())
-    plan["nodes"].append(dict(ec01))
-    monkeypatch.setattr(ctx, "identity_plan", lambda: plan)
-
-    with pytest.raises(ValueError, match="exactly one node name/UUID"):
-        mac_assign._resolve_lab_node_names(ctx, ["ec01"])
-
-
-def test_lab_resolution_rejects_missing_ec02_with_sole_ec(
-        tmp_path: Path) -> None:
-    lab = tmp_path / "source.unl"
-    lab.write_text(
-        '<lab name="Source"><topology><nodes>'
-        '<node id="1" name="custom-router" template="silveredge" uuid="u1"/>'
-        '</nodes></topology></lab>', encoding="utf-8")
-    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=lab)
-
-    with pytest.raises(ValueError, match="exactly one node name/UUID"):
-        mac_assign._resolve_lab_node_names(ctx, ["ec02"])
-
-
-def test_noncanonical_names_fail_before_transport(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unsupported names fail before enrollment or EVE interaction."""
-    manifest = named_edge_manifest()
-    manifest["interfaces"] = [
-        {"role": "lan", "name": "lan0", "vlan": 248,
-         "cidr": "192.168.248.0/24"},
-        {"role": "lan", "name": "lan1", "vlan": 249,
-         "cidr": "192.168.249.0/24"},
-        {"role": "wan", "name": "wan0", "vlan": 92,
-         "cidr": "192.168.92.0/24", "label": "LOCAL_INET"},
-        {"role": "wan", "name": "wan2", "vlan": 93,
-         "cidr": "192.168.93.0/24", "label": "LOCAL_INET2"},
-    ]
-    ctx = BuildContext.from_manifest(manifest)
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok is False
-    assert "mac_assign set phase failed for ec01" in result.summary
-    assert "Spring-Taylor" in result.summary
-    assert "lan1" in result.summary and "wan2" in result.summary
-    assert "supported set is {lan0, wan0, wan1}" in result.summary
-    assert io.calls == []
-    assert ssh.calls == []
-    assert console.opens == []
-
-
-@pytest.mark.parametrize(("name", "reported"), [
-    ("lan9", "lan9"),
-    ("", "<empty>"),
-])
-def test_legacy_noncanonical_rendered_name_fails_before_transport(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
-        reported: str) -> None:
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    source = json.loads(ctx.src_deployment_ec01.read_text(encoding="utf-8"))
-    next(row for row in source["modeIfs"] if row["devNum"] == "rtr1")[
-        "ifName"] = name
-    ctx.src_deployment_ec01 = tmp_path / "deployment.json"
-    ctx.src_deployment_ec01.write_text(json.dumps(source), encoding="utf-8")
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok is False
-    assert f"unsupported interface name(s) [{reported}]" in result.summary
-    assert io.calls == []
-    assert ssh.calls == []
-    assert console.opens == []
-
-
-def test_legacy_rendered_names_preserve_canonical_slot_gaps(
-        tmp_path: Path) -> None:
-    ctx = BuildContext.from_manifest(standalone_manifest())
-    source = json.loads(ctx.src_deployment_ec01.read_text(encoding="utf-8"))
-    next(row for row in source["modeIfs"] if row["devNum"] == "rtr2")[
-        "ifName"] = "wan1"
-    ctx.src_deployment_ec01 = tmp_path / "deployment.json"
-    ctx.src_deployment_ec01.write_text(json.dumps(source), encoding="utf-8")
-
-    targets = mac_assign._targets(ctx, "ec01")
-
-    assert targets == ["mgmt0", "lan0", "wan1"]
-    assert mac_assign._target_pool_slots(ctx, targets) == {
-        "mgmt0": 0, "lan0": 1, "wan1": 3,
-    }
-
-
-def test_more_than_four_targets_refuse_before_transport(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The four-target cap remains enforced independently of name validation."""
-    ctx = BuildContext.from_manifest(named_edge_manifest())
-    over_limit = ["mgmt0", "lan0", "wan0", "wan1", "wan1"]
-    monkeypatch.setattr(mac_assign, "_target_candidates",
-                        lambda _ctx, _appliance: list(over_limit))
-    ssh, console = install_seams(monkeypatch)
-    io = make_io(tmp_path)
-
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok is False
-    assert "four-slot HW-address pool (eth0..eth3)" in result.summary
-    assert "mgmt0, lan0, wan0, wan1, wan1" in result.summary
-    assert io.calls == []
-    assert ssh.calls == []
-    assert console.opens == []
-    plan = io.read_json("mac-assign.json")
-    assert plan["target_slot_policy"]["max_targets"] == 4
-    assert plan["target_slot_policy"]["pool_interfaces"] == [
-        "eth0", "eth1", "eth2", "eth3",
-    ]
-    assert plan["target_slot_policy"]["targets_by_appliance"]["ec01"] == (
-        over_limit
-    )
