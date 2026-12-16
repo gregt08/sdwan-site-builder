@@ -276,8 +276,8 @@ class FakeSession:
 class FakeConsole:
     """The open_console seam fake: scripted SESSIONS per port.
 
-    Each appliance should use exactly one session, including the
-    post-reboot login and readback.
+    Cold appliances use one session through reboot and readback;
+    enrolled recovery reopens for reboot polling and login.
     """
 
     def __init__(self, scripts: dict[int, list[list[Any]]] | None = None
@@ -623,10 +623,11 @@ def mac_write_reply(node: str) -> str:
 
 
 def set_sessions(node: str, *, before: str,
-                 after: str, stale_first_chunk: bool = False
+                 after: str, stale_first_chunk: bool = False,
+                 cold: bool = True
                  ) -> list[list[Any]]:
-    """One session for the login+set flow, reboot wait, re-login and
-    verify read. Each login is followed by the stale-prompt drain read.
+    """Cold login+set/reboot/verify uses one session; enrolled recovery
+    uses separate set, reboot-poll and verify sessions.
 
     ``stale_first_chunk`` scripts the drain's off-by-one (runs
     196a7580 / d390059d): the FIRST ``show interfaces`` read answers
@@ -642,7 +643,7 @@ def set_sessions(node: str, *, before: str,
         f"interface {name} mac address {POOL[i]}"
         for i, name in enumerate(TARGETS) if current[name] == "Unassigned"
     ]
-    return [login_script(node) + [
+    set_script = login_script(node) + [
             drain_prompt(node),                             # the drain
             *([f"{node} # "] if stale_first_chunk else []),  # stale P2
             show_interfaces(node, macs_for(targets=before)),  # one read
@@ -650,13 +651,14 @@ def set_sessions(node: str, *, before: str,
             *[mac_write_reply(node) for _ in writes],         # the writes
             f"{node}(config)#",                               # write memory
             reboot_banner(node),                              # reboot
-            f"{node} login:",                                # same-session wait
-            "Password:",
-            f"{node} > ",
-            f"{node} # ",
-            drain_prompt(node),                             # the drain
-            show_interfaces(node, macs_for(targets=after)),   # verify
-        ]]
+        ]
+    verify_script = login_script(node) + [
+        drain_prompt(node),
+        show_interfaces(node, macs_for(targets=after)),
+    ]
+    if cold:
+        return [set_script + verify_script]
+    return [set_script, [f"{node} login:"], verify_script]
 
 
 def fast_sessions(node: str) -> list[list[Any]]:
@@ -993,21 +995,44 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
 def test_enrolled_factory_prompt_runs_console_assignment(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
     scripts = {}
     for node in NODE_PORTS:
-        scripts[node] = [["silverpeak-a1acd3 # "]] + set_sessions(
-            node, before="unassigned", after="assigned")
+        set_script, poll_script, verify_script = set_sessions(
+            node, before="unassigned", after="assigned", cold=False)
+        scripts[node] = [
+            ["silverpeak-a1acd3 # "], set_script,
+            [TimeoutError("still rebooting")], poll_script, verify_script,
+        ]
     console = make_console(scripts)
     install_seams(monkeypatch, console=console)
+    open_console = ecv_register.open_console
+
+    def reopen(host: str, port: int) -> FakeSession:
+        assert all(session.closed for session in console.sessions)
+        return open_console(host, port)
+
+    monkeypatch.setattr(ecv_register, "open_console", reopen)
     tree = [{"hostName": "Spring-Taylor-EC01"},
             {"hostName": "Spring-Taylor-EC02"}]
     ctx = make_ctx()
     result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
     assert result.ok, result.summary
     assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
-    assert any("show interfaces" in session.sent
-               for session in console.sessions)
+    assert console.consumed()
+    assert [port for _, port in console.opens] == [51701] * 5 + [51702] * 5
+    assert sleeps == ([0.0] * 7 + [mac_assign.REBOOT_WAIT_INTERVAL_S]) * 2
+    for offset in (0, 5):
+        identity, assigned, pending, ready, verified = console.sessions[offset:offset + 5]
+        assert identity.sent == pending.sent == ready.sent == [""]
+        assert assigned.sent[-1] == "reboot noconfirm"
+        assert verified.sent == [
+            "", "admin", "admin", "enable", "", "show interfaces"]
+    assert all(session.closed for session in console.sessions)
+    detail = mac_detail(tmp_path)
+    assert detail["console"]["reboot_wait_interval_s"] == mac_assign.REBOOT_WAIT_INTERVAL_S
+    assert all(entry["rebooted"] and entry["verified"]
+               for entry in detail["interface_macs"])
 
 
 def test_enrolled_unobservable_factory_row_runs_console_assignment(
@@ -1017,7 +1042,7 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
     scripts = {}
     for node in NODE_PORTS:
         scripts[node] = [["silverpeak-a1acd3 login:"]] + set_sessions(
-            node, before="unassigned", after="assigned")
+            node, before="unassigned", after="assigned", cold=False)
     console = make_console(scripts)
     install_seams(monkeypatch, console=console)
     tree = [{"hostName": "Spring-Taylor-EC01"},
@@ -1465,6 +1490,25 @@ def test_cold_identity_refuses_before_console(
     assert not console.opens and not ssh.calls
 
 
+def test_cold_shared_live_console_endpoint_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh, console = install_seams(monkeypatch)
+    live_map = eve_start.live_lab_node_map
+
+    def shared_endpoint_map(ctx: BuildContext) -> dict[str, Any]:
+        nodes = live_map(ctx)
+        nodes["6"]["url"] = nodes["1"]["url"].upper()
+        return nodes
+
+    monkeypatch.setattr(eve_start, "live_lab_node_map", shared_endpoint_map)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign identity phase failed for ec01" in result.summary
+    assert "console endpoint is shared by another node" in result.summary
+    assert not console.opens and not ssh.calls
+
+
 @pytest.mark.parametrize("names", [
     ["lan0", "custom"], ["custom"],
 ])
@@ -1490,27 +1534,47 @@ def test_cold_targets_deduplicate_mgmt0_and_valid_names(
         "mgmt0", "lan0", "wan1"]
 
 
-def test_real_edge_ha_builder_deduplicates_wan1_on_fresh_targets(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha", "edge_ha"])
+def test_real_builder_assigns_canonical_fresh_targets(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        deployment_type: str) -> None:
     from pipeline.stages.orch_deploy import build_deployment
 
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    console = make_console({
-        node: set_sessions(node, before="unassigned", after="assigned")
-        for node in NODE_PORTS
-    })
+    manifest = spring_manifest()
+    manifest["deployment_type"] = deployment_type
+    manifest["edge_ha"] = deployment_type == "edge_ha"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    targets = TARGETS if ctx.is_edge_ha else TARGETS[:3]
+    scripts = {}
+    for appliance in ctx.appliances:
+        node = f"Spring-Taylor-{appliance}"
+        sessions = set_sessions(node, before="unassigned", after="assigned")
+        if not ctx.is_edge_ha:
+            del sessions[0][len(login_script(node)) + 3 + 3]
+        scripts[node] = sessions
+    console = make_console(scripts)
     ssh, console = install_seams(monkeypatch, console=console)
     monkeypatch.setattr(mac_assign, "build_deployment", build_deployment)
-    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+    result = mac_assign.run(ctx, make_io(tmp_path))
     assert result.ok, result.summary
     assert not ssh.calls
-    assert [port for _host, port in console.opens] == [51701, 51702]
+    assert [port for _host, port in console.opens] == [
+        NODE_PORTS[f"Spring-Taylor-{appliance}"] for appliance in ctx.appliances]
+    assert console.consumed()
+    assert all(session.closed for session in console.sessions)
+    for session in console.sessions:
+        assert [line for line in session.sent if line.startswith("interface ")] == [
+            f"interface {name} mac address {POOL[i]}"
+            for i, name in enumerate(targets)]
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
-        assert entry["targets"] == TARGETS
-        assert [write["ifname"] for write in entry["writes"]] == TARGETS
-        assert entry["writes"][-1]["mac"] == POOL[3]
+        assert entry["targets"] == targets
+        assert entry["writes"] == [
+            {"ifname": name, "mac": POOL[i]} for i, name in enumerate(targets)]
+        assert entry["macs"] == {name: POOL[i] for i, name in enumerate(targets)}
+        assert entry["rebooted"] is True
         assert entry["verified"] is True
 
 

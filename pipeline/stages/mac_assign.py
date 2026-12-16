@@ -123,6 +123,7 @@ TARGET_SLOTS = {"mgmt0": 0, "lan0": 1, "wan0": 2, "wan1": 3}
 #: the box answers ``login:`` again in ~60-120 s.  Poll the SAME port
 #: within this budget; expiry fails LOUDLY naming the box and the phase.
 REBOOT_WAIT_BUDGET_S = 300.0
+REBOOT_WAIT_INTERVAL_S = 10.0
 
 #: A newly started EC-V can report running in EVE for several minutes
 #: before its console reaches getty.  Keep each probe short; this is a
@@ -309,6 +310,20 @@ def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
         if (url.scheme != "telnet" or not url.hostname or not url.port
                 or any(char.isspace() for char in url.hostname)):
             raise ValueError("live node has no valid telnet URL host and port")
+        for key, node in node_map.items():
+            if str(key) == str(node_id):
+                continue
+            try:
+                other = urlsplit(node.get("url") or "")
+                shared = (
+                    other.scheme == "telnet" and other.hostname
+                    and not any(char.isspace() for char in other.hostname)
+                    and other.hostname.lower() == url.hostname.lower()
+                    and other.port == url.port)
+            except (AttributeError, TypeError, ValueError):
+                continue  # An invalid URL cannot advertise a valid endpoint.
+            if shared:
+                raise ValueError("live console endpoint is shared by another node")
         return url.hostname, url.port
     except Exception as exc:
         raise ValueError(f"mac_assign identity phase failed for {appliance}: "
@@ -497,12 +512,22 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             return raw
 
 
-def _wait_for_login(session: Any, port: int, appliance: Appliance) -> None:
-    """Wait for ``login:`` on the existing console after reboot."""
-    phase = "reboot"
-    _send(session, "", appliance, port, phase)
-    _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
-          timeout=REBOOT_WAIT_BUDGET_S)
+def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
+    """Poll fresh console sessions until the reboot reaches ``login:``."""
+    deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
+    while True:
+        session = None
+        try:
+            session = ecv_register.open_console(host, port)
+            session.send_line("")
+            session.read_until(LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            return
+        except (TimeoutError, OSError) as exc:
+            if time.monotonic() >= deadline:
+                raise _phase_failure(exc, appliance, port, "reboot") from exc
+        finally:
+            _close(session)
+        time.sleep(REBOOT_WAIT_INTERVAL_S)
 
 
 # ----------------------------------------------------- the console flow
@@ -669,7 +694,14 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _pace()
         _send(session, "reboot noconfirm", appliance, port, phase)
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
-        _wait_for_login(session, port, appliance)
+        if cold:
+            _send(session, "", appliance, port, phase)
+            _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
+                  timeout=REBOOT_WAIT_BUDGET_S)
+        else:
+            _close(session)
+            session = None
+            _wait_for_login(host, port, appliance)
 
         # ---- readback: re-login -> show interfaces -> verify --------
         # [ec01 proof] the verify NEVER re-derives the pool: once a
@@ -678,15 +710,20 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # ``written`` — the SET phase's RECORDED map, carried across the
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
-        _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
-        _read(session, appliance, port, phase,
-              prompts=[ecv_register.PASSWORD_PROMPT])
-        _send(session, ecv_register.CONSOLE_PASSWORD, appliance, port, phase)
-        _read(session, appliance, port, phase,
-              prompts=[ecv_register.PROMPT_OP])
-        _send(session, "enable", appliance, port, phase)
-        _read(session, appliance, port, phase,
-              prompts=[ecv_register.PROMPT_PRIV])
+        if cold:
+            _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PASSWORD_PROMPT])
+            _send(session, ecv_register.CONSOLE_PASSWORD, appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PROMPT_OP])
+            _send(session, "enable", appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PROMPT_PRIV])
+        else:
+            phase = "verify"
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance)
         phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
@@ -994,6 +1031,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                          "write memory", "reboot noconfirm",
                          "show interfaces (verify after re-login)"],
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
+            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
             "post_join": ("GET /appliance enrollment is a hard zero-console "
@@ -1023,8 +1061,9 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "[only when a target is Unassigned] `configure terminal` -> "
             "`interface <ifname> mac address <pool-mac>` per missing "
             "target -> `write memory` -> `reboot noconfirm` -> wait on the "
-            f"SAME console session for `login:` ({REBOOT_WAIT_BUDGET_S:.0f}s "
-            "budget) -> re-login -> `show interfaces` verify"
+            "cold box's SAME console session for `login:`; enrolled recovery "
+            f"polls fresh sessions ({REBOOT_WAIT_BUDGET_S:.0f}s budget) -> "
+            "re-login -> `show interfaces` verify"
         ),
         "targets": (
             "mgmt0 + the deployment's own distinct ifNames (ORO1: lan0, "
@@ -1041,6 +1080,7 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
                       "configure terminal -> (config)# (ecv_register's "
                       "credentials and landmarks)"),
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
+            "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
         },
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "
