@@ -15,10 +15,10 @@ day — this is ground truth, not a derivation):
 - **Console login ladder** — ``login:`` -> ``admin`` -> ``Password:``
   -> ``admin`` -> operator prompt ``hostname >`` -> ``enable`` (no
   password) -> privileged ``hostname #`` -> ``configure terminal`` ->
-  ``(config)#``.  Cold login uses the same credentials, landmarks and
-  read budget as ``ecv_register``, without its reconnect retries.
+  ``(config)#``.  Cold login uses the same credentials and landmarks as
+  ``ecv_register``, without its reconnect retries.
 - **Ports** for cold boxes come from the identity-matched live EVE node
-  URL; enrolled boxes retain ``ecv_register``'s ps discovery.
+  URL; edge HA also requires their ps entries before probing enrolled boxes.
 - **One read = pool + target state**: ``show interfaces``'s
   ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
   ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
@@ -128,9 +128,8 @@ REBOOT_WAIT_BUDGET_S = 300.0
 REBOOT_WAIT_INTERVAL_S = 10.0
 
 #: A newly started EC-V can report running in EVE for several minutes
-#: before its console reaches getty.  Keep each probe short; this is a
-#: wall-clock boot budget, separate from the deliberate 20 s cap on
-#: individual command replies.
+#: before its console reaches getty.  This boot budget is separate from
+#: the deliberate 20 s cap on individual command replies.
 BOOT_WAIT_BUDGET_S = 600.0
 BOOT_POLL_READ_TIMEOUT_S = 5.0
 
@@ -605,7 +604,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 session = ecv_register.open_console(host, port)
                 session.send_line("")
                 ready = session.read_until_any(
-                    [*READ_PROMPTS, LOGIN_PROMPT], BOOT_POLL_READ_TIMEOUT_S)
+                    [*READ_PROMPTS, LOGIN_PROMPT], BOOT_WAIT_BUDGET_S)
             except (TimeoutError, OSError) as exc:
                 raise _phase_failure(exc, appliance, port, "boot") from exc
         else:
@@ -740,8 +739,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # ``written`` — the SET phase's RECORDED map, carried across the
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
-        phase = "verify"
         if cold:
+            phase = "verify"
             _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
             _read(session, appliance, port, phase,
                   prompts=[ecv_register.PASSWORD_PROMPT])
@@ -754,6 +753,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)
+            phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
@@ -921,16 +921,16 @@ def _probe_identity(host: str, port: int, appliance: Appliance,
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Console MAC assignment for cold appliances and enrolled edge HA.
 
-    Call order: appliance-tree enrollment read -> edge HA enrolled-only ps
-    port read and identity probes -> live node identity check for each cold
+    Call order: appliance-tree enrollment read -> edge HA ps port read
+    and enrolled identity probes -> live node identity check for each cold
     box -> console flow unless positive enrollment identity permits the fast
     path. Enrolled non-edge HA boxes are skipped.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
-    read, two registration reads and one EVE ps read when any edge HA box is
-    enrolled, and each bounded identity probe / assignment console session.
+    read, two registration reads when any edge HA box is enrolled, one EVE ps
+    read for edge HA, and each bounded identity probe / assignment session.
     """
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
@@ -962,11 +962,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     port_fallback = ""
     ports: dict[Appliance, int] = {}
     try:
-        if enrolled:
+        if ctx.is_edge_ha:
             host, _user, _key_path = eve_lab._ssh_env()
-            ports = _discover_ports(ctx, ledger, _adopt,
-                                    [a for a in ctx.appliances if a in enrolled],
-                                    required=[])
+            ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
+                                    required=cold)
     except (ConfigMissingError, ValueError) as exc:
         if ctx.is_edge_ha and cold:
             raise
@@ -1056,8 +1055,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         "site": ctx.code,
         "console": {
             "port_discovery": (
-                "cold: live EVE node URL after identity match; enrolled: "
-                "ps -eo args | grep qemu_wrapper -> -t <node name> -C <port>"),
+                "edge HA: ps requires cold peers and locates enrolled ports; "
+                "cold connections use the identity-matched live EVE node URL"),
             "login": ("login: -> admin -> Password: -> admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (factory "
@@ -1092,8 +1091,8 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
             "boxes are skipped; enrolled edge_ha boxes "
             "receive a bounded read-only console identity probe plus one "
             "discovered/approved reconciliation, and only positive planned-"
-            "hostname evidence permits the zero-write fast path; otherwise "
-            "EVE ps port discovery; cold boxes use the identity-matched live "
+            "hostname evidence permits the zero-write fast path; edge HA ps "
+            "discovery requires cold peers; cold boxes use the identity-matched live "
             "EVE node URL -> factory admin/admin console login -> enable -> "
             "privileged) -> `show interfaces` (ONE read: the eth0..eth3 "
             "HW-address pool + every target's current HW address) -> "
@@ -1112,8 +1111,8 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         ),
         "console": {
             "port_discovery": (
-                "cold: identity-matched live EVE node URL; enrolled: "
-                "ps -eo args | grep qemu_wrapper -> -t <node name> -C <port>"),
+                "edge HA: ps requires cold peers and locates enrolled ports; "
+                "cold connections use the identity-matched live EVE node URL"),
             "login": ("cold boxes only: factory admin/admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (ecv_register's "

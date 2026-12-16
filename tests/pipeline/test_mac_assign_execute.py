@@ -309,6 +309,7 @@ def install_seams(monkeypatch: pytest.MonkeyPatch, *,
     """Patch the ONE seam pair the console machinery resolves: both
     ``_console_login`` (inside ecv_register) and the stage's own port
     discovery / reboot poll read these module attributes."""
+    set_eve_env(monkeypatch)
     ssh = ssh or FakeSsh()
     console = console or FakeConsole()
     monkeypatch.setattr(ecv_register, "ssh_exec", ssh)
@@ -714,30 +715,33 @@ def test_dry_run_writes_plan_and_never_calls(tmp_path: Path) -> None:
     assert PRODUCTION_BOOT_BUDGET_S == 600.0
 
 
-def test_cold_boot_prompt_timeout_refuses_without_retry(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A silent initial prompt is never retried."""
-    set_eve_env(monkeypatch)
-    patch_sleep(monkeypatch)
-    delayed = [
-        TimeoutError("last output: 'booting one'"),
-        TimeoutError("last output: 'booting two'"),
-        *login_script("Spring-Taylor-ec01"),
-        drain_prompt("Spring-Taylor-ec01"),
-        show_interfaces("Spring-Taylor-ec01", macs_for(targets="assigned")),
-    ]
-    console = make_console({
-        "Spring-Taylor-ec01": [delayed],
-        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
-    })
-    install_seams(monkeypatch, console=console)
+def test_cold_boot_prompt_after_poll_timeout_uses_one_session(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 10.0)
+    node = "Spring-Taylor-ec01"
 
-    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+    class DelayedSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if not self.read_timeouts and timeout < 6.0:
+                raise TimeoutError("prompt not yet available")
+            return super().read_until_any(patterns, timeout)
 
-    assert not result.ok
-    assert "mac_assign boot phase failed" in result.summary
-    assert len(console.opens) == 1
-    assert console.sessions[0].sent == [""]
+    session = DelayedSession(fast_sessions(node)[0])
+    opens: list[tuple[str, int]] = []
+
+    def open_console(host: str, port: int) -> FakeSession:
+        opens.append((host, port))
+        return session
+
+    monkeypatch.setattr(ecv_register, "open_console", open_console)
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"]
+    assert session.read_timeouts[0] == 10.0
+    assert opens == [("host", 51701)]
+    assert session.closed
 
 
 def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
@@ -752,6 +756,8 @@ def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
     assert "mac_assign boot phase failed for ec01" in result.summary
     assert "port 51701" in result.summary
     assert len(console.opens) == 1
+    assert console.sessions[0].read_timeouts == [mac_assign.BOOT_WAIT_BUDGET_S]
+    assert console.sessions[0].closed
 
 
 def test_boot_prompt_on_first_read_needs_no_extra_nudge(
@@ -793,7 +799,7 @@ def test_execute_full_set_save_reboot_verify(
     assert result.ok, result.summary
     assert console.consumed()
 
-    assert ssh.calls == []
+    assert len(ssh.calls) == 1
 
     # ---- EXACT console line sequence per appliance ------------------
     for session in console.sessions:
@@ -829,17 +835,17 @@ def test_execute_full_set_save_reboot_verify(
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
-    # ---- ledger: one credential read + one telnet per box
+    # ---- ledger: enrollment read, ps check, one telnet per box
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
     assert calls[0]["provider"] == "orch"
     assert all(call["provider"] == "eve" for call in calls[1:])
-    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[1]["status"] == "macs-set"
-    assert calls[2]["path"] == "<EVE_HOST>:51702"
+    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[2]["status"] == "macs-set"
+    assert calls[3]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -950,9 +956,9 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "TELNET"]
+        ["GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "fast-path"]
+        ["200", "exit 0", "fast-path", "fast-path"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1232,7 +1238,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "fast-path"]
+        ["200", "exit 0", "fast-path", "fast-path"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -1338,10 +1344,10 @@ def test_pool_short_refuses_before_configure(
     assert sleeps == []
     # the failed telnet is recorded and redacted
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
-    assert "set phase" in (io.calls[1]["error"] or "")
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
+    assert "set phase" in (io.calls[2]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -1370,9 +1376,9 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -1405,9 +1411,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET"]
-    assert io.calls[1]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[1]["error"] or "")
+        ["GET", "SSH-EXEC", "TELNET"]
+    assert io.calls[2]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[2]["error"] or "")
 
 
 def test_cold_post_reboot_password_timeout_is_verify_failure(
@@ -1427,6 +1433,30 @@ def test_cold_post_reboot_password_timeout_is_verify_failure(
     assert "mac_assign verify phase failed for ec01" in result.summary
     assert "reboot phase failed" not in result.summary
     assert console.sessions[0].closed
+
+
+def test_enrolled_post_reboot_login_failure_is_reboot_failure(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned",
+                            cold=False)
+    console = FakeConsole({51701: sessions[:2]})
+    install_seams(monkeypatch, console=console)
+    login = mac_assign._console_login
+    calls = 0
+
+    def fail_post_reboot(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("post-reboot login failed")
+        return login(*args, **kwargs)
+
+    monkeypatch.setattr(mac_assign, "_console_login", fail_post_reboot)
+    with pytest.raises(ValueError, match="mac_assign reboot phase failed for ec01"):
+        mac_assign._console_flow(make_ctx(), "ec01", "host", 51701)
+    assert calls == 2
+    assert all(session.closed for session in console.sessions)
 
 
 @pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha", "edge_ha"])
@@ -1463,7 +1493,7 @@ def test_cold_deployments_use_live_url_and_canonical_gap(
     result = mac_assign.run(ctx, make_io(tmp_path))
 
     assert result.ok, result.summary
-    assert not ssh.calls
+    assert len(ssh.calls) == (1 if ctx.is_edge_ha else 0)
     assert console.opens == [
         ("live-console.example", NODE_PORTS[f"Spring-Taylor-{appliance}"] + 100)
         for appliance in ctx.appliances]
@@ -1566,7 +1596,7 @@ def test_cold_identity_refuses_before_console(
     result = mac_assign.run(ctx, make_io(tmp_path))
     assert not result.ok
     assert "mac_assign identity phase failed for ec01" in result.summary
-    assert not console.opens and not ssh.calls
+    assert not console.opens and len(ssh.calls) == 1
 
 
 def test_cold_shared_live_console_endpoint_refuses_before_console(
@@ -1585,7 +1615,7 @@ def test_cold_shared_live_console_endpoint_refuses_before_console(
     assert not result.ok
     assert "mac_assign identity phase failed for ec01" in result.summary
     assert "console endpoint is shared by another node" in result.summary
-    assert not console.opens and not ssh.calls
+    assert not console.opens and len(ssh.calls) == 1
 
 
 def test_cold_equivalent_ipv6_console_endpoint_refuses_before_console(
@@ -1604,7 +1634,7 @@ def test_cold_equivalent_ipv6_console_endpoint_refuses_before_console(
 
     assert not result.ok
     assert "console endpoint is shared by another node" in result.summary
-    assert not console.opens and not ssh.calls
+    assert not console.opens and len(ssh.calls) == 1
 
 
 def test_cold_ipv4_mapped_console_endpoint_refuses_before_console(
@@ -1624,7 +1654,7 @@ def test_cold_ipv4_mapped_console_endpoint_refuses_before_console(
     assert not result.ok
     assert "mac_assign identity phase failed for ec01" in result.summary
     assert "console endpoint is shared by another node" in result.summary
-    assert not console.opens and not ssh.calls
+    assert not console.opens and len(ssh.calls) == 1
 
 
 @pytest.mark.parametrize("names", [
@@ -1712,7 +1742,7 @@ def test_real_builder_assigns_canonical_fresh_targets(
     monkeypatch.setattr(mac_assign, "build_deployment", build_deployment)
     result = mac_assign.run(ctx, make_io(tmp_path))
     assert result.ok, result.summary
-    assert not ssh.calls
+    assert len(ssh.calls) == (1 if ctx.is_edge_ha else 0)
     assert [port for _host, port in console.opens] == [
         NODE_PORTS[f"Spring-Taylor-{appliance}"] for appliance in ctx.appliances]
     assert console.consumed()
@@ -1747,21 +1777,31 @@ def test_cold_connection_failure_only_attempts_once(
     assert attempts == [(EVE_ENV["EVE_HOST"], 51701)]
 
 
-def test_mixed_enrolled_and_cold_discovers_only_enrolled_port(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("cold_wrapper_present", [False, True])
+def test_mixed_edge_ha_requires_cold_wrapper_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        cold_wrapper_present: bool) -> None:
     set_eve_env(monkeypatch)
     console = FakeConsole({
         51701: [["Spring-Taylor-EC01 # "]],
         51702: fast_sessions("Spring-Taylor-ec02"),
     })
-    ssh, console = install_seams(
-        monkeypatch, ssh=FakeSsh(ports={"Spring-Taylor-ec01": 51701}),
-        console=console)
+    ports = dict(NODE_PORTS)
+    if not cold_wrapper_present:
+        del ports["Spring-Taylor-ec02"]
+    ssh, console = install_seams(monkeypatch, ssh=FakeSsh(ports=ports),
+                                 console=console)
     result = mac_assign.run(
         make_ctx(), make_io(tmp_path, tree=[{"hostName": "Spring-Taylor-EC01"}]))
-    assert result.ok, result.summary
     assert len(ssh.calls) == 1
-    assert [port for _, port in console.opens] == [51701, 51702]
+    if cold_wrapper_present:
+        assert result.ok, result.summary
+        assert [port for _, port in console.opens] == [51701, 51702]
+    else:
+        assert not result.ok
+        assert "no running qemu_wrapper" in result.summary
+        assert "ec02" in result.summary
+        assert not console.opens
 
 
 @pytest.mark.parametrize("failure", ["ssh_env", "ps"])
