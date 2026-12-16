@@ -45,7 +45,8 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
 - **Backup:** an existing remote lab is copied aside server-side
   (``cp -p <SITE-NAME>.unl <SITE-NAME>.unl.bak-<UTCstamp>``) before writing; the
   backup path rides the stage detail.
-- **Upload:** SFTP to a tmp name, then a server-side atomic ``mv``, then
+- **Upload:** SFTP to a unique tmp name, then a locked ownership check and
+  atomic replacement, then
   ``chown www-data:www-data`` + ``chmod 644`` (the proven install shape).
 - **Readback:** server-side ``sha256sum`` must equal the local
   artifact's hash — mismatch is a loud stage failure, never silent.
@@ -62,6 +63,7 @@ import json
 import os
 import re
 import shlex
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -184,7 +186,7 @@ def vex_node_evidence(ctx: BuildContext, out_dir: Path) -> dict[str, Any]:
         prefix = ctx.name.casefold() + "-"
         # Strip the site prefix first so a site like EC02-West cannot match;
         # Legacy overrides can place other tokens on either side of the role.
-        marker = re.compile(rf"(?:^|-){role}(?:-|$)")
+        marker = re.compile(rf"(?<![a-z0-9]){role}(?![a-z0-9])")
         strict = re.compile(rf"(?:.*-)?{role}")
         expected_row = next(
             (row for row in ctx.identity_plan().get("nodes", [])
@@ -223,10 +225,13 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     """Transform the source lab into ``out/<SITE-NAME>.unl``."""
     if not ctx.source_lab.is_file():
         return StageResult(STAGE, False, [], f"source lab missing: {ctx.source_lab}")
-    destination = (io.out_dir / ctx.lab_filename).resolve()
-    if ctx.source_lab.resolve() == destination:
+    destination = io.out_dir / ctx.lab_filename
+    if (ctx.source_lab.resolve() == destination.resolve()
+            or (destination.exists() and os.path.samefile(ctx.source_lab, destination))):
         return StageResult(STAGE, False, [], "source lab is the destination artifact; refusing to overwrite it")
-    if destination in {path.resolve() for path in LAB_TEMPLATES.values()}:
+    if any(destination.resolve() == path.resolve()
+           or (destination.exists() and path.exists() and os.path.samefile(destination, path))
+           for path in LAB_TEMPLATES.values()):
         return StageResult(STAGE, False, [], "destination is a vendored lab template; refusing to overwrite it")
 
     plan = ctx.identity_plan()
@@ -368,7 +373,14 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
                     ctx, io.out_dir,
                     "lab re-upload changed the vEX node id, uuid, or firstmac",
                 )
-    write_lab(tree, io.out_dir / lab_artifact)
+    tmp_path = destination.with_name(f".{destination.name}.tmp-{uuid.uuid4().hex}")
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    os.close(fd)
+    try:
+        write_lab(tree, tmp_path)
+        os.replace(tmp_path, destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     identity_artifact = io.write_json("identity-map.json", {
         "site": ctx.name,
         "code": ctx.code,
@@ -544,13 +556,32 @@ def _remote_lab_id(xml_text: str) -> str | None:
         return None
 
 
+_PUBLISH_SCRIPT = """\
+import fcntl, os, sys, xml.etree.ElementTree as ET
+lock_path, temp_path, destination, expected_id = sys.argv[1:]
+with open(lock_path, "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if os.path.exists(destination):
+        root = ET.parse(destination).getroot()
+        if root.tag != "lab" or root.get("id") != expected_id:
+            sys.exit("site-name collision: destination belongs to a different lab; refusing to publish")
+    os.replace(temp_path, destination)
+"""
+
+
+def _publish_command(tmp_path: str, remote_path: str, lab_id: str) -> str:
+    args = ("python3", "-c", _PUBLISH_SCRIPT, f"{LABS_DIR}/.site-builder-upload.lock",
+            tmp_path, remote_path, lab_id)
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
 def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     """Live ssh upload for this stage (issue #33 chunk 9).
 
     Call order (every step ledger-recorded, shared record shape):
     env check -> connect -> running-check (SKIP the upload when live,
     never overwrite a running lab) -> backup when an existing lab is
-    present -> SFTP tmp + server-side atomic ``mv`` ->
+    present -> SFTP tmp + locked ownership check and atomic replacement ->
     ``chown www-data:www-data`` + ``chmod 644`` -> ``sha256sum`` readback
     (mismatch refuses).
 
@@ -570,6 +601,9 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         )
     remote_path = f"{LABS_DIR}/{ctx.lab_filename}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    local_id = parse_lab(local_lab).get("id")
+    if not local_id:
+        raise ValueError("generated lab has no id; refusing to upload")
 
     try:
         client = ssh_connect(host, user, key_path)
@@ -655,9 +689,8 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                         "building the site-name lab")
         if site_exists:
             _, remote_xml = _exec(f"cat {shlex.quote(remote_path)}")
-            local_id = parse_lab(local_lab).get("id")
             remote_id = _remote_lab_id(remote_xml)
-            if not local_id or remote_id != local_id:
+            if remote_id != local_id:
                 raise ValueError(
                     f"site-name collision: {remote_path} belongs to a "
                     f"different lab (id {remote_id!r}, this build "
@@ -694,8 +727,8 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                                "upload, no backup taken",
             }
 
-        # 3 ---- upload: SFTP to a tmp name, then server-side atomic mv
-        tmp_path = f"{remote_path}.tmp-{stamp}"
+        # 3 ---- upload to a unique tmp name, then check and publish under lock
+        tmp_path = f"{remote_path}.tmp-{stamp}-{uuid.uuid4().hex}"
         before = len(ledger.records)
         seq = ledger.begin(STAGE, "eve", "sftp-put", tmp_path)
         _adopt(before)
@@ -706,7 +739,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                           error=scrub(exc))
             raise ValueError(f"sftp upload failed: {scrub(exc)}") from exc
         ledger.finish(seq, status="uploaded", ok=True)
-        _exec(f"mv {shlex.quote(tmp_path)} {shlex.quote(remote_path)}")
+        _exec(_publish_command(tmp_path, remote_path, local_id))
 
         # 4 ---- install perms (EVE serves the lab as www-data, mode 644)
         _exec(f"chown www-data:www-data {shlex.quote(remote_path)}")
@@ -736,7 +769,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         "backup": backup,
         "running_check": {"live_process_lines": running},
         "orphan_nodes_reaped": orphans,
-        "upload": {"via": "sftp tmp + server-side atomic mv",
+        "upload": {"via": "sftp tmp + locked atomic replace",
                    "tmp_name": tmp_path},
         "owner": "www-data:www-data",
         "mode": "644",
@@ -759,4 +792,4 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
                 f"DELETED lab file (pids {','.join(str(p) for p in reaped['pids'])}), "
                 f"then {note}")
     return (f"{base}; uploaded {detail['bytes']} B to {detail['dest']} "
-            f"(sftp tmp + atomic mv, www-data 644, sha256 verified, {note})")
+            f"(sftp tmp + locked atomic replace, www-data 644, sha256 verified, {note})")

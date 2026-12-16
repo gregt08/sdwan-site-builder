@@ -561,6 +561,18 @@ def test_legacy_preview_for_unsafe_filename_site_name(tmp_path):
     assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
 
 
+def test_spaced_manifest_name_uses_normalized_lab_path(tmp_path):
+    from app.decommission import _eve_lab_path
+
+    assert _eve_lab_path("/labs", "TST1", "West ") == "/labs/West.unl"
+    assert _eve_lab_path("/labs", "TST1", "   ") == "/labs/TST1.unl"
+    eve = Eve([])
+    eve.lab = None
+    service, _, *_ = make(tmp_path, name="West ", eve=eve)
+    assert service.preview("TST1")["planes"]["eve"]["lab_file"] == \
+        "/opt/unetlab/labs/Lab/West.unl"
+
+
 def test_ambiguous_site_and_legacy_eve_labs_refuse_preview(tmp_path):
     class AmbiguousEve(Eve):
         def inspect(self, code, site_name=None):

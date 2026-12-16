@@ -221,7 +221,7 @@ def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
 
 
 def _resolve_targets(node_map: dict[str, Any],
-                     roles: list[str]) -> dict[str, dict[str, Any]]:
+                     roles: list[str], site_name: str = "") -> dict[str, dict[str, Any]]:
     """Map each role to its node entry — by TEMPLATE + name, never ids.
 
     Raises a legible :class:`ValueError` when a role is missing or
@@ -245,8 +245,14 @@ def _resolve_targets(node_map: dict[str, Any],
             # A standalone lab carries a single EC — no ambiguity possible.
             targets[role] = candidates[0]
             continue
-        matches = [node for node in candidates
-                   if _NAME_RE[role].search(str(node.get("name") or ""))]
+        prefix = site_name.casefold() + "-" if site_name else ""
+        matches = []
+        for node in candidates:
+            name = str(node.get("name") or "")
+            if prefix and name.casefold().startswith(prefix):
+                name = name[len(prefix):]
+            if _NAME_RE[role].search(name):
+                matches.append(node)
         if len(matches) != 1:
             names = ", ".join(str(node.get("name")) for node in candidates)
             raise ValueError(
@@ -748,7 +754,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "is the lab uploaded? (run eve_lab first; probed "
                 f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes)"
             )
-        targets = _resolve_targets(node_map, roles)
+        targets = _resolve_targets(node_map, roles, ctx.name)
         # Validate every resolved target BEFORE any process read or
         # write-capable operation: a malformed later id must fail closed
         # before an earlier node is wrapper-stopped or started.

@@ -65,6 +65,7 @@ from pipeline.ctx import _LAB_NAME as _SAFE_SITE_NAME
 
 
 def _eve_lab_path(labs: str, code: str, site_name: str | None) -> str:
+    site_name = site_name.strip() if site_name else ""
     name = site_name if site_name and _SAFE_SITE_NAME.fullmatch(site_name) else code
     return f"{labs}/{name}.unl"
 

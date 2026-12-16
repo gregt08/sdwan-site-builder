@@ -57,6 +57,8 @@ _LAB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.: '-]{0,127}")
 
 def validate_lab_name(name: str) -> str:
     """Single rule for a site name used as an EVE ``<name>.unl`` filename."""
+    if isinstance(name, str):
+        name = name.strip()
     if not isinstance(name, str) or not _LAB_NAME.fullmatch(name):
         raise ValueError(
             f"unsafe site name {name!r} for an EVE lab filename: only letters, "

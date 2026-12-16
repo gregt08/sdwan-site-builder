@@ -9,7 +9,7 @@ autouse conftest fence stays untouched and untripped.
 Covers the chunk-9 acceptance criteria:
 
 1. happy path — env check -> running-check -> backup -> SFTP tmp +
-   atomic mv -> chown/chmod -> sha256 readback; EXACT server-command /
+   locked atomic replacement -> chown/chmod -> sha256 readback; EXACT server-command /
    sftp sequence asserted; detail carries the backup path + verified
    sha256;
 2. running lab — upload SKIPPED (stage ok True, zero writes, the skip
@@ -31,7 +31,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -209,12 +213,12 @@ def test_trunk_neighbour_role_is_a_suffix(tmp_path: Path, old_names: bool) -> No
     }
 
 
-@pytest.mark.parametrize("role_first", [False, True])
-def test_trunk_neighbour_accepts_override_names(tmp_path: Path, role_first: bool) -> None:
+@pytest.mark.parametrize("placement", ["before", "after", "underscore"])
+def test_trunk_neighbour_accepts_override_names(tmp_path: Path, placement: str) -> None:
     ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
     assert eve_lab.run(ctx, StageIO(dry_run=True, out_dir=tmp_path)).ok
-    names = {role: (f"Spring-Taylor-ecv{role[-2:]}-primary" if role_first
-                    else f"Spring-Taylor-primary-ecv{role[-2:]}")
+    names = {role: (f"Spring-Taylor-primary-ecv{role[-2:]}" if placement == "before"
+                    else f"Spring-Taylor-ecv{role[-2:]}{'_backup' if placement == 'underscore' else '-primary'}")
              for role in ("ec01", "ec02")}
     plan = ctx.identity_plan()
     tree = ElementTree(parse_lab(tmp_path / ctx.lab_filename))
@@ -267,6 +271,46 @@ def test_vendored_template_cannot_be_destination(
     assert not result.ok
     assert "vendored lab template" in result.summary
     assert all(path.read_bytes() == b"untouched template" for path in templates.values())
+
+
+@pytest.mark.parametrize("linked_to", ["source", "template"])
+def test_hardlinked_destination_is_refused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked_to: str) -> None:
+    source = tmp_path / "source.unl"
+    source.write_bytes(SOURCE_LAB.read_bytes())
+    template = tmp_path / "template.unl"
+    template.write_bytes(b"untouched template")
+    monkeypatch.setattr(eve_lab, "LAB_TEMPLATES", {"test": template})
+    out = tmp_path / "out"
+    out.mkdir()
+    os.link(source if linked_to == "source" else template, out / LAB_FILENAME)
+    before = (source.read_bytes(), template.read_bytes())
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=source)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=out))
+    assert not result.ok
+    assert ("source lab is the destination" if linked_to == "source"
+            else "vendored lab template") in result.summary
+    assert (source.read_bytes(), template.read_bytes()) == before
+
+
+def test_destination_hardlink_created_during_render_is_not_truncated(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "source.unl"
+    source.write_bytes(SOURCE_LAB.read_bytes())
+    before = source.read_bytes()
+    out = tmp_path / "out"
+    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=source)
+    original_write = eve_lab.write_lab
+
+    def link_then_write(tree, path):
+        os.link(source, out / LAB_FILENAME)
+        original_write(tree, path)
+
+    monkeypatch.setattr(eve_lab, "write_lab", link_then_write)
+    result = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=out))
+    assert result.ok, result.summary
+    assert source.read_bytes() == before
+    assert not os.path.samefile(source, out / LAB_FILENAME)
 
 
 class _FastPathIO:
@@ -527,6 +571,73 @@ def local_sha(out_dir: Path) -> str:
     return hashlib.sha256((out_dir / LAB_FILENAME).read_bytes()).hexdigest()
 
 
+def test_upload_temporary_names_are_unique_with_same_timestamp(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 16, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(eve_lab, "datetime", FixedDatetime)
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve()
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    for _ in range(2):
+        result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+        assert result.ok, result.summary
+    assert fake.puts[0][1] != fake.puts[1][1]
+    assert all(".tmp-20261216T000000Z-" in path for _, path in fake.puts)
+
+
+def test_locked_publish_serializes_and_refuses_competing_lab(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    destination = tmp_path / "West.unl"
+    first = tmp_path / "first.tmp"
+    second = tmp_path / "second.tmp"
+    first.write_text('<lab id="first"/>')
+    second.write_text('<lab id="second"/>')
+    commands = [
+        shlex.split(eve_lab._publish_command(str(path), str(destination), lab_id))
+        for path, lab_id in ((first, "first"), (second, "second"))
+    ]
+    with (tmp_path / ".site-builder-upload.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        processes = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True) for cmd in commands]
+        try:
+            for proc in processes:
+                with pytest.raises(subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.2)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            results = [proc.communicate(timeout=10) for proc in processes]
+    assert sorted(proc.returncode for proc in processes) == [0, 1]
+    winner = next(i for i, proc in enumerate(processes) if proc.returncode == 0)
+    loser = 1 - winner
+    assert "site-name collision" in results[loser][1]
+    assert destination.read_text() == ('<lab id="first"/>' if winner == 0
+                                       else '<lab id="second"/>')
+    assert (second if loser == 1 else first).exists()
+
+
+def test_publish_refusal_is_reported_in_ledger(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    fake = FakeEve(fail={"python3 -c ": (1, "", "site-name collision")})
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_lab.run(make_ctx(), io)
+    assert not result.ok
+    assert "site-name collision" in result.summary
+    assert len(fake.puts) == 1
+    assert io.calls[-1]["ok"] is False
+    assert not any(cmd.startswith(("chown ", "chmod ", "sha256sum "))
+                   for cmd, _, _ in fake.execs)
+
+
 # ------------------------------------------------------------ happy path
 def test_execute_happy_path_exact_sequence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -546,6 +657,8 @@ def test_execute_happy_path_exact_sequence(
 
     # ---- EXACT server-command sequence (stamps normalized) -------------
     exec_cmds = [no_stamp(cmd) for cmd, _status, _out in fake.execs]
+    publish = no_stamp(eve_lab._publish_command(
+        fake.puts[0][1], REMOTE, make_ctx().identity_plan()["lab_uuid"]))
     assert exec_cmds == [
         # running-check greps the STEM: running nodes carry '<stem>-<node>'
         # process names, never the .unl path (empirical EVE probe 2026-12-07)
@@ -554,20 +667,20 @@ def test_execute_happy_path_exact_sequence(
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
         f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>",
-        f"mv {REMOTE}.tmp-<STAMP> {REMOTE}",
+        publish,
         f"chown www-data:www-data {REMOTE}",
         f"chmod 644 {REMOTE}",
         f"sha256sum {REMOTE}",
     ]
     # AC3 ordering: the backup cp precedes ANY upload interaction
     cp_index = exec_cmds.index(f"cp -p {REMOTE} {REMOTE}.bak-<STAMP>")
-    mv_index = exec_cmds.index(f"mv {REMOTE}.tmp-<STAMP> {REMOTE}")
-    assert cp_index < mv_index
+    publish_index = exec_cmds.index(publish)
+    assert cp_index < publish_index
     # one SFTP interaction: the local artifact to a tmp remote name
     assert len(fake.puts) == 1
     put_local, tmp_name = fake.puts[0]
     assert put_local == str(tmp_path / "out" / LAB_FILENAME)
-    assert re.fullmatch(re.escape(REMOTE) + r"\.tmp-\d{8}T\d{6}Z",
+    assert re.fullmatch(re.escape(REMOTE) + r"\.tmp-\d{8}T\d{6}Z-[0-9a-f]{32}",
                         tmp_name)
 
     # ---- ledger: same record shape as the HTTP stages ------------------
@@ -598,7 +711,7 @@ def test_execute_happy_path_exact_sequence(
                         detail["backup"]["path"])
     assert detail["backup"]["performed"] is True
     assert detail["running_check"] == {"live_process_lines": 0}
-    assert detail["upload"]["via"] == "sftp tmp + server-side atomic mv"
+    assert detail["upload"]["via"] == "sftp tmp + locked atomic replace"
     assert detail["owner"] == "www-data:www-data"
     assert detail["mode"] == "644"
 
@@ -699,7 +812,7 @@ def test_execute_absent_file_no_backup_skip_reason(
     }
     assert "no prior lab file (no backup)" in result.summary
     # the upload itself still ran, sequence intact
-    assert any(cmd.startswith(f"mv {REMOTE}.tmp-")
+    assert any(cmd.startswith("python3 -c ")
                for cmd, _s, _o in fake.execs)
     assert fake.closed == 1
 
@@ -1051,8 +1164,8 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert reaper.startswith("P=$(")
     assert "kill -TERM $P" in reaper and "kill -9 $Q" in reaper
     assert "-e SPR1 -e Spring-Taylor" in reaper
-    # upload path unchanged: probe(absent) -> mv -> perms -> sha readback
-    assert f"mv {REMOTE}.tmp-<STAMP> {REMOTE}" in exec_cmds
+    # upload path: probe(absent) -> locked publish -> perms -> sha readback
+    assert any(cmd.startswith("python3 -c ") for cmd in exec_cmds)
     assert f"sha256sum {REMOTE}" in exec_cmds
     assert len(fake.puts) == 1
     detail = execute_detail(tmp_path)
@@ -1150,13 +1263,18 @@ def test_ssh_env_shapes() -> None:
 
 
 def test_lab_filename_rule_shared_with_decommission_and_rejects_slash() -> None:
-    from app.decommission import _SAFE_SITE_NAME
+    from app.decommission import _SAFE_SITE_NAME, _eve_lab_path
     manifest = spring_manifest()
     for name in ("O'Brien", "Spring Taylor"):
         manifest["site"]["name"] = name
         assert BuildContext.from_manifest(
             manifest, source_lab=SOURCE_LAB).lab_filename == f"{name}.unl"
         assert _SAFE_SITE_NAME.fullmatch(name)
+    manifest["site"]["name"] = "West "
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    assert ctx.lab_filename == _eve_lab_path("", "SPR1", "West ").lstrip("/")
+    ctx.name = "West "
+    assert ctx.lab_filename == "West.unl"
     manifest["site"]["name"] = "../evil/x"
     with pytest.raises(ValueError, match="unsafe site name"):
         BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB).lab_filename

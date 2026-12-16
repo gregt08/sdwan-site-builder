@@ -1143,6 +1143,27 @@ def test_console_budget_expiry_names_the_cpu_check(
 
 
 # ------------------------------------------------- node resolution rules
+def test_site_name_containing_role_boots_both_ecs(tmp_path, monkeypatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setitem(globals(), "LAB_API_PATH", "/api/labs/Lab/EC02-West.unl")
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "EC02-West"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    nodes = lab_nodes()
+    names = {"1": "EC02-West-ec01", "6": "EC02-West-ec02",
+             "5": "EC02-West-vEX"}
+    for node_id, name in names.items():
+        nodes[node_id]["name"] = name
+    ports = {names["1"]: 51701, names["6"]: 51702, names["5"]: 51703}
+    api, _, _ = install_seams(monkeypatch, api=FakeApi(nodes=nodes),
+                              ssh=FakeSsh(ports=ports))
+    result = eve_start.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert api.starts == [f"{LAB_API_PATH}/nodes/{node_id}/start"
+                          for node_id in (1, 6, 5)]
+
+
 def test_resolve_targets_never_hardcodes_ids() -> None:
     """ORO1 shape (ecv01=1, ecv02=6) AND a different per-file id layout
     both resolve by template + name — ids are per-file, never baked in."""
