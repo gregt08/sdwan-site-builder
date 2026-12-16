@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<lab name="Single Appliance Site" id="478f14be-d737-4623-a180-136df7625055" version="0" scripttimeout="600" countdown="0" linkwidth="1" lock="0" grid="1" sat="-1">
+  <topology>
+    <nodes>
+      <node id="1" name="sitename-ec01" type="qemu" template="silveredge" image="silveredge-9.6.4.1" console="telnet" cpu="4" cpulimit="0" ram="16384" ethernet="4" uuid="b453002b-624d-4b14-8c6c-25c2110a7529" shutdown="1" firstmac="52:01:00:01:00:00" qemu_options="-machine type=pc,accel=kvm -vga std -usbdevice tablet -boot order=cd -cpu host" qemu_version="8.2.1" qemu_arch="x86_64" qemu_nic="virtio-net-pci" delay="0" sat="-1" icon="SDWAN-2D-Silver-vEdge-S.svg" width="0" config="0" left="748" top="411">
+        <interface id="0" name="e0" type="ethernet" network_id="1" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="1" name="e1" type="ethernet" network_id="3" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="2" name="e2" type="ethernet" network_id="2" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+      </node>
+      <node id="2" name="sitename-Docker" type="docker" template="eve-gui-server" image="eve-gui-server:latest" ethernet="1" ram="4096" cpu="2" console="rdp" e0dhcp="1" dock_ipv6="0" node_options="{&quot;rdp_resize_method&quot;:&quot;display-update&quot;}" delay="0" sat="-1" icon="Misc-2D-Docker-S.svg" width="0" config="0" left="1103" top="866">
+        <interface id="0" name="eth0" type="ethernet" network_id="5" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+      </node>
+      <node id="3" name="sitename-VPC" type="vpcs" template="vpcs" image="" ethernet="1" delay="0" sat="-1" icon="PC-2D-Desktop-Generic-S.svg" width="0" config="0" left="983" top="874">
+        <interface id="0" name="eth0" type="ethernet" network_id="4" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+      </node>
+      <node id="4" name="sitename-Firefox" type="docker" template="eve-firefox" image="eve-firefox:latest" ethernet="1" ram="4096" cpu="4" console="rdp" e0dhcp="1" dock_ipv6="0" node_options="{&quot;rdp_resize_method&quot;:&quot;display-update&quot;}" delay="0" sat="-1" icon="Misc-2D-Docker-S.svg" width="0" config="0" left="1221" top="861">
+        <interface id="0" name="eth0" type="ethernet" network_id="6" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+      </node>
+      <node id="5" name="sitename-vEX" type="qemu" template="vjunosswitch" image="vjunosswitch-26.2R1.7" console="telnet" cpu="4" cpulimit="0" ram="16384" ethernet="11" uuid="d8f8c281-07b1-4492-84d5-4192077ae845" firstmac="52:01:00:05:00:00" qemu_options="-machine type=pc,accel=kvm -serial mon:stdio -nographic -smbios type=1,product=VM-VEX -cpu IvyBridge,ibpb=on,md-clear=on,spec-ctrl=on,ssbd=on,vmx=on" qemu_version="5.2.0" qemu_arch="x86_64" qemu_nic="virtio-net-pci" eth_format="ge-0/0/{0-9}" eth_name="[&quot;fxp0&quot;]" delay="0" sat="-1" icon="Juniper-2D-Switch-S.svg" width="0" config="0" left="1087" top="501">
+        <interface id="0" name="fxp0" type="ethernet" network_id="1" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="1" name="ge-0/0/0" type="ethernet" network_id="3" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="3" name="ge-0/0/2" type="ethernet" network_id="4" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="4" name="ge-0/0/3" type="ethernet" network_id="5" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="5" name="ge-0/0/4" type="ethernet" network_id="6" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+        <interface id="10" name="ge-0/0/9" type="ethernet" network_id="1" vid="1" labelpos="0.5" stub="0" width="1" curviness="10" beziercurviness="150" round="0" midpoint="0.5" srcpos="0.15" dstpos="0.85"/>
+      </node>
+    </nodes>
+    <networks>
+      <network id="2" smart="-1" native_vlan="1" vlan8021ad="-1" type="pnet2" name="Internet (Cloud 2)" left="512" top="419" style="Solid" linkstyle="Straight" color="" label="" visibility="1" icon="Cloud-2D-Blue-S.svg" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+      <network id="1" smart="-1" native_vlan="1" vlan8021ad="-1" type="pnet2" name="LAB-CORE (Cloud 2)" left="1069" top="341" style="Solid" linkstyle="Straight" color="" label="" visibility="1" icon="Router-2D-Gen-Dark-S.svg" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+      <network id="3" smart="0" native_vlan="1" vlan8021ad="0" type="bridge" name="Net-sitename-vEXiface1" left="0" top="0" style="Solid" linkstyle="Straight" color="" label="" visibility="0" icon="lan.png" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+      <network id="4" smart="0" native_vlan="1" vlan8021ad="0" type="bridge" name="Net-sitename-vEXiface3" left="0" top="0" style="Solid" linkstyle="Straight" color="" label="" visibility="0" icon="lan.png" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+      <network id="5" smart="0" native_vlan="1" vlan8021ad="0" type="bridge" name="Net-sitename-vEXiface4" left="0" top="0" style="Solid" linkstyle="Straight" color="" label="" visibility="0" icon="lan.png" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+      <network id="6" smart="0" native_vlan="1" vlan8021ad="0" type="bridge" name="Net-sitename-vEXiface5" left="0" top="0" style="Solid" linkstyle="Straight" color="" label="" visibility="0" icon="lan.png" width="0" hideme="0" l2filter_lldp="0" l2filter_stp="0" l2filter_cisco="0" l2filter_lacp="0"/>
+    </networks>
+  </topology>
+</lab>
