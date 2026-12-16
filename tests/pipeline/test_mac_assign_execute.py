@@ -100,6 +100,8 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
     monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        planned_live_nodes)
 
 
 # ------------------------------------------------------------- fixtures
@@ -177,6 +179,16 @@ def named_edge_manifest() -> dict[str, Any]:
 
 def make_ctx() -> BuildContext:
     return BuildContext.from_manifest(spring_manifest())
+
+
+def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
+    templates = {node.get("id"): node.get("template")
+                 for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
+    return {
+        str(row["id"]): {"id": row["id"], "name": row["new_name"],
+                         "template": templates[row["id"]]}
+        for row in ctx.identity_plan()["nodes"]
+    }
 
 
 def set_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1680,6 +1692,131 @@ def test_discovery_uses_exact_site_node_name(
     assert ports == {"ec01": 51701}
     assert ssh.calls == ["ps -eo args | grep qemu_wrapper | grep -v grep"]
     assert ledger.records[-1]["ok"] is True
+
+
+@pytest.mark.parametrize("changed_field", ["id", "name", "template"])
+def test_live_identity_mismatch_refuses_before_any_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        changed_field: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    planned = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    node = nodes[planned["id"]]
+    if changed_field == "id":
+        node["id"] = "999"
+    elif changed_field == "name":
+        node["name"] = "Foreign-ecv02"
+    else:
+        node["template"] = "Silveredge"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed" in result.summary
+    assert "live identit" in result.summary
+    assert "planned identity" in result.summary
+    assert planned["name"] in result.summary
+    assert {"id": "999", "name": "Foreign-ecv02",
+            "template": "Silveredge"}[changed_field] in result.summary
+    assert ssh.calls == []
+    assert console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+@pytest.mark.parametrize("missing", ["empty", "ec02"])
+def test_missing_live_role_refuses_before_any_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx) if missing == "ec02" else {}
+    if nodes:
+        ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+        del nodes[ec02["id"]]
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed" in result.summary
+    assert "live identities" in result.summary and "planned identity" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_ambiguous_live_role_refuses_before_any_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    nodes["999"] = {"id": 999, "name": "Other-ecv02",
+                    "template": "silveredge"}
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok
+    assert "cannot resolve live lab identity" in result.summary
+    assert "live identities" in result.summary and "planned identity" in result.summary
+    assert "Other-ecv02" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_unavailable_live_lab_refuses_without_leaking_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+
+    def unavailable(_ctx: BuildContext) -> dict[str, Any]:
+        raise RuntimeError("sensitive-session-value")
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", unavailable)
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert not result.ok
+    assert "mac_assign set phase failed" in result.summary
+    assert "live lab" in result.summary and "planned identities" in result.summary
+    assert "sensitive-session-value" not in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
+def test_enrolled_live_mismatch_never_opens_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
+    nodes[ec01["id"]]["id"] = "999"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    discovered = [
+        {"applianceInfo": {"site": f"SPR1-EC0{i}"},
+         "hostname": f"Spring-Taylor-EC0{i}"}
+        for i in (1, 2)]
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert "fast path" in result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
 def test_discovery_rejects_multiple_exact_node_ports(

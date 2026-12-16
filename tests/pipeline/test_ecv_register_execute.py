@@ -881,6 +881,18 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
     enrollment requires read-only identity probes before MAC assignment's
     fast path; registration then verifies tags without another console."""
     set_eve_env(monkeypatch)
+
+    def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
+        templates = {node.get("id"): node.get("template")
+                     for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
+        return {
+            str(row["id"]): {"id": row["id"], "name": row["new_name"],
+                             "template": templates[row["id"]]}
+            for row in ctx.identity_plan()["nodes"]
+        }
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        planned_live_nodes)
     tree = gate_world()["tree"]
     mac_fake = FakeTransport().add(ok(tree), ok(DISCOVERED_ROWS), ok([]))
     console = FakeConsole({

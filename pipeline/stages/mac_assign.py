@@ -92,6 +92,7 @@ from ..ctx import Appliance, BuildContext
 from ..eve_xml import parse_lab
 from . import StageIO, StageResult
 from . import ecv_register
+from . import eve_start
 from . import orch_group
 # Console machinery imported from ecv_register — helpers, never copies:
 # the login ladder, the prompt landmarks, the read/pace budgets, the
@@ -712,10 +713,10 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
 
 # ------------------------------------------------------- port discovery
-def _resolve_lab_node_names(
+def _resolve_planned_lab_nodes(
         ctx: BuildContext, appliances: list[Appliance]
-        ) -> dict[Appliance, tuple[str, str]]:
-    """Resolve each role's unique transformed lab name and UUID."""
+        ) -> dict[Appliance, dict[str, str]]:
+    """Resolve each role's planned transformed lab identity."""
     plan = ctx.identity_plan()
     entries = plan.get("nodes") if plan.get("available") else None
     if not isinstance(entries, list):
@@ -744,7 +745,7 @@ def _resolve_lab_node_names(
         }
         for index, entry in enumerate(entries) if isinstance(entry, dict)
     }
-    resolved: dict[Appliance, tuple[str, str]] = {}
+    resolved: dict[Appliance, dict[str, str]] = {}
     for appliance in appliances:
         try:
             entry = _resolve_targets(node_map, [appliance])[appliance]["entry"]
@@ -756,14 +757,71 @@ def _resolve_lab_node_names(
             ) from exc
         name = str(entry.get("new_name") or "")
         node_uuid = str(entry.get("new_uuid") or "")
-        if not name or not node_uuid:
+        node_id = str(entry.get("id") or "")
+        template = templates.get(node_id, "")
+        if not name or not node_uuid or not node_id or not template:
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: exact node "
-                f"{name or '<unnamed>'!r} in site {ctx.code}.unl has no "
-                "planned UUID; refusing to guess a console"
+                f"{name or '<unnamed>'!r} in site {ctx.code}.unl has an "
+                "incomplete planned identity or UUID; refusing to guess a console"
             )
-        resolved[appliance] = (name, node_uuid)
+        resolved[appliance] = {
+            "id": node_id, "name": name, "template": template,
+            "uuid": node_uuid,
+        }
     return resolved
+
+
+def _resolve_lab_node_names(
+        ctx: BuildContext, appliances: list[Appliance]
+        ) -> dict[Appliance, tuple[str, str]]:
+    return {role: (node["name"], node["uuid"])
+            for role, node in _resolve_planned_lab_nodes(ctx, appliances).items()}
+
+
+def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]) -> None:
+    """Bind all planned console targets to the current EVE lab roster."""
+    from ..http import ConfigMissingError, HttpError
+
+    planned = _resolve_planned_lab_nodes(ctx, appliances)
+    try:
+        node_map = eve_start.live_lab_node_map(ctx)
+    except Exception as exc:
+        reason = type(exc).__name__
+        if isinstance(exc, ConfigMissingError):
+            reason += f": missing {', '.join(exc.missing)}"
+        elif isinstance(exc, HttpError):
+            reason += f": HTTP {exc.status}"
+        raise ValueError(
+            f"mac_assign set phase failed: live lab {ctx.code}.unl is "
+            f"unavailable ({reason}); planned identities "
+            f"{planned!r}; refusing to open a console"
+        ) from exc
+    if not isinstance(node_map, dict) or not all(
+            isinstance(node, dict) for node in node_map.values()):
+        raise ValueError(
+            f"mac_assign set phase failed: invalid live lab node map; "
+            f"planned identities {planned!r}; refusing to open a console")
+    for role in appliances:
+        expected = {key: planned[role][key] for key in ("id", "name", "template")}
+        try:
+            node = _resolve_targets(node_map, [role])[role]
+        except ValueError as exc:
+            live = [{key: node.get(key) for key in ("id", "name", "template")}
+                    for node in node_map.values()]
+            raise ValueError(
+                f"mac_assign set phase failed for {role}: cannot resolve live "
+                f"lab identity ({exc}); live identities {live!r} versus "
+                f"planned identity {expected!r}; refusing to open a console"
+            ) from exc
+        live_identity = {key: str(node.get(key) or "")
+                         for key in ("id", "name", "template")}
+        if live_identity != expected:
+            raise ValueError(
+                f"mac_assign set phase failed for {role}: live identity "
+                f"{live_identity!r} versus planned identity {expected!r}; "
+                "refusing to open a console"
+            )
 
 
 def _discover_ports(ctx: BuildContext, ledger: Any,
@@ -982,6 +1040,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     ports: dict[Appliance, int] = {}
     try:
         host, _user, _key_path = eve_lab._ssh_env()
+        _verify_live_lab_nodes(ctx, list(ctx.appliances))
         ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
                                 required=cold)
     except (ConfigMissingError, ValueError) as exc:

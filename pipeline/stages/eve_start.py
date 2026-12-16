@@ -485,6 +485,43 @@ def _api_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
     return tuple(source[name].strip() for name in API_ENV_VARS)  # type: ignore[return-value]
 
 
+def live_lab_node_map(ctx: BuildContext) -> dict[str, Any]:
+    """Fetch the current lab roster with a short-lived EVE API session."""
+    host, user, password = _api_env()
+    jar: dict[str, str] = {}
+    try:
+        status, body, names, jar = api_call(
+            "POST", "/api/auth/login",
+            {"username": user, "password": password, "html5": "0"},
+            host=host)
+        if not 200 <= status < 300:
+            raise ValueError(f"EVE login answered HTTP {status}")
+        validate_login_response(status, body, names, jar, host=host)
+        status, body, _, _ = api_call(
+            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes",
+            host=host, cookies=jar)
+        if not 200 <= status < 300:
+            raise ValueError(f"EVE node map answered HTTP {status}")
+        data = body.get("data") if isinstance(body, dict) else None
+        if isinstance(data, dict):
+            nested = data.get("nodes")
+            node_map = nested if isinstance(nested, dict) else data
+            if all(isinstance(node, dict) for node in node_map.values()):
+                return node_map
+        raise ValueError(f"EVE node map for {ctx.code}.unl is empty or invalid")
+    finally:
+        active_error = sys.exc_info()[1]
+        try:
+            status, _, _, _ = api_call(
+                "GET", "/api/auth/logout", host=host, cookies=jar)
+            if not 200 <= status < 300:
+                raise ValueError(f"EVE logout answered HTTP {status}")
+        except Exception:
+            if active_error is None:
+                raise
+            active_error.add_note("EVE logout also failed")
+
+
 # -------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO,
              roles: list[str]) -> dict[str, Any]:

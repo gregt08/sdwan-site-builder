@@ -266,6 +266,42 @@ class FakeApi:
         raise AssertionError(f"unexpected EVE api path {path!r}")
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_live_lab_node_map_logs_in_fetches_and_logs_out(
+        monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+    set_eve_env(monkeypatch)
+    api = FakeApi()
+
+    def call(method: str, path: str, body: Any = None, **kwargs: Any
+             ) -> tuple[int, Any, tuple[str, ...], dict[str, str]]:
+        status, payload, names, jar = api(method, path, body, **kwargs)
+        if nested and path.endswith("/nodes"):
+            payload = {**payload, "data": {"nodes": payload["data"]}}
+        return status, payload, names, jar
+
+    monkeypatch.setattr(eve_start, "api_call", call)
+    nodes = eve_start.live_lab_node_map(make_ctx())
+    assert nodes == lab_nodes()
+    assert [(method, path) for method, path, _, _ in api.calls] == [
+        ("POST", "/api/auth/login"),
+        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", "/api/auth/logout"),
+    ]
+
+
+def test_live_lab_node_map_logs_out_on_error(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    api = FakeApi(fail={"/api/labs/Lab/SPR1.unl/nodes":
+                        ValueError("node map unavailable")})
+    monkeypatch.setattr(eve_start, "api_call", api)
+    with pytest.raises(ValueError, match="node map unavailable") as exc:
+        eve_start.live_lab_node_map(make_ctx())
+    assert [(method, path) for method, path, _, _ in api.calls] == [
+        ("POST", "/api/auth/login"), ("GET", "/api/auth/logout")]
+    no_secrets_anywhere(str(exc.value))
+
+
 class FakeSsh:
     """The ssh seam fake: the full-ps liveness read, the phantom-node
     wrapper stop, and the per-node console-port greps."""
