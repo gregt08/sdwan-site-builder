@@ -84,6 +84,7 @@ it died in — ``set`` / ``save`` / ``reboot`` / ``verify`` — prefixed
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from typing import Any, Callable
@@ -823,11 +824,22 @@ def _resolve_lab_node_names(
             for role, node in _resolve_planned_lab_nodes(ctx, appliances).items()}
 
 
-def _live_console_port(url: Any) -> int:
+def _normalized_host(host: str) -> str:
+    host = host.strip().removeprefix("[").removesuffix("]").rstrip(".")
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.casefold()
+
+
+def _live_console_port(url: Any, expected_host: str) -> int:
     match = _CONSOLE_URL_RE.fullmatch(url) if isinstance(url, str) else None
     if match:
         try:
-            urlsplit(url)
+            host = urlsplit(url).hostname
+            normalized = _normalized_host(host) if host else ""
+            if not normalized or normalized != _normalized_host(expected_host):
+                match = None
         except ValueError:
             match = None
     port = int(match.group(1)) if match else 0
@@ -838,6 +850,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
                            ) -> dict[Appliance, int]:
     """Bind all planned console targets to the current EVE lab roster."""
     from ..http import ConfigMissingError, HttpCallError, HttpError
+    from . import eve_lab
 
     planned = _resolve_planned_lab_nodes(ctx, appliances)
     try:
@@ -864,6 +877,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
         raise ValueError(
             f"mac_assign set phase failed: invalid live lab node map; "
             f"planned identities {planned!r}; refusing to open a console")
+    host, _user, _key_path = eve_lab._ssh_env()
     ports: dict[Appliance, int] = {}
     target_nodes: set[int] = set()
     for role in appliances:
@@ -887,7 +901,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
                 "refusing to open a console"
             )
         target_nodes.add(id(node))
-        port = _live_console_port(node.get("url"))
+        port = _live_console_port(node.get("url"), host)
         if not port:
             raise ValueError(
                 f"mac_assign set phase failed for {role}: live node "
@@ -901,7 +915,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
         url = node.get("url")
         if url is None or url == "":
             continue
-        port = _live_console_port(url)
+        port = _live_console_port(url, host)
         if not port:
             raise ValueError(
                 f"mac_assign set phase failed: live node "
@@ -916,12 +930,12 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
     return ports
 
 
-def _wrapper_claim(record: str) -> tuple[str, str, str, int] | None:
+def _wrapper_claims(record: str) -> list[tuple[str, str, str, int]]:
     fields = record.split("\x1f")
     if (len(fields) < 3 or not re.fullmatch(r"[0-9]+", fields[0])
             or fields[1] != "/opt/unetlab/wrappers/qemu_wrapper"):
-        return None
-    options: dict[str, str] = {}
+        return []
+    options: dict[str, list[str]] = {"-t": [], "-uuid": [], "-C": []}
     tokens = fields[2:]
     index = 0
     while index < len(tokens):
@@ -929,19 +943,24 @@ def _wrapper_claim(record: str) -> tuple[str, str, str, int] | None:
         if token not in ("-t", "-uuid", "-C"):
             index += 1
             continue
-        if (token in options or index + 1 >= len(tokens)
-                or tokens[index + 1].startswith("-")):
-            return None
-        options[token] = tokens[index + 1]
-        index += 2
-    port_text = options.get("-C", "")
-    if "-t" not in options or not re.fullmatch(r"[0-9]{1,5}", port_text):
-        return None
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        return None
-    return (fields[0], options["-t"].casefold(),
-            options.get("-uuid", "").casefold(), port)
+        if index + 1 >= len(tokens) or tokens[index + 1].startswith("-"):
+            options[token].append("")
+            index += 1
+        else:
+            options[token].append(tokens[index + 1])
+            index += 2
+    identified = (len(options["-t"]) == 1 and bool(options["-t"][0])
+                  and len(options["-uuid"]) <= 1
+                  and (not options["-uuid"] or bool(options["-uuid"][0]))
+                  and len(options["-C"]) == 1)
+    name = options["-t"][0].casefold() if identified else ""
+    node_uuid = (options["-uuid"][0].casefold()
+                 if identified and options["-uuid"] else "")
+    return [
+        (fields[0], name, node_uuid, int(value))
+        for value in options["-C"]
+        if re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= 65535
+    ]
 
 
 def _discover_ports(ctx: BuildContext, ledger: Any,
@@ -1006,15 +1025,12 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         for appliance, (name, node_uuid) in node_identities.items()
     }
     for record in out.split("\n"):
-        claim = _wrapper_claim(record)
-        if claim is None:
-            continue
-        pid, name, node_uuid, port = claim
-        identity = (name, node_uuid)
-        port_claims.setdefault(port, set()).add((pid, name, node_uuid))
-        appliance = by_identity.get(identity)
-        if appliance is not None:
-            matching_ports[appliance].add(port)
+        for pid, name, node_uuid, port in _wrapper_claims(record):
+            identity = (name, node_uuid)
+            port_claims.setdefault(port, set()).add((pid, name, node_uuid))
+            appliance = by_identity.get(identity)
+            if appliance is not None:
+                matching_ports[appliance].add(port)
 
     ports: dict[Appliance, int] = {}
     for appliance, found in matching_ports.items():
@@ -1044,7 +1060,8 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
                 or any((name, node_uuid) != expected_identity
                        for _pid, name, node_uuid in claims)):
             claimed = ", ".join(
-                f"{name!r} (UUID {node_uuid}, PID {pid})"
+                f"{name!r} (UUID {node_uuid}, PID {pid})" if name else
+                f"unidentified (PID {pid})"
                 for pid, name, node_uuid in sorted(claims)
             )
             raise ValueError(
@@ -1070,7 +1087,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
 
 def _revalidate_assignment_port(ctx: BuildContext, appliance: Appliance,
                                 ledger: Any, _adopt: Any) -> int:
-    """Refresh the live identity and console endpoint before cold assignment."""
+    """Refresh the live identity and console endpoint before console use."""
     targets = list(ctx.appliances)
     live_ports = _verify_live_lab_nodes(ctx, targets)
     ports = _discover_ports(ctx, ledger, _adopt, targets,
@@ -1141,14 +1158,14 @@ def _probe_identity(host: str, port: int, appliance: Appliance,
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Console MAC assignment for every appliance.
 
-    Call order: appliance-tree enrollment read -> ONE ps port read -> bounded
-    identity probes for enrolled boxes -> console flow unless positive identity
-    evidence permits the zero-write enrolled fast path.
+    Call order: appliance-tree enrollment read -> ps port read -> freshly
+    revalidated identity probes for enrolled boxes -> console flow unless
+    positive identity evidence permits the zero-write enrolled fast path.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
-    read, two registration reads when any box is enrolled, one EVE ps read,
+    read, two registration reads when any box is enrolled, EVE ps reads,
     and each bounded identity probe / assignment console session.
     """
     from ..http import CallLedger
@@ -1192,9 +1209,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     details: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
         if appliance in enrolled:
-            observed = (_probe_identity(host, ports[appliance], appliance,
-                                        ledger, _adopt)
-                        if appliance in ports else "")
+            observed = ""
+            if appliance in ports:
+                ports[appliance] = _revalidate_assignment_port(
+                    ctx, appliance, ledger, _adopt)
+                observed = _probe_identity(host, ports[appliance], appliance,
+                                           ledger, _adopt)
             tag = ctx.expected_tags[appliance]
             tag_rows = [row for row in (*discovered_rows, *approved_rows)
                         if orch_group._tag_of(row) == tag.upper()]

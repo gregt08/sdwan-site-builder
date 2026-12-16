@@ -899,7 +899,7 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
         return {
             str(row["id"]): {"id": row["id"], "name": row["new_name"],
                              "template": templates[row["id"]],
-                             "url": f"telnet://eve-host:{ports.get(row['new_name'].casefold(), 51703)}"}
+                             "url": f"telnet://{EVE_ENV['EVE_HOST']}:{ports.get(row['new_name'].casefold(), 51703)}"}
             for row in ctx.identity_plan()["nodes"]
         }
 
@@ -921,7 +921,7 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
 
     assert mac_result.ok, mac_result.summary
     assert register_result.ok, register_result.summary
-    assert len(ssh.calls) == 1
+    assert len(ssh.calls) == 3
     assert len(console.opens) == 2
     assert all(session.sent == [""] for session in console.sessions)
     assert "fast path — enrolled" in mac_result.summary

@@ -195,7 +195,7 @@ def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
     return {
         str(row["id"]): {"id": row["id"], "name": row["new_name"],
                          "template": templates[row["id"]],
-                         "url": f"telnet://eve-host:{ports.get(row['new_name'].casefold(), 51703)}"}
+                         "url": f"telnet://{EVE_ENV['EVE_HOST']}:{ports.get(row['new_name'].casefold(), 51703)}"}
         for row in ctx.identity_plan()["nodes"]
     }
 
@@ -1064,10 +1064,11 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
     result = mac_assign.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert len(ssh.calls) == 1
+    assert len(ssh.calls) == 3
     assert [session.sent for session in console.sessions] == [[""], [""]]
     assert [call["method"] for call in io.calls] == \
-        ["GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET"]
+        ["GET", "GET", "GET", "SSH-EXEC", "SSH-EXEC", "TELNET",
+         "SSH-EXEC", "TELNET"]
     assert "fast path — enrolled" in result.summary
     assert "identity verified" in result.summary
 
@@ -1725,7 +1726,6 @@ def test_discovery_uses_exact_site_node_name(
     ("-C",),
     ("-t", "Duplicate-node"),
     ("-uuid", "00000000-0000-0000-0000-000000000000"),
-    ("-C", "51701", "-C", "51702"),
 ])
 @pytest.mark.parametrize("executable", [
     WRAPPER_PATH,
@@ -1826,6 +1826,36 @@ def test_malformed_wrapper_does_not_claim_selected_port(
         live_ports={"ec01": port}) == {"ec01": port}
 
 
+@pytest.mark.parametrize("malformed", [
+    ("-uuid", "foreign", "-C", "51701"),
+    ("-t", "one", "-t", "two", "-C", "51701"),
+    ("-t", "one", "-uuid", "a", "-uuid", "b", "-C", "51701"),
+    ("-t", "one", "-C", "51702", "-C", "51701"),
+    ("-t", "-C", "51701"),
+])
+def test_malformed_identity_with_valid_port_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        malformed: tuple[str, ...]) -> None:
+    set_eve_env(monkeypatch)
+    ssh = FakeSsh()
+
+    def scan(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
+        status, out, err = ssh(command, timeout=timeout)
+        return status, out + wrapper_record(*malformed, pid="9999"), err
+
+    console = FakeConsole()
+    monkeypatch.setattr(ecv_register, "ssh_exec", scan)
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    io = make_io(tmp_path)
+    result = mac_assign.run(make_ctx(), io)
+
+    assert not result.ok
+    assert "ambiguous console" in result.summary
+    assert "unidentified (PID 9999)" in result.summary
+    assert console.opens == []
+    assert not any(call["method"] == "TELNET" for call in io.calls)
+
+
 @pytest.mark.parametrize("url", [
     None, "", "http://eve-host:51702", "telnet://eve-host",
     "telnet://eve-host:51702junk", "telnet://eve-host:0",
@@ -1856,13 +1886,94 @@ def test_invalid_live_console_url_refuses_before_console(
     assert not any(call["method"] == "TELNET" for call in io.calls)
 
 
+def test_live_console_host_mismatch_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    nodes = planned_live_nodes(ctx)
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    nodes[ec02["id"]]["url"] = "telnet://other-host:51702"
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
+                        lambda _ctx: nodes)
+    ssh, console = install_seams(monkeypatch)
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert not result.ok
+    assert "missing or invalid console URL" in result.summary
+    assert ssh.calls == [] and console.opens == []
+
+
+@pytest.mark.parametrize(("host", "url"), [
+    ("EVE-Host.", "telnet://eve-host:51701"),
+    ("[::1]", "telnet://[0:0:0:0:0:0:0:1]:51701"),
+    ("127.0.0.1", "telnet://127.0.0.1:51701"),
+])
+def test_console_host_normalization(host: str, url: str) -> None:
+    assert mac_assign._live_console_port(url, host) == 51701
+    assert mac_assign._live_console_port(url, "") == 0
+    assert mac_assign._live_console_port("telnet://.:51701", ".") == 0
+
+
+@pytest.mark.parametrize("state", ["mismatch", "match", "unavailable"])
+def test_enrolled_probe_revalidates_after_first_appliance(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        state: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = make_ctx()
+    ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
+    reads = 0
+
+    def live_nodes(_ctx: BuildContext) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads >= 4 and state == "unavailable":
+            raise ConnectionError("EVE unavailable")
+        nodes = planned_live_nodes(ctx)
+        if reads >= 4:
+            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
+        return nodes
+
+    def scan(command: str, *, timeout: float = 90.0) -> tuple[int, str, str]:
+        ports = dict(LAB_NODE_PORTS)
+        if reads >= 4 and state == "match":
+            ports["Spring-Taylor-ecv02"] = 51802
+        return FakeSsh(ports=ports)(command, timeout=timeout)
+
+    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
+    monkeypatch.setattr(ecv_register, "ssh_exec", scan)
+    console = FakeConsole({
+        51701: fast_sessions("Spring-Taylor-ecv01"),
+        51802: [["Spring-Taylor-EC02 # "]],
+    })
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    io = make_io(
+        tmp_path, tree=[{"hostName": "Spring-Taylor-EC02"}],
+        discovered=[{"applianceInfo": {"site": "SPR1-EC02"},
+                     "hostname": "Spring-Taylor-EC02"}])
+    result = mac_assign.run(ctx, io)
+
+    assert reads == 4
+    if state == "match":
+        assert result.ok, result.summary
+        assert [port for _host, port in console.opens] == [51701, 51802]
+        assert mac_detail(tmp_path)["interface_macs"][1]["console_port"] == 51802
+    else:
+        assert not result.ok
+        if state == "mismatch":
+            assert "live advertised console port 51802" in result.summary
+        else:
+            assert "live lab" in result.summary and "unavailable" in result.summary
+        assert [port for _host, port in console.opens] == [51701]
+
+
 def test_live_console_port_mismatch_refuses_before_console(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
     ctx = make_ctx()
     nodes = planned_live_nodes(ctx)
     ec02 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec02"])["ec02"]
-    nodes[ec02["id"]]["url"] = "telnet://eve-host:51999"
+    nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51999"
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
                         lambda _ctx: nodes)
     ssh, console = install_seams(monkeypatch)
@@ -1891,7 +2002,7 @@ def test_assignment_revalidates_later_live_console_port(
         live_reads.append(1)
         nodes = planned_live_nodes(ctx)
         if len(live_reads) >= 6:
-            nodes[ec02["id"]]["url"] = "telnet://eve-host:51802"
+            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
         return nodes
 
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
@@ -1936,7 +2047,7 @@ def test_assignment_revalidation_disagreement_refuses_second_console(
         live_reads.append(1)
         nodes = planned_live_nodes(ctx)
         if len(live_reads) >= 6:
-            nodes[ec02["id"]]["url"] = "telnet://eve-host:51802"
+            nodes[ec02["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51802"
         return nodes
 
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map", live_nodes)
@@ -1975,7 +2086,7 @@ def test_every_connection_retry_revalidates(
         reads += 1
         nodes = planned_live_nodes(ctx)
         if reads >= 4 and change == "port":
-            nodes[identity["id"]]["url"] = "telnet://eve-host:51801"
+            nodes[identity["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51801"
         return nodes
 
     def ssh_exec(command: str, *,
@@ -2063,7 +2174,7 @@ def test_non_target_roster_console_collision_refuses_before_console(
     targets = mac_assign._resolve_planned_lab_nodes(ctx, list(ctx.appliances))
     other = next(node for node in nodes.values()
                  if str(node["id"]) not in {item["id"] for item in targets.values()})
-    other["url"] = "telnet://eve-host:51701"
+    other["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51701"
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
                         lambda _ctx: nodes)
     ssh, console = install_seams(monkeypatch)
@@ -2078,6 +2189,7 @@ def test_non_target_roster_console_collision_refuses_before_console(
 @pytest.mark.parametrize("url", [None, "", "telnet://eve-host:51701junk"])
 def test_non_target_roster_console_url_handling(
         monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
+    set_eve_env(monkeypatch)
     ctx = make_ctx()
     nodes = planned_live_nodes(ctx)
     targets = mac_assign._resolve_planned_lab_nodes(ctx, list(ctx.appliances))
@@ -2139,8 +2251,8 @@ def test_process_claims_preserve_cr_and_distinct_pids(
                              "-uuid", "other", "-C", "51701", pid="1235")
     duplicate = wrapper_record("-t", name, "-uuid", node_uuid, "-C", "51701",
                                pid="1235")
-    assert mac_assign._wrapper_claim(foreign.rstrip("\n")) == (
-        "1235", "foreign-node", "other", 51701)
+    assert mac_assign._wrapper_claims(foreign.rstrip("\n")) == [
+        ("1235", "foreign-node", "other", 51701)]
     for extra in (foreign, duplicate):
         monkeypatch.setattr(ecv_register, "ssh_exec",
                             lambda _command: (0, exact + extra, ""))
@@ -2342,7 +2454,7 @@ def test_mixed_enrollment_duplicate_live_ports_refuses_before_console(
     ctx = make_ctx()
     nodes = planned_live_nodes(ctx)
     identities = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01", "ec02"])
-    nodes[identities["ec02"]["id"]]["url"] = "telnet://eve-host:51701"
+    nodes[identities["ec02"]["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51701"
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
                         lambda _ctx: nodes)
     cold = identities["ec01"]
@@ -2367,7 +2479,7 @@ def test_enrolled_live_port_disagreement_refuses_before_console(
     ctx = make_ctx()
     nodes = planned_live_nodes(ctx)
     ec01 = mac_assign._resolve_planned_lab_nodes(ctx, ["ec01"])["ec01"]
-    nodes[ec01["id"]]["url"] = "telnet://eve-host:51999"
+    nodes[ec01["id"]]["url"] = f"telnet://{EVE_ENV['EVE_HOST']}:51999"
     monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
                         lambda _ctx: nodes)
     ssh, console = install_seams(monkeypatch)
