@@ -1503,3 +1503,16 @@ def test_preconfig_sections_rejects_stale_failover_mapping() -> None:
 
     assert status == "fail"
     assert "dhcpHA: expected absence" in obs[rows[0]["tag"]]
+
+
+def test_preconfig_sections_requires_dhcp_info_absent_when_disabled() -> None:
+    ctx = make_ctx()
+    stale_rows = _rows_for(ctx)
+    ctx.manifest["lan_dhcp"] = {"enabled": False}
+
+    status, obs = verify.preconfig_sections_verdict(ctx, stale_rows)
+    assert status == "fail"
+    assert "deploymentInfo.dhcpInfo: expected absence" in obs[stale_rows[0]["tag"]]
+
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_for(ctx))
+    assert status == "pass", obs

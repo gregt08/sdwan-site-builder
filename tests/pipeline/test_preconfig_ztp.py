@@ -1004,11 +1004,10 @@ def test_a_site_with_coordinates_passes_the_location_guard() -> None:
     preconfig_ztp.require_site_location(ctx)      # does not raise
 
 
-@pytest.mark.parametrize("deployment", ["edge_ha", "traditional_ha"])
-def test_default_lan_dhcp_dns_and_mirrored_failover(deployment) -> None:
+def test_edge_ha_default_lan_dhcp_dns_and_mirrored_failover() -> None:
     from pipeline.ctx import LAN_DNS
 
-    ctx = make_ctx(deployment)
+    ctx = make_ctx("edge_ha", vrrp=make_ctx("edge_ha").manifest["vrrp"])
     assert "lan_dhcp" not in ctx.manifest
     primary, secondary = [
         yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
@@ -1024,19 +1023,63 @@ def test_default_lan_dhcp_dns_and_mirrored_failover(deployment) -> None:
     assert first["foRelationshipName"] == second["foRelationshipName"]
 
 
+def test_traditional_ha_default_is_ec01_only_dhcp() -> None:
+    """Traditional HA: EC01 serves the pool, EC02 renders no DHCP at all
+    (two uncoordinated servers would hand out duplicate leases)."""
+    from pipeline.ctx import LAN_DNS
+
+    ctx = make_ctx("traditional_ha",
+                   vrrp=make_ctx("edge_ha").manifest["vrrp"])
+    primary = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = primary["deploymentInfo"]["dhcpInfo"][0]
+    assert entry["dnsServers"] == LAN_DNS
+    assert entry["gatewayIpAddress"] == next(
+        inst["vip"] for inst in ctx.manifest["vrrp"]["instances"]
+        if inst.get("side") == "lan")
+    assert "dhcpHA" not in entry
+    secondary = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpInfo" not in secondary["deploymentInfo"]
+
+
+def test_traditional_ha_failover_opt_in_renders_mirrored_pair() -> None:
+    ctx = make_ctx("traditional_ha",
+                   vrrp=make_ctx("edge_ha").manifest["vrrp"],
+                   lan_dhcp={"ha_failover": True})
+    primary, secondary = [
+        yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        ["deploymentInfo"]["dhcpInfo"][0]
+        for appliance in ("ec01", "ec02")
+    ]
+    assert primary["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert secondary["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    assert primary["dhcpHA"]["ipAddress"] == secondary["dhcpHA"]["peerIpAddress"]
+
+
 @pytest.mark.parametrize("deployment", ["edge_ha", "traditional_ha"])
 def test_lan_dhcp_dns_override_and_failover_opt_out(deployment) -> None:
     ctx = make_ctx(deployment, lan_dhcp={
         "dns": ["192.0.2.9", "192.0.2.8"], "ha_failover": False,
     })
-    for appliance in ctx.appliances:
-        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
-        entry = doc["deploymentInfo"]["dhcpInfo"][0]
-        assert entry["dnsServers"] == ["192.0.2.9", "192.0.2.8"]
-        assert "dhcpHA" not in entry
+    entry = yaml.safe_load(
+        preconfig_ztp.render_preconfig(ctx, "ec01"))[
+        "deploymentInfo"]["dhcpInfo"][0]
+    assert entry["dnsServers"] == ["192.0.2.9", "192.0.2.8"]
+    assert "dhcpHA" not in entry
+    peer = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpInfo" not in peer["deploymentInfo"]
 
 
 def test_standalone_lan_dhcp_has_no_failover_role() -> None:
     ctx = make_ctx("standalone")
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
     assert "dhcpHA" not in doc["deploymentInfo"]["dhcpInfo"][0]
+
+@pytest.mark.parametrize("deployment", ["edge_ha", "traditional_ha"])
+def test_wan_only_vrrp_has_no_dhcp_failover(deployment) -> None:
+    ctx = make_ctx(deployment, vrrp=make_ctx("traditional_ha").manifest["vrrp"])
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    entry = doc["deploymentInfo"]["dhcpInfo"][0]
+    assert entry["gatewayIpAddress"] == ctx.ec01_ip
+    assert "dhcpHA" not in entry
+    peer = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpInfo" not in peer["deploymentInfo"]

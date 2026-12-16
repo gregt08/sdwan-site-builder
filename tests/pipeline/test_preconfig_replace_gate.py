@@ -146,8 +146,8 @@ def test_execute_skips_when_staged_content_is_identical(
     fresh = render(ctx)
     fake = FakeTransport().add(
         ok(GROUP_TREE),
-        ok([staged_row(ctx, "ec01", 71, fresh),
-            staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]),
+        ok([_green_apply_row(ctx, "ec01", 71, fresh),
+            _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))]),
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -172,6 +172,7 @@ def test_execute_no_blind_delete_without_decodable_configdata(
         ok(GROUP_TREE),
         ok([staged_row(ctx, "ec01", 71, None),
             staged_row(ctx, "ec02", 72, None)]),
+        ok([]),
     )
     io = make_io(tmp_path, fake)
     result = preconfig_ztp.run(ctx, io)
@@ -181,6 +182,7 @@ def test_execute_no_blind_delete_without_decodable_configdata(
     dispatch = [(call["method"], call["url"]) for call in fake.seen]
     assert dispatch == [
         ("GET", GROUP_URL), ("GET", LIST_URL),
+        ("GET", ORCH_BASE + "/appliance/approved"),
     ]
     detail = detail_of(tmp_path)
     assert detail["appliances"][0]["action"] == "skipped"
@@ -238,8 +240,8 @@ def test_execute_skips_when_content_and_autoapply_both_match(
     AUTO_APPLY) -> the plain list-gate skip, zero writes."""
     ctx = make_ctx()
     fresh = render(ctx)
-    rows = [staged_row(ctx, "ec01", 71, fresh),
-            staged_row(ctx, "ec02", 72, render(ctx, "ec02"))]
+    rows = [_green_apply_row(ctx, "ec01", 71, fresh),
+            _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))]
     for row in rows:
         row["autoApply"] = True
     fake = FakeTransport().add(ok(GROUP_TREE), ok(rows))
@@ -417,3 +419,33 @@ def test_second_peer_validation_failure_leaves_both_stale_rows(tmp_path: Path) -
         ("POST", LIST_URL + "/validate"), ("POST", LIST_URL + "/validate"),
     ]
     assert fake.outcomes == []
+
+@pytest.mark.parametrize("discovered", [False, True])
+def test_identical_unapplied_row_applies_only_after_discovery(tmp_path, discovered):
+    ctx = make_ctx()
+    fresh = render(ctx)
+    ec01 = staged_row(ctx, "ec01", 71, fresh)
+    ec01["result"] = []
+    ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok([ec01, ec02]), ok(APPROVED if discovered else []),
+    )
+    expected = [("GET", GROUP_URL), ("GET", LIST_URL),
+                ("GET", ORCH_BASE + "/appliance/approved")]
+    if discovered:
+        fake.add(ok({"actionGroupId": "resume"}),
+                 ok([_green_apply_row(ctx, "ec01", 71, fresh), ec02]))
+        expected.extend([
+            ("POST", LIST_URL + "/apply?preconfigId=71&nePk=19.NE"),
+            ("GET", LIST_URL),
+        ])
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [(call["method"], call["url"]) for call in fake.seen] == expected
+    detail = detail_of(tmp_path)
+    assert detail["appliances"][0]["action"] == "skipped"
+    assert [apply["healthy"] for apply in detail["applies"]] == (
+        [True] if discovered else [])

@@ -482,9 +482,9 @@ def preconfig_sections_verdict(ctx: BuildContext,
 
         problems: list[str] = []
         want_dhcp = contract["dhcp"].get(appliance)
+        deployment_info = parsed.get("deploymentInfo") or {}
         if want_dhcp:
-            entries = ((parsed.get("deploymentInfo") or {})
-                       .get("dhcpInfo") or [])
+            entries = deployment_info.get("dhcpInfo") or []
             if not isinstance(entries, list):
                 entries = [entries] if entries else []
             match = next((e for e in entries if isinstance(e, dict)
@@ -526,6 +526,9 @@ def preconfig_sections_verdict(ctx: BuildContext,
                                     f"{want!r}, observed {got!r}")
                 elif "dhcpHA" in match:
                     problems.append(f"{path}.dhcpHA: expected absence, observed {got_ha!r}")
+
+        elif "dhcpInfo" in deployment_info:
+            problems.append("deploymentInfo.dhcpInfo: expected absence")
 
         got_overlays = {
             str(o.get("name") or "") if isinstance(o, dict) else str(o)

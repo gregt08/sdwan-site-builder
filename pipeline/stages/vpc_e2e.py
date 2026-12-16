@@ -296,7 +296,13 @@ def lease_problems(lease: str, gateway: str, net: ipaddress.IPv4Network,
 
 
 def lan_gateway(ctx: BuildContext) -> str:
-    """Return the LAN VIP or the configured LAN gateway."""
+    """The gateway the renderer actually advertises in dhcpInfo: the shared
+    LAN VIP when VRRP is configured, otherwise the EC01 LAN IP (a standalone
+    site hands out its own address).  Falls back to lan.gateway only when
+    LAN DHCP is disabled."""
+    dhcp = _lan_dhcp(ctx, "ec01")
+    if dhcp is not None:
+        return str(dhcp["gateway"])
     return lan_vip(ctx) or str(ctx.gateway or "")
 
 
@@ -317,7 +323,7 @@ def _read_dns_probe(session: Any, command: str, timeout: float,
         return session.read_until(VPC_PROMPT, timeout=timeout)
     except Exception as exc:
         error = f"{command} console read failed: {type(exc).__name__}: {exc}"
-        evidence["read_error"] = error
+        evidence.setdefault("read_errors", []).append(error)
         failures.append(error)
         return None
 
@@ -502,18 +508,6 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
             raise ValueError(
                 "the VPC's lease is wrong: " + "; ".join(problems))
 
-        dns_failures: list[str] = []
-        if dhcp:
-            dns_evidence = detail["dns"] = {"expected": dhcp["dns"]}
-            output = _read_dns_probe(session, "show ip", DHCP_READ_TIMEOUT_S,
-                                     dns_evidence, dns_failures)
-            if output is not None:
-                servers, line = parse_dns(output)
-                dns_evidence.update({"servers": servers, "line": line})
-                if servers != dhcp["dns"]:
-                    dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
-                                        f"observed {servers!r}")
-
         pings: dict[str, Any] = {}
         failures: list[str] = []
         for target in (expected_gateway, INTERNET_PROBE):
@@ -526,16 +520,27 @@ def _execute_authenticated_work(ctx: BuildContext, nodes: dict[str, Any],
                     f"ping {target}: {replies} replies "
                     f"(need {PING_MIN_REPLIES})")
         detail["pings"] = pings
+
+        dns_failures: list[str] = []
         if dhcp:
-            output = _read_dns_probe(session, f"ping {HOSTNAME_PROBE}",
-                                     PING_READ_TIMEOUT_S, dns_evidence,
-                                     dns_failures)
+            dns_evidence = detail["dns"] = {"expected": dhcp["dns"]}
+            output = _read_dns_probe(session, "show ip", DHCP_READ_TIMEOUT_S,
+                                     dns_evidence, dns_failures)
             if output is not None:
-                resolved = parse_resolution(output, HOSTNAME_PROBE)
-                dns_evidence.update({"resolve_output": output, "resolved": resolved,
-                                     "replies": parse_ping(output)})
-                if resolved is None:
-                    dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
+                servers, line = parse_dns(output)
+                dns_evidence.update({"servers": servers, "line": line})
+                if servers != dhcp["dns"]:
+                    dns_failures.append(f"lease DNS: expected {dhcp['dns']!r}, "
+                                        f"observed {servers!r}")
+                output = _read_dns_probe(session, f"ping {HOSTNAME_PROBE}",
+                                         PING_READ_TIMEOUT_S, dns_evidence,
+                                         dns_failures)
+                if output is not None:
+                    resolved = parse_resolution(output, HOSTNAME_PROBE)
+                    dns_evidence.update({"resolve_output": output, "resolved": resolved,
+                                         "replies": parse_ping(output)})
+                    if resolved is None:
+                        dns_failures.append(f"{HOSTNAME_PROBE} did not resolve")
             if dns_failures:
                 dns_evidence["failures"] = dns_failures
         if failures:

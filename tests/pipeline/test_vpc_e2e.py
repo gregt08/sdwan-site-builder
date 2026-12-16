@@ -158,6 +158,25 @@ def test_standalone_lease_and_plan_use_ec01_gateway(fake_console, tmp_path) -> N
     assert expectations["ping"] == [gateway, vpc_e2e.INTERNET_PROBE]
 
 
+@pytest.mark.parametrize("deployment", ["standalone", "traditional_ha"])
+def test_expected_gateway_matches_the_rendered_dhcp_advertisement(deployment) -> None:
+    """The client check must expect exactly the gateway the renderer puts in
+    dhcpInfo (BER1 is standalone: it advertises the EC01 LAN IP, not .1)."""
+    import yaml
+
+    from pipeline.stages import preconfig_ztp
+
+    manifest = orono_manifest(edge_ha=(deployment == "edge_ha"),
+                              deployment_type=deployment)
+    if deployment == "standalone":
+        manifest.pop("vrrp", None)
+    ctx = BuildContext.from_manifest(manifest)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    advertised = doc["deploymentInfo"]["dhcpInfo"][0]["gatewayIpAddress"]
+    assert vpc_e2e.lan_gateway(ctx) == advertised
+    assert vpc_e2e._plan(ctx)["expectations"]["gateway"] == advertised
+
+
 def test_a_lease_outside_the_site_lan_fails(fake_console, tmp_path) -> None:
     fake_console({"ip dhcp": "DDORA IP 10.9.9.100/24 GW 10.9.9.1\nVPCS> "})
     result = vpc_e2e.run(make_ctx(), make_io(tmp_path))
@@ -340,7 +359,7 @@ def test_phantom_vpc_is_reset_and_connects_on_the_new_port(
     assert starts == [3]
     assert ports == [59005, fresh_port]
     assert console.sent == [
-        "ip dhcp", "show ip", "ping 192.168.25.1", "ping 1.1.1.1",
+        "ip dhcp", "ping 192.168.25.1", "ping 1.1.1.1", "show ip",
         "ping www.google.com",
     ]
     assert detail["initial_console_port"] == 59005
@@ -513,13 +532,20 @@ def test_dns_probe_read_failure_writes_evidence(fake_console, tmp_path, command)
         f"ping {vpc_e2e.INTERNET_PROBE}": FIVE,
     }
     responses[command] = TimeoutError("prompt never arrived")
-    fake_console(responses)
+    console = fake_console(responses)
     result = vpc_e2e.run(ctx, make_io(tmp_path))
 
     assert not result.ok
     assert f"{command} console read failed" in result.summary
     detail = json.loads((tmp_path / "out" / "vpc-e2e-execute.json").read_text())
-    assert "TimeoutError: prompt never arrived" in detail["dns"]["read_error"]
+    assert detail["dns"]["read_errors"] == [
+        f"{command} console read failed: TimeoutError: prompt never arrived"]
+    expected_commands = ["ip dhcp", f"ping {gateway}",
+                         f"ping {vpc_e2e.INTERNET_PROBE}", "show ip"]
+    if command != "show ip":
+        expected_commands.append(command)
+    assert console.sent == expected_commands
+    assert detail["pings"][vpc_e2e.INTERNET_PROBE] == {"replies": 5}
     assert f"ping {gateway}: 0 replies" in result.summary
     assert detail["pings"][gateway] == {"replies": 0}
 
@@ -530,3 +556,17 @@ def test_standalone_dry_run_reports_rendered_gateway(tmp_path) -> None:
     assert result.ok
     assert f"gateway {ctx.ec01_ip}" in result.summary
     assert vpc_e2e.HOSTNAME_PROBE in result.summary
+
+
+def test_dns_probe_evidence_retains_multiple_read_errors() -> None:
+    hostname_probe = f"ping {vpc_e2e.HOSTNAME_PROBE}"
+    console = FakeConsole({"show ip": TimeoutError("lease prompt"),
+                           hostname_probe: TimeoutError("hostname prompt")})
+    evidence = {}
+    failures = []
+    for command in ("show ip", hostname_probe):
+        assert vpc_e2e._read_dns_probe(console, command, 1, evidence, failures) is None
+    assert evidence["read_errors"] == failures == [
+        "show ip console read failed: TimeoutError: lease prompt",
+        f"{hostname_probe} console read failed: TimeoutError: hostname prompt",
+    ]

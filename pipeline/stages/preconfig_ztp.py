@@ -582,8 +582,22 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
           "dns": ["1.1.1.1", "8.8.8.8"],
           "default_lease": 3600,
           "maximum_lease": 7200,
-          "ha_failover": true              # HA pair -> dhcpHA
+          "ha_failover": true              # Edge HA only, see below
         }
+
+    DHCP placement on an HA pair (Greg/Morpheus 2026-12-16):
+
+    * Edge HA  — both peers serve the pool as a mirrored ``dhcpHA`` pair
+      (EC01 primary, EC02 secondary) when a shared LAN VIP exists.  An
+      explicit ``ha_failover: false`` opts out.
+    * Traditional HA — EC01 is the ONLY DHCP server; EC02 renders no
+      ``dhcpInfo`` at all.  Two uncoordinated servers on one pool hand
+      out duplicate addresses, and synchronized failover is a separate
+      design decision: opt in with ``ha_failover: true`` (then the
+      mirrored ``dhcpHA`` pair is rendered exactly as for Edge HA, and
+      needs the same shared LAN VIP).
+    * A failover pair also requires a shared LAN VIP — without one the
+      two servers would advertise different default routers.
     """
     # [Greg 2026-12-13] the LAN hands out addresses as part of the site
     # standard: an absent ``lan_dhcp`` block means ENABLED with defaults,
@@ -597,9 +611,6 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     net = ctx.lan_net
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
-    role: str | None = None
-    if (ctx.is_edge_ha or ctx.is_traditional_ha) and cfg.get("ha_failover") is not False:
-        role = "primary" if appliance == "ec01" else "secondary"
     # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
     # IP — clients must be handed the VIP, not one member's own address,
     # otherwise a failover takes the default gateway with it.
@@ -609,6 +620,23 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
             if inst.get("vip"):
                 gateway = str(inst["vip"])
                 break
+    # DHCP failover requires a shared LAN VIP so both peers advertise the
+    # same router.  Edge HA defaults ON (opt out with ha_failover: false);
+    # traditional HA is EC01-only unless ha_failover: true opts in.
+    failover_opt = cfg.get("ha_failover")
+    if ctx.is_edge_ha:
+        failover_wanted = failover_opt is not False
+    elif ctx.is_traditional_ha:
+        failover_wanted = failover_opt is True
+    else:
+        failover_wanted = False
+    role: str | None = None
+    if failover_wanted and gateway != own_ip:
+        role = "primary" if appliance == "ec01" else "secondary"
+    if appliance == "ec02" and role is None:
+        # No failover pair: EC01 is the only DHCP server (a second
+        # uncoordinated server on the same pool duplicates leases).
+        return None
     return {
         "interface": str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}"),
         "network": str(cfg.get("network") or net),
@@ -993,8 +1021,8 @@ def _row_apply_unhealthy(row: Any) -> bool:
     APPLY failed: the orch marks a completed-but-failed apply with
     ``completionstatus: False`` while ``taskstatus`` stays 2 — every
     section dict in ``result`` carries its own ``completionStatus``.
-    A row with NO recorded result has never been applied (fresh
-    staging waiting for discovery) — healthy by definition.
+    A row with no recorded result has no recorded failure. The apply
+    phase checks discovery separately for these rows.
     """
     if not isinstance(row, dict) or not row.get("result"):
         return False
@@ -1298,16 +1326,24 @@ def _execute(ctx: BuildContext, io: StageIO,
     # every section completionStatus true.  Rows on undiscovered boxes
     # wait for discovery's autoApply (the fresh-build path).
     apply_detail: list[dict[str, Any]] = []
-    rows_by_id = {row.get("id"): row for row in row_list
-                  if isinstance(row, dict) and row.get("id") is not None}
+    rows_by_id = {_preconfig_id(row): row for row in row_list
+                  if _preconfig_id(row) is not None}
     needs_apply = [
         entry for entry in entries
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
         or _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id")))
     ]
-    if needs_apply:
+    awaiting_apply = [
+        entry for entry in entries
+        if entry["action"] == "skipped"
+        and entry.get("preconfig_id") in rows_by_id
+        and not rows_by_id[entry["preconfig_id"]].get("result")
+    ]
+    if needs_apply or awaiting_apply:
         approved = _approved_ne_by_hostname(io)
+        needs_apply.extend(entry for entry in awaiting_apply
+                           if str(entry["name"]).lower() in approved)
         for entry in needs_apply:
             appliance = entry["appliance"]
             preconfig_id = entry.get("preconfig_id")

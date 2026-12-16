@@ -216,8 +216,10 @@ def detail_of(tmp_path: Path) -> dict[str, Any]:
 #: reading).  No serial values anywhere: matching is by NAME here and
 #: by TAG in the create form.
 PRECONFIG_ROWS: list[dict[str, Any]] = [
-    {"id": 71, "name": "Spring-Taylor-EC01"},
-    {"id": 72, "name": "Spring-Taylor-EC02"},
+    {"id": 71, "name": "Spring-Taylor-EC01",
+     "result": [{"completionStatus": True}]},
+    {"id": 72, "name": "Spring-Taylor-EC02",
+     "result": [{"completionStatus": True}]},
 ]
 
 #: [2026-12-10 apply-health gate] the approved-row read the create path
