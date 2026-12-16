@@ -2505,6 +2505,22 @@ def test_gate_partial_or_malformed_sections_stay_lagging(
     assert expected in result.summary
 
 
+def test_gate_missing_overlay_section_stays_lagging(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = gate_world()
+    staged = [dict(world["staged"][0], result=[
+        section for section in world["staged"][0]["result"]
+        if section["name"] != "Adding appliance to selected overlays"
+    ]), world["staged"][1]]
+    result, _fake, _io, _sleeps = _gate_run(
+        tmp_path, monkeypatch, gate_tail=gate_outcomes(staged=staged)[:4])
+
+    assert not result.ok
+    assert "ec01" in result.summary
+    assert "apply sections unhealthy" in result.summary
+    assert "Adding appliance to selected overlays" in result.summary
+
+
 def test_gate_starvation_explicitly_approves_then_applies_once(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A tagged discovery starved past the nudge budget is approved once,

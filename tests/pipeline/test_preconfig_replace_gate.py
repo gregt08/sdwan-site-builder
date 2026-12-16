@@ -547,6 +547,55 @@ def test_apply_taskstatus_2_with_no_sections_is_not_healthy(
     assert "NO result sections" in note
 
 
+def test_missing_overlay_section_is_unhealthy_in_both_apply_checks() -> None:
+    ctx = make_ctx()
+    row = {
+        "id": 71,
+        "taskstatus": 2,
+        "completionstatus": True,
+        "result": [
+            {"name": name, "taskStatus": 2, "completionStatus": True}
+            for name in sorted(
+                preconfig_ztp._required_apply_sections(ctx)
+                - {"Adding appliance to selected overlays"})
+        ],
+    }
+
+    assert preconfig_ztp._row_apply_unhealthy(row)
+
+    class StubIO:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            return [row]
+
+    healthy, note = preconfig_ztp._settle_apply(
+        StubIO(), 71, preconfig_ztp._required_apply_sections(ctx))
+    assert not healthy
+    assert "Adding appliance to selected overlays" in note
+
+
+def test_empty_result_with_apply_timestamp_is_unhealthy(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preconfig_ztp, "PRECONFIG_APPLY_BUDGET_S", 0.0)
+    row = {"id": 71, "taskstatus": 0, "result": [],
+           "starttime": "1797390000000"}
+    assert preconfig_ztp._row_apply_unhealthy(row)
+
+    class StubIO:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            return [row]
+
+    healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
+    assert not healthy
+    assert "still pending" in note
+
+
+def test_fresh_never_applied_row_without_timestamp_is_healthy() -> None:
+    assert not preconfig_ztp._row_apply_unhealthy(
+        {"taskstatus": 0, "completionstatus": False, "result": []})
+    assert preconfig_ztp._row_apply_unhealthy(
+        {"taskstatus": 0, "result": [], "endtime": "1797390000000"})
+
+
 @pytest.mark.parametrize(("sections", "expected"), [
     ([{"name": "Applying routes", "taskStatus": 2,
        "completionStatus": True}], "Applying deployment configuration"),
@@ -687,5 +736,22 @@ def test_unhealthy_recorded_apply_on_unapproved_appliance_fails_loudly(
     assert not result.ok
     assert "not in the approved list" in result.summary
     assert "remove the row" in result.summary
+    assert "preconfiguration/apply" not in " ".join(
+        call["url"] for call in fake.seen)
+
+
+def test_started_empty_apply_on_unapproved_appliance_fails_loudly(
+        tmp_path: Path) -> None:
+    ctx = make_ctx()
+    ec01 = staged_row(ctx, "ec01", 71, render(ctx))
+    ec01.update(taskstatus=0, result=[], starttime="1797390000000")
+    ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([ec01, ec02]), ok([]))
+
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "not in the approved list" in result.summary
+    assert "incomplete recorded apply" in result.summary
     assert "preconfiguration/apply" not in " ".join(
         call["url"] for call in fake.seen)

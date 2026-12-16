@@ -1051,6 +1051,7 @@ APPLY_CORE_SECTIONS = (
     "Applying license",
     "Applying deployment configuration",
     "Rebooting Appliance",
+    "Adding appliance to selected overlays",
 )
 #: ... plus these when the manifest asks for the feature (the known-good
 #: pair exercises all of them; a bare site legitimately omits them):
@@ -1143,16 +1144,22 @@ def _row_apply_unhealthy(
     appliance-orchestrator connection-failure shape), both read True.
     A row with NO recorded result and ``taskstatus`` 0/absent has never
     been applied (fresh staging waiting for discovery) — healthy by
-    definition; the apply phase checks discovery separately for these.
+    definition only when it also has no apply timestamps.
     """
     if not isinstance(row, dict):
         return False
     task = row.get("taskstatus")
     sections = row.get("result")
     if sections is None or sections == []:
+        # A timestamp distinguishes fresh staging from an apply that
+        # started (or finished) but recorded no section evidence.
+        started = row.get("starttime") not in (None, 0, "0", "")
+        ended = row.get("endtime") not in (None, 0, "0", "")
+        if started or ended:
+            return True
         # never applied (taskstatus 0/absent) vs in-progress or a
         # completed apply that recorded NOTHING
-        return task is not None and task != 0
+        return task not in (None, 0, "0")
     if task != 2:
         # populated result without taskstatus 2 proves nothing: a row
         # mid-apply or with unknown status is never healthy
