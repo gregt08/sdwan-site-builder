@@ -992,8 +992,10 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
     assert "identity verified" in result.summary
 
 
+@pytest.mark.parametrize("poll_error", [TimeoutError, RuntimeError])
 def test_enrolled_factory_prompt_runs_console_assignment(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        poll_error: type[Exception]) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
     scripts = {}
@@ -1002,7 +1004,7 @@ def test_enrolled_factory_prompt_runs_console_assignment(
             node, before="unassigned", after="assigned", cold=False)
         scripts[node] = [
             ["silverpeak-a1acd3 # "], set_script,
-            [TimeoutError("still rebooting")], poll_script, verify_script,
+            [poll_error("still rebooting")], poll_script, verify_script,
         ]
     console = make_console(scripts)
     install_seams(monkeypatch, console=console)
@@ -1033,6 +1035,20 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     assert detail["console"]["reboot_wait_interval_s"] == mac_assign.REBOOT_WAIT_INTERVAL_S
     assert all(entry["rebooted"] and entry["verified"]
                for entry in detail["interface_macs"])
+
+
+def test_enrolled_reboot_poll_expiry_redacts_last_exception(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "sensitiveconsolevalue123456"
+    console = FakeConsole({51701: [[RuntimeError(f"failure {secret}")]]})
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.0)
+
+    with pytest.raises(ValueError, match="reboot phase failed for ec01") as exc:
+        mac_assign._wait_for_login("example", 51701, "ec01")
+    assert "failure" in str(exc.value)
+    assert secret not in str(exc.value)
+    assert console.sessions[0].closed
 
 
 def test_enrolled_unobservable_factory_row_runs_console_assignment(
@@ -1509,6 +1525,25 @@ def test_cold_shared_live_console_endpoint_refuses_before_console(
     assert not console.opens and not ssh.calls
 
 
+def test_cold_equivalent_ipv6_console_endpoint_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh, console = install_seams(monkeypatch)
+    live_map = eve_start.live_lab_node_map
+
+    def shared_endpoint_map(ctx: BuildContext) -> dict[str, Any]:
+        nodes = live_map(ctx)
+        nodes["1"]["url"] = "telnet://[2001:db8::1]:51701"
+        nodes["6"]["url"] = "telnet://[2001:db8:0:0:0:0:0:1]:51701"
+        return nodes
+
+    monkeypatch.setattr(eve_start, "live_lab_node_map", shared_endpoint_map)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "console endpoint is shared by another node" in result.summary
+    assert not console.opens and not ssh.calls
+
+
 @pytest.mark.parametrize("names", [
     ["lan0", "custom"], ["custom"],
 ])
@@ -1609,5 +1644,50 @@ def test_mixed_enrolled_and_cold_discovers_only_enrolled_port(
     assert result.ok, result.summary
     assert len(ssh.calls) == 1
     assert [port for _, port in console.opens] == [51701, 51702]
+
+
+@pytest.mark.parametrize("deployment_type", ["standalone", "traditional_ha"])
+def test_non_edge_ha_all_enrolled_skips_without_eve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        deployment_type: str) -> None:
+    manifest = spring_manifest()
+    manifest.update(deployment_type=deployment_type, edge_ha=False)
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    ssh, console = install_seams(monkeypatch)
+    monkeypatch.setattr(eve_start, "live_lab_node_map",
+                        lambda ctx: pytest.fail("unexpected EVE API"))
+    tree = [{"hostName": ctx.hostnames[appliance]}
+            for appliance in ctx.appliances]
+    io = make_io(tmp_path, tree=tree)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert "not edge_ha" in result.summary
+    assert mac_detail(tmp_path)["skipped"] == result.summary
+    assert [(call["provider"], call["method"]) for call in io.calls] == [
+        ("orch", "GET")]
+    assert not ssh.calls and not console.opens
+
+
+def test_mixed_non_edge_ha_only_processes_cold_appliance(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = spring_manifest()
+    manifest.update(deployment_type="traditional_ha", edge_ha=False)
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    console = make_console({
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    ssh, console = install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, tree=[{"hostName": ctx.hostnames["ec01"]}])
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not ssh.calls
+    assert [port for _, port in console.opens] == [51702]
+    assert console.consumed()
+    assert [entry["appliance"] for entry in mac_detail(tmp_path)["interface_macs"]] == ["ec02"]
+    assert [call["method"] for call in io.calls] == ["GET", "TELNET"]
 
 

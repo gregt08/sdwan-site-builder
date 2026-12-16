@@ -47,8 +47,9 @@ day — this is ground truth, not a derivation):
 
 **Post-join console independence (Greg: "you don't know the password once
 it's joined to orch").**  Tree membership alone is not identity proof.  An
-enrolled box gets a bounded read-only console identity probe and registration
-row reconciliation.  Only positive planned-hostname evidence takes the
+enrolled edge HA box gets a bounded read-only console identity probe and
+registration row reconciliation; other enrolled boxes are skipped. Only
+positive planned-hostname evidence takes the
 zero-write fast path; factory or missing identity runs the existing factory
 console flow.  A credential rejection there is a reset-required refusal,
 never an invitation to guess a post-join credential.
@@ -82,6 +83,7 @@ it died in — ``set`` / ``save`` / ``reboot`` / ``verify`` — prefixed
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from typing import Any
@@ -268,6 +270,13 @@ def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
     return targets
 
 
+def _endpoint_host(host: str) -> str:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.casefold()
+
+
 def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
                            ) -> tuple[str, int]:
     """Match the local lab identity against the current EVE node map."""
@@ -318,7 +327,7 @@ def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
                 shared = (
                     other.scheme == "telnet" and other.hostname
                     and not any(char.isspace() for char in other.hostname)
-                    and other.hostname.lower() == url.hostname.lower()
+                    and _endpoint_host(other.hostname) == _endpoint_host(url.hostname)
                     and other.port == url.port)
             except (AttributeError, TypeError, ValueError):
                 continue  # An invalid URL cannot advertise a valid endpoint.
@@ -522,7 +531,7 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
             session.send_line("")
             session.read_until(LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
             return
-        except (TimeoutError, OSError) as exc:
+        except Exception as exc:
             if time.monotonic() >= deadline:
                 raise _phase_failure(exc, appliance, port, "reboot") from exc
         finally:
@@ -890,17 +899,18 @@ def _probe_identity(host: str, port: int, appliance: Appliance,
 
 # ------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
-    """Console MAC assignment for every appliance.
+    """Console MAC assignment for cold appliances and enrolled edge HA.
 
-    Call order: appliance-tree enrollment read -> enrolled-only ps port read
-    and identity probes -> live node identity check for each cold box ->
-    console flow unless positive enrollment identity permits the fast path.
+    Call order: appliance-tree enrollment read -> edge HA enrolled-only ps
+    port read and identity probes -> live node identity check for each cold
+    box -> console flow unless positive enrollment identity permits the fast
+    path. Enrolled non-edge HA boxes are skipped.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
-    read, two registration reads when any box is enrolled, one EVE ps read,
-    and each bounded identity probe / assignment console session.
+    read, two registration reads and one EVE ps read when any edge HA box is
+    enrolled, and each bounded identity probe / assignment console session.
     """
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
@@ -914,6 +924,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         ctx, io.call(STAGE, "orch", "GET", "/appliance"))
     cold = [appliance for appliance in ctx.appliances
             if appliance not in enrolled]
+    if not ctx.is_edge_ha:
+        if not cold:
+            return {"stage": STAGE, "site": ctx.code,
+                    "skipped": "not edge_ha — all appliances enrolled"}
+        enrolled = set()
     for appliance in cold:
         _cold_targets(ctx, appliance)
     discovered_rows: list[dict[str, Any]] = []
@@ -940,6 +955,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                          "identity decided from registration rows alone")
     details: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
+        if appliance not in cold and appliance not in enrolled:
+            continue
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
                                         ledger, _adopt)
@@ -1034,8 +1051,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
-            "post_join": ("GET /appliance enrollment is a hard zero-console "
-                          "write boundary only after positive identity evidence"),
+            "post_join": ("GET /appliance enrollment skips non-edge_ha boxes; "
+                          "edge_ha boxes have a zero-console write boundary "
+                          "only after positive identity evidence"),
             "port_discovery_fallback": port_fallback,
         },
         "interface_macs": details,
@@ -1050,7 +1068,8 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         "deployment_type": str(ctx.manifest.get("deployment_type") or ""),
         "edge_ha": bool(ctx.is_edge_ha),
         "mode": (
-            "GET /appliance enrollment gate per appliance; enrolled boxes "
+            "GET /appliance enrollment gate per appliance; enrolled non-edge_ha "
+            "boxes are skipped; enrolled edge_ha boxes "
             "receive a bounded read-only console identity probe plus one "
             "discovered/approved reconciliation, and only positive planned-"
             "hostname evidence permits the zero-write fast path; otherwise "
