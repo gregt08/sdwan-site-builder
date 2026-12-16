@@ -15,12 +15,10 @@ day — this is ground truth, not a derivation):
 - **Console login ladder** — ``login:`` -> ``admin`` -> ``Password:``
   -> ``admin`` -> operator prompt ``hostname >`` -> ``enable`` (no
   password) -> privileged ``hostname #`` -> ``configure terminal`` ->
-  ``(config)#``.  The ladder, the telnet session, the prompt landmarks
-  and the redaction path are ``ecv_register``'s — IMPORTED, never
-  copied (one login ladder in the repo, one ``TelnetConsole``).
-- **Ports** come from argv-preserving ``/proc/<pid>/cmdline`` records
-  for exact ``qemu_wrapper`` processes, re-read before each cold console
-  assignment and never cached (ports change every start).
+  ``(config)#``.  Cold login uses the same credentials and landmarks as
+  ``ecv_register``, without its reconnect retries.
+- **Ports** for cold boxes come from the identity-matched live EVE node
+  URL; mixed edge HA also requires their ps entries before probing enrolled boxes.
 - **One read = pool + target state**: ``show interfaces``'s
   ``eth0..eth3`` blocks' ``HW address:`` lines ARE the pool (bare box
   ec01: ``52:01:00:01:16:00..03``), and the SAME dump carries every
@@ -40,17 +38,18 @@ day — this is ground truth, not a derivation):
 - **Save** with ``write memory`` (silent success at ``(config)#``),
   then **reboot** with ``reboot noconfirm``: the console shows
   ``Rebooting - This may take some time...`` then ``System shutdown
-  initiated -- logging off.`` and the SAME port returns to ``login:``
-  in ~60-120 s (INTERNAL reboot — the qemu process persists, the port
-  never changes).
+  initiated -- logging off.`` and the SAME console session returns to
+  ``login:`` in ~60-120 s (INTERNAL reboot — the qemu process persists,
+  the port never changes).
 - **Readback**: re-login -> ``enable`` -> ``show interfaces`` -> every
   target block's ``HW address:`` must be a valid MAC (``_MAC_RE``),
   never ``Unassigned``.
 
 **Post-join console independence (Greg: "you don't know the password once
 it's joined to orch").**  Tree membership alone is not identity proof.  An
-enrolled box gets a bounded read-only console identity probe and registration
-row reconciliation.  Only positive planned-hostname evidence takes the
+enrolled edge HA box gets a bounded read-only console identity probe and
+registration row reconciliation; other enrolled boxes are skipped. Only
+positive planned-hostname evidence takes the
 zero-write fast path; factory or missing identity runs the existing factory
 console flow.  A credential rejection there is a reset-required refusal,
 never an invitation to guess a post-join credential.
@@ -86,19 +85,18 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..ctx import Appliance, BuildContext
-from ..eve_xml import parse_lab
 from . import StageIO, StageResult
-from . import ecv_register
-from . import eve_start
+from . import ecv_register, eve_start
 from . import orch_group
 # Console machinery imported from ecv_register — helpers, never copies:
 # the login ladder, the prompt landmarks, the read/pace budgets, the
-# redaction path must stay single-sourced (the
+# ps-port regexes and the redaction path must stay single-sourced (the
 # seams tests patch are ecv_register's own: ``ssh_exec`` /
 # ``open_console``).
 from .ecv_register import (
@@ -106,24 +104,22 @@ from .ecv_register import (
     CONSOLE_READ_TIMEOUT_S,
     LOGIN_PROMPT,
     READ_PROMPTS,
+    _PS_NAME_RE,
+    _PORT_RE,
     _UNRECOGNIZED_RE,
     _console_login,
     _console_tail,
 )
-from .eve_start import _resolve_targets
+from .eve_start import _NAME_RE
 from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
-
-
-class _LiveLabUnavailable(ValueError):
-    """The EVE API could not provide live lab evidence."""
-
 
 #: The pool source: ``show interfaces``'s ``eth0..eth3`` blocks'
 #: ``HW address:`` lines, read IN ORDER (bare-box ec01 live:
 #: ``52:01:00:01:16:00..03`` = the availMACs pool).
 POOL_IFS: tuple[str, ...] = ("eth0", "eth1", "eth2", "eth3")
+TARGET_SLOTS = {"mgmt0": 0, "lan0": 1, "wan0": 2, "wan1": 3}
 
 #: [Live calibration 2026-12-11] ``reboot noconfirm`` is an INTERNAL
 #: reboot: the qemu process and therefore the console port stay up, and
@@ -133,16 +129,15 @@ REBOOT_WAIT_BUDGET_S = 300.0
 REBOOT_WAIT_INTERVAL_S = 10.0
 
 #: A newly started EC-V can report running in EVE for several minutes
-#: before its console reaches getty.  Keep each probe short; this is a
-#: wall-clock boot budget, separate from the deliberate 20 s cap on
-#: individual command replies.
+#: before its console reaches getty.  This boot budget is separate from
+#: the deliberate 20 s cap on individual command replies.
 BOOT_WAIT_BUDGET_S = 600.0
 BOOT_POLL_READ_TIMEOUT_S = 5.0
 
 #: The reboot banner ECOS prints when ``reboot noconfirm`` is accepted
 #: (live: ``Rebooting - This may take some time...`` then ``System
 #: shutdown initiated -- logging off.``) — read once, then the port is
-#: polled for ``login:``.
+#: waited on for ``login:``.
 REBOOT_BANNER: tuple[str, ...] = ("Rebooting", "logging off")
 
 #: [LIVE — run 4ab5556e, 2026-12-12] the read budget for ONE
@@ -174,30 +169,6 @@ SHOW_INTERFACES_READ_TIMEOUT_S = 180.0
 #: :func:`_parse_show_interfaces` is unaffected: it matches one line
 #: at a time, where ``^``/``$`` still mean start/end of that line).
 _BLOCK_RE = re.compile(r"^Interface\s+(\S+)\s+state\s*$", re.MULTILINE)
-_CONSOLE_URL_RE = re.compile(
-    r"telnet://(?:\[[0-9a-fA-F:.%]+\]|[^:/?#@\s]+):([0-9]{1,5})")
-_WRAPPER_SCAN_COMMAND = (
-    "python3 -c '"
-    "import glob, sys\n"
-    "separator = b\"\\x1f\"\n"
-    "wrapper = b\"/opt/unetlab/wrappers/qemu_wrapper\"\n"
-    "for path in glob.glob(\"/proc/[0-9]*/cmdline\"):\n"
-    "    try:\n"
-    "        with open(path, \"rb\") as process:\n"
-    "            raw = process.read()\n"
-    "    except OSError:\n"
-    "        continue\n"
-    "    parts = raw.split(b\"\\0\")\n"
-    "    argv = parts[:-1] if parts and parts[-1] == b\"\" else parts\n"
-    "    if not argv or argv[0] != wrapper:\n"
-    "        continue\n"
-    "    if any(separator in arg or b\"\\n\" in arg or b\"\\r\" in arg for arg in argv):\n"
-    "        sys.stderr.write(\"invalid qemu_wrapper argv framing\\n\")\n"
-    "        sys.exit(1)\n"
-    "    pid = path.split(\"/\")[-2].encode()\n"
-    "    sys.stdout.buffer.write(separator.join([pid, *argv]) + b\"\\n\")"
-    "'"
-)
 
 #: One indented ``HW address:`` field line inside a block — the value
 #: is the interface's current MAC (``52:01:00:02:16:00``) or the
@@ -271,62 +242,279 @@ def _parse_show_interfaces(text: str, names: tuple[str, ...]
     return found
 
 
-def _target_candidates(ctx: BuildContext, appliance: Appliance) -> list[str]:
-    """Return all required interfaces in their stable positional order."""
-    names: list[str] = []
+def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    """``mgmt0`` plus the deployment's own distinct ifNames (ORO1:
+    lan0, wan0, wan1) — the SAME target set the orch-proxy beat used."""
+    targets = ["mgmt0"]
     for mif in (build_deployment(ctx, appliance) or {}).get("modeIfs", []):
         name = str(mif.get("ifName") or "")
-        if name not in names:
-            names.append(name)
-
-    fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
-    names.sort(key=lambda name: fixed.get(name, len(fixed) + 1))
-    return ["mgmt0", *names]
-
-
-def _target_slots(names: list[str]) -> dict[str, int]:
-    """Map named interfaces to their fixed ECOS physical MAC slots."""
-    slots = {"mgmt0": 0}
-    fixed = {"lan0": 1, "wan0": 2, "wan1": 3}
-    unsupported = sorted(set(names) - set(fixed) - {"mgmt0"})
-    if unsupported:
-        raise ValueError(
-            f"unsupported interface name(s) [{', '.join(unsupported)}]; "
-            "supported set is {lan0, wan0, wan1}"
-        )
-    slots.update({name: fixed[name] for name in names if name in fixed})
-    return slots
-
-
-def _target_pool_slots(ctx: BuildContext,
-                       targets: list[str]) -> dict[str, int]:
-    """Return each target's physical eth slot without compacting gaps."""
-    return _target_slots(targets)
-
-
-def _targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
-    """Targets mapped positionally onto the four physical eth slots."""
-    targets = _target_candidates(ctx, appliance)
-    unsupported = sorted(set(targets[1:]) - {"lan0", "wan0", "wan1"})
-    if unsupported:
-        raise ValueError(
-            f"mac_assign set phase failed for {appliance}: site "
-            f"{ctx.name!r} has unsupported interface name(s) "
-            f"[{', '.join(name or '<empty>' for name in unsupported)}]; "
-            "supported set is "
-            "{lan0, wan0, wan1}"
-        )
-    if len(targets) > len(POOL_IFS):
-        requested = ", ".join(targets)
-        raise ValueError(
-            f"mac_assign set phase failed for {appliance}: site "
-            f"{ctx.name!r} requires interfaces [{requested}] "
-            f"({len(targets)} targets), but the four-slot "
-            "HW-address pool (eth0..eth3) "
-            "supports at most four targets including mgmt0; reduce the "
-            "deployment's named interfaces to fit eth0..eth3"
-        )
+        if name and name not in targets:
+            targets.append(name)
     return targets
+
+
+def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
+    from ..http import scrub
+
+    try:
+        deployment = build_deployment(ctx, appliance)
+    except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
+            raise
+        raise ValueError(
+            f"mac_assign set phase failed for {appliance}: {scrub(exc)}"
+        ) from exc
+    targets = ["mgmt0"]
+    for mif in (deployment or {}).get("modeIfs", []):
+        name = str(mif.get("ifName") or "")
+        if name not in TARGET_SLOTS:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: unsupported "
+                f"deployment interface {name!r}")
+        if name in targets:
+            continue
+        targets.append(name)
+    if len(targets) > 4:
+        raise ValueError(f"mac_assign set phase failed for {appliance}: "
+                         "more than four interface targets")
+    return targets
+
+
+def _endpoint_host(host: str) -> str:
+    if ":" not in host:
+        try:  # inet_aton accepts short, octal and hex numeric IPv4 forms
+            return socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            pass
+    try:
+        address = ipaddress.ip_address(host)
+        if (isinstance(address, ipaddress.IPv6Address)
+                and address.ipv4_mapped is not None):
+            return str(address.ipv4_mapped)
+        return str(address)
+    except ValueError:
+        return host.rstrip(".").casefold()
+
+
+def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
+                           ) -> tuple[str, int, str, str]:
+    """Match the local lab identity against the current EVE node map."""
+    from ..eve_xml import parse_lab
+    from ..http import scrub
+
+    try:
+        plan = ctx.identity_plan()
+        if not plan.get("available"):
+            raise ValueError("source lab identity plan is unavailable")
+        source = list(parse_lab(ctx.source_lab).iter("node"))
+        rows = [row for row in plan.get("nodes", [])
+                if _NAME_RE[appliance].search(str(row.get("new_name") or ""))]
+        if not rows and ctx.is_standalone:
+            source_ecs = [node for node in source
+                          if (node.get("template") or "").lower() == "silveredge"]
+            if len(source_ecs) != 1:
+                raise ValueError("source EC identity is missing or ambiguous")
+            rows = [row for row in plan.get("nodes", [])
+                    if row.get("id") == source_ecs[0].get("id")]
+        if len(rows) != 1:
+            raise ValueError("planned node identity is missing or ambiguous")
+        row = rows[0]
+        node_id = eve_start.validate_node_id(row.get("id"))
+        name = row.get("new_name")
+        source_nodes = [node for node in source if node.get("id") == str(node_id)]
+        if len(source_nodes) != 1 or not name:
+            raise ValueError("planned node identity is unresolved")
+        template = source_nodes[0].get("template")
+        if not template or template.lower() != "silveredge":
+            raise ValueError("planned node template is unresolved or invalid")
+        node_map = eve_start.live_lab_node_map(ctx)
+        matches = []
+        for key, node in node_map.items():
+            if not isinstance(node, dict):
+                raise ValueError("invalid live node map")
+            live_id = node.get("id")
+            live_name = node.get("name")
+            if str(live_id) == str(node_id) or live_name == name or str(key) == str(node_id):
+                if (str(key) != str(node_id) or str(live_id) != str(node_id)
+                        or live_name != name or node.get("template") != template):
+                    raise ValueError("live node identity conflicts with plan")
+                matches.append(node)
+        if len(matches) != 1:
+            raise ValueError("live node identity is missing or ambiguous")
+        url = urlsplit(matches[0].get("url") or "")
+        if (url.scheme != "telnet" or not url.hostname or not url.port
+                or any(char.isspace() for char in url.hostname)):
+            raise ValueError("live node has no valid telnet URL host and port")
+        for key, node in node_map.items():
+            if str(key) == str(node_id):
+                continue
+            try:
+                other = urlsplit(node.get("url") or "")
+                shared = (
+                    other.scheme == "telnet" and other.hostname
+                    and not any(char.isspace() for char in other.hostname)
+                    and _endpoint_host(other.hostname) == _endpoint_host(url.hostname)
+                    and other.port == url.port)
+            except (AttributeError, TypeError, ValueError):
+                continue  # An invalid URL cannot advertise a valid endpoint.
+            if shared:
+                raise ValueError("live console endpoint is shared by another node")
+        return (url.hostname, url.port, str(name),
+                str(row.get("new_uuid") or ""))
+    except Exception as exc:
+        raise ValueError(f"mac_assign identity phase failed for {appliance}: "
+                         f"{scrub(exc)}") from exc
+
+
+def _listener_argv_matches(argv: list[str], port: int, name: str,
+                           uuid: str, executable: str) -> bool:
+    def pair(flag: str, value: str) -> bool:
+        return any(argv[i] == flag and argv[i + 1] == value
+                   for i in range(len(argv) - 1))
+
+    if not argv or not pair("-uuid", uuid):
+        return False
+    executable = executable.removesuffix(" (deleted)")
+    return (
+        (executable == "/opt/unetlab/wrappers/qemu_wrapper"
+         and argv[0] == "/opt/unetlab/wrappers/qemu_wrapper"
+         and pair("-t", name) and pair("-C", str(port)))
+        or (executable.rsplit("/", 1)[-1] == "qemu-system-x86_64"
+            and argv[0].rsplit("/", 1)[-1] == "qemu-system-x86_64"
+            and pair("-name", name)))
+
+
+def _destination_addresses(host: str) -> set[
+        ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    literal = host.strip("[]")
+    try:
+        return {ipaddress.ip_address(literal)}
+    except ValueError:
+        try:
+            return {ipaddress.IPv4Address(socket.inet_aton(literal))}
+        except OSError:
+            pass
+    addresses = set()
+    for family, _type, _proto, _canonname, sockaddr in socket.getaddrinfo(
+            literal, None, type=socket.SOCK_STREAM):
+        if family == socket.AF_INET:
+            addresses.add(ipaddress.IPv4Address(sockaddr[0]))
+        elif family == socket.AF_INET6:
+            addresses.add(ipaddress.IPv6Address(sockaddr[0].split("%", 1)[0]))
+    return addresses
+
+
+def _listener_endpoint_matches(family: str, endpoint: str, port: int,
+                               destinations: set[
+                                   ipaddress.IPv4Address | ipaddress.IPv6Address]
+                               ) -> bool:
+    address, sep, listener_port = endpoint.rpartition(":")
+    address = address.removeprefix("[").removesuffix("]")
+    if not sep or listener_port != str(port):
+        return False
+    if family == "4":
+        if not any(item.version == 4 for item in destinations):
+            return False
+        if address in ("*", "0.0.0.0"):
+            return True
+    elif family == "6":
+        if not any(item.version == 6 for item in destinations):
+            return False
+        if address in ("*", "::"):
+            return True
+    else:
+        return False
+    try:
+        local = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return local.version == int(family) and local in destinations
+
+
+def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
+                          host: str, port: int, name: str, uuid: str) -> None:
+    """Refuse unless a process LISTENing on ``port`` carries the planned
+    node executable, name + uuid as exact argv elements, and a
+    destination-family-compatible bind (one SSH command, no retry)."""
+    from ..http import ConfigMissingError, scrub
+
+    def refuse(reason: str) -> ValueError:
+        return ValueError(f"mac_assign listener phase failed for {appliance} "
+                          f"(port {port}): {reason}")
+
+    if not uuid or not name:
+        raise refuse("planned node uuid is unavailable")
+    from . import eve_lab
+    try:
+        ssh_host, _, _ = eve_lab._ssh_env()
+    except ConfigMissingError as exc:
+        raise refuse(f"EVE SSH configuration unavailable: {scrub(exc)}") from exc
+    if _endpoint_host(host) != _endpoint_host(ssh_host.strip("[]")):
+        raise refuse("console URL host does not match the EVE SSH host")
+    try:
+        destinations = _destination_addresses(host)
+    except OSError as exc:
+        raise refuse(f"console URL host address lookup failed: {scrub(exc)}") from exc
+    if not destinations:
+        raise refuse("console URL host has no resolved IP addresses")
+    command = (
+        "for family in 4 6; do "
+        f"if [ \"$family\" = 4 ]; then lines=$(ss -H -ltnp4 "
+        f"'sport = :{int(port)}') || exit $?; "
+        f"else lines=$(ss -H -ltnp6 'sport = :{int(port)}') || exit $?; fi; "
+        "printf '%s\\n' \"$lines\" | "
+        "while read -r state recv send local peer process; do "
+        "for p in $(printf '%s\\n' \"$process\" | "
+        "grep -o 'pid=[0-9]*' | cut -d= -f2); do "
+        "printf '%s %s %s ' \"$family\" \"$local\" \"$p\"; "
+        "readlink -n \"/proc/$p/exe\" 2>/dev/null | "
+        "od -An -v -tx1 | tr -d ' \\n'; printf ' '; "
+        "od -An -v -tx1 \"/proc/$p/cmdline\" 2>/dev/null | "
+        "tr -d ' \\n'; echo; done; done; done")
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+    _adopt(before)
+    try:
+        status, out, err = ecv_register.ssh_exec(command)
+    except Exception as exc:
+        ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+        raise refuse(f"listener ssh check failed: {scrub(exc)}") from exc
+    ok = status == 0
+    ledger.finish(seq, status=f"exit {status}", ok=ok,
+                  error=None if ok else scrub(err or out)[:300])
+    if not ok:
+        raise refuse(f"listener ssh check failed (exit {status})")
+    listeners = 0
+    covered: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for line in str(out).splitlines():
+        fields = line.split()
+        if len(fields) != 5:
+            continue
+        family, endpoint, pid, executable_hex, cmdline_hex = fields
+        if not pid.isdigit():
+            continue
+        listeners += 1
+        reachable = {address for address in destinations
+                     if _listener_endpoint_matches(family, endpoint, port,
+                                                   {address})}
+        if not reachable:
+            continue
+        try:
+            executable = bytes.fromhex(executable_hex).decode(
+                "utf-8", errors="replace")
+            raw = bytes.fromhex(cmdline_hex)
+        except ValueError:
+            continue
+        if not raw.endswith(b"\0"):
+            continue  # truncated cmdline cannot prove ownership
+        argv = raw[:-1].decode("utf-8", errors="replace").split("\0")
+        if _listener_argv_matches(argv, port, name, uuid, executable):
+            covered.update(reachable)
+    if not listeners:
+        raise refuse("no process is listening on the console port")
+    if covered != destinations:
+        raise refuse("listeners do not verify the planned node name and uuid "
+                     "for every resolved console destination")
 
 
 # ------------------------------------------------------ console helpers
@@ -421,8 +609,7 @@ def _drain_prompt(session: Any, appliance: Appliance, port: int,
     _read(session, appliance, port, phase)
 
 
-def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance,
-                          validate_connect: Callable[[], None]
+def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
                           ) -> tuple[Any, str]:
     """Return a console session once a login or shell prompt is visible.
 
@@ -436,8 +623,6 @@ def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance,
     last = b""
     prompts = [*READ_PROMPTS, LOGIN_PROMPT]
     while True:
-        if session is None:
-            validate_connect()
         try:
             if session is None:
                 session = ecv_register.open_console(host, port)
@@ -514,55 +699,38 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             return raw
 
 
-def _wait_for_login(host: str, port: int, appliance: Appliance,
-                    validate_connect: Callable[[], None]) -> None:
-    """Poll the SAME console port for ``login:`` after ``reboot noconfirm``.
-
-    An EC reboot is internal (qemu and its console port persist), so
-    the port is re-opened every :data:`REBOOT_WAIT_INTERVAL_S` until the
-    box is back at ``login:`` — normally ~60-120 s.  Budget expiry
-    raises a ValueError NAMING the box and the ``reboot`` phase.
-    """
+def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
+    """Poll fresh console sessions until the reboot reaches ``login:``."""
     deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
-    last = "never connected"
+    last = "login prompt not seen"
     while True:
         session = None
-        found = False
-        validate_connect()
         try:
             session = ecv_register.open_console(host, port)
-            # an idle getty prints its prompt ONCE — a bare newline
-            # reprints whatever the guest tty is at.
             session.send_line("")
-            first = session.read_until_any([LOGIN_PROMPT],
-                                           CONSOLE_READ_TIMEOUT_S)
-            found = LOGIN_PROMPT in first
+            first = session.read_until_any([LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S)
+            if LOGIN_PROMPT in first:
+                return
+            last = "login prompt not seen"
         except Exception as exc:
-            # silence / refused / reset mid-shutdown: retry until the
-            # budget; the tail is redacted the same way login does.
-            last = (f"{type(exc).__name__}: "
-                    + (_console_tail(exc) or "console silent"))
+            last = f"{type(exc).__name__}: {_console_tail(exc) or 'console silent'}"
         finally:
             _close(session)
-        if found:
-            return
         if time.monotonic() >= deadline:
             raise ValueError(
-                f"mac_assign reboot phase failed for {appliance} "
-                f"(port {port}): the console never came back to "
-                f"`{LOGIN_PROMPT}` within {REBOOT_WAIT_BUDGET_S:.0f}s of "
-                f"`reboot noconfirm` (last: {last}) — the reboot is "
-                "INTERNAL (the qemu process and the console port stay "
-                "up), so a box that never answers is stuck mid-shutdown: "
-                "check qemu on the EVE host"
-            )
+                f"mac_assign reboot phase failed for {appliance} (port {port}): "
+                f"`login:` did not return within {REBOOT_WAIT_BUDGET_S:.0f}s "
+                f"after `reboot noconfirm`; last failure: {last}")
         time.sleep(REBOOT_WAIT_INTERVAL_S)
 
 
 # ----------------------------------------------------- the console flow
 def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        host: str, port: int, ledger: Any,
-                       _adopt: Any) -> dict[str, Any]:
+                       _adopt: Any, *, cold: bool = False,
+                       targets: list[str] | None = None,
+                       listener_check: Callable[[], None] | None = None
+                       ) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
     One telnet record per appliance (``path`` = host:port, scrubbed),
@@ -572,16 +740,10 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
-    def validate_connect() -> None:
-        current = _revalidate_assignment_port(ctx, appliance, ledger, _adopt)
-        if current != port:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: expected "
-                f"console port {port} changed to {current}; refusing to "
-                "open a console")
-
     try:
-        detail = _console_flow(ctx, appliance, host, port, validate_connect)
+        detail = _console_flow(ctx, appliance, host, port, cold=cold,
+                               targets=targets,
+                               listener_check=listener_check)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -596,26 +758,54 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 
 
 def _console_flow(ctx: BuildContext, appliance: Appliance,
-                  host: str, port: int,
-                  validate_connect: Callable[[], None]) -> dict[str, Any]:
+                  host: str, port: int, *, cold: bool = False,
+                  targets: list[str] | None = None,
+                  listener_check: Callable[[], None] | None = None
+                  ) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
     Fast path: every target already carries a valid MAC -> ONE read,
     ZERO writes, no save, no reboot, no sleeps.
     """
-    targets = tuple(_targets(ctx, appliance))
+    targets = tuple(targets if targets is not None else
+                    (_cold_targets(ctx, appliance) if cold
+                     else _targets(ctx, appliance)))
     phase = "set"
     session = None
     try:
-        session, ready = _wait_for_boot_prompt(
-            host, port, appliance, validate_connect)
+        if cold:
+            try:
+                if listener_check is not None:
+                    listener_check()
+                session = ecv_register.open_console(host, port)
+                session.send_line("")
+                ready = session.read_until_any(
+                    [*READ_PROMPTS, LOGIN_PROMPT], BOOT_WAIT_BUDGET_S)
+            except (TimeoutError, OSError) as exc:
+                raise _phase_failure(exc, appliance, port, "boot") from exc
+        else:
+            session, ready = _wait_for_boot_prompt(host, port, appliance)
         try:
-            session, _login_evidence, _prompt_evidence = _console_login(
-                host, port, appliance, ready_session=session,
-                ready_prompt=ready, validate_connect=validate_connect)
+            if cold:
+                if ecv_register.PROMPT_OP in ready:
+                    session.send_line("enable")
+                    session.read_until(ecv_register.PROMPT_PRIV,
+                                       CONSOLE_READ_TIMEOUT_S)
+                elif ecv_register.PROMPT_PRIV not in ready:
+                    session.send_line(ecv_register.CONSOLE_USER)
+                    session.read_until(ecv_register.PASSWORD_PROMPT,
+                                       CONSOLE_READ_TIMEOUT_S)
+                    session.send_line(ecv_register.CONSOLE_PASSWORD)
+                    session.read_until(ecv_register.PROMPT_OP,
+                                       CONSOLE_READ_TIMEOUT_S)
+                    session.send_line("enable")
+                    session.read_until(ecv_register.PROMPT_PRIV,
+                                       CONSOLE_READ_TIMEOUT_S)
+            else:
+                session, _login_evidence, _prompt_evidence = _console_login(
+                    host, port, appliance, ready_session=session,
+                    ready_prompt=ready)
         except Exception as exc:
-            if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
-                raise
             tail = (_console_tail(exc)
                     or f"{type(exc).__name__} (console output redacted)")
             raise ValueError(
@@ -638,7 +828,6 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             "hostname": ctx.hostnames[appliance],
             "console_port": port,
             "targets": list(targets),
-            "pool_slots": list(POOL_IFS),
             "pool": pool,
             "current_macs": {t: current[t] or "Unassigned" for t in targets},
             "assigned": not missing,
@@ -655,11 +844,13 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 "(zero writes, no write memory, no reboot, zero sleeps)")
             return detail
 
-        # A valid existing MAC keeps its value and does not shift any
-        # other target away from its physical slot.
+        # ---- the FIXED positional map: targets[i] -> pool[i] --------
+        # A target that already carries a valid MAC keeps its value and
+        # does NOT shift the others' positions (mgmt0=eth0, lan0=eth1,
+        # wan0=eth2, wan1=eth3).
         padded = pool + [""] * max(0, len(targets) - len(pool))
-        target_slots = _target_pool_slots(ctx, targets)
-        plan = [(target_slots[t], t) for t in targets if t in set(missing)]
+        plan = [(TARGET_SLOTS[t] if cold else i, t)
+                for i, t in enumerate(targets) if t in set(missing)]
         unusable = [
             f"{t}="
             + (padded[i] or f"<no {POOL_IFS[i] if i < len(POOL_IFS) else 'eth'} HW address>")
@@ -708,9 +899,16 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _pace()
         _send(session, "reboot noconfirm", appliance, port, phase)
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
-        _close(session)
-        session = None
-        _wait_for_login(host, port, appliance, validate_connect)
+        if cold:
+            _send(session, "", appliance, port, phase)
+            _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
+                  timeout=REBOOT_WAIT_BUDGET_S)
+            if listener_check is not None:
+                listener_check()
+        else:
+            _close(session)
+            session = None
+            _wait_for_login(host, port, appliance)
 
         # ---- readback: re-login -> show interfaces -> verify --------
         # [ec01 proof] the verify NEVER re-derives the pool: once a
@@ -719,9 +917,21 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # ``written`` — the SET phase's RECORDED map, carried across the
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
-        session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance, validate_connect=validate_connect)
-        phase = "verify"
+        if cold:
+            phase = "verify"
+            _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PASSWORD_PROMPT])
+            _send(session, ecv_register.CONSOLE_PASSWORD, appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PROMPT_OP])
+            _send(session, "enable", appliance, port, phase)
+            _read(session, appliance, port, phase,
+                  prompts=[ecv_register.PROMPT_PRIV])
+        else:
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance)
+            phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
@@ -758,217 +968,12 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
 
 # ------------------------------------------------------- port discovery
-def _resolve_planned_lab_nodes(
-        ctx: BuildContext, appliances: list[Appliance]
-        ) -> dict[Appliance, dict[str, str]]:
-    """Resolve each role's planned transformed lab identity."""
-    plan = ctx.identity_plan()
-    entries = plan.get("nodes") if plan.get("available") else None
-    if not isinstance(entries, list):
-        raise ValueError(
-            f"mac_assign set phase failed for {', '.join(appliances)}: "
-            f"cannot resolve exact node names from site {ctx.code}.unl "
-            "(the site lab identity plan is unavailable)"
-        )
-
-    source_nodes = list(parse_lab(ctx.source_lab).iter("node"))
-    templates: dict[str, str] = {}
-    for node in source_nodes:
-        node_id = node.get("id")
-        if not node_id or node_id in templates:
-            raise ValueError(
-                f"mac_assign set phase failed for {', '.join(appliances)}: "
-                f"site {ctx.code}.unl has missing or duplicate node IDs; "
-                "refusing to guess a console"
-            )
-        templates[node_id] = node.get("template") or ""
-    node_map = {
-        str(index): {
-            "name": entry.get("new_name"),
-            "template": templates.get(str(entry.get("id") or ""), ""),
-            "entry": entry,
-        }
-        for index, entry in enumerate(entries) if isinstance(entry, dict)
-    }
-    resolved: dict[Appliance, dict[str, str]] = {}
-    for appliance in appliances:
-        try:
-            entry = _resolve_targets(node_map, [appliance])[appliance]["entry"]
-        except ValueError as exc:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: cannot "
-                f"resolve exactly one node name/UUID from site "
-                f"{ctx.code}.unl ({exc}); refusing to guess a console"
-            ) from exc
-        name = str(entry.get("new_name") or "")
-        node_uuid = str(entry.get("new_uuid") or "")
-        node_id = str(entry.get("id") or "")
-        template = templates.get(node_id, "")
-        if not name or not node_uuid or not node_id or not template:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: exact node "
-                f"{name or '<unnamed>'!r} in site {ctx.code}.unl has an "
-                "incomplete planned identity or UUID; refusing to guess a console"
-            )
-        resolved[appliance] = {
-            "id": node_id, "name": name, "template": template,
-            "uuid": node_uuid,
-        }
-    return resolved
-
-
-def _resolve_lab_node_names(
-        ctx: BuildContext, appliances: list[Appliance]
-        ) -> dict[Appliance, tuple[str, str]]:
-    return {role: (node["name"], node["uuid"])
-            for role, node in _resolve_planned_lab_nodes(ctx, appliances).items()}
-
-
-def _normalized_host(host: str) -> str:
-    host = host.strip().removeprefix("[").removesuffix("]").rstrip(".")
-    try:
-        return str(ipaddress.ip_address(host))
-    except ValueError:
-        return host.casefold()
-
-
-def _live_console_port(url: Any, expected_host: str) -> int:
-    match = _CONSOLE_URL_RE.fullmatch(url) if isinstance(url, str) else None
-    if match:
-        try:
-            host = urlsplit(url).hostname
-            normalized = _normalized_host(host) if host else ""
-            if not normalized or normalized != _normalized_host(expected_host):
-                match = None
-        except ValueError:
-            match = None
-    port = int(match.group(1)) if match else 0
-    return port if 1 <= port <= 65535 else 0
-
-
-def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
-                           ) -> dict[Appliance, int]:
-    """Bind all planned console targets to the current EVE lab roster."""
-    from ..http import ConfigMissingError, HttpCallError, HttpError
-    from . import eve_lab
-
-    planned = _resolve_planned_lab_nodes(ctx, appliances)
-    try:
-        node_map = eve_start.live_lab_node_map(ctx)
-    except (HttpCallError, OSError) as exc:
-        reason = type(exc).__name__
-        if isinstance(exc, ConfigMissingError):
-            reason += f": missing {', '.join(exc.missing)}"
-        elif isinstance(exc, HttpError):
-            reason += f": HTTP {exc.status}"
-        raise _LiveLabUnavailable(
-            f"mac_assign set phase failed: live lab {ctx.code}.unl is "
-            f"unavailable ({reason}); planned identities "
-            f"{planned!r}; refusing to open a console"
-        ) from exc
-    except ValueError as exc:
-        raise ValueError(
-            f"mac_assign set phase failed: invalid live lab response for "
-            f"{ctx.code}.unl; planned identities {planned!r}; "
-            "refusing to open a console"
-        ) from exc
-    if not isinstance(node_map, dict) or not all(
-            isinstance(node, dict) for node in node_map.values()):
-        raise ValueError(
-            f"mac_assign set phase failed: invalid live lab node map; "
-            f"planned identities {planned!r}; refusing to open a console")
-    host, _user, _key_path = eve_lab._ssh_env()
-    ports: dict[Appliance, int] = {}
-    target_nodes: set[int] = set()
-    for role in appliances:
-        expected = {key: planned[role][key] for key in ("id", "name", "template")}
-        try:
-            node = _resolve_targets(node_map, [role])[role]
-        except ValueError as exc:
-            live = [{key: node.get(key) for key in ("id", "name", "template")}
-                    for node in node_map.values()]
-            raise ValueError(
-                f"mac_assign set phase failed for {role}: cannot resolve live "
-                f"lab identity ({exc}); live identities {live!r} versus "
-                f"planned identity {expected!r}; refusing to open a console"
-            ) from exc
-        live_identity = {key: str(node.get(key) or "")
-                         for key in ("id", "name", "template")}
-        if live_identity != expected:
-            raise ValueError(
-                f"mac_assign set phase failed for {role}: live identity "
-                f"{live_identity!r} versus planned identity {expected!r}; "
-                "refusing to open a console"
-            )
-        target_nodes.add(id(node))
-        port = _live_console_port(node.get("url"), host)
-        if not port:
-            raise ValueError(
-                f"mac_assign set phase failed for {role}: live node "
-                f"{expected['name']!r} has a missing or invalid console URL; "
-                "refusing to open a console"
-            )
-        ports[role] = port
-    for node in node_map.values():
-        if id(node) in target_nodes:
-            continue
-        url = node.get("url")
-        if url is None or url == "":
-            continue
-        port = _live_console_port(url, host)
-        if not port:
-            raise ValueError(
-                f"mac_assign set phase failed: live node "
-                f"{node.get('name')!r} has an invalid console URL; "
-                "refusing to open a console")
-        for role, target_port in ports.items():
-            if port == target_port:
-                raise ValueError(
-                    f"mac_assign set phase failed for {role}: live EVE "
-                    f"console port {port} is also claimed by roster node "
-                    f"{node.get('name')!r}; refusing to open a shared console")
-    return ports
-
-
-def _wrapper_claims(record: str) -> list[tuple[str, str, str, int]]:
-    fields = record.split("\x1f")
-    if (len(fields) < 3 or not re.fullmatch(r"[0-9]+", fields[0])
-            or fields[1] != "/opt/unetlab/wrappers/qemu_wrapper"):
-        return []
-    options: dict[str, list[str]] = {"-t": [], "-uuid": [], "-C": []}
-    tokens = fields[2:]
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token not in ("-t", "-uuid", "-C"):
-            index += 1
-            continue
-        if index + 1 >= len(tokens) or tokens[index + 1].startswith("-"):
-            options[token].append("")
-            index += 1
-        else:
-            options[token].append(tokens[index + 1])
-            index += 2
-    identified = (len(options["-t"]) == 1 and bool(options["-t"][0])
-                  and len(options["-uuid"]) <= 1
-                  and (not options["-uuid"] or bool(options["-uuid"][0]))
-                  and len(options["-C"]) == 1)
-    name = options["-t"][0].casefold() if identified else ""
-    node_uuid = (options["-uuid"][0].casefold()
-                 if identified and options["-uuid"] else "")
-    return [
-        (fields[0], name, node_uuid, int(value))
-        for value in options["-C"]
-        if re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= 65535
-    ]
-
-
 def _discover_ports(ctx: BuildContext, ledger: Any,
                     _adopt: Any, appliances: list[Appliance] | None = None,
-                    *, live_ports: dict[Appliance, int],
-                    required: list[Appliance] | None = None
+                    *, required: list[Appliance] | None = None
                     ) -> dict[Appliance, int]:
-    """EVE console ports from argv-preserving process records.
+    """EVE console ports from ``ps`` — the SAME mapping ecv_register
+    uses (re-read every run, never cached: ports change every start).
 
     ``required`` narrows the loud no-wrapper refusal to the boxes that
     genuinely cannot proceed without a console (the cold ones).  An
@@ -980,19 +985,7 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
     targets = appliances if appliances is not None else list(ctx.appliances)
     needed = targets if required is None else required
 
-    owners_by_port: dict[int, Appliance] = {}
-    for appliance in targets:
-        port = live_ports[appliance]
-        other = owners_by_port.get(port)
-        if other is not None:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: live EVE "
-                f"console port {port} is claimed by targets {other} and "
-                f"{appliance}; refusing to open a shared console"
-            )
-        owners_by_port[port] = appliance
-
-    command = _WRAPPER_SCAN_COMMAND
+    command = "ps -eo args | grep qemu_wrapper | grep -v grep"
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
     _adopt(before)
@@ -1015,84 +1008,32 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
             f"(exit {status}) on the EVE host: {command} :: "
             f"{scrub((err or out)[:300])}"
         )
-    node_identities = _resolve_lab_node_names(ctx, targets)
-    matching_ports: dict[Appliance, set[int]] = {
-        appliance: set() for appliance in targets
-    }
-    port_claims: dict[int, set[tuple[str, str, str]]] = {}
-    by_identity = {
-        (name.casefold(), node_uuid.casefold()): appliance
-        for appliance, (name, node_uuid) in node_identities.items()
-    }
-    for record in out.split("\n"):
-        for pid, name, node_uuid, port in _wrapper_claims(record):
-            identity = (name, node_uuid)
-            port_claims.setdefault(port, set()).add((pid, name, node_uuid))
-            appliance = by_identity.get(identity)
-            if appliance is not None:
-                matching_ports[appliance].add(port)
-
     ports: dict[Appliance, int] = {}
-    for appliance, found in matching_ports.items():
-        if len(found) == 1:
-            ports[appliance] = next(iter(found))
-        elif len(found) > 1:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: exact "
-                f"EVE node {node_identities[appliance][0]!r} "
-                f"(UUID {node_identities[appliance][1]}) has multiple running "
-                f"qemu_wrapper console ports {sorted(found)} in ps — "
-                "refusing to guess which console to use"
-            )
-    for appliance, port in ports.items():
-        if port != live_ports[appliance]:
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: live "
-                f"advertised console port {live_ports[appliance]} differs "
-                f"from ps discovered port {port}; refusing to open a console"
-            )
-    for appliance in targets:
-        port = live_ports[appliance]
-        expected_identity = tuple(
-            value.casefold() for value in node_identities[appliance])
-        claims = port_claims.get(port, set())
-        if (len({pid for pid, _name, _uuid in claims}) > 1
-                or any((name, node_uuid) != expected_identity
-                       for _pid, name, node_uuid in claims)):
-            claimed = ", ".join(
-                f"{name!r} (UUID {node_uuid}, PID {pid})" if name else
-                f"unidentified (PID {pid})"
-                for pid, name, node_uuid in sorted(claims)
-            )
-            raise ValueError(
-                f"mac_assign set phase failed for {appliance}: EVE console "
-                f"port {port} for exact node "
-                f"{node_identities[appliance][0]!r} is also claimed by "
-                f"qemu_wrapper process claim(s) {claimed}; refusing "
-                "to open an ambiguous console"
-            )
+    for line in out.splitlines():
+        name_match = _PS_NAME_RE.search(line)
+        port_match = _PORT_RE.search(line)
+        if not name_match or not port_match:
+            continue
+        name = name_match.group(1)
+        for appliance in targets:
+            pattern = _NAME_RE.get(appliance)
+            if (pattern is not None
+                    and ports.get(appliance) is None
+                    and pattern.search(name)
+                    and ctx.name.lower() in name.lower()):
+                ports[appliance] = int(port_match.group(1))
     for appliance in needed:
         if ports.get(appliance) is None:
+            pattern = _NAME_RE.get(appliance)
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: no running "
-                f"qemu_wrapper console line matches exact EVE node "
-                f"{node_identities[appliance][0]!r} with UUID "
-                f"{node_identities[appliance][1]!r} (site {ctx.name!r}) "
-                "in ps — "
+                f"qemu_wrapper console line matches it (site "
+                f"{ctx.name!r}, node name pattern "
+                f"{pattern.pattern if pattern else appliance!r}) in ps — "
                 "the node is not running: run eve_start first (console "
                 "ports are re-read from ps every run and never cached)"
             )
     return ports
-
-
-def _revalidate_assignment_port(ctx: BuildContext, appliance: Appliance,
-                                ledger: Any, _adopt: Any) -> int:
-    """Refresh the live identity and console endpoint before console use."""
-    targets = list(ctx.appliances)
-    live_ports = _verify_live_lab_nodes(ctx, targets)
-    ports = _discover_ports(ctx, ledger, _adopt, targets,
-                            live_ports=live_ports, required=[appliance])
-    return ports[appliance]
 
 
 # ------------------------------------------------------ credential source
@@ -1156,25 +1097,21 @@ def _probe_identity(host: str, port: int, appliance: Appliance,
 
 # ------------------------------------------------------------- execute
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
-    """Console MAC assignment for every appliance.
+    """Console MAC assignment for cold appliances and enrolled edge HA.
 
-    Call order: appliance-tree enrollment read -> ps port read -> freshly
-    revalidated identity probes for enrolled boxes -> console flow unless
-    positive identity evidence permits the zero-write enrolled fast path.
+    Call order: appliance-tree enrollment read -> enrolled edge HA ps port read
+    and enrolled identity probes -> live node identity check for each cold
+    box -> console flow unless positive enrollment identity permits the fast
+    path. Enrolled non-edge HA boxes are skipped.
 
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
-    read, two registration reads when any box is enrolled, EVE ps reads,
-    and each bounded identity probe / assignment console session.
+    read, two registration reads when any edge HA box is enrolled, one EVE ps
+    read for enrolled edge HA, and each bounded identity probe / assignment session.
     """
-    from ..http import CallLedger
+    from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
-
-    # Refuse unsupported interface shapes before the enrollment request,
-    # EVE ps read, or any console connection.
-    for appliance in ctx.appliances:
-        _targets(ctx, appliance)
 
     ledger = CallLedger()
 
@@ -1185,6 +1122,13 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         ctx, io.call(STAGE, "orch", "GET", "/appliance"))
     cold = [appliance for appliance in ctx.appliances
             if appliance not in enrolled]
+    if not ctx.is_edge_ha:
+        if not cold:
+            return {"stage": STAGE, "site": ctx.code,
+                    "skipped": "not edge_ha — all appliances enrolled"}
+        enrolled = set()
+    cold_targets = {appliance: _cold_targets(ctx, appliance)
+                    for appliance in cold}
     discovered_rows: list[dict[str, Any]] = []
     approved_rows: list[dict[str, Any]] = []
     if enrolled:
@@ -1196,25 +1140,24 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     port_fallback = ""
     ports: dict[Appliance, int] = {}
     try:
-        live_ports = _verify_live_lab_nodes(ctx, list(ctx.appliances))
-    except _LiveLabUnavailable as exc:
-        if cold:
+        if ctx.is_edge_ha and enrolled:
+            host, _user, _key_path = eve_lab._ssh_env()
+            ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
+                                    required=cold)
+    except (ConfigMissingError, ValueError) as exc:
+        if ctx.is_edge_ha and cold:
             raise
+        ports = {}
         port_fallback = (f"EVE console ports unavailable ({exc}); enrolled "
                          "identity decided from registration rows alone")
-    else:
-        host, _user, _key_path = eve_lab._ssh_env()
-        ports = _discover_ports(ctx, ledger, _adopt, list(ctx.appliances),
-                                live_ports=live_ports, required=cold)
     details: list[dict[str, Any]] = []
     for appliance in ctx.appliances:
+        if appliance not in cold and appliance not in enrolled:
+            continue
         if appliance in enrolled:
-            observed = ""
-            if appliance in ports:
-                ports[appliance] = _revalidate_assignment_port(
-                    ctx, appliance, ledger, _adopt)
-                observed = _probe_identity(host, ports[appliance], appliance,
-                                           ledger, _adopt)
+            observed = (_probe_identity(host, ports[appliance], appliance,
+                                        ledger, _adopt)
+                        if appliance in ports else "")
             tag = ctx.expected_tags[appliance]
             tag_rows = [row for row in (*discovered_rows, *approved_rows)
                         if orch_group._tag_of(row) == tag.upper()]
@@ -1238,7 +1181,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "hostname": planned,
                     "console_port": ports.get(appliance),
                     "targets": _targets(ctx, appliance),
-                    "pool_slots": list(POOL_IFS),
                     "pool": [],
                     "current_macs": {},
                     "assigned": True,
@@ -1258,10 +1200,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "console port is unavailable, so the required bounded "
                     "factory console flow cannot run")
             try:
-                assignment_port = _revalidate_assignment_port(
-                    ctx, appliance, ledger, _adopt)
                 detail = _assign_on_console(
-                    ctx, appliance, host, assignment_port, ledger, _adopt)
+                    ctx, appliance, host, ports[appliance], ledger, _adopt)
             except Exception as exc:
                 text = _error_chain_text(exc)
                 if ("login incorrect" in text or "credential" in text
@@ -1278,10 +1218,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx.mac_assigned_tags.add(tag)
             details.append(detail)
         else:
-            assignment_port = _revalidate_assignment_port(
-                ctx, appliance, ledger, _adopt)
+            cold_host, cold_port, cold_name, cold_uuid = _cold_console_endpoint(
+                ctx, appliance)
+            def listener_check() -> None:
+                _verify_cold_listener(ledger, _adopt, appliance, cold_host,
+                                      cold_port, cold_name, cold_uuid)
+
             detail = _assign_on_console(
-                ctx, appliance, host, assignment_port, ledger, _adopt)
+                ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
+                targets=cold_targets[appliance],
+                listener_check=listener_check)
             if detail.get("rebooted") and detail.get("verified"):
                 # The box is now booting with its FINAL MACs and will register
                 # under a new serial: remember it so ecv_register retires the
@@ -1292,37 +1238,26 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     return {
         "stage": STAGE,
         "site": ctx.code,
-        "target_slot_policy": {
-            "pool_interfaces": list(POOL_IFS),
-            "max_targets": len(POOL_IFS),
-            "targets_by_appliance": {
-                appliance: _target_candidates(ctx, appliance)
-                for appliance in ctx.appliances
-            },
-        },
         "console": {
             "port_discovery": (
-                "/proc/<pid>/cmdline argv records for exact qemu_wrapper "
-                "processes; revalidated before each cold assignment"),
+                "enrolled edge HA: ps requires cold peers and locates enrolled ports; "
+                "cold connections use the identity-matched live EVE node URL"),
             "login": ("login: -> admin -> Password: -> admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (factory "
-                      "admin/admin, ecv_register's own ladder)"),
+                      "admin/admin, ecv_register's landmarks)"),
             "commands": ["show interfaces (pool + target state, one read)",
                          "interface <ifname> mac address <pool-mac> "
                          "(per missing target)",
                          "write memory", "reboot noconfirm",
                          "show interfaces (verify after re-login)"],
-            "target_slots": {
-                "interfaces": list(POOL_IFS),
-                "max_targets": len(POOL_IFS),
-            },
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "reboot_banner": list(REBOOT_BANNER),
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
-            "post_join": ("GET /appliance enrollment is a hard zero-console "
-                          "write boundary only after positive identity evidence"),
+            "post_join": ("GET /appliance enrollment skips non-edge_ha boxes; "
+                          "edge_ha boxes have a zero-console write boundary "
+                          "only after positive identity evidence"),
             "port_discovery_fallback": port_fallback,
         },
         "interface_macs": details,
@@ -1337,51 +1272,39 @@ def build_plan(ctx: BuildContext) -> dict[str, Any]:
         "deployment_type": str(ctx.manifest.get("deployment_type") or ""),
         "edge_ha": bool(ctx.is_edge_ha),
         "mode": (
-            "GET /appliance enrollment gate per appliance; enrolled boxes "
+            "GET /appliance enrollment gate per appliance; enrolled non-edge_ha "
+            "boxes are skipped; enrolled edge_ha boxes "
             "receive a bounded read-only console identity probe plus one "
             "discovered/approved reconciliation, and only positive planned-"
-            "hostname evidence permits the zero-write fast path; otherwise "
-            "EVE ps "
-            "port discovery -> factory admin/admin console login -> enable -> "
+            "hostname evidence permits the zero-write fast path; edge HA ps "
+            "discovery requires cold peers; cold boxes use the identity-matched live "
+            "EVE node URL -> factory admin/admin console login -> enable -> "
             "privileged) -> `show interfaces` (ONE read: the eth0..eth3 "
             "HW-address pool + every target's current HW address) -> "
             "[only when a target is Unassigned] `configure terminal` -> "
             "`interface <ifname> mac address <pool-mac>` per missing "
-            "target -> `write memory` -> `reboot noconfirm` -> poll the "
-            f"SAME console port for `login:` ({REBOOT_WAIT_BUDGET_S:.0f}s "
-            "budget) -> re-login -> `show interfaces` verify"
+            "target -> `write memory` -> `reboot noconfirm` -> wait on the "
+            "cold box's SAME console session for `login:`; enrolled recovery "
+            f"polls fresh sessions ({REBOOT_WAIT_BUDGET_S:.0f}s budget) -> "
+            "re-login -> `show interfaces` verify"
         ),
         "targets": (
-            "mgmt0 + the deployment's required distinct ifNames in stable "
-            "slot order; maximum four targets total, including mgmt0. "
-            "FIXED positional map mgmt0=eth0, lan0=eth1, wan0=eth2, "
-            "wan1=eth3 — a target that already carries a valid MAC keeps "
-            "its value and never shifts the others. Over-limit manifests "
-            "fail before console access and name the requested interfaces."
+            "mgmt0 + the deployment's own distinct ifNames (ORO1: lan0, "
+            "wan0, wan1); FIXED positional map mgmt0=eth0, lan0=eth1, "
+            "wan0=eth2, wan1=eth3 — a target that already carries a "
+            "valid MAC keeps its value and never shifts the others"
         ),
-        "target_slot_policy": {
-            "pool_interfaces": list(POOL_IFS),
-            "max_targets": len(POOL_IFS),
-            "targets_by_appliance": {
-                appliance: _target_candidates(ctx, appliance)
-                for appliance in ctx.appliances
-            },
-        },
         "console": {
             "port_discovery": (
-                "/proc/<pid>/cmdline argv records for exact qemu_wrapper "
-                "processes; revalidated before each cold assignment"),
+                "edge HA: ps requires cold peers and locates enrolled ports; "
+                "cold connections use the identity-matched live EVE node URL"),
             "login": ("cold boxes only: factory admin/admin -> operator "
                       "prompt -> enable (no password) -> privileged -> "
                       "configure terminal -> (config)# (ecv_register's "
-                      "ladder, imported — never duplicated)"),
+                      "credentials and landmarks)"),
             "reboot_wait_budget_s": REBOOT_WAIT_BUDGET_S,
             "reboot_wait_interval_s": REBOOT_WAIT_INTERVAL_S,
             "phases_named_on_failure": ["set", "save", "reboot", "verify"],
-            "target_slots": {
-                "interfaces": list(POOL_IFS),
-                "max_targets": len(POOL_IFS),
-            },
         },
         "why": ("preconfig YAML cannot carry ECOS MAC assignments (Greg, "
                 "2026-12-11); 2026-12-08 live evidence: Unassigned MACs "
@@ -1422,7 +1345,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
         return StageResult(
             STAGE, True, [plan_artifact],
             f"plan: ECOS interface MAC assignment for {len(ctx.appliances)} "
-            f"appliance(s) ({ctx.deployment_type})",
+            f"appliance(s) ({ctx.manifest.get('deployment_type', '')})",
         )
 
     from ..http import HttpCallError  # lazy: dry-run never loads it

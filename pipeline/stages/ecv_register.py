@@ -102,7 +102,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -2048,8 +2048,7 @@ def _is_transient_no_prompt(exc: BaseException) -> bool:
 
 def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_session: Any = None,
-                   ready_prompt: str | None = None,
-                   validate_connect: Callable[[], None] | None = None):
+                   ready_prompt: str | None = None):
     """R4 — cold-box console session at a shell prompt, admin/admin.
 
     Three failure KINDS, three budgets:
@@ -2088,9 +2087,6 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
       ``login:``) — retried ONCE (:data:`FACTORY_ATTEMPTS`), then the cold
       path STOPS loudly.  NEVER retried by the transient budget above.
       Enrolled boxes never reach this helper (pitfalls #21).
-
-    ``validate_connect``, when supplied, runs before each fresh open;
-    its exceptions are fatal and do not consume a retry budget.
     """
     deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
@@ -2099,8 +2095,6 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
     transient_started: float | None = None
     while True:
         session = ready_session
-        if ready_prompt is None and validate_connect is not None:
-            validate_connect()
         try:
             if ready_prompt is not None:
                 # A caller may perform a longer appliance-boot wait and

@@ -301,27 +301,10 @@ class FakeSsh:
         self.calls.append(command)
         if self.empty:
             return 0, "", ""
-        plan = make_ctx().identity_plan()
-        uuids = {
-            str(row["new_name"]).casefold(): str(row["new_uuid"])
-            for row in plan["nodes"]
-            if row.get("new_name") and row.get("new_uuid")
-        }
-        if command == mac_assign._WRAPPER_SCAN_COMMAND:
-            lines = "".join(
-                "\x1f".join((
-                    "1234", "/opt/unetlab/wrappers/qemu_wrapper",
-                    "-d", "-s", "250", "-t", name,
-                    "-F", "/opt/unetlab/qemu/silveredge.qcow2",
-                    "-uuid", uuids[name.casefold()], "-C", str(port),
-                )) + "\n"
-                for name, port in self.ports.items())
-        else:
-            lines = "".join(
-                f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
-                f"-F /opt/unetlab/qemu/silveredge.qcow2 "
-                f"-uuid {uuids[name.casefold()]} -C {port}\n"
-                for name, port in self.ports.items())
+        lines = "".join(
+            f"/opt/unetlab/wrappers/qemu_wrapper -d -s 250 -t {name} "
+            f"-F /opt/unetlab/qemu/silveredge.qcow2 -C {port}\n"
+            for name, port in self.ports.items())
         return 0, lines, ""
 
 
@@ -891,20 +874,6 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
     enrollment requires read-only identity probes before MAC assignment's
     fast path; registration then verifies tags without another console."""
     set_eve_env(monkeypatch)
-
-    def planned_live_nodes(ctx: BuildContext) -> dict[str, Any]:
-        templates = {node.get("id"): node.get("template")
-                     for node in mac_assign.parse_lab(ctx.source_lab).iter("node")}
-        ports = {name.casefold(): port for name, port in NODE_PORTS.items()}
-        return {
-            str(row["id"]): {"id": row["id"], "name": row["new_name"],
-                             "template": templates[row["id"]],
-                             "url": f"telnet://{EVE_ENV['EVE_HOST']}:{ports.get(row['new_name'].casefold(), 51703)}"}
-            for row in ctx.identity_plan()["nodes"]
-        }
-
-    monkeypatch.setattr(mac_assign.eve_start, "live_lab_node_map",
-                        planned_live_nodes)
     tree = gate_world()["tree"]
     mac_fake = FakeTransport().add(ok(tree), ok(DISCOVERED_ROWS), ok([]))
     console = FakeConsole({
@@ -921,7 +890,7 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
 
     assert mac_result.ok, mac_result.summary
     assert register_result.ok, register_result.summary
-    assert len(ssh.calls) == 3
+    assert len(ssh.calls) == 1
     assert len(console.opens) == 2
     assert all(session.sent == [""] for session in console.sessions)
     assert "fast path — enrolled" in mac_result.summary
@@ -1564,25 +1533,6 @@ def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
     assert len(rejecting.opens) == 2
     assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 0
     no_secrets_anywhere(result2.summary, json.dumps(io2.calls))
-
-
-def test_login_connect_validation_failure_is_not_retried(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    sleeps = patch_sleep(monkeypatch)
-    console = FakeConsole()
-    monkeypatch.setattr(ecv_register, "open_console", console)
-    checks: list[int] = []
-
-    def validate() -> None:
-        checks.append(1)
-        raise OSError("identity check unavailable")
-
-    with pytest.raises(OSError, match="identity check unavailable"):
-        ecv_register._console_login("eve", 51701, "ec01",
-                                    validate_connect=validate)
-
-    assert checks == [1]
-    assert console.opens == [] and sleeps == []
 
 
 def test_console_rejects_registration_line_fails_loudly(

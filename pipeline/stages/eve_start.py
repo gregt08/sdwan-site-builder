@@ -486,7 +486,10 @@ def _api_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
 
 
 def live_lab_node_map(ctx: BuildContext) -> dict[str, Any]:
-    """Fetch the current lab roster with a short-lived EVE API session."""
+    """Fetch the current lab node map and release the EVE API session."""
+    import logging
+    import sys
+
     host, user, password = _api_env()
     jar: dict[str, str] = {}
     try:
@@ -500,26 +503,31 @@ def live_lab_node_map(ctx: BuildContext) -> dict[str, Any]:
         status, body, _, _ = api_call(
             "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes",
             host=host, cookies=jar)
-        if not 200 <= status < 300:
-            raise ValueError(f"EVE node map answered HTTP {status}")
-        data = body.get("data") if isinstance(body, dict) else None
-        if isinstance(data, dict):
-            nested = data.get("nodes")
-            node_map = nested if isinstance(nested, dict) else data
-            if all(isinstance(node, dict) for node in node_map.values()):
-                return node_map
-        raise ValueError(f"EVE node map for {ctx.code}.unl is empty or invalid")
+        if (not 200 <= status < 300 or not isinstance(body, dict)
+                or body.get("code", 200) != 200
+                or body.get("status", "success") != "success"):
+            raise ValueError(f"EVE node map answered HTTP {status} or invalid body")
+        data = body.get("data")
+        if isinstance(data, dict) and "nodes" in data:
+            data = data["nodes"]
+        if (not isinstance(data, dict) or not data
+                or not all(isinstance(node, dict) for node in data.values())):
+            raise ValueError("EVE node map is empty or invalid")
+        return data
     finally:
-        active_error = sys.exc_info()[1]
-        try:
-            status, _, _, _ = api_call(
-                "GET", "/api/auth/logout", host=host, cookies=jar)
-            if not 200 <= status < 300:
-                raise ValueError(f"EVE logout answered HTTP {status}")
-        except Exception:
-            if active_error is None:
-                raise
-            active_error.add_note("EVE logout also failed")
+        if jar:
+            active_error = sys.exc_info()[1]
+            try:
+                status, _, _, _ = api_call(
+                    "GET", "/api/auth/logout", host=host, cookies=jar)
+                if not 200 <= status < 300:
+                    raise ValueError(f"EVE logout answered HTTP {status}")
+            except Exception as exc:
+                error = _sanitized_auth_body(str(exc))
+                if active_error is not None:
+                    logging.getLogger(__name__).warning("EVE logout failed: %s", error)
+                else:
+                    raise ValueError(f"EVE logout failed: {error}") from exc
 
 
 # -------------------------------------------------------------- execute
