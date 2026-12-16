@@ -86,7 +86,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..ctx import Appliance, BuildContext
@@ -188,8 +188,11 @@ _WRAPPER_SCAN_COMMAND = (
     "        continue\n"
     "    parts = raw.split(b\"\\0\")\n"
     "    argv = parts[:-1] if parts and parts[-1] == b\"\" else parts\n"
-    "    if not argv or argv[0] != wrapper or any(separator in arg or b\"\\n\" in arg for arg in argv):\n"
+    "    if not argv or argv[0] != wrapper:\n"
     "        continue\n"
+    "    if any(separator in arg or b\"\\n\" in arg or b\"\\r\" in arg for arg in argv):\n"
+    "        sys.stderr.write(\"invalid qemu_wrapper argv framing\\n\")\n"
+    "        sys.exit(1)\n"
     "    pid = path.split(\"/\")[-2].encode()\n"
     "    sys.stdout.buffer.write(separator.join([pid, *argv]) + b\"\\n\")"
     "'"
@@ -417,7 +420,8 @@ def _drain_prompt(session: Any, appliance: Appliance, port: int,
     _read(session, appliance, port, phase)
 
 
-def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
+def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance,
+                          validate_connect: Callable[[], None]
                           ) -> tuple[Any, str]:
     """Return a console session once a login or shell prompt is visible.
 
@@ -431,6 +435,8 @@ def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
     last = b""
     prompts = [*READ_PROMPTS, LOGIN_PROMPT]
     while True:
+        if session is None:
+            validate_connect()
         try:
             if session is None:
                 session = ecv_register.open_console(host, port)
@@ -507,7 +513,8 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             return raw
 
 
-def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
+def _wait_for_login(host: str, port: int, appliance: Appliance,
+                    validate_connect: Callable[[], None]) -> None:
     """Poll the SAME console port for ``login:`` after ``reboot noconfirm``.
 
     An EC reboot is internal (qemu and its console port persist), so
@@ -520,6 +527,7 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
     while True:
         session = None
         found = False
+        validate_connect()
         try:
             session = ecv_register.open_console(host, port)
             # an idle getty prints its prompt ONCE — a bare newline
@@ -563,8 +571,16 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     before = len(ledger.records)
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
+    def validate_connect() -> None:
+        current = _revalidate_assignment_port(ctx, appliance, ledger, _adopt)
+        if current != port:
+            raise ValueError(
+                f"mac_assign set phase failed for {appliance}: expected "
+                f"console port {port} changed to {current}; refusing to "
+                "open a console")
+
     try:
-        detail = _console_flow(ctx, appliance, host, port)
+        detail = _console_flow(ctx, appliance, host, port, validate_connect)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -579,7 +595,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 
 
 def _console_flow(ctx: BuildContext, appliance: Appliance,
-                  host: str, port: int) -> dict[str, Any]:
+                  host: str, port: int,
+                  validate_connect: Callable[[], None]) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
     Fast path: every target already carries a valid MAC -> ONE read,
@@ -589,12 +606,15 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
     phase = "set"
     session = None
     try:
-        session, ready = _wait_for_boot_prompt(host, port, appliance)
+        session, ready = _wait_for_boot_prompt(
+            host, port, appliance, validate_connect)
         try:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance, ready_session=session,
-                ready_prompt=ready)
+                ready_prompt=ready, validate_connect=validate_connect)
         except Exception as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
+                raise
             tail = (_console_tail(exc)
                     or f"{type(exc).__name__} (console output redacted)")
             raise ValueError(
@@ -689,7 +709,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
         _close(session)
         session = None
-        _wait_for_login(host, port, appliance)
+        _wait_for_login(host, port, appliance, validate_connect)
 
         # ---- readback: re-login -> show interfaces -> verify --------
         # [ec01 proof] the verify NEVER re-derives the pool: once a
@@ -699,7 +719,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # reboot in this flow.  A pre-set target (never written) must
         # still read a valid MAC, never ``Unassigned``.
         session, _login_evidence, _prompt_evidence = _console_login(
-            host, port, appliance)
+            host, port, appliance, validate_connect=validate_connect)
         phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
@@ -803,6 +823,17 @@ def _resolve_lab_node_names(
             for role, node in _resolve_planned_lab_nodes(ctx, appliances).items()}
 
 
+def _live_console_port(url: Any) -> int:
+    match = _CONSOLE_URL_RE.fullmatch(url) if isinstance(url, str) else None
+    if match:
+        try:
+            urlsplit(url)
+        except ValueError:
+            match = None
+    port = int(match.group(1)) if match else 0
+    return port if 1 <= port <= 65535 else 0
+
+
 def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
                            ) -> dict[Appliance, int]:
     """Bind all planned console targets to the current EVE lab roster."""
@@ -834,6 +865,7 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
             f"mac_assign set phase failed: invalid live lab node map; "
             f"planned identities {planned!r}; refusing to open a console")
     ports: dict[Appliance, int] = {}
+    target_nodes: set[int] = set()
     for role in appliances:
         expected = {key: planned[role][key] for key in ("id", "name", "template")}
         try:
@@ -854,25 +886,37 @@ def _verify_live_lab_nodes(ctx: BuildContext, appliances: list[Appliance]
                 f"{live_identity!r} versus planned identity {expected!r}; "
                 "refusing to open a console"
             )
-        url = node.get("url")
-        match = _CONSOLE_URL_RE.fullmatch(url) if isinstance(url, str) else None
-        if match:
-            try:
-                urlsplit(url)
-            except ValueError:
-                match = None
-        port = int(match.group(1)) if match else 0
-        if not 1 <= port <= 65535:
+        target_nodes.add(id(node))
+        port = _live_console_port(node.get("url"))
+        if not port:
             raise ValueError(
                 f"mac_assign set phase failed for {role}: live node "
                 f"{expected['name']!r} has a missing or invalid console URL; "
                 "refusing to open a console"
             )
         ports[role] = port
+    for node in node_map.values():
+        if id(node) in target_nodes:
+            continue
+        url = node.get("url")
+        if url is None or url == "":
+            continue
+        port = _live_console_port(url)
+        if not port:
+            raise ValueError(
+                f"mac_assign set phase failed: live node "
+                f"{node.get('name')!r} has an invalid console URL; "
+                "refusing to open a console")
+        for role, target_port in ports.items():
+            if port == target_port:
+                raise ValueError(
+                    f"mac_assign set phase failed for {role}: live EVE "
+                    f"console port {port} is also claimed by roster node "
+                    f"{node.get('name')!r}; refusing to open a shared console")
     return ports
 
 
-def _wrapper_claim(record: str) -> tuple[str, str, int] | None:
+def _wrapper_claim(record: str) -> tuple[str, str, str, int] | None:
     fields = record.split("\x1f")
     if (len(fields) < 3 or not re.fullmatch(r"[0-9]+", fields[0])
             or fields[1] != "/opt/unetlab/wrappers/qemu_wrapper"):
@@ -896,7 +940,8 @@ def _wrapper_claim(record: str) -> tuple[str, str, int] | None:
     port = int(port_text)
     if not 1 <= port <= 65535:
         return None
-    return options["-t"].casefold(), options.get("-uuid", "").casefold(), port
+    return (fields[0], options["-t"].casefold(),
+            options.get("-uuid", "").casefold(), port)
 
 
 def _discover_ports(ctx: BuildContext, ledger: Any,
@@ -955,18 +1000,18 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
     matching_ports: dict[Appliance, set[int]] = {
         appliance: set() for appliance in targets
     }
-    port_claims: dict[int, set[tuple[str, str]]] = {}
+    port_claims: dict[int, set[tuple[str, str, str]]] = {}
     by_identity = {
         (name.casefold(), node_uuid.casefold()): appliance
         for appliance, (name, node_uuid) in node_identities.items()
     }
-    for record in out.splitlines():
+    for record in out.split("\n"):
         claim = _wrapper_claim(record)
         if claim is None:
             continue
-        name, node_uuid, port = claim
+        pid, name, node_uuid, port = claim
         identity = (name, node_uuid)
-        port_claims.setdefault(port, set()).add(identity)
+        port_claims.setdefault(port, set()).add((pid, name, node_uuid))
         appliance = by_identity.get(identity)
         if appliance is not None:
             matching_ports[appliance].add(port)
@@ -994,17 +1039,19 @@ def _discover_ports(ctx: BuildContext, ledger: Any,
         port = live_ports[appliance]
         expected_identity = tuple(
             value.casefold() for value in node_identities[appliance])
-        conflicting = port_claims.get(port, set()) - {expected_identity}
-        if conflicting:
+        claims = port_claims.get(port, set())
+        if (len({pid for pid, _name, _uuid in claims}) > 1
+                or any((name, node_uuid) != expected_identity
+                       for _pid, name, node_uuid in claims)):
             claimed = ", ".join(
-                f"{name!r} (UUID {node_uuid})"
-                for name, node_uuid in sorted(conflicting)
+                f"{name!r} (UUID {node_uuid}, PID {pid})"
+                for pid, name, node_uuid in sorted(claims)
             )
             raise ValueError(
                 f"mac_assign set phase failed for {appliance}: EVE console "
                 f"port {port} for exact node "
                 f"{node_identities[appliance][0]!r} is also claimed by "
-                f"different qemu_wrapper identity(ies) {claimed}; refusing "
+                f"qemu_wrapper process claim(s) {claimed}; refusing "
                 "to open an ambiguous console"
             )
     for appliance in needed:

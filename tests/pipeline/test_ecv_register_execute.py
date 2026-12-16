@@ -1566,6 +1566,25 @@ def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
     no_secrets_anywhere(result2.summary, json.dumps(io2.calls))
 
 
+def test_login_connect_validation_failure_is_not_retried(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    console = FakeConsole()
+    monkeypatch.setattr(ecv_register, "open_console", console)
+    checks: list[int] = []
+
+    def validate() -> None:
+        checks.append(1)
+        raise OSError("identity check unavailable")
+
+    with pytest.raises(OSError, match="identity check unavailable"):
+        ecv_register._console_login("eve", 51701, "ec01",
+                                    validate_connect=validate)
+
+    assert checks == [1]
+    assert console.opens == [] and sleeps == []
+
+
 def test_console_rejects_registration_line_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An 'Unrecognized command' reply to the registration line is a
