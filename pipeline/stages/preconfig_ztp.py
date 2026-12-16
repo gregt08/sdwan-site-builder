@@ -93,7 +93,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
-from ..ctx import Appliance, BuildContext
+from ..ctx import LAN_DNS, Appliance, BuildContext
 from . import StageIO, StageResult
 # [ZTP lane redesign 2026-12-09] the group recipe lives in ONE place —
 # orch_group owns the parent constants and the tree matcher, this stage
@@ -616,7 +616,13 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
         "end": str(cfg.get("end") or (net.network_address + 200)),
         "gateway": gateway,
         "own_ip": own_ip,
-        "dns": [str(addr) for addr in (cfg.get("dns") or [])],
+        # [Greg 2026-12-16] the site LAN hands out the shared lab DNS
+        # servers (ctx.LAN_DNS) by default — only an ABSENT ``dns`` key
+        # takes the default.  Any explicit value keeps the baseline
+        # behaviour: a list wins with its order preserved; [], null and
+        # false render no dnsServers.
+        "dns": [str(addr) for addr in (
+            (LAN_DNS if "dns" not in cfg else cfg.get("dns")) or [])],
         "default_lease": int(cfg.get("default_lease") or 3600),
         "maximum_lease": int(cfg.get("maximum_lease") or 7200),
         "role": role,
