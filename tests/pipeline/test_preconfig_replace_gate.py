@@ -491,3 +491,55 @@ def test_undecodable_skipped_row_with_failed_apply_is_not_reapplied(
     assert [(call["method"], call["url"]) for call in fake.seen] == [
         ("GET", GROUP_URL), ("GET", LIST_URL),
     ]
+
+
+def test_an_interrupted_apply_never_reports_healthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline check: a row left mid-apply (taskstatus 1 with partial
+    sections, or taskstatus 2 with NO sections) must never read healthy."""
+    monkeypatch.setattr(preconfig_ztp, "PRECONFIG_APPLY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(preconfig_ztp, "PRECONFIG_APPLY_BUDGET_S", 0.0)
+    ctx = make_ctx()
+    fresh01, fresh02 = render(ctx, "ec01"), render(ctx, "ec02")
+
+    # unit: interrupted shapes are unhealthy
+    partial = staged_row(ctx, "ec01", 71, fresh01)
+    partial["taskstatus"] = 1
+    partial["result"] = [{"name": "Applying routes", "taskStatus": 2,
+                          "completionStatus": True}]
+    assert preconfig_ztp._row_apply_unhealthy(partial) is True
+    empty_result = _green_apply_row(ctx, "ec01", 71, fresh01)
+    empty_result["result"] = []
+    assert preconfig_ztp._row_apply_unhealthy(empty_result) is True
+    never = staged_row(ctx, "ec01", 71, fresh01)
+    never["taskstatus"] = 0
+    assert preconfig_ztp._row_apply_unhealthy(never) is False
+
+    # end to end: box already discovered, EC01's row mid-apply -> the
+    # stage re-applies and, the row never reaching a green completion,
+    # FAILS loudly instead of reporting healthy
+    green02 = _green_apply_row(ctx, "ec02", 72, fresh02)
+    fake = FakeTransport().add(
+        ok(GROUP_TREE), ok([partial, green02]), ok(APPROVED),
+        ok({"actionGroupId": "resume"}), ok([partial, green02]),
+    )
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+    assert result.ok is False
+    assert "did not reach taskstatus 2" in result.summary or "UNHEALTHY" in result.summary
+
+
+def test_apply_taskstatus_2_with_no_sections_is_not_healthy(
+        tmp_path: Path) -> None:
+    """taskstatus 2 + empty result = appliance/orchestrator connection
+    failure: _settle_apply must refuse to call it green."""
+    ctx = make_ctx()
+    row = _green_apply_row(ctx, "ec01", 71, render(ctx, "ec01"))
+    row["result"] = []
+
+    class StubIO:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            return [row]
+
+    healthy, note = preconfig_ztp._settle_apply(StubIO(), 71)
+    assert healthy is False
+    assert "NO result sections" in note

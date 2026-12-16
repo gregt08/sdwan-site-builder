@@ -1127,6 +1127,32 @@ def test_lan_dhcp_dns_accepts_a_comma_string_manifest_value() -> None:
     assert lan_dhcp_dns(manifest) == ["192.0.2.9", "192.0.2.8"]
 
 
+def test_traditional_ha_peers_share_one_gateway_and_sync_on_own_addresses() -> None:
+    """SAN1 offline check: both peers advertise ONE client gateway (the LAN
+    VIP) while lease-synchronisation uses each peer's own real LAN address."""
+    ctx = make_ctx("traditional_ha",
+                   vrrp=make_ctx("edge_ha").manifest["vrrp"])
+    vip = next(inst["vip"] for inst in ctx.manifest["vrrp"]["instances"]
+               if inst.get("side") == "lan")
+    primary, secondary = [
+        yaml.safe_load(preconfig_ztp.render_preconfig(ctx, appliance))
+        ["deploymentInfo"]["dhcpInfo"][0]
+        for appliance in ("ec01", "ec02")
+    ]
+    assert primary["gatewayIpAddress"] == secondary["gatewayIpAddress"] == vip
+    assert vip not in (ctx.ec01_ip, ctx.ec02_ip)
+    assert primary["startIpAddress"] == secondary["startIpAddress"]
+    assert primary["endIpAddress"] == secondary["endIpAddress"]
+    p_ha, s_ha = primary["dhcpHA"], secondary["dhcpHA"]
+    assert p_ha["dhcpFailoverRole"] == "primary"
+    assert s_ha["dhcpFailoverRole"] == "secondary"
+    assert p_ha["ipAddress"] == ctx.ec01_ip
+    assert s_ha["ipAddress"] == ctx.ec02_ip
+    assert p_ha["peerIpAddress"] == ctx.ec02_ip
+    assert s_ha["peerIpAddress"] == ctx.ec01_ip
+    assert p_ha["foRelationshipName"] == s_ha["foRelationshipName"]
+
+
 def test_standalone_lan_dhcp_has_no_failover_role() -> None:
     ctx = make_ctx("standalone")
     doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))

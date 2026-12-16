@@ -1044,18 +1044,34 @@ def _row_apply_unhealthy(row: Any) -> bool:
     APPLY failed: the orch marks a completed-but-failed apply with
     ``completionstatus: False`` while ``taskstatus`` stays 2 — every
     section dict in ``result`` carries its own ``completionStatus``.
-    A row with no recorded result has no recorded failure. The apply
-    phase checks discovery separately for these rows.
+    An INTERRUPTED apply is never healthy either: ``taskstatus`` 1
+    (in progress / abandoned) with or without partial sections, or
+    ``taskstatus`` 2 carrying no section results at all (the
+    appliance-orchestrator connection-failure shape), both read True.
+    A row with NO recorded result and ``taskstatus`` 0/absent has never
+    been applied (fresh staging waiting for discovery) — healthy by
+    definition; the apply phase checks discovery separately for these.
     """
-    if not isinstance(row, dict) or not row.get("result"):
+    if not isinstance(row, dict):
         return False
+    task = row.get("taskstatus")
+    sections = row.get("result")
+    if not sections:
+        # never applied (taskstatus 0/absent) vs in-progress or a
+        # completed apply that recorded NOTHING
+        return task is not None and task != 0
+    if task is not None and task != 2:
+        return True
     if row.get("completionstatus") is False:
         return True
-    sections = row.get("result")
     if isinstance(sections, list):
         for section in sections:
-            if (isinstance(section, dict)
-                    and section.get("completionStatus") is False):
+            if not isinstance(section, dict):
+                continue
+            status = section.get("completionStatus")
+            if status is False:
+                return True
+            if task == 2 and status is not True:
                 return True
     return False
 
@@ -1107,15 +1123,34 @@ def _settle_apply(io: StageIO, preconfig_id: Any
                 f"within {int(PRECONFIG_APPLY_BUDGET_S)}s — the action is "
                 f"still pending; re-run to re-check")
         time.sleep(PRECONFIG_APPLY_INTERVAL_S)
+    sections = row.get("result")
     failed = [
         str(section.get("name")) + ": " + str(section.get("result") or "")
-        for section in (row.get("result") or [])
+        for section in (sections if isinstance(sections, list) else [])
         if isinstance(section, dict)
         and section.get("completionStatus") is False
     ]
     if failed:
         return False, "failed section(s) — " + "; ".join(
             f[:120] for f in failed)
+    if row.get("completionstatus") is False:
+        return False, (
+            "apply reached taskstatus 2 with completionstatus False — the "
+            "orch marked the apply failed")
+    if not isinstance(sections, list) or not sections:
+        return False, (
+            "apply reached taskstatus 2 with NO result sections — an "
+            "appliance/orchestrator connection failure records an empty "
+            "result; the staged config was not proven applied")
+    incomplete = [
+        str(section.get("name"))
+        for section in sections
+        if isinstance(section, dict)
+        and section.get("completionStatus") is not True
+    ]
+    if incomplete:
+        return False, ("section(s) did not report completionStatus true — "
+                       + ", ".join(incomplete))
     return True, "applied green: all sections completionStatus true"
 
 
