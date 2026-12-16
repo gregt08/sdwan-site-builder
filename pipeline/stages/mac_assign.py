@@ -272,7 +272,11 @@ def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
 
 def _endpoint_host(host: str) -> str:
     try:
-        return str(ipaddress.ip_address(host))
+        address = ipaddress.ip_address(host)
+        if (isinstance(address, ipaddress.IPv6Address)
+                and address.ipv4_mapped is not None):
+            return str(address.ipv4_mapped)
+        return str(address)
     except ValueError:
         return host.casefold()
 
@@ -290,6 +294,13 @@ def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
         source = list(parse_lab(ctx.source_lab).iter("node"))
         rows = [row for row in plan.get("nodes", [])
                 if _NAME_RE[appliance].search(str(row.get("new_name") or ""))]
+        if not rows and ctx.is_standalone:
+            source_ecs = [node for node in source
+                          if (node.get("template") or "").lower() == "silveredge"]
+            if len(source_ecs) != 1:
+                raise ValueError("source EC identity is missing or ambiguous")
+            rows = [row for row in plan.get("nodes", [])
+                    if row.get("id") == source_ecs[0].get("id")]
         if len(rows) != 1:
             raise ValueError("planned node identity is missing or ambiguous")
         row = rows[0]

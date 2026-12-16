@@ -1457,6 +1457,50 @@ def test_cold_deployments_use_live_url_and_canonical_gap(
     assert all(entry["verified"] for entry in mac_detail(tmp_path)["interface_macs"])
 
 
+@pytest.mark.parametrize("problem", [None, "id", "name", "template", "ambiguous"])
+def test_standalone_unnamed_ec_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        problem: str | None) -> None:
+    source = tmp_path / "source.unl"
+    extra = ('<node id="18" name="other-edge" template="silveredge"/>'
+             if problem == "ambiguous" else "")
+    source.write_text(
+        '<lab name="Yoder-Taylor"><topology><nodes>'
+        '<node id="17" name="Yoder-Taylor-branch" template="silveredge"/>'
+        '<node id="19" name="switch" template="vpcs"/>'
+        f'{extra}</nodes></topology></lab>', encoding="utf-8")
+    ctx = BuildContext.from_manifest(standalone_manifest(), source_lab=source)
+    row = ctx.identity_plan()["nodes"][0]
+    assert row["id"] == "17" and row["new_name"] == "Spring-Taylor-branch"
+    patch_sleep(monkeypatch)
+    sessions = set_sessions(row["new_name"], before="unassigned", after="assigned")
+    del sessions[0][len(login_script(row["new_name"])) + 3 + 3]
+    console = FakeConsole({51701: sessions})
+    ssh, console = install_seams(monkeypatch, console=console)
+    node = {"id": 17, "name": row["new_name"], "template": "silveredge",
+            "url": "telnet://live-console.example:51701"}
+    if problem == "id":
+        node["id"] = 18
+    elif problem == "name":
+        node["name"] = "different"
+    elif problem == "template":
+        node["template"] = "other"
+    monkeypatch.setattr(eve_start, "live_lab_node_map", lambda ctx: {"17": node})
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert not ssh.calls
+    if problem is None:
+        assert result.ok, result.summary
+        assert console.opens == [("live-console.example", 51701)]
+        assert console.consumed()
+        assert all(entry["verified"] for entry in mac_detail(tmp_path)["interface_macs"])
+    else:
+        assert not result.ok
+        assert "mac_assign identity phase failed for ec01" in result.summary
+        assert not console.opens
+
+
 @pytest.mark.parametrize("problem", [
     "missing", "id", "name", "template", "ambiguous", "url_missing",
     "url_host", "url_bad_host", "url_port", "url_bad_port", "url_scheme", "unavailable",
@@ -1540,6 +1584,26 @@ def test_cold_equivalent_ipv6_console_endpoint_refuses_before_console(
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
 
     assert not result.ok
+    assert "console endpoint is shared by another node" in result.summary
+    assert not console.opens and not ssh.calls
+
+
+def test_cold_ipv4_mapped_console_endpoint_refuses_before_console(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh, console = install_seams(monkeypatch)
+    live_map = eve_start.live_lab_node_map
+
+    def shared_endpoint_map(ctx: BuildContext) -> dict[str, Any]:
+        nodes = live_map(ctx)
+        nodes["1"]["url"] = "telnet://192.0.2.10:51701"
+        nodes["6"]["url"] = "telnet://[::ffff:192.0.2.10]:51701"
+        return nodes
+
+    monkeypatch.setattr(eve_start, "live_lab_node_map", shared_endpoint_map)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign identity phase failed for ec01" in result.summary
     assert "console endpoint is shared by another node" in result.summary
     assert not console.opens and not ssh.calls
 
