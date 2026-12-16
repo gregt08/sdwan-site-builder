@@ -106,6 +106,8 @@ def _read_adoption_proof(ctx: BuildContext, io: Any,
         proof = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if proof.get("trunk_neighbours") != generation["trunk_neighbours"]:
+        return None
     expected = {
         "site_id": site_id,
         "mist_device_id": mac,

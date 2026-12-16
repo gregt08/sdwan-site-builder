@@ -123,6 +123,48 @@ def test_adoption_proof_records_exact_generation_and_mist_id(tmp_path: Path) -> 
     assert set(saved["trunk_neighbours"]) == {"ge-0/0/0", "ge-0/0/1"}
 
 
+def test_adoption_proof_requires_matching_trunk_neighbours(tmp_path: Path) -> None:
+    ha_ctx = make_ctx()
+    io = StageIO(dry_run=True, out_dir=tmp_path)
+    result = eve_lab.run(ha_ctx, io)
+    assert result.ok, result.summary
+    ha_generation = eve_lab.vex_node_evidence(ha_ctx, tmp_path)
+    proof = vca._write_adoption_proof(
+        ha_ctx, io, ha_generation, site_id="site-214", mac="020004000214")
+    assert set(proof["trunk_neighbours"]) == {"ge-0/0/0", "ge-0/0/1"}
+    assert vca._read_adoption_proof(
+        ha_ctx, io, ha_generation, site_id="site-214", mac="020004000214") == proof
+
+    changed_neighbour = {
+        **ha_generation,
+        "trunk_neighbours": {
+            **ha_generation["trunk_neighbours"],
+            "ge-0/0/0": "different-neighbour",
+        },
+    }
+    assert vca._read_adoption_proof(
+        ha_ctx, io, changed_neighbour, site_id="site-214",
+        mac="020004000214") is None
+
+    manifest = spring_manifest()
+    manifest.update(deployment_type="standalone", edge_ha=False, vrrp=None)
+    manifest["lan"]["ec02_ip"] = None
+    standalone_ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    result = eve_lab.run(standalone_ctx, io)
+    assert result.ok, result.summary
+    standalone_generation = eve_lab.vex_node_evidence(standalone_ctx, tmp_path)
+    assert {
+        key: ha_generation[key]
+        for key in ("node_id", "node_uuid", "node_firstmac")
+    } == {
+        key: standalone_generation[key]
+        for key in ("node_id", "node_uuid", "node_firstmac")
+    }
+    assert vca._read_adoption_proof(
+        standalone_ctx, io, standalone_generation, site_id="site-214",
+        mac="020004000214") is None
+
+
 def test_stale_generation_refuses_before_any_provider_call(tmp_path: Path) -> None:
     ctx, io = _render_generation(tmp_path)
     generation = eve_lab.vex_node_evidence(ctx, tmp_path)
