@@ -1846,7 +1846,7 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 raise _console_failure(exc, appliance, port,
                                        account=account) from exc
 
-        # ---- login + the first read, with a bounded transient retry
+        # ---- pre-write sequence, with a bounded transient retry
         # [LIVE — run 7ec22e73, 00:46:02] mac_assign's verify read
         # REAL post-reboot MACs at ~00:45:40 and this stage opened the
         # SAME port 22 s later, inside the box's post-reboot console
@@ -1871,13 +1871,23 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 _send("show system registration")
                 pre_registered, pre_matches, pre_observed = \
                     _registration_state(_read(), tag)
+
+                _pace()
+                _send("configure terminal")
+                _read()
+                if pre_registered and pre_observed:
+                    # Clear a different or stale same-tag registration.
+                    _pace()
+                    _send("no system registration")
+                    _read()
                 break
             except Exception as exc:
                 transient = (
                     isinstance(exc, ValueError)
                     and str(exc).startswith(
                         f"console interaction with {appliance} "
-                        f"(port {port}) failed:"))
+                        f"(port {port}) failed:")
+                    and _is_transient_no_prompt(exc.__cause__))
                 if not transient:
                     raise
                 if attempt >= LOGIN_ATTEMPTS:
@@ -1902,7 +1912,8 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             "console_prompt_evidence": shell_prompt,
             "registered": False,
             "tag_matches": False,
-            "cleared_previous_tag": None,
+            "cleared_previous_tag": (
+                pre_observed if pre_registered and pre_observed else None),
         }
         if pre_matches:
             # [ALP1 fc9e9697, 2026-12-10] STALE console registration: the
@@ -1914,24 +1925,13 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             # tagsList — live evidence: 35.NE/Alpharetta-Taylor-EC01)
             # and the discovery gate can never match, so the poll burns
             # its whole budget.  Take the documented clear path instead
-            # of skipping: the pre_registered/pre_observed block below
+            # of skipping: the pre_registered/pre_observed block above
             # wipes the stale registration and re-registers WITH the
             # tag (a fresh registration assigns a new nePk and
             # re-attaches it).
             entry["stale_console_registration"] = True
 
         # ---- registration write (R5-R7) --------------------------------
-        _pace()
-        _send("configure terminal")
-        _read()
-        if pre_registered and pre_observed:
-            # A DIFFERENT tag — or the stale same-tag case above — the
-            # documented clear path first (spec §4): `no system
-            # registration`, then re-set.
-            _pace()
-            _send("no system registration")
-            _read()
-            entry["cleared_previous_tag"] = pre_observed
         _pace()
         # Built in-process, sent, never logged: the echoed line is
         # dropped from every capture (echo suppression, spec R6).
@@ -2021,7 +2021,7 @@ CONSOLE_SETTLE_BUDGET_S = 600.0
 CONSOLE_SETTLE_INTERVAL_S = 15.0
 
 
-def _is_transient_no_prompt(exc: BaseException) -> bool:
+def _is_transient_no_prompt(exc: BaseException | None) -> bool:
     """True for the TRANSIENT no-output/no-prompt class, false for a
     credential verdict.
 

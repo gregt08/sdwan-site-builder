@@ -1535,6 +1535,98 @@ def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
     no_secrets_anywhere(result2.summary, json.dumps(io2.calls))
 
 
+@pytest.mark.parametrize("fail_after", ["configure terminal",
+                                       "no system registration"])
+def test_pre_write_no_prompt_retries_fresh(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fail_after: str) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ecv01"
+    port = NODE_PORTS[node]
+    script = (fresh_console_script("ecv01", "SPR1-EC01")
+              if fail_after == "configure terminal"
+              else wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01"))
+
+    class PreWriteTimeoutSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if self.sent and self.sent[-1] == fail_after:
+                raise TimeoutError(
+                    f"console never showed any of {patterns!r} within 20s "
+                    "(last output: \"1-dev 2026-09-27 12:22:16 x86_64\r\n"
+                    "sptest@ecos-build-2:unknown'\r\n\r\n\")")
+            return super().read_until_any(patterns, timeout)
+
+    class PreWriteTransientConsole(FakeConsole):
+        def __call__(self, host: str, port: int, *,
+                     connect_timeout: float = 10.0) -> Any:
+            if port == NODE_PORTS[node] and not self.opens:
+                self.opens.append((host, port))
+                session = PreWriteTimeoutSession(script)
+                self.sessions.append(session)
+                return session
+            if port == NODE_PORTS[node]:
+                assert self.sessions[0].closed
+            return super().__call__(host, port, connect_timeout=connect_timeout)
+
+    console = PreWriteTransientConsole({
+        port: script,
+        NODE_PORTS["Spring-Taylor-ecv02"]:
+            fresh_console_script("ecv02", "SPR1-EC02"),
+    })
+
+    def sleep_after_close(seconds: float) -> None:
+        if seconds == ecv_register.LOGIN_RETRY_INTERVAL_S:
+            assert console.sessions[0].closed
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(ecv_register.time, "sleep", sleep_after_close)
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, FakeTransport().add(*happy_outcomes()))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert result.ok, result.summary
+    assert sum(p == port for _host, p in console.opens) == 2
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 1
+    failed, retried = console.sessions[:2]
+    assert failed.closed
+    assert failed.sent[:5] == ["", "admin", "admin", "enable",
+                               "show system registration"]
+    assert failed.sent[-1] == fail_after
+    assert retried.sent[:5] == failed.sent[:5]
+    assert not any(line.startswith("system registration ")
+                   for line in failed.sent)
+    detail = execute_detail(tmp_path)
+    assert all(entry["registered"] for entry in detail["appliances"])
+    no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
+
+
+@pytest.mark.parametrize("verdict", ["Login incorrect", "login:"])
+def test_pre_write_credential_verdict_is_not_retried(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+
+    class CredentialVerdictSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            if self.sent and self.sent[-1] == "configure terminal":
+                raise TimeoutError(f"console read timed out: {verdict}")
+            return super().read_until_any(patterns, timeout)
+
+    session = CredentialVerdictSession(
+        fresh_console_script("ecv01", "SPR1-EC01"))
+    console = SingleSessionConsole(session)
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, FakeTransport().add(ok(portal_config()), ok([])))
+    result = ecv_register.run(make_ctx(), io)
+
+    assert not result.ok
+    assert len(console.calls) == 1
+    assert session.closed
+    assert sleeps.count(ecv_register.LOGIN_RETRY_INTERVAL_S) == 0
+    no_secrets_anywhere(result.summary, json.dumps(io.calls))
+
+
 def test_console_rejects_registration_line_fails_loudly(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An 'Unrecognized command' reply to the registration line is a
@@ -1634,7 +1726,8 @@ def test_console_timeout_mid_registration_leaks_nothing(
     patch_sleep(monkeypatch)
     session = TimeoutMidRegistrationSession("SPR1-EC01")
     fake = FakeTransport().add(ok(portal_config()), ok([]))
-    install_seams(monkeypatch, console=SingleSessionConsole(session))
+    console = SingleSessionConsole(session)
+    install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
 
@@ -1644,7 +1737,9 @@ def test_console_timeout_mid_registration_leaks_nothing(
     assert "console interaction with ec01" in result.summary
     assert "redacted" in result.summary.lower()
     # the registration line WAS sent before the timeout
-    assert any("system registration" in sent for sent in session.sent)
+    assert sum(sent.startswith("system registration ")
+               for sent in session.sent) == 1
+    assert len(console.calls) == 1
     # SECRET-ECHO GUARD over every surface: summary, the whole ledger
     # (the console-failed record's error field included), and every
     # out/*.json artifact written by the stage
