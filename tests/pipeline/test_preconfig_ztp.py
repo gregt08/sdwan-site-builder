@@ -1097,6 +1097,21 @@ def test_lan_vip_is_matched_to_the_dhcp_vlan() -> None:
     assert entry["gatewayIpAddress"] != "10.99.99.1"
 
 
+def test_a_lan_vip_for_another_vlan_is_not_advertised() -> None:
+    """A LAN vrrp whose VLAN does not match the DHCP interface must not be
+    handed out as the gateway, nor enable failover."""
+    base = make_ctx("edge_ha")
+    ctx = make_ctx("edge_ha", vrrp={"instances": [
+        {"side": "lan", "vlan": base.lan_vlan + 7, "vip": "10.99.99.1"},
+    ]})
+    entry = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))[
+        "deploymentInfo"]["dhcpInfo"][0]
+    assert entry["gatewayIpAddress"] == base.ec01_ip
+    assert "dhcpHA" not in entry
+    peer = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    assert "dhcpInfo" not in peer["deploymentInfo"]
+
+
 def test_lan_dhcp_dns_accepts_a_comma_string_manifest_value() -> None:
     from pipeline.ctx import lan_dhcp_dns
 

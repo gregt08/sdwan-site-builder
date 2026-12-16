@@ -1807,7 +1807,7 @@ function manifestToSite(m){
     region: m.region || "NorthAmerica",
     tier: (m.base_license_tier && m.base_license_tier.display) || "Unlimited",
     ecos: m.ecos_version || "",
-    lanDhcpDns: (m.lan_dhcp?.dns || []).join(", "),
+    lanDhcpDns: (Array.isArray(m.lan_dhcp?.dns) ? m.lan_dhcp.dns : (m.lan_dhcp?.dns ? String(m.lan_dhcp.dns).split(",") : [])).map(x => String(x).trim()).filter(Boolean).join(", "),
     wan_ec01: ((m.wan_labels || {}).ec01 || []).slice(),
     wan_ec02: ((m.wan_labels || {}).ec02 || []).slice(),
     notes: mSite.notes || "",

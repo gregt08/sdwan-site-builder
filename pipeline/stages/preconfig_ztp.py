@@ -615,17 +615,25 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     # IP — clients must be handed the VIP, not one member's own address,
     # otherwise a failover takes the default gateway with it.
     iface_name = str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}")
+    dhcp_vlan = ctx.lan_vlan
+    if iface_name.startswith("lan0.") and iface_name[5:].isdigit():
+        dhcp_vlan = int(iface_name[5:])
     lan_instances = [
         inst for inst in ((ctx.manifest.get("vrrp") or {}).get("instances") or [])
         if isinstance(inst, dict)
         and str(inst.get("side") or "lan").lower() == "lan"
         and inst.get("vip")
     ]
+    # Only a VIP that belongs to THIS DHCP VLAN may be advertised: an
+    # instance naming another VLAN/interface is ignored (an instance with
+    # neither key is a bare "LAN VIP" and matches).  Falling back to a
+    # foreign VIP would hand out a gateway on a different segment.
     chosen = next(
         (inst for inst in lan_instances
-         if str(inst.get("vlan") or "") == str(ctx.lan_vlan)
-         or str(inst.get("interface") or "") == iface_name),
-        lan_instances[0] if lan_instances else None)
+         if str(inst.get("vlan") or "") == str(dhcp_vlan)
+         or str(inst.get("interface") or "") == iface_name
+         or (not inst.get("vlan") and not inst.get("interface"))),
+        None)
     lan_vip_ip = str(chosen["vip"]) if chosen else ""
     gateway = lan_vip_ip or own_ip
     # DHCP failover requires a shared LAN VIP so both peers advertise the
@@ -1348,7 +1356,8 @@ def _execute(ctx: BuildContext, io: StageIO,
         entry for entry in entries
         if (entry.get("action") in ("created", "replaced")
             and entry.get("preconfig_id") is not None)
-        or _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id")))
+        or (entry.get("content_verified") is True
+            and _row_apply_unhealthy(rows_by_id.get(entry.get("preconfig_id"))))
     ]
     awaiting_apply = [
         entry for entry in entries

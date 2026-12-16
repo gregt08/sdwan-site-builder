@@ -469,3 +469,22 @@ def test_undecodable_skipped_row_is_never_reapplied_even_when_discovered(
     detail = detail_of(tmp_path)
     assert detail["appliances"][0].get("content_verified") is False
     assert detail["applies"] == []
+
+
+def test_undecodable_skipped_row_with_failed_apply_is_not_reapplied(
+        tmp_path: Path) -> None:
+    """The unhealthy-row branch must also respect content_verified: a row
+    whose YAML cannot be read is never pushed, even after a failed apply."""
+    ctx = make_ctx()
+    ec01 = staged_row(ctx, "ec01", 71, None)
+    ec01["result"] = [{"completionStatus": False}]
+    ec01["completionstatus"] = False
+    ec02 = _green_apply_row(ctx, "ec02", 72, render(ctx, "ec02"))
+    fake = FakeTransport().add(ok(GROUP_TREE), ok([ec01, ec02]))
+    result = preconfig_ztp.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", GROUP_URL), ("GET", LIST_URL),
+    ]
+    assert detail_of(tmp_path)["applies"] == []
