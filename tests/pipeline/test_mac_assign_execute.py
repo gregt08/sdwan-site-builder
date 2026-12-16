@@ -50,7 +50,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import pytest
@@ -241,13 +243,15 @@ class FakeSsh:
                  empty: bool = False,
                  listeners: list[tuple[str, str, bytes]] | None = None,
                  listeners_after: list[tuple[str, str, bytes]] | None = None,
-                 bind: str = "*", family: str = "4") -> None:
+                 bind: str = "*", family: str = "4",
+                 v6only: str = "-") -> None:
         self.ports = dict(ports) if ports is not None else dict(NODE_PORTS)
         self.empty = empty
         self.listeners = listeners  # None -> the intended wrapper listener
         self.listeners_after = listeners_after
         self.bind = bind
         self.family = family
+        self.v6only = v6only
         self.calls: list[str] = []  # ps discovery only
         self.listener_calls: list[str] = []
 
@@ -261,7 +265,7 @@ class FakeSsh:
             if ":" in bind and not bind.startswith("["):
                 bind = f"[{bind}]"
             return "".join(
-                f"{self.family} {bind}:{port} {pid} "
+                f"{self.family} {bind}:{port} {pid} {self.v6only} "
                 f"{executable.encode().hex()} {raw.hex()}\n"
                 for pid, executable, raw in listeners)
         rows = [row for row in make_ctx().identity_plan()["nodes"]
@@ -272,7 +276,7 @@ class FakeSsh:
         if ":" in bind and not bind.startswith("["):
             bind = f"[{bind}]"
         return "".join(
-            f"{self.family} {bind}:{port} 4242 "
+            f"{self.family} {bind}:{port} 4242 {self.v6only} "
             f"{'/opt/unetlab/wrappers/qemu_wrapper'.encode().hex()} "
             f"{wrapper_cmdline(row, port).hex()}\n" for row in match)
 
@@ -1866,6 +1870,7 @@ def test_cold_alternate_numeric_ipv4_console_endpoint_refuses_before_console(
 def run_cold_with_listeners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                             listeners: list[tuple[str, str, bytes]], *,
                             bind: str = "*", family: str = "4",
+                            v6only: str = "-",
                             host: str | None = None,
                             listeners_after: list[
                                 tuple[str, str, bytes]] | None = None
@@ -1877,7 +1882,8 @@ def run_cold_with_listeners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ssh, console = install_seams(
         monkeypatch, ssh=FakeSsh(listeners=listeners,
                                  listeners_after=listeners_after,
-                                 bind=bind, family=family), console=console)
+                                 bind=bind, family=family, v6only=v6only),
+        console=console)
     if host is not None:
         monkeypatch.setenv("EVE_HOST", host)
         live_map = eve_start.live_lab_node_map
@@ -1919,8 +1925,8 @@ def test_cold_listener_new_pid_still_passes_with_one_open(
         listeners_after=[listener_record("2222", qemu)])
     assert result.ok, result.summary
     assert len(ssh.listener_calls) == 2
-    assert all("ss -H -ltnp4" in command
-               and "ss -H -ltnp6" in command
+    assert all("ss -H -ltnp4e" in command
+               and "ss -H -ltnp6e" in command
                and "readlink -n" in command
                for command in ssh.listener_calls)
     assert len(console.opens) == 1
@@ -1953,6 +1959,129 @@ def test_cold_listener_accepts_matching_ipv6_bind(
     assert result.ok, result.summary
     assert len(ssh.listener_calls) == 2
     assert len(console.opens) == 1
+
+
+@pytest.mark.parametrize("bind", ["*", "::"])
+def test_cold_listener_accepts_dual_stack_ipv6_wildcard(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind: str) -> None:
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch,
+        [listener_record("5", wrapper_cmdline(intended_row(), 51701))],
+        bind=bind, family="6", v6only="v6only:0", host="192.0.2.10")
+    assert result.ok, result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+
+
+@pytest.mark.parametrize(("bind", "v6only"), [
+    ("*", "v6only:1"),
+    ("::", "-"),
+    ("*", "v6only:"),
+    ("*", "v6only:00"),
+    ("2001:db8::1", "v6only:0"),
+])
+def test_cold_listener_rejects_ipv4_without_dual_stack_wildcard(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind: str,
+        v6only: str) -> None:
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch,
+        [listener_record("5", wrapper_cmdline(intended_row(), 51701))],
+        bind=bind, family="6", v6only=v6only, host="192.0.2.10")
+    assert not result.ok
+    assert "every resolved console destination" in result.summary
+    assert len(ssh.listener_calls) == 1
+    assert not console.opens
+
+
+@pytest.mark.parametrize(("attribute", "record_value", "accepted"), [
+    ("v6only:0", "v6only:0", True),
+    ("v6only:1", "v6only:1", False),
+    ("", "-", False),
+    ("v6only:garbage", "v6only:garbage", False),
+    ("v6only:0 v6only:0", "invalid", False),
+])
+def test_cold_listener_command_captures_socket_v6only(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attribute: str,
+        record_value: str, accepted: bool) -> None:
+    install_seams(monkeypatch)
+    pid = os.getpid()
+    ss = tmp_path / "ss"
+    ss.write_text(
+        "#!/bin/sh\n"
+        "case \"$2\" in\n"
+        f"-ltnp4e) printf '%s\\n' 'LISTEN 0 5 127.0.0.1:51701 "
+        f"0.0.0.0:* users:((\"python\",pid={pid},fd=3)) ino:123';;\n"
+        f"-ltnp6e) printf '%s\\n' 'LISTEN 0 5 *:51701 *:* "
+        f"users:((\"python\",pid={pid},fd=4),"
+        f"(\"helper\",pid={pid},fd=5)) ino:456 {attribute}';;\n"
+        "*) exit 1;;\n"
+        "esac\n")
+    ss.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(mac_assign, "_listener_argv_matches",
+                        lambda *args: True)
+    answers: list[str] = []
+
+    def run_command(command: str) -> tuple[int, str, str]:
+        completed = subprocess.run(command, shell=True, text=True,
+                                   capture_output=True, check=False)
+        answers.append(completed.stdout)
+        return completed.returncode, completed.stdout, completed.stderr
+
+    monkeypatch.setattr(ecv_register, "ssh_exec", run_command)
+    row = intended_row()
+    monkeypatch.setattr(mac_assign, "_destination_addresses", lambda host: {
+        ipaddress.ip_address("192.0.2.10")})
+
+    def verify() -> None:
+        mac_assign._verify_cold_listener(
+            CallLedger(), lambda before: None, "ec01", EVE_ENV["EVE_HOST"],
+            51701, row["new_name"], row["new_uuid"])
+
+    if accepted:
+        verify()
+    else:
+        with pytest.raises(ValueError, match="every resolved console destination"):
+            verify()
+    assert len(answers) == 1
+    records = [line.split() for line in answers[0].splitlines()]
+    assert [(fields[0], fields[1], fields[2], fields[3]) for fields in records] == [
+        ("4", "127.0.0.1:51701", str(pid), "-"),
+        ("6", "*:51701", str(pid), record_value),
+        ("6", "*:51701", str(pid), record_value),
+    ]
+    assert all(len(fields) == 6 and bytes.fromhex(fields[4])
+               and bytes.fromhex(fields[5]).endswith(b"\0") for fields in records)
+
+
+def test_cold_listener_dual_stack_foreign_process_does_not_cover_ipv4(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    foreign = listener_record("5", argv_bytes("sh", "-c", "unrelated"),
+                              executable="/usr/bin/dash")
+    result, ssh, console = run_cold_with_listeners(
+        tmp_path, monkeypatch, [foreign], bind="*", family="6",
+        v6only="v6only:0", host="192.0.2.10")
+    assert not result.ok
+    assert "every resolved console destination" in result.summary
+    assert len(ssh.listener_calls) == 1
+    assert not console.opens
+
+
+def test_cold_listener_dual_stack_covers_both_resolved_families(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    row = intended_row()
+    good = listener_record("5", wrapper_cmdline(row, 51701))
+    foreign = listener_record("6", argv_bytes("sh", "-c", "unrelated"),
+                              executable="/usr/bin/dash")
+    ssh, _ = install_seams(
+        monkeypatch, ssh=FakeSsh(listeners=[foreign, good], family="6",
+                                 v6only="v6only:0"))
+    monkeypatch.setattr(mac_assign, "_destination_addresses", lambda host: {
+        ipaddress.ip_address("192.0.2.10"), ipaddress.ip_address("2001:db8::1")})
+    mac_assign._verify_cold_listener(
+        CallLedger(), lambda before: None, "ec01", EVE_ENV["EVE_HOST"],
+        51701, row["new_name"], row["new_uuid"])
+    assert len(ssh.listener_calls) == 1
 
 
 def test_cold_listener_accepts_deleted_wrapper_executable(
@@ -2006,7 +2135,7 @@ def test_cold_listener_requires_coverage_of_both_address_families(
             ("4", "0.0.0.0:51701", v4_owner),
             ("6", "[::]:51701", v6_owner)]:
         pid, executable, raw = records[owner]
-        lines.append(f"{family} {endpoint} {pid} "
+        lines.append(f"{family} {endpoint} {pid} - "
                      f"{executable.encode().hex()} {raw.hex()}")
     monkeypatch.setattr(ecv_register, "ssh_exec",
                         lambda command: (0, "\n".join(lines), ""))
@@ -2090,9 +2219,9 @@ def test_cold_listener_does_not_combine_different_process_bindings(
     ssh, console = install_seams(monkeypatch)
     row = intended_row()
     exe = "/opt/unetlab/wrappers/qemu_wrapper".encode().hex()
-    answer = (f"4 192.0.2.99:51701 5 {exe} "
+    answer = (f"4 192.0.2.99:51701 5 - {exe} "
               f"{wrapper_cmdline(row, 51701).hex()}\n"
-              f"4 *:51701 6 {exe} {argv_bytes('other').hex()}\n")
+              f"4 *:51701 6 - {exe} {argv_bytes('other').hex()}\n")
     monkeypatch.setattr(ecv_register, "ssh_exec",
                         lambda command: (0, answer, ""))
     result = mac_assign.run(make_ctx(), make_io(tmp_path))
