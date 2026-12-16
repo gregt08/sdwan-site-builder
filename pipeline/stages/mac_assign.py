@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -280,6 +281,11 @@ def _cold_targets(ctx: BuildContext, appliance: Appliance) -> list[str]:
 
 
 def _endpoint_host(host: str) -> str:
+    if ":" not in host:
+        try:  # inet_aton accepts short, octal and hex numeric IPv4 forms
+            return socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            pass
     try:
         address = ipaddress.ip_address(host)
         if (isinstance(address, ipaddress.IPv6Address)
@@ -291,7 +297,7 @@ def _endpoint_host(host: str) -> str:
 
 
 def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
-                           ) -> tuple[str, int]:
+                           ) -> tuple[str, int, str, str]:
     """Match the local lab identity against the current EVE node map."""
     from ..eve_xml import parse_lab
     from ..http import scrub
@@ -353,10 +359,73 @@ def _cold_console_endpoint(ctx: BuildContext, appliance: Appliance
                 continue  # An invalid URL cannot advertise a valid endpoint.
             if shared:
                 raise ValueError("live console endpoint is shared by another node")
-        return url.hostname, url.port
+        return (url.hostname, url.port, str(name),
+                str(row.get("new_uuid") or ""))
     except Exception as exc:
         raise ValueError(f"mac_assign identity phase failed for {appliance}: "
                          f"{scrub(exc)}") from exc
+
+
+def _listener_argv_matches(argv: list[str], port: int, name: str,
+                           uuid: str) -> bool:
+    def pair(flag: str, value: str) -> bool:
+        return any(argv[i] == flag and argv[i + 1] == value
+                   for i in range(len(argv) - 1))
+
+    return pair("-uuid", uuid) and (
+        (pair("-t", name) and pair("-C", str(port))) or pair("-name", name))
+
+
+def _verify_cold_listener(ledger: Any, _adopt: Any, appliance: Appliance,
+                          port: int, name: str, uuid: str) -> None:
+    """Refuse unless a process LISTENing on ``port`` carries the planned
+    node name + uuid as exact argv elements (one SSH command, no retry)."""
+    from ..http import scrub
+
+    def refuse(reason: str) -> ValueError:
+        return ValueError(f"mac_assign listener phase failed for {appliance} "
+                          f"(port {port}): {reason}")
+
+    if not uuid or not name:
+        raise refuse("planned node uuid is unavailable")
+    command = (
+        f"for p in $(ss -H -ltnp 'sport = :{int(port)}' 2>/dev/null "
+        "| grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do "
+        "printf '%s ' \"$p\"; "
+        "od -An -v -tx1 /proc/$p/cmdline 2>/dev/null | tr -d ' \\n'; "
+        "echo; done")
+    before = len(ledger.records)
+    seq = ledger.begin(STAGE, "eve", "ssh-exec", command)
+    _adopt(before)
+    try:
+        status, out, err = ecv_register.ssh_exec(command)
+    except Exception as exc:
+        ledger.finish(seq, status="ssh-error", ok=False, error=scrub(exc))
+        raise refuse(f"listener ssh check failed: {scrub(exc)}") from exc
+    ok = status == 0
+    ledger.finish(seq, status=f"exit {status}", ok=ok,
+                  error=None if ok else scrub(err or out)[:300])
+    if not ok:
+        raise refuse(f"listener ssh check failed (exit {status})")
+    listeners = 0
+    for line in str(out).splitlines():
+        pid, _, hexed = line.strip().partition(" ")
+        if not pid.isdigit():
+            continue
+        listeners += 1
+        try:
+            raw = bytes.fromhex(hexed.strip())
+        except ValueError:
+            continue
+        if not raw.endswith(b"\0"):
+            continue  # truncated cmdline cannot prove ownership
+        argv = raw[:-1].decode("utf-8", errors="replace").split("\0")
+        if _listener_argv_matches(argv, port, name, uuid):
+            return
+    if not listeners:
+        raise refuse("no process is listening on the console port")
+    raise refuse("no listener on the console port belongs to the planned "
+                 "node name and uuid")
 
 
 # ------------------------------------------------------ console helpers
@@ -544,18 +613,22 @@ def _read_show(session: Any, appliance: Appliance, port: int,
 def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
     """Poll fresh console sessions until the reboot reaches ``login:``."""
     deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
+    last: BaseException = ValueError("login prompt not seen")
     while True:
         session = None
         try:
             session = ecv_register.open_console(host, port)
             session.send_line("")
-            session.read_until(LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
-            return
+            first = session.read_until(LOGIN_PROMPT, CONSOLE_READ_TIMEOUT_S)
+            if LOGIN_PROMPT in first:
+                return
+            last = ValueError("login prompt not seen")
         except Exception as exc:
-            if time.monotonic() >= deadline:
-                raise _phase_failure(exc, appliance, port, "reboot") from exc
+            last = exc
         finally:
             _close(session)
+        if time.monotonic() >= deadline:
+            raise _phase_failure(last, appliance, port, "reboot") from last
         time.sleep(REBOOT_WAIT_INTERVAL_S)
 
 
@@ -1040,7 +1113,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx.mac_assigned_tags.add(tag)
             details.append(detail)
         else:
-            cold_host, cold_port = _cold_console_endpoint(ctx, appliance)
+            cold_host, cold_port, cold_name, cold_uuid = _cold_console_endpoint(
+                ctx, appliance)
+            _verify_cold_listener(ledger, _adopt, appliance, cold_port,
+                                  cold_name, cold_uuid)
             detail = _assign_on_console(
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True)
             if detail.get("rebooted") and detail.get("verified"):
