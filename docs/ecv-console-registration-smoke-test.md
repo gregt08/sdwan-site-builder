@@ -45,3 +45,9 @@ The zero-serial/blank-site row was transient — the discovery gate must keep po
 - A freshly registered EC-V can appear first with serial `000000000000` and a blank site, then settle to its serial and tag on a later discovery poll.
 
 The tty was returned to `silverpeak-eaca16 login:`. No Orchestrator approval, preconfig apply, or teardown was performed by this smoke test.
+
+## Fresh-lab first-boot addendum (2026-12-17 UTC)
+
+After deleting the BER1 lab and rebuilding from a fresh factory template, the console reached `login:` about 15 s after node start, but after `admin` / `Password:` / `admin` it took **23.85 s** to return the operator `> ` prompt. The shared login helper used a 20 s read timeout for that transition, so `mac_assign` failed with `console never showed '> ' within 20s (last output: ' \r\n')` on a healthy box.
+
+The login ladder now uses a dedicated `LOGIN_RESPONSE_TIMEOUT_S = 60.0` for post-input responses (`Password:`, operator `> `, privileged `# `, and configure-mode `exit`), while ordinary post-login reads keep the 20 s budget. Diagnostic note: the failing build's lab file was not modified by the stage; the login-response timeout is the observed defect.

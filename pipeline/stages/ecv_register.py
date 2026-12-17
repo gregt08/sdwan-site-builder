@@ -122,6 +122,8 @@ DISCOVERY_POLL_BUDGET_S = 600.0
 #: Per-read console timeout (paced, short waits — the console is
 #: already booted; eve_start proved it sits at a login prompt).
 CONSOLE_READ_TIMEOUT_S = 20.0
+#: A fresh EC-V can take longer to respond after login input.
+LOGIN_RESPONSE_TIMEOUT_S = 60.0
 #: Paced writes (spec R5: "short, paced writes").
 CONSOLE_PACE_S = 1.0
 
@@ -2158,7 +2160,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 step = "login:config-exit"
                 session.send_line("exit")
                 shell_prompt = session.read_until(
-                    PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
+                    PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
                 return session, evidence(first), evidence(shell_prompt)
             elif PROMPT_OP in first:
                 # Already authenticated at OPERATOR level: an earlier
@@ -2175,10 +2177,10 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 step = "login:username"
                 session.send_line(CONSOLE_USER)
                 session.read_until(PASSWORD_PROMPT,
-                                   CONSOLE_READ_TIMEOUT_S)
+                                   LOGIN_RESPONSE_TIMEOUT_S)
                 step = "login:password"
                 session.send_line(CONSOLE_PASSWORD)
-                session.read_until(PROMPT_OP, CONSOLE_READ_TIMEOUT_S)
+                session.read_until(PROMPT_OP, LOGIN_RESPONSE_TIMEOUT_S)
             # [2026-12-08 live calibration] `configure terminal` and
             # `show system registration` exist ONLY at the privileged
             # prompt; `enable` escalates there with NO password on a
@@ -2187,7 +2189,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             step = "login:enable"
             session.send_line("enable")
             shell_prompt = session.read_until(
-                PROMPT_PRIV, CONSOLE_READ_TIMEOUT_S)
+                PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
             return session, evidence(prompt_line), evidence(shell_prompt)
         except Exception as exc:
             # The raw tail may carry console bytes — redact it the same
