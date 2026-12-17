@@ -497,9 +497,16 @@ class FakeEve:
                  sha: str | None = None, reap_ok: bool = True,
                  remote_id: str | None = None,
                  local_lab: Path | None = None,
+                 extra_processes: list[dict[str, Any]] | None = None,
                  transaction_result: dict[str, Any] | None = None,
                  fail: dict[str, tuple[int, str, str]] | None = None) -> None:
-        self.running = running
+        self.processes = [
+            {"pid": 900000 + i, "ppid": 1, "starttime": 100 + i,
+             "cwd": "/opt/unetlab/tmp/2/lab-uuid",
+             "argv": ["qemu_wrapper", "-t", f"Spring-Taylor-ecv{i}"],
+             "name": "qemu_wrapper"}
+            for i in range(running)
+        ] + (extra_processes or [])
         self.exists = exists
         self.published = False
         self.reap_ok = reap_ok
@@ -537,13 +544,16 @@ class _FakeSession:
 
     def _answer(self, command: str) -> tuple[int, str, str]:
         eve = self._eve
-        if command.startswith("ps aux"):
-            return 0, f"{eve.running}\n", ""
-        if command.startswith("P=$("):
-            # orphan reaper: first line = pids killed, last = remainder
-            pids = " ".join(str(900000 + i) for i in range(eve.running))
-            rest = 0 if eve.reap_ok else eve.running
-            return 0, f"{pids} \n{rest}\n", ""
+        if command == eve_lab._PROC_PROBE_COMMAND:
+            checker = {"pid": 999999, "ppid": 1, "starttime": 1,
+                       "cwd": "/", "argv": ["python3"], "name": "python3"}
+            return 0, json.dumps({"checker_pid": checker["pid"],
+                                  "rows": [checker, *eve.processes]}), ""
+        if command.startswith("kill -"):
+            pids = {int(pid) for pid in command.split(" 2>")[0].split()[2:]}
+            if eve.reap_ok:
+                eve.processes = [row for row in eve.processes if row["pid"] not in pids]
+            return 0, "", ""
         if command.startswith("python3 -c "):
             args = shlex.split(command)
             digest = hashlib.sha256(Path(eve.puts[-1][0]).read_bytes()).hexdigest()
@@ -822,10 +832,7 @@ def test_execute_happy_path_exact_sequence(
         fake.puts[0][1], REMOTE, make_ctx().identity_plan()["lab_uuid"],
         local_sha(tmp_path / "out"), detail["backup"]["path"]))
     assert exec_cmds == [
-        # running-check greps the STEM: running nodes carry '<stem>-<node>'
-        # process names, never the .unl path (empirical EVE probe 2026-12-07)
-        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
-        "| grep -v grep | wc -l",
+        eve_lab._PROC_PROBE_COMMAND,
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
         publish,
@@ -903,8 +910,7 @@ def test_execute_running_lab_skips_upload_zero_writes(
     assert "never overwritten" in result.summary
     # All probes, including ownership verification, are read-only.
     assert [no_stamp(cmd) for cmd, _s, _o in fake.execs] == [
-        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
-        "| grep -v grep | wc -l",
+        eve_lab._PROC_PROBE_COMMAND,
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
         f"sha256sum {REMOTE}",
@@ -940,8 +946,7 @@ def test_execute_running_lab_with_stale_generation_refuses_without_writes(
     assert fake.puts == []
     assert fake.closed == 1
     assert [command for command, _, _ in fake.execs] == [
-        "ps aux | grep -iF -e SPR1 -e Spring-Taylor "
-        "| grep -v grep | wc -l",
+        eve_lab._PROC_PROBE_COMMAND,
         f"test -f {REMOTE}",
         f"cat {REMOTE}",
         f"sha256sum {REMOTE}",
@@ -956,7 +961,7 @@ def test_execute_unreadable_running_check_refuses(
     """Loud-refusal: an unreadable running-check is NEVER read as 'not
     running' — that would write into a live lab."""
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(fail={"ps aux": (0, "garbage\n", "")})
+    fake = FakeEve(fail={eve_lab._PROC_PROBE_COMMAND: (0, "garbage\n", "")})
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
@@ -1422,7 +1427,8 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     behaviour (declare RUNNING, skip) left eve_start to 404 with
     'Lab does not exist' and blocked every later run."""
     set_eve_env(monkeypatch, tmp_path)
-    fake = FakeEve(running=2, exists=False)
+    unrelated = _process(12345, 1, "/tmp", "sleep", "Spring-Taylor-worker")
+    fake = FakeEve(running=2, exists=False, extra_processes=[unrelated])
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     io = StageIO(dry_run=False, out_dir=tmp_path / "out")
     result = eve_lab.run(make_ctx(), io)
@@ -1431,16 +1437,11 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert "reaped 2 orphan node process(es)" in result.summary
     assert "no prior lab file" in result.summary
     exec_cmds = [no_stamp(cmd) for cmd, _s, _o in fake.execs]
-    # the reaper runs BEFORE the backup probe / upload, and both grep the
-    # SAME stem as the running check (nothing outside this site is touched)
-    assert exec_cmds[0].startswith(
-        "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l")
+    assert exec_cmds[0] == eve_lab._PROC_PROBE_COMMAND
     assert exec_cmds[1] == f"test -f {REMOTE}"
     assert exec_cmds[2] == f"test -f {LABS_DIR}/SPR1.unl"
-    reaper = exec_cmds[3]
-    assert reaper.startswith("P=$(")
-    assert "kill -TERM $P" in reaper and "kill -9 $Q" in reaper
-    assert "-e SPR1 -e Spring-Taylor" in reaper
+    assert exec_cmds[3] == "kill -TERM 900000 900001 2>/dev/null || true; sleep 6"
+    assert exec_cmds[4] == eve_lab._PROC_PROBE_COMMAND
     # upload path: probe(absent) -> locked publish -> perms -> sha readback
     assert any(cmd.startswith("python3 -c ") for cmd in exec_cmds)
     assert len(fake.puts) == 1
@@ -1568,7 +1569,7 @@ def test_other_sites_lab_at_target_refuses_without_backup(
     assert "site-name collision" in result.summary
     assert "SKIPPED" not in result.summary
     assert [cmd for cmd, _, _ in fake.execs] == [
-        "ps aux | grep -iF -e SPR1 -e Spring-Taylor | grep -v grep | wc -l",
+        eve_lab._PROC_PROBE_COMMAND,
         f"test -f {REMOTE}", f"cat {REMOTE}"]
     assert not any(cmd.startswith(("cp ", "mv ")) for cmd, _, _ in fake.execs)
     assert fake.puts == []
@@ -1589,18 +1590,94 @@ def test_unreapable_orphans_refuse_the_upload(
     assert "refusing to upload" in result.summary
     assert fake.puts == []                     # nothing was written
     assert not any(cmd.startswith("mv ") for cmd, _s, _o in fake.execs)
+    assert [cmd for cmd, _, _ in fake.execs if cmd.startswith("kill ")] == [
+        "kill -TERM 900000 900001 900002 2>/dev/null || true; sleep 6",
+        "kill -KILL 900000 900001 900002 2>/dev/null || true; sleep 2",
+    ]
 
 
-def test_running_count_shapes() -> None:
-    """Only a legible integer line counts; garbage refuses (never read
-    as 'not running')."""
-    assert eve_lab._running_count("0\n") == 0
-    assert eve_lab._running_count("12\n") == 12
-    assert eve_lab._running_count("  3") == 3
-    with pytest.raises(ValueError, match="unrecognized running-check"):
-        eve_lab._running_count("garbage\n")
-    with pytest.raises(ValueError, match="unrecognized running-check"):
-        eve_lab._running_count("")
+def _process(pid: int, ppid: int, cwd: str, *argv: str) -> dict[str, Any]:
+    return {"pid": pid, "ppid": ppid, "cwd": cwd, "argv": list(argv),
+            "name": argv[0] if argv else "", "starttime": pid}
+
+
+def test_select_site_processes_requires_structural_ownership() -> None:
+    root = "/opt/unetlab/tmp/2/lab-uuid"
+    rows = [
+        _process(10, 1, "/", "bash", "-c", "Spring-Taylor-worker SPR1"),
+        _process(11, 10, "/tmp", "Spring-Taylor-worker", "600"),
+        _process(12, 1, "/tmp", "qemu_wrapper", "-t", "SPR1-ecv01"),
+        _process(13, 1, root, "qemu_wrapper", "-t", "SPR10-ecv01"),
+        _process(14, 1, root, "qemu_wrapper", "-t", "SPR1-"),
+        _process(15, 1, root + " (deleted)", "/bin/sh", "/opt/qemu_wrapper",
+                 "-t", "spring-taylor-ecv01"),
+        _process(16, 15, root + "/1", "/usr/bin/qemu-system-x86_64"),
+        _process(17, 1, root + "/2", "qemu"),
+        _process(18, 1, root, "bash", "SPR1"),
+        _process(19, 1, "/tmp", "qemu-system-x86_64", "SPR1"),
+        _process(20, 1, "/opt/unetlab/tmp/2/../other", "qemu_wrapper",
+                 "-t", "SPR1-ecv01"),
+        _process(21, 1, "/opt/unetlab/tmp/2", "qemu_wrapper",
+                 "-t", "SPR1-ecv01"),
+        _process(22, 1, root, "qemu_wrapper", "-t", "SPR1-ecv02"),
+        _process(23, 22, root, "python3"),
+    ]
+    selected = eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", 23)
+    assert [row["pid"] for row in selected] == [15, 16, 17]
+
+
+def test_unrelated_site_named_process_does_not_prevent_upload_or_get_killed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    unrelated = _process(12345, 1, "/tmp", "bash", "-c",
+                         "exec -a Spring-Taylor-worker sleep 600")
+    fake = FakeEve(exists=False, extra_processes=[unrelated])
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+    result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert len(fake.puts) == 1
+    assert not any(cmd.startswith("kill ") for cmd, _, _ in fake.execs)
+
+
+def test_reap_tracks_qemu_after_wrapper_exits() -> None:
+    root = "/opt/unetlab/tmp/2/lab-uuid"
+    wrapper = _process(101, 1, root, "qemu_wrapper", "-t", "SPR1-ecv01")
+    qemu = _process(102, 101, "/elsewhere", "qemu-system-x86_64")
+    checker = _process(999, 1, "/", "python3")
+    calls: list[str] = []
+
+    def execute(command: str, *, timeout: float) -> tuple[int, str]:
+        calls.append(command)
+        if command == eve_lab._PROC_PROBE_COMMAND:
+            rows = [checker, qemu] if len(calls) == 2 else [checker]
+            return 0, json.dumps({"checker_pid": 999, "rows": rows})
+        return 0, ""
+
+    detail = eve_lab._reap_orphan_nodes(make_ctx(), execute, [wrapper, qemu])
+    assert detail == {"pids": [101, 102], "count": 2, "remaining": 0}
+    assert calls[2] == "kill -KILL 102 2>/dev/null || true; sleep 2"
+
+
+def test_reap_refuses_malformed_survivor_probe() -> None:
+    wrapper = _process(101, 1, "/opt/unetlab/tmp/2/lab-uuid",
+                       "qemu_wrapper", "-t", "SPR1-ecv01")
+    calls: list[str] = []
+
+    def execute(command: str, *, timeout: float) -> tuple[int, str]:
+        calls.append(command)
+        return 0, "garbage" if command == eve_lab._PROC_PROBE_COMMAND else ""
+
+    with pytest.raises(ValueError, match="unrecognized running-check.*refusing to write"):
+        eve_lab._reap_orphan_nodes(make_ctx(), execute, [wrapper])
+    assert calls == ["kill -TERM 101 2>/dev/null || true; sleep 6",
+                     eve_lab._PROC_PROBE_COMMAND]
+
+
+@pytest.mark.parametrize("output", ["", "garbage", "0", "{}", '{"checker_pid": 123, "rows": []}',
+                                   '{"checker_pid": 123, "rows": [{}]}'])
+def test_malformed_process_probe_refuses(output: str) -> None:
+    with pytest.raises(ValueError, match="unrecognized running-check.*refusing to write"):
+        eve_lab._parse_process_probe(output)
 
 
 def test_sha256_from_shapes() -> None:

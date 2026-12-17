@@ -32,17 +32,13 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
   connection attempt.  ``EVE_SSH_KEY`` carries a PATH; the key VALUE is
   read only by paramiko at live connect and never reaches a record,
   summary, or log line.
-- **Running-lab check:** a read-only ``ps aux`` line-count against the
-  target lab's STEM runs before ANY write.  A live lab means the upload is
+- **Running-lab check:** structured process ownership evidence is read
+  before ANY write. A live lab means the upload is
   **SKIPPED** (a running lab is never overwritten) and the chain
   proceeds against the live lab — the orchestrator/Mist stages require
   the lab up, so a live lab is the normal resume path: upload (lab down)
   → scripted boot/register/tag the EC-Vs → re-run (upload skipped).
-  Empirical evidence (2026-12-07): running-node processes carry
-  ``<stem>-<node>`` names (``qemu_wrapper -t Pittsgrove-Taylor-EC02``),
-  never the ``.unl`` path, so the check greps the STEM — a ``.unl``-path
-  grep read 0 while a lab was live.  [Amended 2026-12-07 per Greg: skip,
-  never refuse, and never overwrite.]
+  Wrappers must have a matching target and an EVE runtime cwd.
 - **Upload:** SFTP to a unique tmp name, then one locked transaction for
   ownership check, backup, atomic replacement, ownership/mode, SHA-256
   readback, and any rollback. The backup path rides the stage detail.
@@ -514,19 +510,137 @@ def _ssh_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
     return tuple(source[name].strip() for name in EVE_ENV_VARS)  # type: ignore[return-value]
 
 
-def _running_count(out: str) -> int:
-    """Live process lines from the ``ps aux | grep -F | wc -l`` check.
+_PROC_PROBE_SCRIPT = r"""
+import json, os
+rows = []
+for entry in os.listdir("/proc"):
+    if not entry.isascii() or not entry.isdigit():
+        continue
+    path = "/proc/" + entry
+    try:
+        with open(path + "/stat") as f:
+            stat = f.read()
+        fields = stat[stat.rindex(")") + 2:].split()
+        with open(path + "/cmdline", "rb") as f:
+            argv = [os.fsdecode(arg) for arg in f.read().split(b"\0") if arg]
+        with open(path + "/comm") as f:
+            name = f.read().rstrip("\n")
+        try:
+            cwd = os.readlink(path + "/cwd")
+        except FileNotFoundError:
+            if argv and fields[0] != "Z":
+                raise
+            cwd = ""
+        rows.append({"pid": int(entry), "ppid": int(fields[1]),
+                     "starttime": int(fields[19]), "cwd": cwd,
+                     "argv": argv, "name": name})
+    except FileNotFoundError:
+        if os.path.exists(path):
+            raise
+print(json.dumps({"checker_pid": os.getpid(), "rows": rows}))
+"""
+_PROC_PROBE_COMMAND = "exec python3 -c " + shlex.quote(_PROC_PROBE_SCRIPT)
+_RUNTIME_CWD_RE = re.compile(r"^/opt/unetlab/tmp/2/([A-Za-z0-9_-]+)(?:/|$)")
 
-    An unreadable check is NEVER read as "not running" — that would write
-    into a live lab (the 'file vanished' corruption the plan forbids).
-    """
-    match = re.search(r"\d+", out or "")
-    if match is None:
+
+def _runtime_root(cwd: str) -> str | None:
+    cwd = cwd.removesuffix(" (deleted)")
+    # Do not let dot components make a textual prefix escape its root.
+    if any(part in (".", "..") for part in cwd.split("/")):
+        return None
+    match = _RUNTIME_CWD_RE.match(cwd)
+    return f"/opt/unetlab/tmp/2/{match.group(1)}" if match else None
+
+
+def _is_qemu(row: dict[str, Any]) -> bool:
+    executable = os.path.basename(row["argv"][0]) if row["argv"] else ""
+    return executable == "qemu" or executable.startswith("qemu-system")
+
+
+def _select_site_processes(proc_rows: list[dict[str, Any]], code: str,
+                           name: str, checker_pid: int, *,
+                           owned_roots: set[str] | None = None,
+                           previous: set[tuple[int, int]] | None = None
+                           ) -> list[dict[str, Any]]:
+    """Select wrappers and QEMU processes backed by EVE ownership evidence."""
+    by_pid = {row["pid"]: row for row in proc_rows}
+    excluded: set[int] = {1}
+    pid = checker_pid
+    while pid > 0 and pid not in excluded:
+        excluded.add(pid)
+        row = by_pid.get(pid)
+        if row is None:
+            break
+        pid = row["ppid"]
+    prefixes = tuple(stem.lower() + "-" for stem in (code, name) if stem)
+    wrappers: set[int] = set()
+    roots = set(owned_roots or ())
+    for row in proc_rows:
+        argv = row["argv"]
+        root = _runtime_root(row["cwd"])
+        if row["pid"] in excluded or not root:
+            continue
+        if not any(os.path.basename(arg) == "qemu_wrapper" for arg in argv[:2]):
+            continue
+        if any(arg == "-t" and any(argv[i + 1].lower().startswith(prefix)
+               and len(argv[i + 1]) > len(prefix) for prefix in prefixes)
+               for i, arg in enumerate(argv[:-1])):
+            wrappers.add(row["pid"])
+            roots.add(root)
+    selected = set(wrappers)
+    for row in proc_rows:
+        if row["pid"] in excluded or not _is_qemu(row):
+            continue
+        parent = row["ppid"]
+        seen: set[int] = set()
+        while parent in by_pid and parent not in seen and parent not in wrappers:
+            seen.add(parent)
+            parent = by_pid[parent]["ppid"]
+        if (parent in wrappers or _runtime_root(row["cwd"]) in roots or
+                (row["pid"], row.get("starttime")) in (previous or set())):
+            selected.add(row["pid"])
+    return [row for row in proc_rows if row["pid"] in selected]
+
+
+def _parse_process_probe(out: str) -> tuple[list[dict[str, Any]], int]:
+    try:
+        data = json.loads(out)
+        if not isinstance(data, dict) or type(data.get("checker_pid")) is not int:
+            raise ValueError("missing checker pid")
+        checker = data["checker_pid"]
+        rows = data.get("rows")
+        if checker <= 1 or not isinstance(rows, list):
+            raise ValueError("invalid probe header")
+        pids: set[int] = set()
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get("pid")) is not int or
+                    row["pid"] <= 0 or row["pid"] in pids or
+                    type(row.get("ppid")) is not int or row["ppid"] < 0 or
+                    type(row.get("starttime")) is not int or row["starttime"] < 0 or
+                    not isinstance(row.get("cwd"), str) or
+                    not isinstance(row.get("name"), str) or
+                    not isinstance(row.get("argv"), list) or
+                    not all(isinstance(arg, str) for arg in row["argv"])):
+                raise ValueError("invalid process row")
+            pids.add(row["pid"])
+        if checker not in pids:
+            raise ValueError("checker missing from process rows")
+        return rows, checker
+    except (ValueError, TypeError) as exc:
         raise ValueError(
-            f"unrecognized running-check output {out!r} — an unreadable "
-            "check is never read as 'not running': refusing to write"
-        )
-    return int(match.group())
+            "unrecognized running-check output (invalid process probe) — "
+            "refusing to write"
+        ) from exc
+
+
+def _probe_site_processes(ctx: Any, exec_fn: Any, *,
+                          owned_roots: set[str] | None = None,
+                          previous: set[tuple[int, int]] | None = None
+                          ) -> list[dict[str, Any]]:
+    _, out = exec_fn(_PROC_PROBE_COMMAND, timeout=60)
+    rows, checker = _parse_process_probe(out)
+    return _select_site_processes(rows, ctx.code, ctx.name, checker,
+                                  owned_roots=owned_roots, previous=previous)
 
 
 _SHA_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s", re.MULTILINE)
@@ -543,7 +657,8 @@ def _sha256_from(out: str) -> str:
     return match.group(1).lower()
 
 
-def _reap_orphan_nodes(ctx: Any, exec_fn: Any, scrub: Any) -> dict[str, Any]:
+def _reap_orphan_nodes(ctx: Any, exec_fn: Any,
+                       selected: list[dict[str, Any]]) -> dict[str, Any]:
     """Kill EVE node processes left behind by a DELETED lab file.
 
     Called ONLY when the lab file is absent: there is no live lab to
@@ -552,35 +667,32 @@ def _reap_orphan_nodes(ctx: Any, exec_fn: Any, scrub: Any) -> dict[str, Any]:
     wrappers survived 27 h after their .unl was deleted and made every
     later run skip its upload).
 
-    The pid set comes from the SAME stem grep the running check uses, so
-    nothing outside this site's node processes can be touched; SIGTERM
-    first, SIGKILL only for stragglers, and a non-zero remainder is a loud
-    failure rather than a silent collision later.
+    Re-probe after each signal and retain ownership evidence for QEMU
+    children whose wrapper has exited.
     """
-    stem = (f"ps aux | grep -iF -e {shlex.quote(ctx.code)} "
-            f"-e {shlex.quote(ctx.name)} | grep -v grep")
-    pids_of = f"{stem} | awk '{{print $2}}' | tr '\\n' ' '"
-    script = (
-        f"P=$({pids_of}); echo \"$P\"; "
-        '[ -n \"$P\" ] && kill -TERM $P 2>/dev/null; sleep 6; '
-        f"Q=$({pids_of}); "
-        '[ -n \"$Q\" ] && kill -9 $Q 2>/dev/null; sleep 2; '
-        f"{stem} | wc -l"
-    )
-    _, out = exec_fn(script, timeout=60)
-    lines = [line.strip() for line in (out or "").splitlines()]
-    # the LAST line is always the post-reap ``wc -l`` remainder; everything
-    # before it is the pid list (empty when nothing matched — a bare "0"
-    # from wc must never be read as pid 0, which would kill a process group)
-    remainder_line = lines[-1] if lines else ""
-    pids = [int(p) for p in " ".join(lines[:-1]).split() if p.isdigit()]
-    remaining = int(remainder_line) if remainder_line.isdigit() else -1
+    pids = [row["pid"] for row in selected]
+    roots = {_runtime_root(row["cwd"]) for row in selected if not _is_qemu(row)}
+    roots.discard(None)
+    previous = {(row["pid"], row["starttime"]) for row in selected if _is_qemu(row)}
+    for signal, delay in (("TERM", 6), ("KILL", 2)):
+        if not selected:
+            break
+        targets = " ".join(str(row["pid"]) for row in selected)
+        exec_fn(f"kill -{signal} {targets} 2>/dev/null || true; sleep {delay}",
+                timeout=60)
+        selected = _probe_site_processes(ctx, exec_fn, owned_roots=roots,
+                                         previous=previous)
+        roots.update(root for row in selected if not _is_qemu(row)
+                     if (root := _runtime_root(row["cwd"])))
+        previous.update((row["pid"], row["starttime"])
+                        for row in selected if _is_qemu(row))
+    remaining = len(selected)
     detail = {"pids": pids, "count": len(pids), "remaining": remaining}
     if remaining != 0:
         raise ValueError(
             f"{len(pids)} orphaned {ctx.code} node process(es) held the EVE "
             f"host for a lab file that no longer exists, and reaping left "
-            f"{remaining if remaining >= 0 else 'an unreadable count of'} "
+            f"{remaining} "
             "line(s) behind — refusing to upload: the fresh boot would "
             "collide with their taps/ports (kill them on the EVE host, then "
             "re-run)"
@@ -750,30 +862,9 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         return status, out
 
     try:
-        # 1 ---- running check (read-only; NOTHING may write before it)
-        # Empirical evidence (2026-12-07, bare-metal EVE host, read-only
-        # probe while Pittsgrove-Taylor was live): running-node process
-        # args carry the STEM (`qemu_wrapper -t <STEM>-<node>`), NEVER the
-        # .unl path — `grep -F '<STEM>.unl'` returned 0 while 10 live
-        # lines matched the stem.  Grep the STEM.
-        # [Amended 2026-12-07 per Greg: a RUNNING lab is a SKIP, not a
-        # refusal — a running lab is never overwritten (the upload is
-        # skipped), and the orchestrator/Mist stages REQUIRE the lab up,
-        # so a live lab is the normal resume path of the flow: upload
-        # (lab down) -> scripted boot/register/tag (follow-up work) ->
-        # re-run (lab up, upload skipped, chain proceeds).]
-        # [Amended 2026-12-08 live evidence: node processes carry the LAB
-        # NAME stem ("orono-taylor-ecv01"), NOT the site code ("ORO1") —
-        # a code-only grep read 0 while six live processes matched the
-        # name stem, and the 05:15 run overwrote a running lab's file
-        # (identical bytes + backup, harmless once — never again).  Grep
-        # BOTH, case-insensitive: the code identifies site-specific
-        # wrappers, the name matches qemu_wrapper -t <name>-<node> args.]
-        _, out = _exec(
-            f"ps aux | grep -iF -e {shlex.quote(ctx.code)} "
-            f"-e {shlex.quote(ctx.name)} | grep -v grep | wc -l"
-        )
-        running = _running_count(out)
+        # Read-only ownership check before any writes.
+        processes = _probe_site_processes(ctx, _exec)
+        running = len(processes)
         orphans: dict[str, Any] | None = None
         foreign_legacy = False
         status, _ = _exec(f"test -f {shlex.quote(remote_path)}",
@@ -823,8 +914,8 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                 "running_check": {"live_process_lines": running},
                 "reason": (
                     f"lab {ctx.lab_filename} is RUNNING on the EVE host "
-                    f"({running} live process line(s) reference the "
-                    f"{ctx.code} stem) — upload skipped, a running lab "
+                    f"({running} verified live process line(s)) — "
+                    "upload skipped, a running lab "
                     "is never overwritten; the Orchestrator/Mist stages "
                     "expect the lab up"
                 ),
@@ -837,7 +928,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                     "reap processes whose ownership cannot be established")
             # Orphaned node processes of a deleted lab hold its taps and
             # console ports (ALP1 2026-12-12) — reap, then upload normally.
-            orphans = _reap_orphan_nodes(ctx, _exec, scrub)
+            orphans = _reap_orphan_nodes(ctx, _exec, processes)
 
         # Upload to a unique tmp name, then transact under the shared lock.
         backup_path = f"{aux_base}.bak-{stamp}"
