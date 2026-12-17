@@ -1016,22 +1016,56 @@ def test_standalone_lan_ui_derivation_and_edit_roundtrip() -> None:
         pytest.skip("node not available")
     script = _script_source()
     functions = "\n".join(_function_source(script, name) for name in (
-        "parseLan", "defaultVlan", "suggestCode", "derivedEc01",
-        "refreshDerived", "manifestToSite", "handleFieldEvent"))
+        "parseLan", "defaultVlan", "suggestCode", "derivedGw",
+        "derivedEc01", "newInstanceFor", "defaultInstances",
+        "refreshDerived", "manifestToSite", "handleFieldEvent", "payloadOf",
+        "ipField"))
     harness = """
 const assert = require("assert");
 const sites = [];
-const cardsEl = {querySelector: () => ({})};
-function setField() {}
+const controls = {
+  gateway_ip: {value: ""}, ec01_ip: {value: ""},
+  ec01Override: {checked: false, disabled: false}
+};
+const card = {
+  dataset: {idx: "0"},
+  querySelector(selector) {
+    if (selector === '[data-field="gateway_ip"]') return controls.gateway_ip;
+    if (selector === '[data-field="ec01_ip"]') return controls.ec01_ip;
+    if (selector === '[data-ovr="ec01"]') return controls.ec01Override;
+    return null;
+  },
+  classList: {toggle() {}}
+};
+const cardsEl = {querySelector: () => card};
+function setField(i, field, value) {
+  if (i === 0 && controls[field]) controls[field].value = String(value);
+}
 function clearMsg() {}
 function isMultiField() { return false; }
 function validateLan() {}
+function renderCards() {}
+function esc(v) { return String(v); }
+function numOrNull(v) {
+  if (v === "" || v === null || v === undefined) return null;
+  const n = Number(v); return Number.isFinite(n) ? n : null;
+}
+function intOrNull(v) {
+  const n = numOrNull(v); return n === null ? null : Math.trunc(n);
+}
+function toArray(v) { return Array.isArray(v) ? v : []; }
 """ + functions + """
 function manifest(dep, ec1, gw = "192.168.40.1") {
   return {deployment_type: dep, site: {name: "Test", code: "TST1"},
     lan: {cidr: "192.168.40.0/24", vlan: 40, gateway: gw,
           ec01_ip: ec1, ec02_ip: dep === "standalone" ? null : "192.168.40.3"}};
 }
+const standaloneField = ipField("ec01_ip", "EC01 IP", "192.168.40.9", true, "single-lan", true);
+assert.match(standaloneField, /data-ovr="ec01"[^>]* disabled/);
+assert.match(standaloneField, /data-field="ec01_ip"[^>]* readonly/);
+const haField = ipField("ec01_ip", "EC01 IP", "192.168.40.2", true, "single-lan", false);
+assert.match(haField, /data-ovr="ec01" checked/);
+assert.doesNotMatch(haField, /data-ovr="ec01"[^>]* disabled/);
 for (const old of ["192.168.40.1", "192.168.40.2"]) {
   const s = manifestToSite(manifest("standalone", old, "192.168.40.9"));
   assert.equal(s.ec1, "192.168.40.9");
@@ -1047,8 +1081,6 @@ for (const dep of ["standalone", "edge_ha"]) {
   s.gw = "192.168.40.9"; s.ipOverride.gateway = true; refreshDerived(0);
   assert.equal(s.ec1, dep === "standalone" ? "192.168.40.9" : "192.168.40.2");
 }
-const card = {dataset: {idx: "0"}, querySelector: () => null,
-              classList: {toggle() {}}};
 const s = manifestToSite(manifest("standalone", "192.168.40.2"));
 sites[0] = s;
 function edit(field, value) {
@@ -1056,11 +1088,49 @@ function edit(field, value) {
 }
 edit("lan_cidr", "192.168.41.0/24");
 assert.equal(s.ec1, "192.168.41.1");
+assert.equal(controls.ec01_ip.value, "192.168.41.1");
 edit("gateway_ip", "192.168.41.9");
 assert.equal(s.ec1, "192.168.41.9");
-s.ipOverride.ec01 = true;
-edit("gateway_ip", "192.168.41.8");
+assert.equal(controls.ec01_ip.value, "192.168.41.9");
+// A stale/programmatic EC01 edit or override cannot diverge from standalone GW.
+edit("ec01_ip", "192.168.41.8");
 assert.equal(s.ec1, "192.168.41.9");
+assert.equal(controls.ec01_ip.value, "192.168.41.9");
+controls.ec01Override.checked = true;
+handleFieldEvent({dataset: {ovr: "ec01"}, checked: true, closest: () => card});
+assert.equal(s.ipOverride.ec01, false);
+
+// An HA override is discarded on standalone; EC01 follows the live gateway
+// and the standalone payload never submits an EC01 override.
+const switched = manifestToSite(manifest("edge_ha", "192.168.40.2", "192.168.40.9"));
+switched.ec1 = "192.168.40.2";
+switched.ipOverride.ec01 = true;
+sites[0] = switched;
+controls.gateway_ip.value = switched.gw;
+controls.ec01_ip.value = switched.ec1;
+controls.ec01Override.checked = true;
+function deploy(type) {
+  handleFieldEvent({dataset: {field: "deployment_type"}, value: type, closest: () => card});
+}
+deploy("standalone");
+assert.equal(switched.ipOverride.ec01, false);
+assert.equal(switched.ec1, "192.168.40.9");
+assert.equal(controls.ec01_ip.value, "192.168.40.9");
+assert.equal(controls.ec01Override.disabled, true);
+assert.equal(payloadOf(switched).ec01_ip, null);
+edit("gateway_ip", "192.168.40.10");
+assert.equal(switched.ec1, "192.168.40.10");
+assert.equal(controls.ec01_ip.value, "192.168.40.10");
+deploy("edge_ha");
+assert.equal(switched.ec1, "192.168.40.2");
+assert.equal(switched.ipOverride.ec01, false);
+assert.equal(controls.ec01Override.disabled, false);
+assert.equal(payloadOf(switched).ec01_ip, null);
+
+// The HA override payload itself remains independently overridable.
+switched.ipOverride.ec01 = true;
+switched.ec1 = "192.168.40.2";
+assert.equal(payloadOf(switched).ec01_ip, "192.168.40.2");
 """
     proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr

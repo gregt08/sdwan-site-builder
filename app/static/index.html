@@ -520,7 +520,13 @@ function refreshDerived(i){
   const base = parseLan(s.lan);
   if (base){
     if (!s.ipOverride.gateway){ s.gw = base + ".1"; setField(i, "gateway_ip", s.gw); }
-    if (!s.ipOverride.ec01){ s.ec1 = derivedEc01(s, base); setField(i, "ec01_ip", s.ec1); }
+    if (s.deployment_type === "standalone"){
+      s.ipOverride.ec01 = false;
+      s.ec1 = s.gw || base + ".1";
+      setField(i, "ec01_ip", s.ec1);
+    } else if (!s.ipOverride.ec01){
+      s.ec1 = derivedEc01(s, base); setField(i, "ec01_ip", s.ec1);
+    }
     if (!s.ipOverride.ec02){ s.ec2 = base + ".3"; setField(i, "ec02_ip", s.ec2); }
     // lan-side VRRP instances follow the LAN unless the user edited them
     const gw = base + ".1";
@@ -529,6 +535,10 @@ function refreshDerived(i){
       if (!it.vlanTouched){ it.vlan = String(s.vlan); setField(i, "vrrp_vlan_" + n, it.vlan); }
       if (!it.vipTouched && gw){ it.vip = gw; setField(i, "vrrp_vip_" + n, gw); }
     });
+  } else if (s.deployment_type === "standalone"){
+    s.ipOverride.ec01 = false;
+    s.ec1 = s.gw;
+    setField(i, "ec01_ip", s.ec1);
   }
 }
 
@@ -606,7 +616,7 @@ function cardHTML(s, i){
       ${lanField(s)}
       ${g("vlan", `<label>VLAN id (1-4094)</label><input type="text" inputmode="numeric" data-field="vlan" value="${esc(s.vlan)}">`, "single-lan")}
       ${ipField("gateway_ip", "Gateway IP", s.gw, s.ipOverride.gateway, "single-lan")}
-      ${ipField("ec01_ip", "EC01 IP", s.ec1, s.ipOverride.ec01, "single-lan")}
+      ${ipField("ec01_ip", "EC01 IP", s.deployment_type === "standalone" ? s.gw : s.ec1, s.ipOverride.ec01, "single-lan", s.deployment_type === "standalone")}
       ${ipField("ec02_ip", "EC02 IP", s.ec2, s.ipOverride.ec02, "ha-only single-lan")}
       <div class="section">Interfaces</div>
       ${ifaceSectionHTML(s)}
@@ -718,11 +728,11 @@ function ifaceSectionHTML(s){
       </div>`;
 }
 
-function ipField(field, label, value, override, cls){
+function ipField(field, label, value, override, cls, locked = false){
   return `
     <div class="field${cls ? " " + cls : ""}" data-f="${field}">
-      <label>${label} <span class="ovr"><input type="checkbox" data-ovr="${field.replace("_ip","")}"${override ? " checked" : ""}> override</span></label>
-      <div class="iprow"><input type="text" data-field="${field}" value="${esc(value)}"${override ? "" : " readonly"}></div>
+      <label>${label} <span class="ovr"><input type="checkbox" data-ovr="${field.replace("_ip","")}"${override && !locked ? " checked" : ""}${locked ? " disabled" : ""}> override</span></label>
+      <div class="iprow"><input type="text" data-field="${field}" value="${esc(value)}"${override && !locked ? "" : " readonly"}></div>
       <div class="msg" data-msg="${field}"></div>
     </div>`;
 }
@@ -788,6 +798,12 @@ function handleFieldEvent(el){
 
   if (ovr){
     const key = ovr === "gateway" ? "gateway" : (ovr === "ec01" ? "ec01" : "ec02");
+    if (key === "ec01" && s.deployment_type === "standalone"){
+      s.ipOverride.ec01 = false;
+      s.ec1 = s.gw;
+      setField(i, "ec01_ip", s.ec1);
+      return;
+    }
     s.ipOverride[key] = el.checked;
     const input = card.querySelector(`[data-field="${key === "gateway" ? "gateway_ip" : key + "_ip"}"]`);
     if (input){
@@ -891,7 +907,11 @@ function handleFieldEvent(el){
         const base = parseLan(s.lan);
         if (base){
           [["gateway","gateway_ip",1],["ec01","ec01_ip",2],["ec02","ec02_ip",3]].forEach(([key, fname, idx]) => {
-            if (!s.ipOverride[key]){
+            if (key === "ec01" && s.deployment_type === "standalone"){
+              s.ipOverride.ec01 = false;
+              s.ec1 = s.gw || base + ".1";
+              setField(i, fname, s.ec1);
+            } else if (!s.ipOverride[key]){
               const derived = key === "ec01" ? derivedEc01(s, base) : base + "." + idx;
               if (key === "gateway") s.gw = derived;
               else if (key === "ec01") s.ec1 = derived;
@@ -908,6 +928,11 @@ function handleFieldEvent(el){
           });
         }
       })();
+      if (s.deployment_type === "standalone"){
+        s.ipOverride.ec01 = false;
+        s.ec1 = s.gw;
+        setField(i, "ec01_ip", s.ec1);
+      }
       validateLan(i);          // real-time occupied/reserved check (#18)
       break;
     case "vlan":
@@ -920,18 +945,34 @@ function handleFieldEvent(el){
       break;
     case "gateway_ip":
       s.gw = el.value;
-      if (s.deployment_type === "standalone" && !s.ipOverride.ec01){
+      if (s.deployment_type === "standalone"){
+        s.ipOverride.ec01 = false;
         s.ec1 = s.gw; setField(i, "ec01_ip", s.ec1);
       }
       break;
-    case "ec01_ip": s.ec1 = el.value; break;
+    case "ec01_ip":
+      s.ec1 = s.deployment_type === "standalone" ? s.gw : el.value;
+      if (s.deployment_type === "standalone") setField(i, "ec01_ip", s.ec1);
+      break;
     case "ec02_ip": s.ec2 = el.value; break;
     case "deployment_type":
       s.deployment_type = el.value;
       card.classList.toggle("ha-off", el.value === "standalone");
-      if (!s.ipOverride.ec01 && parseLan(s.lan)){
-        s.ec1 = derivedEc01(s, parseLan(s.lan)); setField(i, "ec01_ip", s.ec1);
+      if (el.value === "standalone"){
+        s.ipOverride.ec01 = false;
+        s.ec1 = s.gw;
+        setField(i, "ec01_ip", s.ec1);
+      } else if (!s.ipOverride.ec01 && parseLan(s.lan)){
+        s.ec1 = derivedEc01(s, parseLan(s.lan));
+        setField(i, "ec01_ip", s.ec1);
       }
+      const ec01Override = card.querySelector('[data-ovr="ec01"]');
+      if (ec01Override){
+        ec01Override.checked = el.value !== "standalone" && s.ipOverride.ec01;
+        ec01Override.disabled = el.value === "standalone";
+      }
+      const ec01Input = card.querySelector('[data-field="ec01_ip"]');
+      if (ec01Input) ec01Input.readOnly = el.value === "standalone" || !s.ipOverride.ec01;
       if (el.value !== "standalone" && s.vrrpInstances.length === 0){
         // coming back from standalone (or a bar-applied default): restore
         // the type's default instance so HA always has at least one row
@@ -1098,7 +1139,7 @@ function payloadOf(s){
       lan_cidr: multi ? "" : String(s.lan).trim(),
       vlan: multi ? null : intOrNull(s.vlan),
       gateway_ip: !multi && s.ipOverride.gateway ? String(s.gw).trim() : null,
-      ec01_ip: !multi && s.ipOverride.ec01 ? String(s.ec1).trim() : null,
+      ec01_ip: !multi && s.deployment_type !== "standalone" && s.ipOverride.ec01 ? String(s.ec1).trim() : null,
       ec02_ip: (!multi && s.deployment_type !== "standalone" && s.ipOverride.ec02) ? String(s.ec2).trim() : null,
       deployment_type: s.deployment_type,
       vrrp: s.deployment_type === "standalone" ? null : {
