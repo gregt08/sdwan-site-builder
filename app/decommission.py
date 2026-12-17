@@ -967,6 +967,19 @@ class DecommissionService:
         return str(value or "").strip().lower()
 
     @staticmethod
+    def _mist_opaque_token(recorded: dict[str, Any], live: dict[str, Any]) -> str:
+        recorded_serial = re.sub(r"[^0-9a-f]", "", str(
+            recorded.get("serial") or "").lower())
+        live_serial = re.sub(r"[^0-9a-f]", "", str(live.get("serial") or "").lower())
+        if (re.fullmatch(r"[0-9a-f]{32}", live_serial) and
+                re.fullmatch(r"[0-9a-f]{12}", recorded_serial) and
+                str(recorded.get("kind") or "").strip().lower() == "ec-v" and
+                str(live.get("model") or "").strip().upper() == "EC-V" and
+                str(live.get("type") or "").strip().lower() == "gateway"):
+            return live_serial
+        return ""
+
+    @staticmethod
     def _mist_identity_error(recorded: dict[str, Any],
                              live: dict[str, Any]) -> str | None:
         recorded_name = str(recorded.get("name") or "").strip().lower()
@@ -976,20 +989,12 @@ class DecommissionService:
         recorded_serial = re.sub(r"[^0-9a-f]", "", str(
             recorded.get("serial") or "").lower())
         live_serial = re.sub(r"[^0-9a-f]", "", str(live.get("serial") or "").lower())
-        live_opaque_token = bool(re.fullmatch(r"[0-9a-f]{32}", live_serial))
-        recorded_opaque_token = bool(
-            re.fullmatch(r"[0-9a-f]{32}", recorded_serial))
-        recorded_hardware_serial = bool(
-            re.fullmatch(r"[0-9a-f]{12}", recorded_serial))
-        recorded_is_ecv = str(recorded.get("kind") or "").strip().lower() == "ec-v"
-        live_is_ecv_gateway = (
-            str(live.get("model") or "").strip().upper() == "EC-V" and
-            str(live.get("type") or "").strip().lower() == "gateway")
-        # BER1 EC01 was recorded as 001bbc463425, while Mist returned
-        # 40e3e520f654c73024b2997a3bb09271; ignore that token only with EC-V provenance.
-        if (live_opaque_token and not recorded_opaque_token and
-                recorded_hardware_serial and recorded_is_ecv and
-                live_is_ecv_gateway):
+        opaque_token = DecommissionService._mist_opaque_token(recorded, live)
+        if opaque_token:
+            authorized = recorded.get("authorized_opaque_serial")
+            if authorized and opaque_token != re.sub(
+                    r"[^0-9a-f]", "", str(authorized).lower()):
+                return "unproven ownership: live device serial disagrees with the build record"
             return None
         if recorded_serial and live_serial and recorded_serial != live_serial:
             return "unproven ownership: live device serial disagrees with the build record"
@@ -1092,6 +1097,7 @@ class DecommissionService:
                 normalize(row.get("mac")),
                 str(row.get("name") or "").strip().lower(),
                 normalize(row.get("serial")),
+                normalize(row.get("authorized_opaque_serial")),
             ) for row in devices if isinstance(row, dict))
         mist_templates = sorted(
             str(row.get("id")) for row in mist.get("templates", [])
@@ -1320,7 +1326,11 @@ class DecommissionService:
         mist_absence_readback = None
         macs = sorted({re.sub(r"[^0-9a-f]", "", str(m).lower())
                        for m in ev_mist.get("macs", []) if m})
-        devices = list(ev_mist.get("devices") or [])
+        devices = [dict(row) if isinstance(row, dict) else row
+                   for row in ev_mist.get("devices") or []]
+        for row in devices:
+            if isinstance(row, dict):
+                row.pop("authorized_opaque_serial", None)
         recorded_devices = {re.sub(r"[^0-9a-f]", "", str(
             row.get("mac") or "").lower()): row for row in devices
             if isinstance(row, dict) and row.get("mac")}
@@ -1361,6 +1371,10 @@ class DecommissionService:
                         recorded_devices[mac], row)
                     if identity_error:
                         refuse("mist", mac, identity_error)
+                    else:
+                        opaque_token = self._mist_opaque_token(recorded_devices[mac], row)
+                        if opaque_token:
+                            recorded_devices[mac]["authorized_opaque_serial"] = opaque_token
         for row in inventory if "mist" not in unreadable else []:
             mac = self._mac(row)
             if (site_id and mac not in set(macs) and

@@ -201,6 +201,21 @@ def test_mist_identity_opaque_serial_does_not_override_name_mismatch():
             "unproven ownership: live device name disagrees with the build record")
 
 
+@pytest.mark.parametrize(("live_serial", "expected"), [
+    ("40e3e520f654c73024b2997a3bb09271", None),
+    ("50e3e520f654c73024b2997a3bb09271",
+     "unproven ownership: live device serial disagrees with the build record"),
+    ("001bbc463426",
+     "unproven ownership: live device serial disagrees with the build record"),
+])
+def test_mist_identity_enforces_authorized_opaque_serial(live_serial, expected):
+    assert DecommissionService._mist_identity_error(
+        {"kind": "ec-v", "name": "TST1-EC01", "serial": "001bbc463425",
+         "authorized_opaque_serial": "40E3E520-F654-C730-24B2-997A3BB09271"},
+        {"name": "TST1-EC01", "model": "EC-V", "type": "gateway",
+         "serial": live_serial}) == expected
+
+
 @pytest.mark.parametrize(("recorded", "live"), [
     ({"kind": "ec-v", "serial": "001bbc463425"},
      {"model": "EX4100", "type": "gateway",
@@ -1455,7 +1470,7 @@ def test_recorded_ecvs_and_vex_complete_but_mixed_unrecorded_switch_stops(tmp_pa
         {"mac": "020009999999", "site_id": "mist-site", "model": "EX4100"}]
 
 
-def test_opaque_mist_ecv_serial_passes_preview_and_execution_revalidation(tmp_path):
+def opaque_mist_service(tmp_path):
     evidence = ownership()
     evidence["mist"] = {
         "site_id": "mist-site",
@@ -1466,18 +1481,85 @@ def test_opaque_mist_ecv_serial_passes_preview_and_execution_revalidation(tmp_pa
             "source": "mist-site-execute.json",
         }],
     }
-    service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
+    service, log, _, mist, *_ = make(tmp_path, evidence=evidence)
     mist.inv = [{
         "mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site",
         "name": "TST1-EC01", "model": "EC-V", "type": "gateway",
-        "serial": "40e3e520f654c73024b2997a3bb09271",
+        "serial": "40E3E520-F654-C730-24B2-997A3BB09271",
     }]
+    return service, log, mist, evidence
+
+
+def test_opaque_mist_ecv_serial_passes_preview_and_execution_revalidation(tmp_path):
+    service, _, _, evidence = opaque_mist_service(tmp_path)
+    service._evidence = lambda code, manifest: evidence
 
     preview = service.preview("TST1", actor="tester")
 
     assert preview["refusals"] == []
-    job = run_confirmed(service)
+    assert preview["planes"]["mist"]["devices"][0]["authorized_opaque_serial"] == \
+        "40e3e520f654c73024b2997a3bb09271"
+    assert "authorized_opaque_serial" not in evidence["mist"]["devices"][0]
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
     assert job["status"] == "done"
+
+
+def test_opaque_mist_serial_drift_after_preview_stops_before_mist_writes(tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv[0]["serial"] = "50e3e520f654c73024b2997a3bb09271"
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert not any(call in log for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
+def test_opaque_mist_serial_drift_during_unassign_stops_before_delete(tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+
+    def unassign(site_id, macs):
+        result = Mist.unassign(mist, site_id, macs)
+        mist.inv[0]["serial"] = "50e3e520f654c73024b2997a3bb09271"
+        return result
+
+    mist.unassign = unassign
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_resume_refuses_changed_authorized_opaque_mist_serial(tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+    first = service.preview("TST1", actor="tester")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    stored = json.loads(path.read_text())
+    stored["status"] = "failed"
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    mist.inv[0]["serial"] = "50e3e520f654c73024b2997a3bb09271"
+    fresh = service.preview("TST1", actor="tester")
+    assert first["refusals"] == fresh["refusals"] == []
+    before = path.read_bytes()
+    cut = len(log)
+
+    with pytest.raises(PermissionError, match="mist devices.*review required"):
+        service.start("TST1", "TST1", actor="tester", background=False)
+
+    assert path.read_bytes() == before
+    assert not any(call in log[cut:] for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
 
 
 def test_owned_template_deleted_shared_template_preserved(tmp_path):
