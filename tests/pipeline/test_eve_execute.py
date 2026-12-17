@@ -672,9 +672,10 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
     winner = next(i for i, result in enumerate(outcomes) if result["ok"])
     loser = 1 - winner
     assert "site-name collision" in outcomes[loser]["error"]
+    assert not outcomes[loser]["recovery_needed"]
     assert destination.read_text() == ('<lab id="first"/>' if winner == 0
                                        else '<lab id="second"/>')
-    assert (second if loser == 1 else first).exists()
+    assert not first.exists() and not second.exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -730,6 +731,7 @@ def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, e
         rows, checker = eve_lab._parse_process_probe(fake.execs[0][2])
         assert not eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", checker)
         assert len(fake.puts) == 1
+        assert not Path(fake.puts[0][1]).exists()
         if owned:
             assert not result.ok
             assert "running lab" in result.summary and "refusing to replace" in result.summary
@@ -737,7 +739,6 @@ def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, e
                 assert destination.read_text() == original
             else:
                 assert not destination.exists()
-            assert Path(fake.puts[0][1]).exists()
             assert not list(labs.glob("*.bak-*"))
         else:
             assert result.ok, result.summary
@@ -766,8 +767,78 @@ def test_locked_publish_probe_failure_leaves_files_untouched(tmp_path, monkeypat
     result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
     response = json.loads(result.stdout)
     assert not response["ok"] and error in response["error"]
+    assert not response["recovery_needed"]
     assert destination.read_text() == '<lab id="owned"/>'
+    assert not upload.exists() and not backup.exists()
+
+
+def test_locked_publish_reports_temp_cleanup_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    script = eve_lab._PUBLISH_SCRIPT.replace(
+        f"exec({eve_lab._PROC_PROBE_SCRIPT!r})", 'print("{}")')
+    script = script.replace(
+        "os.unlink(temp_path)", 'raise OSError("forced temp unlink failure")')
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
+    destination, upload, backup = (tmp_path / name for name in ("lab", "upload", "backup"))
+    destination.write_text('<lab id="owned"/>')
+    upload.write_text('<lab id="owned" name="new"/>')
+    command = eve_lab._publish_command(
+        str(upload), str(destination), "owned", hashlib.sha256(upload.read_bytes()).hexdigest(),
+        str(backup), "SPR1", "Spring-Taylor")
+    result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+    response = json.loads(result.stdout)
+    assert not response["ok"] and response["recovery_needed"]
+    assert "invalid process probe" in response["error"]
+    assert "temp cleanup failed: forced temp unlink failure" in response["error"]
     assert upload.exists() and not backup.exists()
+    assert destination.read_text() == '<lab id="owned"/>'
+
+
+def test_unreadable_process_cwd_is_skipped_during_publish(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    for pid, argv in (
+        (999, ["python3"]),
+        (101, ["qemu_wrapper", "-t", "SPR1-ecv01"]),
+        (102, ["qemu_wrapper", "-t", "SPR1-ecv01"]),
+    ):
+        row = proc / str(pid)
+        row.mkdir()
+        (row / "stat").write_text(f"{pid} (process) S 1 " + "0 " * 17 + "42")
+        (row / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+        (row / "comm").write_text(argv[0])
+        (row / "cwd").symlink_to("/tmp")
+    unreadable = str(proc / "101" / "cwd")
+    probe = eve_lab._PROC_PROBE_SCRIPT.replace(
+        "rows = []", f"""\
+def readlink(path):
+    if path == {unreadable!r}:
+        raise PermissionError("forced cwd denial")
+    return os.readlink(path)
+rows = []""")
+    probe = probe.replace('os.listdir("/proc")', f"os.listdir({str(proc)!r})")
+    probe = probe.replace('path = "/proc/" + entry', f"path = {str(proc)!r} + '/' + entry")
+    probe = probe.replace('os.readlink(path + "/cwd")', 'readlink(path + "/cwd")')
+    probe = probe.replace("os.getpid()", "999")
+    result = subprocess.run(["python3", "-c", probe], text=True, capture_output=True, check=True)
+    rows, checker = eve_lab._parse_process_probe(result.stdout)
+    assert {row["pid"] for row in rows} == {999, 102}
+    assert not eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", checker)
+
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    script = eve_lab._PUBLISH_SCRIPT.replace(
+        f"exec({eve_lab._PROC_PROBE_SCRIPT!r})", f"exec({probe!r})")
+    script = script.replace('shutil.chown(destination, user="www-data", group="www-data")', "pass")
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
+    destination, upload, backup = (tmp_path / name for name in ("lab", "upload", "backup"))
+    upload.write_text('<lab id="owned"/>')
+    command = eve_lab._publish_command(
+        str(upload), str(destination), "owned", hashlib.sha256(upload.read_bytes()).hexdigest(),
+        str(backup), "SPR1", "Spring-Taylor")
+    result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+    assert json.loads(result.stdout)["ok"]
+    assert destination.read_text() == '<lab id="owned"/>'
+    assert not upload.exists() and not backup.exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])

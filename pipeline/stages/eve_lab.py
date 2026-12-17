@@ -526,18 +526,12 @@ for entry in os.listdir("/proc"):
             argv = [os.fsdecode(arg) for arg in f.read().split(b"\0") if arg]
         with open(path + "/comm") as f:
             name = f.read().rstrip("\n")
-        try:
-            cwd = os.readlink(path + "/cwd")
-        except FileNotFoundError:
-            if argv and fields[0] != "Z":
-                raise
-            cwd = ""
+        cwd = os.readlink(path + "/cwd")
         rows.append({"pid": int(entry), "ppid": int(fields[1]),
                      "starttime": int(fields[19]), "cwd": cwd,
                      "argv": argv, "name": name})
-    except FileNotFoundError:
-        if os.path.exists(path):
-            raise
+    except OSError:
+        continue
 print(json.dumps({"checker_pid": os.getpid(), "rows": rows}))
 """
 _PROC_PROBE_COMMAND = "exec python3 -c " + shlex.quote(_PROC_PROBE_SCRIPT)
@@ -791,6 +785,15 @@ with open(lock_path, "a") as lock:
             except Exception as rollback_error:
                 result["recovery_needed"] = True
                 result["error"] += "; rollback failed: " + str(rollback_error)
+    finally:
+        try:
+            if os.path.lexists(temp_path):
+                os.unlink(temp_path)
+        except OSError as cleanup_error:
+            result["ok"] = False
+            result["recovery_needed"] = True
+            result["error"] = (result.get("error", "") + "; temp cleanup failed: " +
+                               str(cleanup_error)).lstrip("; ")
     print(json.dumps(result))
 """
 
