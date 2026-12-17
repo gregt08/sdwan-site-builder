@@ -390,6 +390,14 @@ def install_seams(monkeypatch: pytest.MonkeyPatch, *,
 
 
 # ---------------------------------------------------------- console text
+BOOT_EULA_BANNER = (
+    "Boot progress > loading ECOS\r\n"
+    "License reference # 1\r\n"
+    "The End User License Agreement can be viewed at\r\n"
+    "http://www.silver-peak.com/download/latest/EULA.html\r\n\r\n"
+)
+
+
 def login_script(node: str) -> list[str]:
     """The live login ladder: ``login:`` -> admin -> ``Password:`` ->
     admin -> operator ``>`` -> enable -> privileged ``#``."""
@@ -838,6 +846,78 @@ def test_boot_prompt_on_first_read_needs_no_extra_nudge(
 
 
 # ------------------------------------------------------- the full flow
+@pytest.mark.parametrize("newline", ["\r\n", "\n"])
+@pytest.mark.parametrize("node", ["silverpeak-0b18dc", "silverpeak > boot #"])
+def test_console_login_boot_banner_does_not_skip_auth(
+        monkeypatch: pytest.MonkeyPatch, newline: str, node: str) -> None:
+    patch_sleep(monkeypatch)
+    banner = (BOOT_EULA_BANNER + f"{node} login: ").replace("\r\n", newline)
+    session = FakeSession(login_script(node)[1:])
+
+    result, _login_evidence, shell_prompt = ecv_register._console_login(
+        "host", 54005, "ec01", ready_session=session, ready_prompt=banner)
+
+    assert result is session
+    assert session.sent == ["admin", "admin", "enable"]
+    assert shell_prompt == f"{node} #"
+    assert not session.script
+    assert not session.closed
+
+
+@pytest.mark.parametrize(("prompt", "replies", "commands"), [
+    ("node > ", ["node # "], ["enable"]),
+    ("node # ", [], []),
+    ("node(config) #", ["node # "], ["exit"]),
+    ("node(config)#", ["node # "], ["exit"]),
+])
+def test_console_login_classifies_only_trailing_shell_prompt(
+        monkeypatch: pytest.MonkeyPatch, prompt: str,
+        replies: list[str], commands: list[str]) -> None:
+    patch_sleep(monkeypatch)
+    session = FakeSession(replies)
+    banner = BOOT_EULA_BANNER + "Example: node(config) #\r\n" + prompt
+
+    result, _login_evidence, shell_prompt = ecv_register._console_login(
+        "host", 54005, "ec01", ready_session=session, ready_prompt=banner)
+
+    assert result is session
+    assert session.sent == commands
+    if commands:
+        assert shell_prompt == "node #"
+    assert not session.script
+
+
+def test_cold_post_reboot_login_banner_does_not_skip_auth(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    node = "silverpeak-0b18dc"
+    targets = TARGETS[:3]
+    script = set_sessions(node, before="unassigned", after="assigned",
+                          targets=targets)[0]
+    script[script.index(reboot_banner(node)) + 1] = (
+        BOOT_EULA_BANNER + f"{node} login: ")
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    ctx = BuildContext.from_manifest(standalone_manifest(),
+                                     source_lab=SOURCE_LAB)
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    entry = mac_detail(tmp_path)["interface_macs"][0]
+    assert entry["rebooted"] and entry["verified"]
+    assert entry["targets"] == targets
+    assert [write["ifname"] for write in entry["writes"]] == targets
+    assert entry["macs"] == dict(zip(targets, POOL))
+    session = console.sessions[0]
+    assert session.sent[session.sent.index("reboot noconfirm") + 1:] == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+    assert not session.script
+    assert session.closed
+    assert len(console.opens) == 1
+    assert console.consumed()
+
+
 def test_execute_full_set_save_reboot_verify(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every target Unassigned -> ONE read, four positional writes,

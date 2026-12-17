@@ -2063,6 +2063,9 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
 
     A caller-supplied ``before_open`` guard runs before every fresh
     connection, not ready-session reuse; its exceptions abort, not retry.
+    ``ready_prompt`` may contain a full boot/EULA banner.  Only the
+    trailing prompt line is classified, with an explicit trailing
+    ``login:`` taking precedence over shell-like text.
     ``stop_on_lockout`` makes an explicit account lockout fail immediately,
     even without an unlock timer, instead of waiting and retrying.
 
@@ -2167,20 +2170,25 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             time.sleep(CONSOLE_SETTLE_INTERVAL_S)
             continue
         try:
-            if PROMPT_CONF in first or PROMPT_CONF_COMPACT in first:
+            # Reads end at the matched landmark; earlier banner lines
+            # may contain shell-like text without being a shell prompt.
+            trailing_prompt = first.rsplit("\n", 1)[-1].strip("\r")
+            is_login = trailing_prompt.rstrip().endswith(LOGIN_PROMPT)
+            if not is_login and (PROMPT_CONF in trailing_prompt
+                                 or PROMPT_CONF_COMPACT in trailing_prompt):
                 step = "login:config-exit"
                 session.send_line("exit")
                 shell_prompt = session.read_until(
                     PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
                 return session, evidence(first), evidence(shell_prompt)
-            elif PROMPT_OP in first:
+            elif not is_login and PROMPT_OP in trailing_prompt:
                 # Already authenticated at OPERATOR level: an earlier
                 # session's login persists on the guest tty (live
                 # evidence: a failed attempt left the console at
                 # 'silverpeak-xxxxxx > ').  That is state, not a guess
                 # — escalate from here, never re-credential.
                 prompt_line = first
-            elif PROMPT_PRIV in first:
+            elif not is_login and PROMPT_PRIV in trailing_prompt:
                 # Adopted ALREADY-PRIVILEGED: nothing to escalate.
                 return session, evidence(first), evidence(first)
             else:
