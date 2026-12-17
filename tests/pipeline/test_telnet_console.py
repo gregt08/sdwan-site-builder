@@ -23,8 +23,12 @@ Covers:
 """
 from __future__ import annotations
 
+import time
+from types import SimpleNamespace
+
 import pytest
 
+from pipeline import telnet_console
 from pipeline.telnet_console import (
     DO,
     DONT,
@@ -322,6 +326,72 @@ def test_prompt_probe_continues_through_split_telnet_negotiation() -> None:
     assert client._buf == " "
     assert wire.sent == [HANDSHAKE, bytes((IAC, WILL, ECHO))]
     assert not wire._chunks
+
+
+def test_prompt_probe_retries_early_timeout_before_accepting_prompt(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    monkeypatch.setattr(telnet_console, "_PROMPT_QUIET_WINDOW_S", 0.2)
+
+    class DelayedWire(FakeWire):
+        def __init__(self) -> None:
+            super().__init__([
+                b"Documentation login:",
+                b" unavailable\r\nnode login: ",
+            ])
+            self.probed = False
+
+        def recv(self, size: int) -> bytes:
+            if len(self._chunks) == 1 and not self.probed:
+                self.probed = True
+                time.sleep(0.06)
+                raise TimeoutError("early timeout")
+            return super().recv(size)
+
+    wire = DelayedWire()
+    client = TelnetConsole("console.local", 12345, _sock=wire)
+
+    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+
+    assert text == "Documentation login: unavailable\r\nnode login:"
+    assert client._buf == " "
+    assert not wire._chunks
+    assert wire.sent == [HANDSHAKE]
+    assert wire.timeout == 1.0
+
+
+@pytest.mark.parametrize(("timeout", "quiet_duration"), [(0.08, 0.08), (2.0, 0.5)])
+def test_prompt_probe_waits_for_quiet_or_caller_deadline(
+        monkeypatch: pytest.MonkeyPatch, timeout: float,
+        quiet_duration: float) -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(telnet_console, "time",
+                        SimpleNamespace(monotonic=lambda: clock.now))
+
+    class EarlyTimeoutWire(FakeWire):
+        def __init__(self) -> None:
+            super().__init__([b"node login:"])
+            self.probe_timeouts: list[float] = []
+
+        def recv(self, size: int) -> bytes:
+            if self._chunks:
+                return super().recv(size)
+            assert self.timeout is not None
+            self.probe_timeouts.append(self.timeout)
+            clock.now += min(0.03, self.timeout)
+            raise TimeoutError("early timeout")
+
+    wire = EarlyTimeoutWire()
+    client = TelnetConsole("console.local", 12345, _sock=wire)
+
+    assert read_until_terminal_prompt(client, ["login:"], timeout) == "node login:"
+    assert clock.now == pytest.approx(100.0 + quiet_duration)
+    assert wire.probe_timeouts[0] == pytest.approx(quiet_duration)
+    assert len(wire.probe_timeouts) > 1
+    assert wire.timeout == 1.0
 
 
 @pytest.mark.parametrize("chunks", [

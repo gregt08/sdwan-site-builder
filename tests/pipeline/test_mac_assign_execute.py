@@ -54,10 +54,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from time import sleep as real_sleep
 from typing import Any
 
 import pytest
 
+from pipeline import telnet_console
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import StageIO, ecv_register, eve_start, mac_assign
@@ -104,6 +106,7 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
     monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.01)
     monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(telnet_console, "_PROMPT_QUIET_WINDOW_S", 0.002)
 
 
 # ------------------------------------------------------------- fixtures
@@ -874,18 +877,22 @@ class TranscriptSocket:
         self.sent: list[bytes] = []
         self.closed = False
         self.timeouts: list[float] = []
+        self.timeout = 1.0
 
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
 
     def settimeout(self, value: float) -> None:
         self.timeouts.append(value)
+        self.timeout = value
 
     def recv(self, size: int) -> bytes:
         if not self.chunks:
+            real_sleep(self.timeout)
             raise TimeoutError("no data available")
         chunk = self.chunks.pop(0)
         if chunk is None:
+            real_sleep(self.timeout)
             raise TimeoutError("no data available")
         return chunk
 

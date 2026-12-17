@@ -48,7 +48,10 @@ SGA = 3    # suppress go-ahead: character-at-a-time interaction
 #: is dropped, exactly as the stateless filter always did.
 _MAX_IAC_TAIL = 4096
 
-_PROMPT_QUIET_WINDOW_S = 0.05
+# Console lines and banners can pause across socket/TCP chunks, whereas a
+# terminal prompt is silent until input. The caller's deadline still bounds
+# this read-ahead window.
+_PROMPT_QUIET_WINDOW_S = 0.5
 
 
 class TelnetConsole:
@@ -216,7 +219,7 @@ class TelnetConsole:
             try:
                 chunk = self._sock.recv(4096)
             except TimeoutError:
-                return True
+                continue
             if not chunk:
                 return True
             self._buf += self._decode_chunk(chunk)
