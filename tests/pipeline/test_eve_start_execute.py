@@ -410,8 +410,8 @@ class FakeConsole:
             raise ConnectionRefusedError(
                 f"console {port} not ready (fake refusal)")
         name = next((node for node, node_port in NODE_PORTS.items()
-                     if node_port == port), "node")
-        return _FakeSession(f"{name} login:")
+                     if node_port == port), "silverpeak-a1acd3")
+        return _FakeSession(f"{name.replace('-ecv', '-ec')} login:")
 
 
 def install_seams(monkeypatch: pytest.MonkeyPatch, *,
@@ -557,7 +557,7 @@ def test_execute_happy_path_exact_sequence(
         "template": "silveredge", "api_status_before": 0,
         "already_running": False, "console_port": 51701,
         "port_poll_attempts": 1, "console_ready": True,
-        "console_evidence": "Spring-Taylor-ecv01 login:",
+        "console_evidence": "Spring-Taylor-ec01 login:",
         "console_poll_attempts": 1,
     }
     assert ec02["node_id"] == 6 and ec02["start_delay_s"] == 15.0
@@ -1051,7 +1051,7 @@ def test_console_probe_retries_after_refused_connect(
     assert detail["nodes"][0]["console_poll_attempts"] == 3
     assert detail["nodes"][0]["console_ready"] is True
     assert detail["nodes"][0]["console_evidence"] \
-        == "Spring-Taylor-ecv01 login:"
+        == "Spring-Taylor-ec01 login:"
     # one ledger record per node, marked ok on the successful retry
     telnet_records = [c for c in io.calls if c["method"] == "TELNET"]
     assert [r["ok"] for r in telnet_records] == [True, True, True]

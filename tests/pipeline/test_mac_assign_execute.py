@@ -55,6 +55,7 @@ import os
 from pathlib import Path
 import subprocess
 from time import sleep as real_sleep
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -97,6 +98,7 @@ TARGETS: list[str] = ["mgmt0", "lan0", "wan0", "wan1"]
 #: the timeout test monkeypatches the module value).
 PRODUCTION_REBOOT_BUDGET_S = mac_assign.REBOOT_WAIT_BUDGET_S
 PRODUCTION_BOOT_BUDGET_S = mac_assign.BOOT_WAIT_BUDGET_S
+PRODUCTION_PROMPT_QUIET_WINDOW_S = telnet_console._PROMPT_QUIET_WINDOW_S
 
 
 @pytest.fixture(autouse=True)
@@ -747,7 +749,8 @@ def fast_sessions(node: str) -> list[list[Any]]:
 def rejected_login_sessions(count: int = 4) -> list[list[Any]]:
     """A visible credential verdict: password accepted as input, then
     ECOS prints ``Login incorrect`` and returns to ``login:``."""
-    return [["box login:", "Password:", "Login incorrect\nbox login:"]
+    return [["Spring-Taylor-ec01 login:", "Password:",
+             "Login incorrect\nSpring-Taylor-ec01 login:"]
             for _ in range(count)]
 
 
@@ -917,7 +920,8 @@ def test_real_reader_login_accumulates_banner_and_motd(
     reader_wire = TranscriptSocket([*banner_chunks, None])
     reader = TelnetConsole("host", 54005, _sock=reader_wire)
     ready = ecv_register.read_until_terminal_prompt(
-        reader, [*ecv_register.READ_PROMPTS, ecv_register.LOGIN_PROMPT], 1.0)
+        reader, [*ecv_register.READ_PROMPTS, ecv_register.LOGIN_PROMPT], 1.0,
+        expected_hosts=[node])
     assert ready == banner.rstrip()
     assert reader._buf == " "
     assert reader_wire.sent == [b"\xff\xfb\x01\xff\xfb\x03"]
@@ -1027,7 +1031,8 @@ def test_real_reader_rejects_fragmented_prompt_line(
     wire = TranscriptSocket(chunks)
     session = TelnetConsole("host", 54005, _sock=wire)
 
-    text = ecv_register.read_until_terminal_prompt(session, ["login:"], 1.0)
+    text = ecv_register.read_until_terminal_prompt(
+        session, ["login:"], 1.0, expected_hosts=["node"])
 
     assert text == "Documentation login: unavailable\r\nnode login:"
     assert session._buf == " "
@@ -1041,7 +1046,8 @@ def test_real_reader_timeout_keeps_rejected_candidate_and_continuation() -> None
     session = TelnetConsole("host", 54005, _sock=wire)
 
     with pytest.raises(TimeoutError, match="Documentation login: unavailable"):
-        ecv_register.read_until_terminal_prompt(session, ["login:"], 0.01)
+        ecv_register.read_until_terminal_prompt(
+            session, ["login:"], 0.01, expected_hosts=["node"])
 
     assert wire.timeouts[-1] == 1.0
     assert all(0 < value <= 0.01 for value in wire.timeouts[1:-1])
@@ -1053,20 +1059,22 @@ def test_prompt_reader_shares_deadline_and_preserves_timeout(
     monkeypatch.setattr(ecv_register.time, "monotonic", lambda: next(clock))
     session = FakeSession(["Boot progress > ", "loading\r\nnode login:"])
     text = ecv_register.read_until_terminal_prompt(
-        session, ["> ", "login:"], 1.0)
+        session, ["> ", "login:"], 1.0, expected_hosts=["node"])
     assert text.endswith("node login:")
     assert session.read_timeouts == [1.0, 0.75]
 
     clock = iter([100.0, 101.0])
     session = FakeSession(["Boot progress > "])
     with pytest.raises(TimeoutError, match="Boot progress"):
-        ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+        ecv_register.read_until_terminal_prompt(
+            session, ["> "], 1.0, expected_hosts=["node"])
 
     clock = iter([100.0])
     error = TimeoutError("real reader timeout")
     session = FakeSession([error])
     with pytest.raises(TimeoutError) as excinfo:
-        ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+        ecv_register.read_until_terminal_prompt(
+            session, ["> "], 1.0, expected_hosts=["node"])
     assert excinfo.value is error
 
 
@@ -1080,31 +1088,53 @@ def test_single_pattern_prompt_reader_accumulates_with_shared_deadline(
     monkeypatch.setattr(ecv_register.time, "monotonic", lambda: next(clock))
     session = SinglePatternSession(["Boot progress > ", "loading\r\nnode > "])
 
-    text = ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+    text = ecv_register.read_until_terminal_prompt(
+        session, ["> "], 1.0, expected_hosts=["node"])
 
     assert text == "Boot progress > loading\r\nnode > "
     assert session.read_timeouts == [1.0, 0.75]
 
 
+@pytest.mark.parametrize("banner_fragment", [
+    "Documentation login:", "Boot progress > ",
+])
 def test_real_reader_cold_flow_with_boot_and_reboot_banners(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_sleep(monkeypatch)
+        monkeypatch: pytest.MonkeyPatch, banner_fragment: str) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    clock = SimpleNamespace(now=100.0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now,
+                                sleep=sleeps.append)
+    for module in (telnet_console, ecv_register, mac_assign):
+        monkeypatch.setattr(module, "time", fake_time)
+    monkeypatch.setattr(telnet_console, "_PROMPT_QUIET_WINDOW_S",
+                        PRODUCTION_PROMPT_QUIET_WINDOW_S)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 2.0)
     node = "silverpeak-0b18dc"
     script = set_sessions(node, before="unassigned", after="assigned")[0]
-    script[0] = BOOT_EULA_BANNER + "Documentation login:"
+    script[0] = BOOT_EULA_BANNER + banner_fragment
     script[script.index(reboot_banner(node)) + 1] = (
         "\r\n" + BOOT_EULA_BANNER
         + f"Documentation login: unavailable\r\n{node} login: ")
     continuation = f" unavailable\r\n{node} login: "
-    chunks: list[str | None] = [script[0], continuation, None]
+    chunks: list[str | None] = [script[0], None, continuation, None]
     for text in script[1:-1]:
         chunks.extend(["\r\n" + text, None])
     chunks.append("\r\n" + script[-1])
 
     class CheckedSocket(TranscriptSocket):
+        stalled = False
+
         def recv(self, size: int) -> bytes:
             if self.chunks and self.chunks[0] == continuation.encode():
                 assert b"admin\r\n" not in self.sent
+                assert b"enable\r\n" not in self.sent
+            if not self.chunks or self.chunks[0] is None:
+                assert self.chunks, "unexpected extra console read"
+                self.chunks.pop(0)
+                delay = self.timeout if self.stalled else 0.7
+                clock.now += delay
+                self.stalled = True
+                raise TimeoutError("banner continuation outlived quiet window")
             return super().recv(size)
 
     wire = CheckedSocket(chunks)
@@ -1121,6 +1151,9 @@ def test_real_reader_cold_flow_with_boot_and_reboot_banners(
 
     assert detail["assigned"] and detail["rebooted"] and detail["verified"]
     assert detail["macs"] == dict(zip(TARGETS, POOL))
+    assert wire.stalled
+    assert 0.7 > PRODUCTION_PROMPT_QUIET_WINDOW_S
+    assert clock.now >= 100.7
     commands = [data.decode().strip() for data in wire.sent[1:]]
     assert commands[:6] == ["", "admin", "admin", "enable", "",
                              "show interfaces"]
@@ -1175,17 +1208,18 @@ def test_real_reader_non_cold_flow_rejects_fragmented_boot_banner(
 
 
 @pytest.mark.parametrize(("prompt", "replies", "commands"), [
-    ("node > ", ["node # "], ["enable"]),
-    ("node # ", [], []),
-    ("node(config) #", ["node # "], ["exit"]),
-    ("node(config)#", ["node # "], ["exit"]),
+    ("Spring-Taylor-ec01 > ", ["Spring-Taylor-ec01 # "], ["enable"]),
+    ("Spring-Taylor-ec01 # ", [], []),
+    ("Spring-Taylor-ec01(config) #", ["Spring-Taylor-ec01 # "], ["exit"]),
+    ("Spring-Taylor-ec01(config)#", ["Spring-Taylor-ec01 # "], ["exit"]),
 ])
 def test_console_login_classifies_only_trailing_shell_prompt(
         monkeypatch: pytest.MonkeyPatch, prompt: str,
         replies: list[str], commands: list[str]) -> None:
     patch_sleep(monkeypatch)
     session = FakeSession(replies)
-    banner = BOOT_EULA_BANNER + "Example: node(config) #\r\n" + prompt
+    banner = (BOOT_EULA_BANNER
+              + "Example: Spring-Taylor-ec01(config) #\r\n" + prompt)
 
     result, _login_evidence, shell_prompt = ecv_register._console_login(
         "host", 54005, "ec01", ready_session=session, ready_prompt=banner)
@@ -1193,7 +1227,7 @@ def test_console_login_classifies_only_trailing_shell_prompt(
     assert result is session
     assert session.sent == commands
     if commands:
-        assert shell_prompt == "node #"
+        assert shell_prompt == "Spring-Taylor-ec01 #"
     assert not session.script
 
 
@@ -1527,7 +1561,7 @@ def test_enrolled_reboot_poll_uses_login_landmark(
         def read_until(self, pattern: str, timeout: float) -> str:
             assert pattern == mac_assign.LOGIN_PROMPT
             assert timeout == mac_assign.CONSOLE_READ_TIMEOUT_S
-            return "box login:"
+            return "Spring-Taylor-ec01 login:"
 
         def close(self) -> None:
             pass
@@ -1658,9 +1692,9 @@ def test_cold_lockout_does_not_reconnect(
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
     marker = "SENSITIVE_LOCKOUT_MARKER"
-    locked = ["box login:", "Password:",
+    locked = ["Spring-Taylor-ec01 login:", "Password:",
               f"account is locked; diagnostic={marker}; "
-              "2 minute left to unlock\nbox login:"]
+              "2 minute left to unlock\nSpring-Taylor-ec01 login:"]
     console = FakeConsole({
         51701: [locked],
         51702: fast_sessions("Spring-Taylor-ec02"),
@@ -1689,8 +1723,8 @@ def test_cold_lockout_without_timer_does_not_reconnect(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    locked = ["box login:", "Password:",
-              "account is locked\nbox login:"]
+    locked = ["Spring-Taylor-ec01 login:", "Password:",
+              "account is locked\nSpring-Taylor-ec01 login:"]
     console = FakeConsole({51701: [locked]})
     install_seams(monkeypatch, console=console)
 
@@ -1720,7 +1754,8 @@ def test_cold_post_reboot_lockout_is_verify_failure(
     reboot_index = sessions[0].index(reboot_banner(node))
     sessions[0] = sessions[0][:reboot_index + 1] + [
         f"{node} login:", "Password:",
-        "account is locked; 2 minute left to unlock\nbox login:",
+        "account is locked; 2 minute left to unlock\n"
+        f"{node} login:",
     ]
     console = FakeConsole({51701: sessions})
     install_seams(monkeypatch, console=console)
@@ -1747,8 +1782,9 @@ def test_console_login_lockout_waits_by_default(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """The shared helper preserves its lockout wait-and-retry default."""
     sleeps = patch_sleep(monkeypatch)
-    locked = ["box login:", "Password:",
-              "account is locked; 2 minute left to unlock\nbox login:"]
+    locked = ["Spring-Taylor-ec01 login:", "Password:",
+              "account is locked; 2 minute left to unlock\n"
+              "Spring-Taylor-ec01 login:"]
     successful = login_script("Spring-Taylor-ec01")
     console = FakeConsole({51701: [locked, successful]})
     monkeypatch.setattr(ecv_register, "open_console", console)
@@ -2098,8 +2134,9 @@ def test_standalone_unnamed_ec_identity(
     row = ctx.identity_plan()["nodes"][0]
     assert row["id"] == "17" and row["new_name"] == "Spring-Taylor-branch"
     patch_sleep(monkeypatch)
-    sessions = set_sessions(row["new_name"], before="unassigned", after="assigned")
-    del sessions[0][len(login_script(row["new_name"])) + 3 + 3]
+    prompt_host = "silverpeak-a1acd3"
+    sessions = set_sessions(prompt_host, before="unassigned", after="assigned")
+    del sessions[0][len(login_script(prompt_host)) + 3 + 3]
     console = FakeConsole({51701: sessions})
     ssh, console = install_seams(
         monkeypatch, console=console,

@@ -157,9 +157,9 @@ def test_connect_sends_the_handshake_and_sets_a_read_timeout() -> None:
 
 
 def test_read_until_returns_the_landmark_line() -> None:
-    client, wire = connect([b"Spring-Taylor-ecv01 login: "])
+    client, wire = connect([b"Spring-Taylor-ec01 login: "])
     line = client.read_until("login:", timeout=1.0)
-    assert line == "Spring-Taylor-ecv01 login:"
+    assert line == "Spring-Taylor-ec01 login:"
     # only the handshake left the client: the filter answered nothing
     assert wire.sent == [HANDSHAKE]
 
@@ -320,7 +320,8 @@ def test_prompt_probe_continues_through_split_telnet_negotiation() -> None:
         b" unavailable\r\nnode login: ",
     ])
 
-    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+    text = read_until_terminal_prompt(client, ["login:"], 1.0,
+                                      expected_hosts=["node"])
 
     assert text == "Documentation login: unavailable\r\nnode login:"
     assert client._buf == " "
@@ -352,7 +353,8 @@ def test_prompt_probe_retries_early_timeout_before_accepting_prompt(
     wire = DelayedWire()
     client = TelnetConsole("console.local", 12345, _sock=wire)
 
-    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+    text = read_until_terminal_prompt(client, ["login:"], 1.0,
+                                      expected_hosts=["node"])
 
     assert text == "Documentation login: unavailable\r\nnode login:"
     assert client._buf == " "
@@ -387,7 +389,9 @@ def test_prompt_probe_waits_for_quiet_or_caller_deadline(
     wire = EarlyTimeoutWire()
     client = TelnetConsole("console.local", 12345, _sock=wire)
 
-    assert read_until_terminal_prompt(client, ["login:"], timeout) == "node login:"
+    assert read_until_terminal_prompt(
+        client, ["login:"], timeout,
+        expected_hosts=["node"]) == "node login:"
     assert clock.now == pytest.approx(100.0 + quiet_duration)
     assert wire.probe_timeouts[0] == pytest.approx(quiet_duration)
     assert len(wire.probe_timeouts) > 1
@@ -404,8 +408,84 @@ def test_prompt_probe_skips_completed_banner_line(chunks: list[bytes]) -> None:
 
     client, wire = connect(chunks)
 
-    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+    text = read_until_terminal_prompt(client, ["login:"], 1.0,
+                                      expected_hosts=["node"])
 
     assert text == b"".join(chunks).decode().removesuffix(" ")
+    assert client._buf == " "
+    assert not wire._chunks
+
+
+def test_prompt_probe_rejects_fragment_whose_continuation_outlives_quiet_window(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(telnet_console, "time",
+                        SimpleNamespace(monotonic=lambda: clock.now))
+
+    class StallWire(FakeWire):
+        def __init__(self) -> None:
+            super().__init__([b"Documentation login:",
+                              b" unavailable\r\nnode login: "])
+            self.stalled = False
+
+        def recv(self, size: int) -> bytes:
+            if len(self._chunks) == 1 and not self.stalled:
+                self.stalled = True
+                clock.now += 0.7
+                raise TimeoutError("stall")
+            return super().recv(size)
+
+    wire = StallWire()
+    client = TelnetConsole("console.local", 12345, _sock=wire)
+
+    text = read_until_terminal_prompt(client, ["login:"], 2.0,
+                                      expected_hosts=["node"])
+
+    assert text == "Documentation login: unavailable\r\nnode login:"
+    assert wire.stalled
+    assert clock.now >= 100.0 + 0.7
+
+
+def test_prompt_probe_ignores_wrong_host_prompt_until_expected_host() -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    client, wire = connect([b"other-host login: ", b"\r\nnode login: "])
+
+    text = read_until_terminal_prompt(client, ["login:"], 1.0,
+                                      expected_hosts=["node"])
+
+    assert text == "other-host login: \r\nnode login:"
+    assert not wire._chunks
+
+
+@pytest.mark.parametrize(("line", "expected_hosts", "appliance", "matches"), [
+    ("Other-Site-ec01 login:", ("Spring-Taylor-ec01",), "ec01", False),
+    ("Other-Site-ec01 #", ("Spring-Taylor-ec01",), "ec01", False),
+    ("Spring-Taylor-ec01 login:", ("Spring-Taylor-ec01",), "ec01", True),
+    ("Other-Site-ec01 login:", (), "ec01", True),
+])
+def test_prompt_line_matches_uses_exact_host_when_supplied(
+        line: str, expected_hosts: tuple[str, ...], appliance: str,
+        matches: bool) -> None:
+    from pipeline.stages.ecv_register import prompt_line_matches
+
+    assert prompt_line_matches(line, expected_hosts, appliance) is matches
+
+
+def test_prompt_probe_rejects_appliance_suffix_until_expected_host() -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    client, wire = connect([
+        b"Other-Site-ec01 login: ",
+        b"\r\nSpring-Taylor-ec01 login: ",
+    ])
+
+    text = read_until_terminal_prompt(
+        client, ["login:"], 1.0,
+        expected_hosts=["Spring-Taylor-ec01"], appliance="ec01")
+
+    assert text == "Other-Site-ec01 login: \r\nSpring-Taylor-ec01 login:"
     assert client._buf == " "
     assert not wire._chunks

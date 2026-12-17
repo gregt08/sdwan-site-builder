@@ -354,7 +354,7 @@ class RejectingSession:
         # the login alternation includes 'login:'; the operator prompt
         # is NOT part of a rejecting console's world
         if "login:" in patterns:
-            return "Spring-Taylor-ecv01 login:"
+            return "Spring-Taylor-ec01 login:"
         raise TimeoutError(
             f"console never showed {patterns!r} (Login incorrect, fake)")
 
@@ -365,7 +365,7 @@ class RejectingSession:
         self.closed = True
 
 
-def show_block(site: str, *, prompt: str = "Spring-Taylor-ecv01 # ") -> str:
+def show_block(site: str, *, prompt: str = "Spring-Taylor-ec01 # ") -> str:
     """A (worst-case) `show system registration` reply: echoes the
     command, prints the account key verbatim, names the site."""
     return ("show system registration\n"
@@ -616,9 +616,9 @@ def gate_outcomes(*, staged: Any = None, tree: Any = None,
 def happy_console_scripts() -> dict[int, list[str]]:
     return {
         NODE_PORTS["Spring-Taylor-ecv01"]:
-            fresh_console_script("ecv01", "SPR1-EC01"),
+            fresh_console_script("ec01", "SPR1-EC01"),
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
+            fresh_console_script("ec02", "SPR1-EC02"),
     }
 
 
@@ -769,12 +769,12 @@ def test_console_already_authenticated_never_resends_credentials(
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     scripts = {}
-    for appliance, tag in (("ecv01", "SPR1-EC01"),
-                            ("ecv02", "SPR1-EC02")):
+    for appliance, tag in (("ec01", "SPR1-EC01"),
+                            ("ec02", "SPR1-EC02")):
         node = f"Spring-Taylor-{appliance}"
         # nudge -> operator prompt -> pre-check show carries the tag
         # (STALE: no orch row) -> clear -> re-register -> verify
-        scripts[NODE_PORTS[node]] = [
+        scripts[NODE_PORTS[f"Spring-Taylor-ecv{appliance[-2:]}"]] = [
             f"{node} > ",            # adopted at operator level
             f"{node} # ",            # enable -> privileged
             show_block(tag, prompt=f"{node} # "),
@@ -1141,9 +1141,9 @@ def test_stale_console_tag_no_orch_row_clears_and_reregisters(
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
-            stale_tag_script("ecv01", "SPR1-EC01"),
+            stale_tag_script("ec01", "SPR1-EC01"),
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            stale_tag_script("ecv02", "SPR1-EC02"),
+            stale_tag_script("ec02", "SPR1-EC02"),
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
@@ -1360,9 +1360,9 @@ def test_wrong_console_tag_clears_then_resets(
     )
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]:
-            wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01"),
+            wrong_tag_script("ec01", "OLDTAG9", "SPR1-EC01"),
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            wrong_tag_script("ecv02", "OLDTAG8", "SPR1-EC02"),
+            wrong_tag_script("ec02", "OLDTAG8", "SPR1-EC02"),
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
@@ -1439,7 +1439,7 @@ class BuildTextSession:
     def read_until_any(self, patterns: list[str], timeout: float) -> str:
         self.reads += 1
         if "login:" in patterns:
-            return "Spring-Taylor-ecv01 login:"
+            return "Spring-Taylor-ec01 login:"
         raise TimeoutError(
             f"console never showed {patterns!r} within 20s "
             "(last output: \"1-dev 2026-09-27 12:22:16 x86_64\\r\\n"
@@ -1490,9 +1490,9 @@ def test_transient_no_prompt_retries_fresh_and_credentials_never_do(
     fake = FakeTransport().add(*happy_outcomes())
     console = TransientThenReadyConsole(
         {NODE_PORTS["Spring-Taylor-ecv01"]:
-         fresh_console_script("ecv01", "SPR1-EC01"),
+         fresh_console_script("ec01", "SPR1-EC01"),
          NODE_PORTS["Spring-Taylor-ecv02"]:
-         fresh_console_script("ecv02", "SPR1-EC02")},
+         fresh_console_script("ec02", "SPR1-EC02")},
         transient_ports=(NODE_PORTS["Spring-Taylor-ecv01"],))
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
@@ -1544,11 +1544,10 @@ def test_pre_write_no_prompt_retries_fresh(
         fail_after: str) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
-    port = NODE_PORTS[node]
-    script = (fresh_console_script("ecv01", "SPR1-EC01")
+    port = NODE_PORTS["Spring-Taylor-ecv01"]
+    script = (fresh_console_script("ec01", "SPR1-EC01")
               if fail_after == "configure terminal"
-              else wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01"))
+              else wrong_tag_script("ec01", "OLDTAG9", "SPR1-EC01"))
 
     class PreWriteTimeoutSession(FakeSession):
         def read_until_any(self, patterns: list[str], timeout: float) -> str:
@@ -1562,19 +1561,19 @@ def test_pre_write_no_prompt_retries_fresh(
     class PreWriteTransientConsole(FakeConsole):
         def __call__(self, host: str, port: int, *,
                      connect_timeout: float = 10.0) -> Any:
-            if port == NODE_PORTS[node] and not self.opens:
+            if port == NODE_PORTS["Spring-Taylor-ecv01"] and not self.opens:
                 self.opens.append((host, port))
                 session = PreWriteTimeoutSession(script)
                 self.sessions.append(session)
                 return session
-            if port == NODE_PORTS[node]:
+            if port == NODE_PORTS["Spring-Taylor-ecv01"]:
                 assert self.sessions[0].closed
             return super().__call__(host, port, connect_timeout=connect_timeout)
 
     console = PreWriteTransientConsole({
         port: script,
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
+            fresh_console_script("ec02", "SPR1-EC02"),
     })
 
     def sleep_after_close(seconds: float) -> None:
@@ -1607,9 +1606,9 @@ def test_configure_timeout_reconnects_in_config_mode(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str]) -> None:
     sleeps = patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
-    port = NODE_PORTS[node]
-    script = fresh_console_script("ecv01", "SPR1-EC01")
+    node = "Spring-Taylor-ec01"
+    port = NODE_PORTS["Spring-Taylor-ecv01"]
+    script = fresh_console_script("ec01", "SPR1-EC01")
 
     class ConfigureTimeoutSession(FakeSession):
         def read_until_any(self, patterns: list[str], timeout: float) -> str:
@@ -1682,12 +1681,12 @@ def test_post_write_timeout_rechecks_before_retry(
         clear: bool, stale: bool) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
-    port = NODE_PORTS[node]
+    node = "Spring-Taylor-ec01"
+    port = NODE_PORTS["Spring-Taylor-ecv01"]
     if readback == "unreadable_failure":
         monkeypatch.setattr(ecv_register, "REGISTRATION_SETTLE_BUDGET_S", 0.0)
-    script = fresh_console_script("ecv01", "SPR1-EC01")
-    first_script = (stale_tag_script("ecv01", "SPR1-EC01")
+    script = fresh_console_script("ec01", "SPR1-EC01")
+    first_script = (stale_tag_script("ec01", "SPR1-EC01")
                     if stale else script)
 
     class PostWriteTimeoutSession(FakeSession):
@@ -1713,7 +1712,7 @@ def test_post_write_timeout_rechecks_before_retry(
     if readback == "absent":
         retry_script = script
     elif readback == "different":
-        retry_script = wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01")
+        retry_script = wrong_tag_script("ec01", "OLDTAG9", "SPR1-EC01")
     else:
         retry_script = [
             *script[:4],
@@ -1742,7 +1741,7 @@ def test_post_write_timeout_rechecks_before_retry(
     console = PostWriteRetryConsole({
         port: retry_script,
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
+            fresh_console_script("ec02", "SPR1-EC02"),
     })
 
     def sleep_after_close(seconds: float) -> None:
@@ -1793,8 +1792,9 @@ def test_slow_first_boot_login_uses_longer_response_timeout(
         monkeypatch: pytest.MonkeyPatch) -> None:
     class SlowLoginSession(FakeSession):
         def __init__(self) -> None:
-            super().__init__(["node login:", "Password:", "node > ",
-                              "node # "])
+            super().__init__(["Spring-Taylor-ec01 login:", "Password:",
+                              "Spring-Taylor-ec01 > ",
+                              "Spring-Taylor-ec01 # "])
             self.reads: list[tuple[str, float]] = []
             self.settle_timeout: float | None = None
 
@@ -1817,8 +1817,8 @@ def test_slow_first_boot_login_uses_longer_response_timeout(
         "unused", 51701, "ec01")
 
     assert result is session
-    assert login_evidence == "node login:"
-    assert shell_prompt == "node #"
+    assert login_evidence == "Spring-Taylor-ec01 login:"
+    assert shell_prompt == "Spring-Taylor-ec01 #"
     assert session.sent == ["", "admin", "admin", "enable"]
     assert session.settle_timeout == ecv_register.CONSOLE_READ_TIMEOUT_S == 20.0
     assert ecv_register.LOGIN_RESPONSE_TIMEOUT_S >= 60.0
@@ -1836,8 +1836,8 @@ def test_ready_config_prompt_is_normalized(config_prompt: str) -> None:
             assert timeout == ecv_register.LOGIN_RESPONSE_TIMEOUT_S
             return super().read_until(pattern, timeout)
 
-    session = ConfigSession(["Spring-Taylor-ecv01 # "])
-    prompt = f"Spring-Taylor-ecv01 {config_prompt}"
+    session = ConfigSession(["Spring-Taylor-ec01 # "])
+    prompt = f"Spring-Taylor-ec01 {config_prompt}"
 
     result, login_evidence, shell_prompt = ecv_register._console_login(
         "unused", 51701, "ec01", ready_session=session, ready_prompt=prompt)
@@ -1845,17 +1845,17 @@ def test_ready_config_prompt_is_normalized(config_prompt: str) -> None:
     assert result is session
     assert session.sent == ["exit"]
     assert login_evidence == prompt.strip()
-    assert shell_prompt == "Spring-Taylor-ecv01 #"
+    assert shell_prompt == "Spring-Taylor-ec01 #"
 
 
 def test_live_config_prompt_consumes_privileged_suffix(
         monkeypatch: pytest.MonkeyPatch) -> None:
     session = TelnetConsole.__new__(TelnetConsole)
-    session._buf = "Spring-Taylor-ecv01 (config) # "
+    session._buf = "Spring-Taylor-ec01 (config) # "
     sent: list[str] = []
     monkeypatch.setattr(session, "send_line", sent.append)
     monkeypatch.setattr(session, "_recv_some",
-                        lambda: "exit\r\nSpring-Taylor-ecv01 # ")
+                        lambda: "exit\r\nSpring-Taylor-ec01 # ")
     monkeypatch.setattr(ecv_register, "open_console",
                         lambda host, port: session)
 
@@ -1864,8 +1864,8 @@ def test_live_config_prompt_consumes_privileged_suffix(
 
     assert result is session
     assert sent == ["", "exit"]
-    assert login_evidence == "Spring-Taylor-ecv01 (config) #"
-    assert shell_prompt == "exit\nSpring-Taylor-ecv01 #"
+    assert login_evidence == "Spring-Taylor-ec01 (config) #"
+    assert shell_prompt == "exit\nSpring-Taylor-ec01 #"
     assert session._buf == " "
 
 
@@ -1873,8 +1873,8 @@ def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
-    port = NODE_PORTS[node]
+    node = "Spring-Taylor-ec01"
+    port = NODE_PORTS["Spring-Taylor-ecv01"]
 
     class LostSessionAfterClear(FakeSession):
         def read_until_any(self, patterns: list[str], timeout: float) -> str:
@@ -1902,9 +1902,9 @@ def test_post_auth_login_prompt_after_clear_retries_and_retains_evidence(
             return session
 
     console = ClearThenRetryConsole({
-        port: fresh_console_script("ecv01", "SPR1-EC01"),
+        port: fresh_console_script("ec01", "SPR1-EC01"),
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
+            fresh_console_script("ec02", "SPR1-EC02"),
     })
 
     def sleep_after_close(seconds: float) -> None:
@@ -1959,11 +1959,11 @@ def test_clear_send_applies_then_fails_retains_evidence(
             self.opens.append((host, requested_port))
             if requested_port == port and appliance_tag is not None:
                 session = ClearSendFailureSession(
-                    stale_tag_script("ecv01", appliance_tag))
+                    stale_tag_script("ec01", appliance_tag))
             elif requested_port == port:
                 assert self.sessions[0].closed
                 session = FakeSession(
-                    fresh_console_script("ecv01", "SPR1-EC01"))
+                    fresh_console_script("ec01", "SPR1-EC01"))
             else:
                 session = FakeSession(self.scripts[requested_port])
             self.sessions.append(session)
@@ -1971,7 +1971,7 @@ def test_clear_send_applies_then_fails_retains_evidence(
 
     console = ClearSendRetryConsole({
         NODE_PORTS["Spring-Taylor-ecv02"]:
-            fresh_console_script("ecv02", "SPR1-EC02"),
+            fresh_console_script("ec02", "SPR1-EC02"),
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, FakeTransport().add(*happy_outcomes()))
@@ -2004,7 +2004,7 @@ def test_console_rejects_registration_line_fails_loudly(
     loud failure (the reply itself is never recorded verbatim)."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
+    node = "Spring-Taylor-ec01"
     script = [
         f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
         "show system registration\nNo registration configured\n"
@@ -2015,7 +2015,7 @@ def test_console_rejects_registration_line_fails_loudly(
         'Unrecognized command ""\n(config)#',
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]))
-    console = FakeConsole({NODE_PORTS[node]: script})
+    console = FakeConsole({NODE_PORTS["Spring-Taylor-ecv01"]: script})
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -2034,7 +2034,7 @@ class TimeoutMidRegistrationSession:
     anything reaches a summary, ledger, or artifact."""
 
     def __init__(self, tag: str) -> None:
-        self.node = "Spring-Taylor-ecv01"
+        self.node = "Spring-Taylor-ec01"
         self.tag = tag
         self.sent: list[str] = []
         self.closed = False
@@ -2149,10 +2149,9 @@ def test_console_failure_reports_last_step_and_attempt(
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
     monkeypatch.setattr(ecv_register, "LOGIN_ATTEMPTS", 2)
-    node = "Spring-Taylor-ecv01"
-    script = (wrong_tag_script("ecv01", "OLDTAG9", "SPR1-EC01")
+    script = (wrong_tag_script("ec01", "OLDTAG9", "SPR1-EC01")
               if step == "stale-clear"
-              else fresh_console_script("ecv01", "SPR1-EC01"))
+              else fresh_console_script("ec01", "SPR1-EC01"))
     command = {
         "precheck-show": "show system registration",
         "configure-terminal": "configure terminal",
@@ -2224,7 +2223,7 @@ def test_login_failure_reports_outer_retry_attempt(
     sessions: list[Any] = []
 
     def open_session(host: str, port: int) -> Any:
-        session = (FirstSession(fresh_console_script("ecv01", "SPR1-EC01"))
+        session = (FirstSession(fresh_console_script("ec01", "SPR1-EC01"))
                    if not sessions else RejectingSession())
         sessions.append(session)
         return session
@@ -2250,25 +2249,25 @@ def test_verify_show_settles_within_budget(
     a later probe showed the tag)."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
-    node = "Spring-Taylor-ecv01"
+    node = "Spring-Taylor-ec01"
     script = [
         f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
         "show system registration\nNo registration configured\n"
         f"{node} # ",
         "(config)#",
-        registration_echo("ecv01", "SPR1-EC01"),
+        registration_echo("ec01", "SPR1-EC01"),
         f"{node} # ",                                 # exit configure
         "Configuration saved\n" + f"{node} # ",       # write memory
         show_block("(unset)", prompt=f"{node} # "),  # settles late...
         show_block("SPR1-EC01", prompt=f"{node} # "),  # ...then lands
     ]
-    node2 = "Spring-Taylor-ecv02"
+    node2 = "Spring-Taylor-ec02"
     script2 = [
         f"{node2} login:", "Password:", f"{node2} > ", f"{node2} # ",
         show_block("SPR1-EC02", prompt=f"{node2} # "),  # stale tag
         "(config)#",
         "no system registration\n(config)#",
-        registration_echo("ecv02", "SPR1-EC02"),
+        registration_echo("ec02", "SPR1-EC02"),
         f"{node2} # ",
         "Configuration saved\n" + f"{node2} # ",
         show_block("SPR1-EC02", prompt=f"{node2} # "),
@@ -2278,8 +2277,8 @@ def test_verify_show_settles_within_budget(
                                ok(DISCOVERED_ROWS),  # poll — discovered
                                ok([]),               # poll — approved
                                *gate_outcomes())     # convergence gate
-    console = FakeConsole({NODE_PORTS[node]: script,
-                           NODE_PORTS[node2]: script2})
+    console = FakeConsole({NODE_PORTS["Spring-Taylor-ecv01"]: script,
+                           NODE_PORTS["Spring-Taylor-ecv02"]: script2})
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -2304,19 +2303,19 @@ def test_verify_show_without_tag_fails_loudly(
     # expire the settle budget at once: one unset show, then refuse
     monkeypatch.setattr(ecv_register, "REGISTRATION_SETTLE_BUDGET_S",
                         0.0)
-    node = "Spring-Taylor-ecv01"
+    node = "Spring-Taylor-ec01"
     script = [
         f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
         "show system registration\nNo registration configured\n"
         f"{node} # ",
         "(config)#",
-        registration_echo("ecv01", "SPR1-EC01"),
+        registration_echo("ec01", "SPR1-EC01"),
         f"{node} # ",                                  # exit configure
         "Configuration saved\n" + f"{node} # ",       # write memory
         show_block("(unset)", prompt=f"{node} # "),   # tag did not stick
     ]
     fake = FakeTransport().add(ok(portal_config()), ok([]))
-    console = FakeConsole({NODE_PORTS[node]: script})
+    console = FakeConsole({NODE_PORTS["Spring-Taylor-ecv01"]: script})
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path, fake)
     result = ecv_register.run(make_ctx(), io)
@@ -2549,7 +2548,7 @@ def test_registration_state_readings() -> None:
     # console tag is re-registered, `no system registration` first
     assert (registered, matches, observed) == (True, True, "SPR1-EC01")
     fresh = ("show system registration\nNo registration configured\n"
-             "Spring-Taylor-ecv01#")
+             "Spring-Taylor-ec01#")
     registered, matches, observed = \
         ecv_register._registration_state(fresh, "SPR1-EC01")
     assert (registered, matches, observed) == (False, False, None)
@@ -2828,9 +2827,9 @@ def test_silent_midboot_console_settles_then_adopts(
     console = SilentThenReadyConsole(
         silent_opens=3,
         scripts={NODE_PORTS["Spring-Taylor-ecv01"]:
-                 fresh_console_script("ecv01", "SPR1-EC01"),
+                 fresh_console_script("ec01", "SPR1-EC01"),
                  NODE_PORTS["Spring-Taylor-ecv02"]:
-                 fresh_console_script("ecv02", "SPR1-EC02")},
+                 fresh_console_script("ec02", "SPR1-EC02")},
         ports={n: NODE_PORTS[n] for n in
                ("Spring-Taylor-ecv01", "Spring-Taylor-ecv02")})
     monkeypatch.setattr(ecv_register, "open_console", console)

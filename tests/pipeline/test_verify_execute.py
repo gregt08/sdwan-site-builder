@@ -1182,7 +1182,7 @@ def fake_eve_start_world(monkeypatch: pytest.MonkeyPatch) -> None:
 
         def read_until_any(self, patterns: list[str],
                            timeout: float) -> str:
-            return "Spring-Taylor-ecv01 login:"
+            return "silverpeak-a1acd3 login:"
 
         def send_line(self, text: str) -> None:   # the console nudge
             pass

@@ -207,6 +207,13 @@ class TelnetConsole:
             self._sock.settimeout(1.0)
 
     def _prompt_line_complete(self, deadline: float) -> bool:
+        """Confirm an identity-matched prompt line has finished.
+
+        Called only after the caller's predicate accepted the trailing
+        line's host identity; quiet silence alone never proves a prompt.
+        A genuine prompt has no trailing newline, so a quiet window
+        with nothing further buffered confirms completion.
+        """
         quiet_deadline = min(deadline, time.monotonic() + _PROMPT_QUIET_WINDOW_S)
         while True:
             line, separator, _rest = self._buf.partition("\n")

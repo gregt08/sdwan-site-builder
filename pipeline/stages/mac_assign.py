@@ -620,7 +620,8 @@ def _drain_prompt(session: Any, appliance: Appliance, port: int,
     _read(session, appliance, port, phase)
 
 
-def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
+def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance,
+                          expected_hosts: tuple[str, ...] = ()
                           ) -> tuple[Any, str]:
     """Return a console session once a login or shell prompt is visible.
 
@@ -642,7 +643,8 @@ def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
             if remaining <= 0:
                 raise TimeoutError("boot budget expired")
             text = read_until_terminal_prompt(
-                session, prompts, min(BOOT_POLL_READ_TIMEOUT_S, remaining))
+                session, prompts, min(BOOT_POLL_READ_TIMEOUT_S, remaining),
+                expected_hosts=expected_hosts, appliance=str(appliance))
             return session, text
         except (TimeoutError, OSError) as exc:
             tail = _console_tail(exc)
@@ -710,7 +712,8 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             return raw
 
 
-def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
+def _wait_for_login(host: str, port: int, appliance: Appliance,
+                    expected_hosts: tuple[str, ...] = ()) -> None:
     """Poll fresh console sessions until the reboot reaches ``login:``."""
     deadline = time.monotonic() + REBOOT_WAIT_BUDGET_S
     last = "login prompt not seen"
@@ -720,7 +723,8 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
             session = ecv_register.open_console(host, port)
             session.send_line("")
             first = read_until_terminal_prompt(
-                session, [LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S)
+                session, [LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S,
+                expected_hosts=expected_hosts, appliance=str(appliance))
             if LOGIN_PROMPT in first:
                 return
             last = "login prompt not seen"
@@ -784,6 +788,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                      else _targets(ctx, appliance)))
     phase = "set"
     session = None
+    hosts = ecv_register.expected_prompt_hosts(ctx, appliance)
     try:
         if cold:
             try:
@@ -792,17 +797,19 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 session = ecv_register.open_console(host, port)
                 session.send_line("")
                 ready = read_until_terminal_prompt(session,
-                    [*READ_PROMPTS, LOGIN_PROMPT], BOOT_WAIT_BUDGET_S)
+                    [*READ_PROMPTS, LOGIN_PROMPT], BOOT_WAIT_BUDGET_S,
+                    expected_hosts=hosts, appliance=str(appliance))
             except (TimeoutError, OSError) as exc:
                 raise _phase_failure(exc, appliance, port, "boot") from exc
         else:
-            session, ready = _wait_for_boot_prompt(host, port, appliance)
+            session, ready = _wait_for_boot_prompt(
+                host, port, appliance, hosts)
         try:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance, ready_session=session,
                 ready_prompt=ready,
                 before_open=listener_check if cold else None,
-                stop_on_lockout=cold)
+                stop_on_lockout=cold, expected_hosts=hosts)
         except Exception as exc:
             if isinstance(exc, ValueError) and str(exc).startswith(
                     "mac_assign listener phase failed "):
@@ -904,7 +911,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _send(session, "", appliance, port, phase)
             try:
                 login_ready = read_until_terminal_prompt(
-                    session, [LOGIN_PROMPT], REBOOT_WAIT_BUDGET_S)
+                    session, [LOGIN_PROMPT], REBOOT_WAIT_BUDGET_S,
+                    expected_hosts=hosts, appliance=str(appliance))
             except (TimeoutError, OSError) as exc:
                 raise _phase_failure(exc, appliance, port, phase) from exc
             if listener_check is not None:
@@ -912,7 +920,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         else:
             _close(session)
             session = None
-            _wait_for_login(host, port, appliance)
+            _wait_for_login(host, port, appliance, hosts)
 
         # ---- readback: re-login -> show interfaces -> verify --------
         # [ec01 proof] the verify NEVER re-derives the pool: once a
@@ -926,10 +934,10 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance, ready_session=session,
                 ready_prompt=login_ready, before_open=listener_check,
-                stop_on_lockout=True)
+                stop_on_lockout=True, expected_hosts=hosts)
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
-                host, port, appliance)
+                host, port, appliance, expected_hosts=hosts)
             phase = "verify"
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
