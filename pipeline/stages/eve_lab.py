@@ -547,17 +547,25 @@ def _runtime_root(cwd: str) -> str | None:
     return f"/opt/unetlab/tmp/2/{match.group(1)}" if match else None
 
 
+def _expected_runtime_root(lab_uuid: str | None) -> str | None:
+    if not isinstance(lab_uuid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", lab_uuid):
+        return None
+    return f"/opt/unetlab/tmp/2/{lab_uuid}"
+
+
 def _is_qemu(row: dict[str, Any]) -> bool:
     executable = os.path.basename(row["argv"][0]) if row["argv"] else ""
     return executable == "qemu" or executable.startswith("qemu-system")
 
 
-def _select_site_processes(proc_rows: list[dict[str, Any]], code: str,
-                           name: str, checker_pid: int, *,
-                           owned_roots: set[str] | None = None,
+def _select_site_processes(proc_rows: list[dict[str, Any]], lab_uuid: str | None,
+                           node_names: set[str], checker_pid: int, *,
                            previous: set[tuple[int, int]] | None = None
                            ) -> list[dict[str, Any]]:
     """Select wrappers and QEMU processes backed by EVE ownership evidence."""
+    expected_root = _expected_runtime_root(lab_uuid)
+    if expected_root is None:
+        return []
     by_pid = {row["pid"]: row for row in proc_rows}
     excluded: set[int] = {1}
     pid = checker_pid
@@ -567,21 +575,17 @@ def _select_site_processes(proc_rows: list[dict[str, Any]], code: str,
         if row is None:
             break
         pid = row["ppid"]
-    prefixes = tuple(stem.lower() + "-" for stem in (code, name) if stem)
+    names = {name.casefold() for name in node_names if name}
     wrappers: set[int] = set()
-    roots = set(owned_roots or ())
     for row in proc_rows:
         argv = row["argv"]
-        root = _runtime_root(row["cwd"])
-        if row["pid"] in excluded or not root:
+        if row["pid"] in excluded or _runtime_root(row["cwd"]) != expected_root:
             continue
         if not any(os.path.basename(arg) == "qemu_wrapper" for arg in argv[:2]):
             continue
-        if any(arg == "-t" and any(argv[i + 1].lower().startswith(prefix)
-               and len(argv[i + 1]) > len(prefix) for prefix in prefixes)
+        if any(arg == "-t" and argv[i + 1].casefold() in names
                for i, arg in enumerate(argv[:-1])):
             wrappers.add(row["pid"])
-            roots.add(root)
     selected = set(wrappers)
     for row in proc_rows:
         if row["pid"] in excluded or not _is_qemu(row):
@@ -591,7 +595,7 @@ def _select_site_processes(proc_rows: list[dict[str, Any]], code: str,
         while parent in by_pid and parent not in seen and parent not in wrappers:
             seen.add(parent)
             parent = by_pid[parent]["ppid"]
-        if (parent in wrappers or _runtime_root(row["cwd"]) in roots or
+        if (parent in wrappers or _runtime_root(row["cwd"]) == expected_root or
                 (row["pid"], row.get("starttime")) in (previous or set())):
             selected.add(row["pid"])
     return [row for row in proc_rows if row["pid"] in selected]
@@ -628,14 +632,13 @@ def _parse_process_probe(out: str) -> tuple[list[dict[str, Any]], int]:
         ) from exc
 
 
-def _probe_site_processes(ctx: Any, exec_fn: Any, *,
-                          owned_roots: set[str] | None = None,
+def _probe_site_processes(lab_uuid: str, node_names: set[str], exec_fn: Any, *,
                           previous: set[tuple[int, int]] | None = None
                           ) -> list[dict[str, Any]]:
     _, out = exec_fn(_PROC_PROBE_COMMAND, timeout=60)
     rows, checker = _parse_process_probe(out)
-    return _select_site_processes(rows, ctx.code, ctx.name, checker,
-                                  owned_roots=owned_roots, previous=previous)
+    return _select_site_processes(rows, lab_uuid, node_names, checker,
+                                  previous=previous)
 
 
 _SHA_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s", re.MULTILINE)
@@ -652,7 +655,7 @@ def _sha256_from(out: str) -> str:
     return match.group(1).lower()
 
 
-def _reap_orphan_nodes(ctx: Any, exec_fn: Any,
+def _reap_orphan_nodes(ctx: Any, exec_fn: Any, lab_uuid: str, node_names: set[str],
                        selected: list[dict[str, Any]]) -> dict[str, Any]:
     """Kill EVE node processes left behind by a DELETED lab file.
 
@@ -666,8 +669,6 @@ def _reap_orphan_nodes(ctx: Any, exec_fn: Any,
     children whose wrapper has exited.
     """
     pids = [row["pid"] for row in selected]
-    roots = {_runtime_root(row["cwd"]) for row in selected if not _is_qemu(row)}
-    roots.discard(None)
     previous = {(row["pid"], row["starttime"]) for row in selected if _is_qemu(row)}
     for signal, delay in (("TERM", 6), ("KILL", 2)):
         if not selected:
@@ -675,10 +676,8 @@ def _reap_orphan_nodes(ctx: Any, exec_fn: Any,
         targets = " ".join(str(row["pid"]) for row in selected)
         exec_fn(f"kill -{signal} {targets} 2>/dev/null || true; sleep {delay}",
                 timeout=60)
-        selected = _probe_site_processes(ctx, exec_fn, owned_roots=roots,
+        selected = _probe_site_processes(lab_uuid, node_names, exec_fn,
                                          previous=previous)
-        roots.update(root for row in selected if not _is_qemu(row)
-                     if (root := _runtime_root(row["cwd"])))
         previous.update((row["pid"], row["starttime"])
                         for row in selected if _is_qemu(row))
     remaining = len(selected)
@@ -709,14 +708,15 @@ import contextlib, fcntl, hashlib, io, json, os, re, shutil, sys, tempfile, xml.
 lock_path, temp_path, destination, expected_id, expected_sha, backup_path, code, name = sys.argv[1:]
 """ + f"_RUNTIME_CWD_RE = re.compile({_RUNTIME_CWD_RE.pattern!r})\n" + "\n".join(
     inspect.getsource(func) for func in (
-        _runtime_root, _is_qemu, _select_site_processes, _parse_process_probe)
+        _runtime_root, _expected_runtime_root, _is_qemu, _select_site_processes,
+        _parse_process_probe)
 ) + f"""
-def running_site_processes():
+def running_site_processes(node_names):
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         exec({_PROC_PROBE_SCRIPT!r})
     rows, checker = _parse_process_probe(output.getvalue())
-    return _select_site_processes(rows, code, name, checker)
+    return _select_site_processes(rows, expected_id, node_names, checker)
 """ + """\
 def lab_id(path):
     root = ET.parse(path).getroot()
@@ -735,7 +735,12 @@ with open(lock_path, "a") as lock:
     installed = False
     installed_identity = None
     try:
-        if running_site_processes():
+        lab = ET.parse(temp_path).getroot()
+        if (_expected_runtime_root(expected_id) is None or lab.tag != "lab"
+                or lab.get("id") != expected_id):
+            raise ValueError("uploaded lab UUID does not match a valid expected UUID")
+        node_names = {node.get("name") for node in lab.iter("node") if node.get("name")}
+        if running_site_processes(node_names):
             raise ValueError("running lab detected; refusing to replace destination")
         if os.path.exists(destination):
             if lab_id(destination) != expected_id:
@@ -836,9 +841,11 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
     if len((ctx.lab_filename + longest_suffix).encode("utf-8")) > 255:
         digest = hashlib.sha256(ctx.lab_filename.encode("utf-8")).hexdigest()
         aux_base = f"{LABS_DIR}/.eve-lab-{digest}.unl"
-    local_id = parse_lab(local_lab).get("id")
-    if not local_id:
-        raise ValueError("generated lab has no id; refusing to upload")
+    local_root = parse_lab(local_lab)
+    local_id = local_root.get("id")
+    if _expected_runtime_root(local_id) is None:
+        raise ValueError("generated lab has an invalid or missing id; refusing to upload")
+    node_names = {node.get("name") for node in local_root.iter("node") if node.get("name")}
 
     try:
         client = ssh_connect(host, user, key_path)
@@ -882,7 +889,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
 
     try:
         # Read-only ownership check before any writes.
-        processes = _probe_site_processes(ctx, _exec)
+        processes = _probe_site_processes(local_id, node_names, _exec)
         running = len(processes)
         orphans: dict[str, Any] | None = None
         foreign_legacy = False
@@ -947,7 +954,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
                     "reap processes whose ownership cannot be established")
             # Orphaned node processes of a deleted lab hold its taps and
             # console ports (ALP1 2026-12-12) — reap, then upload normally.
-            orphans = _reap_orphan_nodes(ctx, _exec, processes)
+            orphans = _reap_orphan_nodes(ctx, _exec, local_id, node_names, processes)
 
         # Upload to a unique tmp name, then transact under the shared lock.
         backup_path = f"{aux_base}.bak-{stamp}"

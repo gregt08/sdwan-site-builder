@@ -499,18 +499,20 @@ class FakeEve:
                  local_lab: Path | None = None,
                  extra_processes: list[dict[str, Any]] | None = None,
                  transaction_result: dict[str, Any] | None = None,
-                 fail: dict[str, tuple[int, str, str]] | None = None) -> None:
+                 fail: dict[str, tuple[int, str, str]] | None = None,
+                 ctx: BuildContext | None = None) -> None:
+        plan = (ctx or make_ctx()).identity_plan()
         self.processes = [
             {"pid": 900000 + i, "ppid": 1, "starttime": 100 + i,
-             "cwd": "/opt/unetlab/tmp/2/lab-uuid",
-             "argv": ["qemu_wrapper", "-t", f"Spring-Taylor-ecv{i}"],
+             "cwd": f'/opt/unetlab/tmp/2/{plan["lab_uuid"]}',
+             "argv": ["qemu_wrapper", "-t", plan["nodes"][i]["new_name"]],
              "name": "qemu_wrapper"}
             for i in range(running)
         ] + (extra_processes or [])
         self.exists = exists
         self.published = False
         self.reap_ok = reap_ok
-        self.remote_id = remote_id or make_ctx().identity_plan()["lab_uuid"]
+        self.remote_id = remote_id or plan["lab_uuid"]
         self.sha = sha
         self.local_lab = local_lab
         self.fail = fail or {}
@@ -679,8 +681,8 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
 
 
 @pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("owned", [False, True])
-def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, existing, owned):
+@pytest.mark.parametrize("process_kind", ["unrelated", "owned", "prefix", "foreign_root"])
+def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, existing, process_kind):
     import shutil
     import sys
     import time
@@ -689,7 +691,8 @@ def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, e
     labs = tmp_path / "labs"
     labs.mkdir()
     runtime_base = tmp_path / "runtime"
-    runtime = runtime_base / "lab-uuid"
+    plan = make_ctx().identity_plan()
+    runtime = runtime_base / (plan["lab_uuid"] if process_kind != "foreign_root" else "foreign")
     runtime.mkdir(parents=True)
     monkeypatch.setattr(eve_lab, "LABS_DIR", str(labs))
     script = eve_lab._PUBLISH_SCRIPT.replace("/opt/unetlab/tmp/2", str(runtime_base))
@@ -713,10 +716,11 @@ def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, e
             nonlocal helper
             super().sftp_put(local_path, remote_tmp)
             shutil.copyfile(local_path, remote_tmp)
+            node_name = plan["nodes"][0]["new_name"]
             helper = subprocess.Popen(
-                ["qemu_wrapper" if owned else "unrelated", "-c",
+                ["unrelated" if process_kind == "unrelated" else "qemu_wrapper", "-c",
                  f"open({str(marker)!r}, 'w').close(); import time; time.sleep(60)",
-                 "-t", "Spring-Taylor-ecv01"],
+                 "-t", node_name + "-foreign" if process_kind == "prefix" else node_name],
                 executable=sys.executable, cwd=runtime)
             deadline = time.monotonic() + 5
             while not marker.exists() and helper.poll() is None and time.monotonic() < deadline:
@@ -729,10 +733,11 @@ def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, e
         result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
         assert fake.execs[0][0] == eve_lab._PROC_PROBE_COMMAND
         rows, checker = eve_lab._parse_process_probe(fake.execs[0][2])
-        assert not eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", checker)
+        assert not eve_lab._select_site_processes(
+            rows, plan["lab_uuid"], {node["new_name"] for node in plan["nodes"]}, checker)
         assert len(fake.puts) == 1
         assert not Path(fake.puts[0][1]).exists()
-        if owned:
+        if process_kind == "owned":
             assert not result.ok
             assert "running lab" in result.summary and "refusing to replace" in result.summary
             if existing:
@@ -770,6 +775,19 @@ def test_locked_publish_probe_failure_leaves_files_untouched(tmp_path, monkeypat
     assert not response["recovery_needed"]
     assert destination.read_text() == '<lab id="owned"/>'
     assert not upload.exists() and not backup.exists()
+
+
+def test_locked_publish_rejects_invalid_expected_id_and_cleans_temp(tmp_path, monkeypatch):
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    destination, upload, backup = (tmp_path / name for name in ("lab", "upload", "backup"))
+    upload.write_text('<lab id="../foreign"/>')
+    command = eve_lab._publish_command(
+        str(upload), str(destination), "../foreign",
+        hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup))
+    result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+    response = json.loads(result.stdout)
+    assert not response["ok"] and "valid expected UUID" in response["error"]
+    assert not upload.exists() and not destination.exists() and not backup.exists()
 
 
 def test_locked_publish_reports_temp_cleanup_failure(tmp_path, monkeypatch):
@@ -823,7 +841,7 @@ rows = []""")
     result = subprocess.run(["python3", "-c", probe], text=True, capture_output=True, check=True)
     rows, checker = eve_lab._parse_process_probe(result.stdout)
     assert {row["pid"] for row in rows} == {999, 102}
-    assert not eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", checker)
+    assert not eve_lab._select_site_processes(rows, "owned", {"SPR1-ecv01"}, checker)
 
     monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
     script = eve_lab._PUBLISH_SCRIPT.replace(
@@ -1787,9 +1805,34 @@ def test_select_site_processes_requires_structural_ownership() -> None:
                  "-t", "SPR1-ecv01"),
         _process(22, 1, root, "qemu_wrapper", "-t", "SPR1-ecv02"),
         _process(23, 22, root, "python3"),
+        _process(24, 1, "/opt/unetlab/tmp/2/foreign", "qemu_wrapper",
+                 "-t", "West-East-ec01"),
+        _process(25, 24, "/opt/unetlab/tmp/2/foreign/1", "qemu-system-x86_64"),
+        _process(26, 1, "/opt/unetlab/tmp/2/foreign", "qemu_wrapper",
+                 "-t", "Spring-Taylor-ecv01"),
+        _process(27, 1, root, "qemu_wrapper", "-t", "West-East-ec01"),
+        _process(28, 15, "/elsewhere", "qemu"),
+        _process(29, 1, root, "sleep", "qemu-system-x86_64"),
     ]
-    selected = eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", 23)
-    assert [row["pid"] for row in selected] == [15, 16, 17]
+    names = {"Spring-Taylor-ecv01", "West-ec01", "SPR1-ecv02"}
+    selected = eve_lab._select_site_processes(rows, "lab-uuid", names, 23)
+    assert [row["pid"] for row in selected] == [15, 16, 17, 28]
+
+
+@pytest.mark.parametrize("lab_uuid", [None, "", ".", "..", "lab/other", "lab (deleted)"])
+def test_select_site_processes_rejects_invalid_lab_uuid(lab_uuid) -> None:
+    rows = [_process(10, 1, "/opt/unetlab/tmp/2/lab", "qemu")]
+    assert not eve_lab._select_site_processes(rows, lab_uuid, {"West-ec01"}, 999,
+                                              previous={(10, 10)})
+
+
+def test_select_site_processes_previous_requires_same_starttime() -> None:
+    rows = [_process(10, 1, "/elsewhere", "qemu"),
+            _process(11, 1, "/elsewhere", "qemu-system-x86_64"),
+            _process(12, 1, "/elsewhere", "sleep")]
+    selected = eve_lab._select_site_processes(
+        rows, "lab-uuid", set(), 999, previous={(10, 10), (11, 99), (12, 12)})
+    assert [row["pid"] for row in selected] == [10]
 
 
 def test_unrelated_site_named_process_does_not_prevent_upload_or_get_killed(
@@ -1800,6 +1843,61 @@ def test_unrelated_site_named_process_does_not_prevent_upload_or_get_killed(
     fake = FakeEve(exists=False, extra_processes=[unrelated])
     monkeypatch.setattr(eve_lab, "ssh_connect", fake)
     result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert len(fake.puts) == 1
+    assert not any(cmd.startswith("kill ") for cmd, _, _ in fake.execs)
+
+
+def test_wrapperless_qemu_in_expected_root_is_reaped(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    ctx = make_ctx()
+    root = f'/opt/unetlab/tmp/2/{ctx.identity_plan()["lab_uuid"]}'
+    qemu = _process(12345, 1, root + "/1", "/usr/bin/qemu-system-x86_64")
+    fake = FakeEve(exists=False, extra_processes=[qemu], ctx=ctx)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
+    assert result.ok, result.summary
+    assert execute_detail(tmp_path)["orphan_nodes_reaped"]["pids"] == [12345]
+    assert any(cmd.startswith("kill -TERM 12345 ") for cmd, _, _ in fake.execs)
+
+
+def test_preflight_uses_node_names_from_local_lab(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    ctx, _ = _render_generation(tmp_path / "out")
+    local_lab = tmp_path / "out" / ctx.lab_filename
+    tree = ElementTree(parse_lab(local_lab))
+    node = next(tree.getroot().iter("node"))
+    node.set("name", "custom-node-name")
+    write_lab(tree, local_lab)
+    root = f'/opt/unetlab/tmp/2/{ctx.identity_plan()["lab_uuid"]}'
+    wrapper = _process(12345, 1, root, "qemu_wrapper", "-t", "custom-node-name")
+    fake = FakeEve(exists=False, extra_processes=[wrapper], ctx=ctx)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+
+    detail = eve_lab._execute(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"), local_lab)
+
+    assert detail["orphan_nodes_reaped"]["pids"] == [12345]
+    assert any(cmd.startswith("kill -TERM 12345 ") for cmd, _, _ in fake.execs)
+
+
+def test_overlapping_site_in_foreign_root_is_not_reaped(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    manifest = spring_manifest()
+    manifest["site"].update(code="WEST", name="West")
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    foreign_root = "/opt/unetlab/tmp/2/foreign-lab"
+    wrapper = _process(12345, 1, foreign_root, "qemu_wrapper", "-t", "West-East-ec01")
+    qemu = _process(12346, 12345, foreign_root + "/1", "qemu")
+    fake = FakeEve(exists=False, extra_processes=[wrapper, qemu], ctx=ctx)
+    monkeypatch.setattr(eve_lab, "ssh_connect", fake)
+
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+
     assert result.ok, result.summary
     assert len(fake.puts) == 1
     assert not any(cmd.startswith("kill ") for cmd, _, _ in fake.execs)
@@ -1819,7 +1917,8 @@ def test_reap_tracks_qemu_after_wrapper_exits() -> None:
             return 0, json.dumps({"checker_pid": 999, "rows": rows})
         return 0, ""
 
-    detail = eve_lab._reap_orphan_nodes(make_ctx(), execute, [wrapper, qemu])
+    detail = eve_lab._reap_orphan_nodes(
+        make_ctx(), execute, "lab-uuid", {"SPR1-ecv01"}, [wrapper, qemu])
     assert detail == {"pids": [101, 102], "count": 2, "remaining": 0}
     assert calls[2] == "kill -KILL 102 2>/dev/null || true; sleep 2"
 
@@ -1834,7 +1933,8 @@ def test_reap_refuses_malformed_survivor_probe() -> None:
         return 0, "garbage" if command == eve_lab._PROC_PROBE_COMMAND else ""
 
     with pytest.raises(ValueError, match="unrecognized running-check.*refusing to write"):
-        eve_lab._reap_orphan_nodes(make_ctx(), execute, [wrapper])
+        eve_lab._reap_orphan_nodes(
+            make_ctx(), execute, "lab-uuid", {"SPR1-ecv01"}, [wrapper])
     assert calls == ["kill -TERM 101 2>/dev/null || true; sleep 6",
                      eve_lab._PROC_PROBE_COMMAND]
 
