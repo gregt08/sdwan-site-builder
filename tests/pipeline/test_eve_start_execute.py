@@ -139,8 +139,13 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("site_name,filename", [
+    ("Spring-Taylor", "Spring-Taylor.unl"),
+    ("Spring Taylor é", "Spring%20Taylor%20%C3%A9.unl"),
+])
 def test_live_lab_node_map_authenticates_and_logs_out(
-        monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+        monkeypatch: pytest.MonkeyPatch, nested: bool,
+        site_name: str, filename: str) -> None:
     for key, value in EVE_ENV.items():
         monkeypatch.setenv(key, value)
     calls: list[tuple[str, str, dict[str, str] | None]] = []
@@ -157,11 +162,13 @@ def test_live_lab_node_map_authenticates_and_logs_out(
         return 200, {}, (), {}
 
     monkeypatch.setattr(eve_start, "api_call", api)
-    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    manifest = spring_manifest()
+    manifest["site"]["name"] = site_name
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
     assert eve_start.live_lab_node_map(ctx) == nodes
     assert [(method, path) for method, path, _ in calls] == [
         ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", f"/api/labs/Lab/{filename}/nodes"),
         ("GET", "/api/auth/logout"),
     ]
     assert calls[1][2] == calls[2][2] == COOKIE_FIXTURES
@@ -433,25 +440,29 @@ def no_secrets_anywhere(*texts: str) -> None:
 
 
 # ------------------------------------------------------------ happy path
-def test_spaced_site_uses_encoded_runtime_api_paths(tmp_path, monkeypatch):
+@pytest.mark.parametrize("site_name,filename", [
+    ("Spring Taylor", "Spring%20Taylor.unl"),
+    ("Spring Taylor é", "Spring%20Taylor%20%C3%A9.unl"),
+])
+def test_spaced_site_uses_encoded_runtime_api_paths(tmp_path, monkeypatch, site_name, filename):
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    monkeypatch.setitem(globals(), "LAB_API_PATH", "/api/labs/Lab/Spring%20Taylor.unl")
+    monkeypatch.setitem(globals(), "LAB_API_PATH", f"/api/labs/Lab/{filename}")
     manifest = spring_manifest()
-    manifest["site"]["name"] = "Spring Taylor"
+    manifest["site"]["name"] = site_name
     ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
     nodes = lab_nodes()
     for node in nodes.values():
-        node["name"] = node["name"].replace("Spring-Taylor", "Spring Taylor")
-    ports = {name.replace("Spring-Taylor", "Spring Taylor"): port
+        node["name"] = node["name"].replace("Spring-Taylor", site_name)
+    ports = {name.replace("Spring-Taylor", site_name): port
              for name, port in NODE_PORTS.items()}
     api, _, _ = install_seams(monkeypatch, api=FakeApi(nodes=nodes),
                               ssh=FakeSsh(ports=ports))
     result = eve_start.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
     assert result.ok, result.summary
     paths = [path for _, path, _, _ in api.calls]
-    assert "/api/labs/Lab/Spring%20Taylor.unl/nodes" in paths
-    assert "/api/labs/Lab/Spring%20Taylor.unl/nodes/1/start" in paths
+    assert f"/api/labs/Lab/{filename}/nodes" in paths
+    assert f"/api/labs/Lab/{filename}/nodes/1/start" in paths
 
 
 def test_execute_happy_path_exact_sequence(

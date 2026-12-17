@@ -561,10 +561,10 @@ class _FakeSession:
             if result is None:
                 if eve.sha is not None and eve.sha != digest:
                     result = {"ok": False, "rolled_back": True,
-                              "error": f"sha256 readback MISMATCH for {args[-4]}: {digest} {eve.sha}"}
+                              "error": f"sha256 readback MISMATCH for {args[-6]}: {digest} {eve.sha}"}
                 else:
                     result = {"ok": True, "sha256": digest,
-                              "backup": ({"performed": True, "path": args[-1]}
+                              "backup": ({"performed": True, "path": args[-3]}
                                          if eve.exists else {"performed": False})}
             eve.published = result["ok"] or result.get("recovery_needed", False)
             return 0, json.dumps(result), ""
@@ -653,7 +653,7 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
     commands = [
         shlex.split(eve_lab._publish_command(
             str(path), str(destination), lab_id,
-            hashlib.sha256(path.read_bytes()).hexdigest(), str(path) + ".bak"))
+            hashlib.sha256(path.read_bytes()).hexdigest(), str(path) + ".bak", "WEST", "West"))
         for path, lab_id in ((first, "first"), (second, "second"))
     ]
     with (tmp_path / ".site-builder-upload.lock").open("a") as lock:
@@ -675,6 +675,99 @@ def test_locked_publish_serializes_and_refuses_competing_lab(
     assert destination.read_text() == ('<lab id="first"/>' if winner == 0
                                        else '<lab id="second"/>')
     assert (second if loser == 1 else first).exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("owned", [False, True])
+def test_locked_publish_rechecks_processes_after_upload(tmp_path, monkeypatch, existing, owned):
+    import shutil
+    import sys
+    import time
+
+    set_eve_env(monkeypatch, tmp_path)
+    labs = tmp_path / "labs"
+    labs.mkdir()
+    runtime_base = tmp_path / "runtime"
+    runtime = runtime_base / "lab-uuid"
+    runtime.mkdir(parents=True)
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(labs))
+    script = eve_lab._PUBLISH_SCRIPT.replace("/opt/unetlab/tmp/2", str(runtime_base))
+    script = script.replace('shutil.chown(destination, user="www-data", group="www-data")', "pass")
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
+    destination = labs / LAB_FILENAME
+    original = f'<lab id="{make_ctx().identity_plan()["lab_uuid"]}" name="old"/>'
+    if existing:
+        destination.write_text(original)
+    marker = tmp_path / "helper-ready"
+    helper = None
+
+    class LocalSession(_FakeSession):
+        def _answer(self, command):
+            if command.startswith("python3 -c "):
+                result = subprocess.run(shlex.split(command), text=True, capture_output=True)
+                return result.returncode, result.stdout, result.stderr
+            return super()._answer(command)
+
+        def sftp_put(self, local_path, remote_tmp):
+            nonlocal helper
+            super().sftp_put(local_path, remote_tmp)
+            shutil.copyfile(local_path, remote_tmp)
+            helper = subprocess.Popen(
+                ["qemu_wrapper" if owned else "unrelated", "-c",
+                 f"open({str(marker)!r}, 'w').close(); import time; time.sleep(60)",
+                 "-t", "Spring-Taylor-ecv01"],
+                executable=sys.executable, cwd=runtime)
+            deadline = time.monotonic() + 5
+            while not marker.exists() and helper.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert marker.exists()
+
+    fake = FakeEve(exists=existing)
+    monkeypatch.setattr(eve_lab, "ssh_connect", lambda *args: LocalSession(fake))
+    try:
+        result = eve_lab.run(make_ctx(), StageIO(dry_run=False, out_dir=tmp_path / "out"))
+        assert fake.execs[0][0] == eve_lab._PROC_PROBE_COMMAND
+        rows, checker = eve_lab._parse_process_probe(fake.execs[0][2])
+        assert not eve_lab._select_site_processes(rows, "SPR1", "Spring-Taylor", checker)
+        assert len(fake.puts) == 1
+        if owned:
+            assert not result.ok
+            assert "running lab" in result.summary and "refusing to replace" in result.summary
+            if existing:
+                assert destination.read_text() == original
+            else:
+                assert not destination.exists()
+            assert Path(fake.puts[0][1]).exists()
+            assert not list(labs.glob("*.bak-*"))
+        else:
+            assert result.ok, result.summary
+            assert destination.read_text() != original
+    finally:
+        if helper is not None:
+            helper.terminate()
+            helper.wait(timeout=5)
+
+
+@pytest.mark.parametrize("probe,error", [
+    ('raise OSError("probe unreadable")', "probe unreadable"),
+    ('print("{}")', "invalid process probe"),
+])
+def test_locked_publish_probe_failure_leaves_files_untouched(tmp_path, monkeypatch, probe, error):
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(tmp_path))
+    script = eve_lab._PUBLISH_SCRIPT.replace(
+        f"exec({eve_lab._PROC_PROBE_SCRIPT!r})", probe)
+    monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
+    destination, upload, backup = (tmp_path / name for name in ("lab", "upload", "backup"))
+    destination.write_text('<lab id="owned"/>')
+    upload.write_text('<lab id="owned" name="new"/>')
+    command = eve_lab._publish_command(
+        str(upload), str(destination), "owned", hashlib.sha256(upload.read_bytes()).hexdigest(),
+        str(backup), "SPR1", "Spring-Taylor")
+    result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+    response = json.loads(result.stdout)
+    assert not response["ok"] and error in response["error"]
+    assert destination.read_text() == '<lab id="owned"/>'
+    assert upload.exists() and not backup.exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -700,7 +793,7 @@ def test_rollback_holds_lock_until_original_state_restored(tmp_path, monkeypatch
     monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", script)
     cmd = shlex.split(eve_lab._publish_command(
         str(upload), str(destination), "owned",
-        hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup)))
+        hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup), "WEST", "West"))
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 5
@@ -744,7 +837,8 @@ def test_rollback_refuses_replaced_destination(tmp_path, monkeypatch, existing, 
     monkeypatch.setattr(eve_lab, "_PUBLISH_SCRIPT", eve_lab._PUBLISH_SCRIPT.replace(
         'shutil.chown(destination, user="www-data", group="www-data")', injection))
     command = eve_lab._publish_command(str(upload), str(destination), "owned",
-                                      hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup))
+                                      hashlib.sha256(upload.read_bytes()).hexdigest(), str(backup),
+                                      "WEST", "West")
     result = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
     response = json.loads(result.stdout)
     assert response["recovery_needed"] and not response["ok"]
@@ -830,7 +924,8 @@ def test_execute_happy_path_exact_sequence(
     detail = execute_detail(tmp_path)
     publish = no_stamp(eve_lab._publish_command(
         fake.puts[0][1], REMOTE, make_ctx().identity_plan()["lab_uuid"],
-        local_sha(tmp_path / "out"), detail["backup"]["path"]))
+        local_sha(tmp_path / "out"), detail["backup"]["path"],
+        make_ctx().code, make_ctx().name))
     assert exec_cmds == [
         eve_lab._PROC_PROBE_COMMAND,
         f"test -f {REMOTE}",

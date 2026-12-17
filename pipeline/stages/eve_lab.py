@@ -51,6 +51,7 @@ Execute-mode additions (issue #33 chunk 9 — the first non-HTTP stage):
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -709,8 +710,20 @@ def _remote_lab_id(xml_text: str) -> str | None:
 
 
 _PUBLISH_SCRIPT = """\
-import fcntl, hashlib, json, os, shutil, sys, tempfile, xml.etree.ElementTree as ET
-lock_path, temp_path, destination, expected_id, expected_sha, backup_path = sys.argv[1:]
+from __future__ import annotations
+import contextlib, fcntl, hashlib, io, json, os, re, shutil, sys, tempfile, xml.etree.ElementTree as ET
+lock_path, temp_path, destination, expected_id, expected_sha, backup_path, code, name = sys.argv[1:]
+""" + f"_RUNTIME_CWD_RE = re.compile({_RUNTIME_CWD_RE.pattern!r})\n" + "\n".join(
+    inspect.getsource(func) for func in (
+        _runtime_root, _is_qemu, _select_site_processes, _parse_process_probe)
+) + f"""
+def running_site_processes():
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        exec({_PROC_PROBE_SCRIPT!r})
+    rows, checker = _parse_process_probe(output.getvalue())
+    return _select_site_processes(rows, code, name, checker)
+""" + """\
 def lab_id(path):
     root = ET.parse(path).getroot()
     return root.get("id") if root.tag == "lab" else None
@@ -728,6 +741,8 @@ with open(lock_path, "a") as lock:
     installed = False
     installed_identity = None
     try:
+        if running_site_processes():
+            raise ValueError("running lab detected; refusing to replace destination")
         if os.path.exists(destination):
             if lab_id(destination) != expected_id:
                 raise ValueError("site-name collision: destination belongs to a different lab; refusing to publish")
@@ -781,9 +796,10 @@ with open(lock_path, "a") as lock:
 
 
 def _publish_command(tmp_path: str, remote_path: str, lab_id: str,
-                     local_sha: str, backup_path: str) -> str:
+                     local_sha: str, backup_path: str, code: str = "",
+                     name: str = "") -> str:
     args = ("python3", "-c", _PUBLISH_SCRIPT, f"{LABS_DIR}/.site-builder-upload.lock",
-            tmp_path, remote_path, lab_id, local_sha, backup_path)
+            tmp_path, remote_path, lab_id, local_sha, backup_path, code, name)
     return " ".join(shlex.quote(arg) for arg in args)
 
 
@@ -946,7 +962,7 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         ledger.finish(seq, status="uploaded", ok=True)
         try:
             _, out = _exec(_publish_command(tmp_path, remote_path, local_id,
-                                            local_sha, backup_path))
+                                            local_sha, backup_path, ctx.code, ctx.name))
             result = json.loads(out)
             if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
                 raise ValueError("invalid publish transaction response")

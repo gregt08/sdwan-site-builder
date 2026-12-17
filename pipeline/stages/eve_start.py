@@ -506,7 +506,7 @@ def live_lab_node_map(ctx: BuildContext) -> dict[str, Any]:
             raise ValueError(f"EVE login answered HTTP {status}")
         validate_login_response(status, body, names, jar, host=host)
         status, body, _, _ = api_call(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes",
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes",
             host=host, cookies=jar)
         if (not 200 <= status < 300 or not isinstance(body, dict)
                 or body.get("code", 200) != 200
