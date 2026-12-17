@@ -322,3 +322,20 @@ def test_prompt_probe_continues_through_split_telnet_negotiation() -> None:
     assert client._buf == " "
     assert wire.sent == [HANDSHAKE, bytes((IAC, WILL, ECHO))]
     assert not wire._chunks
+
+
+@pytest.mark.parametrize("chunks", [
+    [b"Documentation login:\r\nnode login: "],
+    [b"Documentation login:", b"\r\nnode login: "],
+    [b"Documentation login: \t\r\nnode login: "],
+])
+def test_prompt_probe_skips_completed_banner_line(chunks: list[bytes]) -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    client, wire = connect(chunks)
+
+    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+
+    assert text == b"".join(chunks).decode().removesuffix(" ")
+    assert client._buf == " "
+    assert not wire._chunks

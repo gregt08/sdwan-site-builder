@@ -1002,10 +1002,10 @@ def test_real_reader_cold_flow_with_boot_and_reboot_banners(
         "\r\n" + BOOT_EULA_BANNER
         + f"Documentation login: unavailable\r\n{node} login: ")
     continuation = f" unavailable\r\n{node} login: "
-    chunks: list[str | None] = [
-        script[0], continuation, None,
-        *(text + "\r\n" for text in script[1:]),
-    ]
+    chunks: list[str | None] = [script[0], continuation, None]
+    for text in script[1:-1]:
+        chunks.extend(["\r\n" + text, None])
+    chunks.append("\r\n" + script[-1])
 
     class CheckedSocket(TranscriptSocket):
         def recv(self, size: int) -> bytes:

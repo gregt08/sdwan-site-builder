@@ -207,10 +207,8 @@ class TelnetConsole:
         quiet_deadline = min(deadline, time.monotonic() + _PROMPT_QUIET_WINDOW_S)
         while True:
             line, separator, _rest = self._buf.partition("\n")
-            if line.strip():
+            if line.strip() or separator:
                 return False
-            if separator:
-                return True
             remaining = quiet_deadline - time.monotonic()
             if remaining <= 0:
                 return True
