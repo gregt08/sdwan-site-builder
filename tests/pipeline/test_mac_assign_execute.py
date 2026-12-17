@@ -2099,6 +2099,68 @@ def test_verify_failure_names_the_box_and_phase(
     assert "verify phase" in (io.calls[1]["error"] or "")
 
 
+def test_verify_missing_target_block_fails_as_absent(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete, identity-prompt-terminated readback missing a target
+    block is reported as absent rather than accepted as verified."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    session = sessions[0]
+    reboot_index = session.index(reboot_banner(node))
+    verify_dump = show_interfaces(node, macs_for(targets="assigned"))
+    wan1_block = _BLOCKS["wan1"].strip("\n").replace(
+        "__MAC__", macs_for(targets="assigned")["wan1"])
+    assert wan1_block in verify_dump
+    verify_dump = verify_dump.replace("\n" + wan1_block, "", 1)
+    sessions[0] = session[:reboot_index + 1] + [
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
+        drain_prompt(node), verify_dump,
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok is False
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "wan1: absent" in result.summary
+    assert console.sessions[0].sent.count("show interfaces") == 2
+    assert console.sessions[0].read_timeouts
+    assert 0 < console.sessions[0].read_timeouts[-1] \
+        <= mac_assign.SHOW_INTERFACES_READ_TIMEOUT_S
+
+
+def test_verify_mismatched_target_mac_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete readback with a wrong assigned MAC fails verification."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    session = sessions[0]
+    reboot_index = session.index(reboot_banner(node))
+    mismatched = macs_for(targets="assigned")
+    mismatched["lan0"] = "52:01:00:01:ff:01"
+    sessions[0] = session[:reboot_index + 1] + [
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
+        drain_prompt(node), show_interfaces(node, mismatched),
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok is False
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert ("lan0: expected 52:01:00:01:16:01, "
+            "read back 52:01:00:01:ff:01") in result.summary
+    assert console.sessions[0].sent.count("show interfaces") == 2
+
+
 def test_cold_post_reboot_password_timeout_is_verify_failure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     patch_sleep(monkeypatch)

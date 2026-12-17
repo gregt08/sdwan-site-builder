@@ -325,6 +325,7 @@ def test_show_read_continues_after_banner_with_shared_budget(
         return f"Interface {name} state\r\n   HW address: {addresses[name]}\r\n"
 
     client, wire = connect([
+        b"silverpeak-0b18dc # ",
         ("show interfaces\r\n" + block("lan0")
          + "License reference # 1\r\n").encode(),
         ("".join(block(name) for name in ("mgmt0", "wan0", "wan1"))
@@ -351,7 +352,7 @@ def test_show_read_continues_after_banner_with_shared_budget(
     assert "License reference #" in raw
     assert raw.endswith("silverpeak-0b18dc #")
     assert wire.sent == [HANDSHAKE, b"show interfaces\r\n"]
-    assert budgets == [180.0, 143.0]
+    assert budgets == [180.0, 143.0, 106.0]
     assert not wire._chunks
 
 
