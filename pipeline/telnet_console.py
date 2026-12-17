@@ -139,14 +139,16 @@ class TelnetConsole:
         text, self._buf = self._buf, ""
         return text
 
-    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+    def read_until_any(self, patterns: list[str], timeout: float, *,
+                       preserve_leading: bool = False) -> str:
         """Read until ANY of *patterns* appears; return the span.
 
         ECOS consoles alternate prompt shapes — operator ``... > ``,
         privileged ``... #``, configure-mode ``...(config)#`` — so a
         command reply is bounded by whichever prompt follows it.  Same
         consume-the-span contract as :meth:`read_until`:
-        :class:`TimeoutError` on deadline.
+        :class:`TimeoutError` on deadline. Set ``preserve_leading`` to
+        retain leading whitespace in the consumed span.
         """
         deadline = time.monotonic() + timeout
         while True:
@@ -161,7 +163,7 @@ class TelnetConsole:
                 span, self._buf = self._buf[:end], self._buf[end:]
                 # [ALP1 2026-12-09] leading whitespace only — see
                 # read_until: the pattern's trailing space is semantic.
-                return span.lstrip()
+                return span if preserve_leading else span.lstrip()
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"console never showed any of {patterns!r} within "

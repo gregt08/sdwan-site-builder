@@ -320,7 +320,8 @@ class FakeSession:
         self.read_timeouts.append(timeout)
         return self._pop([pattern])
 
-    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+    def read_until_any(self, patterns: list[str], timeout: float, *,
+                       preserve_leading: bool = False) -> str:
         self.read_timeouts.append(timeout)
         return self._pop(patterns)
 
@@ -662,7 +663,7 @@ def show_interfaces(node: str, macs: dict[str, str]) -> str:
         parts.append(_BLOCKS[name].strip("\n").replace("__MAC__",
                                                         macs[name]))
     parts.append(f"{node} # ")
-    return "\n".join(parts) + "\n"
+    return "\n".join(parts)
 
 
 def macs_for(*, targets: str) -> dict[str, str]:
@@ -798,10 +799,12 @@ def test_cold_boot_prompt_after_poll_timeout_uses_one_session(
     node = "Spring-Taylor-ec01"
 
     class DelayedSession(FakeSession):
-        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        def read_until_any(self, patterns: list[str], timeout: float, *,
+                           preserve_leading: bool = False) -> str:
             if not self.read_timeouts and timeout < 6.0:
                 raise TimeoutError("prompt not yet available")
-            return super().read_until_any(patterns, timeout)
+            return super().read_until_any(
+                patterns, timeout, preserve_leading=preserve_leading)
 
     session = DelayedSession(fast_sessions(node)[0])
     opens: list[tuple[str, int]] = []
@@ -1921,6 +1924,79 @@ def test_show_read_skips_a_stale_prompt_chunk(
     )
 
 
+@pytest.mark.parametrize("false_prompt", [
+    "Other-Site-ec01 #",
+    "License reference #",
+])
+def test_show_read_requires_identity_prompt(false_prompt: str) -> None:
+    node = "Spring-Taylor-ec01"
+    session = FakeSession([
+        "Interface lan0 state\n   HW address: 52:01:00:01:16:01\n"
+        + false_prompt,
+        f"\n{node.upper()} #",
+    ])
+
+    raw = mac_assign._read_show(
+        session, "ec01", 51701, "verify", expected_hosts=(node,))
+
+    assert raw.endswith(f"{node.upper()} #")
+    assert not session.script
+    assert len(session.read_timeouts) == 2
+
+
+def test_show_read_timeout_reports_unconfirmed_blocks(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = iter([100.0, 100.0, 280.0])
+    monkeypatch.setattr(mac_assign, "time",
+                        SimpleNamespace(monotonic=lambda: next(clock)))
+    session = FakeSession(["Interface lan0 state\nOther-Site-ec01 #"])
+
+    with pytest.raises(ValueError, match=(
+            r"mac_assign verify phase failed for ec01 \(port 51701\): "
+            r".*unconfirmed.*180s")):
+        mac_assign._read_show(
+            session, "ec01", 51701, "verify",
+            expected_hosts=("Spring-Taylor-ec01",))
+
+
+def test_console_flow_reads_complete_set_and_verify_dumps(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    set_dump = show_interfaces(node, macs_for(targets="unassigned"))
+    first, rest = set_dump.split("\nInterface wan0 state", 1)
+    set_index = script.index(set_dump)
+    script[set_index:set_index + 1] = [
+        first + "\nOther-Site-ec01 #",
+        "\nInterface wan0 state" + rest,
+    ]
+
+    after = macs_for(targets="assigned")
+    def block(name: str) -> str:
+        return _BLOCKS[name].strip("\n").replace("__MAC__", after[name])
+
+    verify_dump = show_interfaces(node, after)
+    verify_index = script.index(verify_dump)
+    script[verify_index:verify_index + 1] = [
+        f"{node} # show interfaces\n{block('lan0')}\nLicense reference #",
+        " 1\n" + "\n".join(block(name) for name in ("mgmt0", "wan0", "wan1"))
+        + f"\n{node} #",
+    ]
+    session = FakeSession(script)
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert detail["writes"] == [
+        {"ifname": name, "mac": POOL[i]} for i, name in enumerate(TARGETS)]
+    assert detail["macs"] == dict(zip(TARGETS, POOL))
+    assert session.sent.count("show interfaces") == 2
+    assert not session.script
+
+
 def test_pool_short_refuses_before_configure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """eth1..eth3 carry no usable HW address while three targets are
@@ -2024,6 +2100,68 @@ def test_verify_failure_names_the_box_and_phase(
         ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
     assert io.calls[1]["status"] == "console-failed"
     assert "verify phase" in (io.calls[1]["error"] or "")
+
+
+def test_verify_missing_target_block_fails_as_absent(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete, identity-prompt-terminated readback missing a target
+    block is reported as absent rather than accepted as verified."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    session = sessions[0]
+    reboot_index = session.index(reboot_banner(node))
+    verify_dump = show_interfaces(node, macs_for(targets="assigned"))
+    wan1_block = _BLOCKS["wan1"].strip("\n").replace(
+        "__MAC__", macs_for(targets="assigned")["wan1"])
+    assert wan1_block in verify_dump
+    verify_dump = verify_dump.replace("\n" + wan1_block, "", 1)
+    sessions[0] = session[:reboot_index + 1] + [
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
+        drain_prompt(node), verify_dump,
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok is False
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert "wan1: absent" in result.summary
+    assert console.sessions[0].sent.count("show interfaces") == 2
+    assert console.sessions[0].read_timeouts
+    assert 0 < console.sessions[0].read_timeouts[-1] \
+        <= mac_assign.SHOW_INTERFACES_READ_TIMEOUT_S
+
+
+def test_verify_mismatched_target_mac_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete readback with a wrong assigned MAC fails verification."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    session = sessions[0]
+    reboot_index = session.index(reboot_banner(node))
+    mismatched = macs_for(targets="assigned")
+    mismatched["lan0"] = "52:01:00:01:ff:01"
+    sessions[0] = session[:reboot_index + 1] + [
+        f"{node} login:", "Password:", f"{node} > ", f"{node} # ",
+        drain_prompt(node), show_interfaces(node, mismatched),
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert result.ok is False
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "port 51701" in result.summary
+    assert ("lan0: expected 52:01:00:01:16:01, "
+            "read back 52:01:00:01:ff:01") in result.summary
+    assert console.sessions[0].sent.count("show interfaces") == 2
 
 
 def test_cold_post_reboot_password_timeout_is_verify_failure(
@@ -3146,9 +3284,11 @@ def test_cold_full_flow_uses_shared_budget_after_reboot(
             self._guard_login_reply(pattern, timeout)
             return super().read_until(pattern, timeout)
 
-        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        def read_until_any(self, patterns: list[str], timeout: float, *,
+                           preserve_leading: bool = False) -> str:
             self._guard_login_reply(patterns, timeout)
-            return super().read_until_any(patterns, timeout)
+            return super().read_until_any(
+                patterns, timeout, preserve_leading=preserve_leading)
 
     node = "Spring-Taylor-ec01"
     session = LoginBudgetSession(set_sessions(
