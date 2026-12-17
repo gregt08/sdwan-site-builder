@@ -1131,6 +1131,49 @@ def test_real_reader_cold_flow_with_boot_and_reboot_banners(
     assert not wire.chunks
 
 
+def test_real_reader_non_cold_flow_rejects_fragmented_boot_banner(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    script = fast_sessions(node)[0]
+    continuation = f" unavailable\r\n{node} login: "
+
+    class CheckedSocket(TranscriptSocket):
+        def recv(self, size: int) -> bytes:
+            if self.chunks and self.chunks[0] == continuation.encode():
+                assert self.sent[1:] == [b"\r\n"]
+            return super().recv(size)
+
+    wire = CheckedSocket([
+        "Boot progress > ",
+        BOOT_EULA_BANNER.removeprefix("Boot progress > ")
+        + "Documentation login:",
+        continuation, None,
+        script[1], "\r\n" + script[2], None,
+        "\r\n" + script[3], None,
+        "\r\n" + script[4], None,
+        "\r\n" + script[5],
+    ])
+    session = TelnetConsole("host", 51701, _sock=wire)
+    opens: list[tuple[str, int]] = []
+
+    def open_console(host: str, port: int) -> TelnetConsole:
+        opens.append((host, port))
+        return session
+
+    monkeypatch.setattr(ecv_register, "open_console", open_console)
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=False)
+
+    assert detail["assigned"]
+    assert detail["skip_reason"].startswith("fast path:")
+    assert [data.decode().strip() for data in wire.sent[1:]] == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+    assert opens == [("host", 51701)]
+    assert not wire.chunks
+    assert wire.closed
+
+
 @pytest.mark.parametrize(("prompt", "replies", "commands"), [
     ("node > ", ["node # "], ["enable"]),
     ("node # ", [], []),

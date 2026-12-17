@@ -641,8 +641,8 @@ def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance
             remaining = max(0.0, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError("boot budget expired")
-            text = session.read_until_any(
-                prompts, min(BOOT_POLL_READ_TIMEOUT_S, remaining))
+            text = read_until_terminal_prompt(
+                session, prompts, min(BOOT_POLL_READ_TIMEOUT_S, remaining))
             return session, text
         except (TimeoutError, OSError) as exc:
             tail = _console_tail(exc)
