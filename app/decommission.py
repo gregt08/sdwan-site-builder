@@ -992,7 +992,7 @@ class DecommissionService:
         authorized = re.sub(r"[^0-9a-f]", "", str(
             recorded.get("authorized_opaque_serial") or "").lower())
         if authorized:
-            if not live_serial or live_serial != authorized:
+            if DecommissionService._mist_opaque_token(recorded, live) != authorized:
                 return "unproven ownership: live device serial disagrees with the build record"
             return None
         opaque_token = DecommissionService._mist_opaque_token(recorded, live)
