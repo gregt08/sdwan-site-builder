@@ -207,6 +207,8 @@ def test_mist_identity_opaque_serial_does_not_override_name_mismatch():
      "unproven ownership: live device serial disagrees with the build record"),
     ("001bbc463426",
      "unproven ownership: live device serial disagrees with the build record"),
+    ("",
+     "unproven ownership: live device serial disagrees with the build record"),
 ])
 def test_mist_identity_enforces_authorized_opaque_serial(live_serial, expected):
     assert DecommissionService._mist_identity_error(
@@ -214,6 +216,20 @@ def test_mist_identity_enforces_authorized_opaque_serial(live_serial, expected):
          "authorized_opaque_serial": "40E3E520-F654-C730-24B2-997A3BB09271"},
         {"name": "TST1-EC01", "model": "EC-V", "type": "gateway",
          "serial": live_serial}) == expected
+
+
+@pytest.mark.parametrize(("model", "device_type"), [
+    ("EX4100", "gateway"),
+    ("EC-V", "switch"),
+])
+def test_mist_identity_rejects_authorized_serial_without_ecv_gateway_qualification(
+        model, device_type):
+    assert DecommissionService._mist_identity_error(
+        {"kind": "ec-v", "name": "TST1-EC01", "serial": "001bbc463425",
+         "authorized_opaque_serial": "40e3e520f654c73024b2997a3bb09271"},
+        {"name": "TST1-EC01", "model": model, "type": device_type,
+         "serial": "40e3e520f654c73024b2997a3bb09271"}) == (
+            "unproven ownership: live device serial disagrees with the build record")
 
 
 @pytest.mark.parametrize(("recorded", "live"), [
@@ -1523,6 +1539,24 @@ def test_opaque_mist_serial_drift_after_preview_stops_before_mist_writes(tmp_pat
                    ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
 
 
+def test_opaque_mist_qualification_drift_after_preview_stops_before_mist_writes(
+        tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+    preview = service.preview("TST1", actor="tester")
+    assert preview["refusals"] == []
+    mist.inv[0].update({"model": "EX4100", "type": "switch"})
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    job = service.view(job["job_id"])
+
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert not any(call in log for call in
+                   ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
+
+
 def test_opaque_mist_serial_drift_during_unassign_stops_before_delete(tmp_path):
     service, log, mist, _ = opaque_mist_service(tmp_path)
 
@@ -1536,6 +1570,43 @@ def test_opaque_mist_serial_drift_during_unassign_stops_before_delete(tmp_path):
     assert job["status"] == "failed"
     assert "disagrees" in job["planes"]["mist"]["error"]
     assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_opaque_mist_qualification_drift_during_unassign_stops_before_delete(
+        tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+
+    def unassign(site_id, macs):
+        result = Mist.unassign(mist, site_id, macs)
+        mist.inv[0].update({"model": "EX4100", "type": "switch"})
+        return result
+
+    mist.unassign = unassign
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.unassign" in log
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_opaque_mist_blank_serial_during_unassign_stops_before_delete(tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+
+    def unassign(site_id, macs):
+        result = Mist.unassign(mist, site_id, macs)
+        mist.inv[0]["serial"] = ""
+        return result
+
+    mist.unassign = unassign
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.unassign" in log
     assert "mist.delete-inventory" not in log
     assert "mist.delete-site" not in log
 

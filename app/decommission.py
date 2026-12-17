@@ -989,12 +989,14 @@ class DecommissionService:
         recorded_serial = re.sub(r"[^0-9a-f]", "", str(
             recorded.get("serial") or "").lower())
         live_serial = re.sub(r"[^0-9a-f]", "", str(live.get("serial") or "").lower())
+        authorized = re.sub(r"[^0-9a-f]", "", str(
+            recorded.get("authorized_opaque_serial") or "").lower())
+        if authorized:
+            if DecommissionService._mist_opaque_token(recorded, live) != authorized:
+                return "unproven ownership: live device serial disagrees with the build record"
+            return None
         opaque_token = DecommissionService._mist_opaque_token(recorded, live)
         if opaque_token:
-            authorized = recorded.get("authorized_opaque_serial")
-            if authorized and opaque_token != re.sub(
-                    r"[^0-9a-f]", "", str(authorized).lower()):
-                return "unproven ownership: live device serial disagrees with the build record"
             return None
         if recorded_serial and live_serial and recorded_serial != live_serial:
             return "unproven ownership: live device serial disagrees with the build record"
