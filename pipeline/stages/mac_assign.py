@@ -112,6 +112,7 @@ from .ecv_register import (
     _UNRECOGNIZED_RE,
     _console_login,
     _console_tail,
+    read_until_terminal_prompt,
 )
 from .eve_start import _NAME_RE
 from .orch_deploy import _MAC_RE, build_deployment
@@ -718,7 +719,8 @@ def _wait_for_login(host: str, port: int, appliance: Appliance) -> None:
         try:
             session = ecv_register.open_console(host, port)
             session.send_line("")
-            first = session.read_until_any([LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S)
+            first = read_until_terminal_prompt(
+                session, [LOGIN_PROMPT], CONSOLE_READ_TIMEOUT_S)
             if LOGIN_PROMPT in first:
                 return
             last = "login prompt not seen"
@@ -789,7 +791,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                     listener_check()
                 session = ecv_register.open_console(host, port)
                 session.send_line("")
-                ready = session.read_until_any(
+                ready = read_until_terminal_prompt(session,
                     [*READ_PROMPTS, LOGIN_PROMPT], BOOT_WAIT_BUDGET_S)
             except (TimeoutError, OSError) as exc:
                 raise _phase_failure(exc, appliance, port, "boot") from exc
@@ -900,9 +902,11 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
         if cold:
             _send(session, "", appliance, port, phase)
-            login_ready = _read(
-                session, appliance, port, phase, prompts=[LOGIN_PROMPT],
-                timeout=REBOOT_WAIT_BUDGET_S)
+            try:
+                login_ready = read_until_terminal_prompt(
+                    session, [LOGIN_PROMPT], REBOOT_WAIT_BUDGET_S)
+            except (TimeoutError, OSError) as exc:
+                raise _phase_failure(exc, appliance, port, phase) from exc
             if listener_check is not None:
                 listener_check()
         else:

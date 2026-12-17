@@ -61,6 +61,7 @@ import pytest
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
 from pipeline.stages import StageIO, ecv_register, eve_start, mac_assign
+from pipeline.telnet_console import TelnetConsole
 
 SOURCE_LAB = Path(__file__).resolve().parents[1] / "fixtures/spr1/Yoder-Taylor.unl"
 
@@ -847,7 +848,7 @@ def test_boot_prompt_on_first_read_needs_no_extra_nudge(
 
 # ------------------------------------------------------- the full flow
 @pytest.mark.parametrize("newline", ["\r\n", "\n"])
-@pytest.mark.parametrize("node", ["silverpeak-0b18dc", "silverpeak > boot #"])
+@pytest.mark.parametrize("node", ["silverpeak-0b18dc", "Spring-Taylor-ec01"])
 def test_console_login_boot_banner_does_not_skip_auth(
         monkeypatch: pytest.MonkeyPatch, newline: str, node: str) -> None:
     patch_sleep(monkeypatch)
@@ -862,6 +863,130 @@ def test_console_login_boot_banner_does_not_skip_auth(
     assert shell_prompt == f"{node} #"
     assert not session.script
     assert not session.closed
+
+
+class TranscriptSocket:
+    """In-memory socket for exercising the real telnet reader."""
+
+    def __init__(self, chunks: list[str]) -> None:
+        self.chunks = [chunk.encode() for chunk in chunks]
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    def settimeout(self, value: float) -> None:
+        pass
+
+    def recv(self, size: int) -> bytes:
+        assert self.chunks, "unexpected extra socket read"
+        return self.chunks.pop(0)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_real_reader_login_accumulates_banner_and_motd(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "silverpeak-0b18dc"
+    banner = BOOT_EULA_BANNER + f"{node} login: "
+    reader = TelnetConsole("host", 54005, _sock=TranscriptSocket([banner]))
+    ready = ecv_register.read_until_terminal_prompt(
+        reader, [*ecv_register.READ_PROMPTS, ecv_register.LOGIN_PROMPT], 1.0)
+    assert ready.endswith(f"{node} login:")
+    reader.close()
+    wire = TranscriptSocket([
+        banner,
+        "Password:",
+        f"Welcome > loading profile\r\n{node} > ",
+        f"License reference # 1\r\n{node} # ",
+    ])
+    session = TelnetConsole("host", 54005, _sock=wire)
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    result, _login, prompt = ecv_register._console_login("host", 54005, "ec01")
+
+    assert result is session
+    assert prompt.endswith(f"{node} #")
+    assert wire.sent[1:] == [b"\r\n", b"admin\r\n", b"admin\r\n",
+                             b"enable\r\n"]
+    assert not wire.chunks
+    session.close()
+    assert wire.closed
+
+
+def test_prompt_reader_shares_deadline_and_preserves_timeout(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = iter([100.0, 100.25])
+    monkeypatch.setattr(ecv_register.time, "monotonic", lambda: next(clock))
+    session = FakeSession(["Boot progress > ", "loading\r\nnode login:"])
+    text = ecv_register.read_until_terminal_prompt(
+        session, ["> ", "login:"], 1.0)
+    assert text.endswith("node login:")
+    assert session.read_timeouts == [1.0, 0.75]
+
+    clock = iter([100.0, 101.0])
+    session = FakeSession(["Boot progress > "])
+    with pytest.raises(TimeoutError, match="Boot progress"):
+        ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+
+    clock = iter([100.0])
+    error = TimeoutError("real reader timeout")
+    session = FakeSession([error])
+    with pytest.raises(TimeoutError) as excinfo:
+        ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+    assert excinfo.value is error
+
+
+def test_single_pattern_prompt_reader_accumulates_with_shared_deadline(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    class SinglePatternSession(FakeSession):
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            pytest.fail("single-pattern reads must use read_until")
+
+    clock = iter([100.0, 100.25])
+    monkeypatch.setattr(ecv_register.time, "monotonic", lambda: next(clock))
+    session = SinglePatternSession(["Boot progress > ", "loading\r\nnode > "])
+
+    text = ecv_register.read_until_terminal_prompt(session, ["> "], 1.0)
+
+    assert text == "Boot progress > loading\r\nnode > "
+    assert session.read_timeouts == [1.0, 0.75]
+
+
+def test_real_reader_cold_flow_with_boot_and_reboot_banners(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    node = "silverpeak-0b18dc"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    script[0] = BOOT_EULA_BANNER + f"{node} login: "
+    script[script.index(reboot_banner(node)) + 1] = (
+        "\r\n" + BOOT_EULA_BANNER
+        + f"Documentation login: unavailable\r\n{node} login: ")
+    wire = TranscriptSocket([text + "\r\n" for text in script])
+    session = TelnetConsole("host", 51701, _sock=wire)
+    opens: list[tuple[str, int]] = []
+
+    def open_console(host: str, port: int) -> TelnetConsole:
+        opens.append((host, port))
+        return session
+
+    monkeypatch.setattr(ecv_register, "open_console", open_console)
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert detail["macs"] == dict(zip(TARGETS, POOL))
+    commands = [data.decode().strip() for data in wire.sent[1:]]
+    assert commands[:6] == ["", "admin", "admin", "enable", "",
+                             "show interfaces"]
+    assert commands[commands.index("reboot noconfirm") + 1:] == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+    assert opens == [("host", 51701)]
+    assert wire.closed
+    assert not wire.chunks
 
 
 @pytest.mark.parametrize(("prompt", "replies", "commands"), [
@@ -1214,8 +1339,8 @@ def test_enrolled_reboot_poll_uses_login_landmark(
         def send_line(self, line: str) -> None:
             assert line == ""
 
-        def read_until_any(self, patterns: list[str], timeout: float) -> str:
-            assert patterns == [mac_assign.LOGIN_PROMPT]
+        def read_until(self, pattern: str, timeout: float) -> str:
+            assert pattern == mac_assign.LOGIN_PROMPT
             assert timeout == mac_assign.CONSOLE_READ_TIMEOUT_S
             return "box login:"
 

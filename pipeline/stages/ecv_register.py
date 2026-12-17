@@ -2052,6 +2052,33 @@ def _is_transient_no_prompt(exc: BaseException | None) -> bool:
     return True
 
 
+_TERMINAL_PROMPT_RE = re.compile(
+    r"[A-Za-z0-9_.-]+(?:\s*\(config\))?(?:\s+login:|\s*[>#])"
+)
+
+
+def read_until_terminal_prompt(session: Any, patterns: list[str],
+                               timeout: float) -> str:
+    """Accumulate landmark reads until the trailing line is a prompt."""
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    text = ""
+    while True:
+        if len(patterns) == 1:
+            text += session.read_until(patterns[0], remaining)
+        else:
+            text += session.read_until_any(list(patterns), remaining)
+        line = text.rsplit("\n", 1)[-1].strip()
+        if _TERMINAL_PROMPT_RE.fullmatch(line):
+            return text
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"console never showed any of {patterns!r} within "
+                f"{timeout:.0f}s (last output: {text[-120:]!r})"
+            )
+
+
 def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_session: Any = None,
                    ready_prompt: str | None = None,
@@ -2139,7 +2166,7 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 # sees silence until nudged.  A bare newline reprints
                 # whatever prompt the guest tty is at.
                 session.send_line("")
-                first = session.read_until_any(
+                first = read_until_terminal_prompt(session,
                     [LOGIN_PROMPT, *READ_PROMPTS],
                     CONSOLE_READ_TIMEOUT_S)
         except Exception as exc:
@@ -2178,8 +2205,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                                  or PROMPT_CONF_COMPACT in trailing_prompt):
                 step = "login:config-exit"
                 session.send_line("exit")
-                shell_prompt = session.read_until(
-                    PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
+                shell_prompt = read_until_terminal_prompt(
+                    session, [PROMPT_PRIV], LOGIN_RESPONSE_TIMEOUT_S)
                 return session, evidence(first), evidence(shell_prompt)
             elif not is_login and PROMPT_OP in trailing_prompt:
                 # Already authenticated at OPERATOR level: an earlier
@@ -2199,7 +2226,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                                    LOGIN_RESPONSE_TIMEOUT_S)
                 step = "login:password"
                 session.send_line(CONSOLE_PASSWORD)
-                session.read_until(PROMPT_OP, LOGIN_RESPONSE_TIMEOUT_S)
+                read_until_terminal_prompt(
+                    session, [PROMPT_OP], LOGIN_RESPONSE_TIMEOUT_S)
             # [2026-12-08 live calibration] `configure terminal` and
             # `show system registration` exist ONLY at the privileged
             # prompt; `enable` escalates there with NO password on a
@@ -2207,8 +2235,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             # fails loudly here instead of misreading every reply.
             step = "login:enable"
             session.send_line("enable")
-            shell_prompt = session.read_until(
-                PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
+            shell_prompt = read_until_terminal_prompt(
+                session, [PROMPT_PRIV], LOGIN_RESPONSE_TIMEOUT_S)
             return session, evidence(prompt_line), evidence(shell_prompt)
         except Exception as exc:
             # The raw tail may carry console bytes — redact it the same
