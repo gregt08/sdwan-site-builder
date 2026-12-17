@@ -793,25 +793,9 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         else:
             session, ready = _wait_for_boot_prompt(host, port, appliance)
         try:
-            if cold:
-                if ecv_register.PROMPT_OP in ready:
-                    session.send_line("enable")
-                    session.read_until(ecv_register.PROMPT_PRIV,
-                                       CONSOLE_READ_TIMEOUT_S)
-                elif ecv_register.PROMPT_PRIV not in ready:
-                    session.send_line(ecv_register.CONSOLE_USER)
-                    session.read_until(ecv_register.PASSWORD_PROMPT,
-                                       CONSOLE_READ_TIMEOUT_S)
-                    session.send_line(ecv_register.CONSOLE_PASSWORD)
-                    session.read_until(ecv_register.PROMPT_OP,
-                                       CONSOLE_READ_TIMEOUT_S)
-                    session.send_line("enable")
-                    session.read_until(ecv_register.PROMPT_PRIV,
-                                       CONSOLE_READ_TIMEOUT_S)
-            else:
-                session, _login_evidence, _prompt_evidence = _console_login(
-                    host, port, appliance, ready_session=session,
-                    ready_prompt=ready)
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance, ready_session=session,
+                ready_prompt=ready)
         except Exception as exc:
             tail = (_console_tail(exc)
                     or f"{type(exc).__name__} (console output redacted)")
