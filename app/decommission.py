@@ -15,6 +15,7 @@ import shlex
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -110,7 +111,8 @@ class EveAdapter(Protocol):
                 expected_lab_uuid: str | None = None) -> dict[str, Any] | None: ...
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "",
-                          node_names: tuple[str, ...] = ()) -> list[dict[str, Any]]: ...
+                          node_names: tuple[str, ...] = (),
+                          previously_owned: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]: ...
     def stop_node_process(self, pid: int,
                           evidence: dict[str, Any] | None = None) -> Any: ...
     def mounts(self, lab_uuid: str) -> list[str]: ...
@@ -192,7 +194,8 @@ def _rows(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
 def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
                            runtime_root: str, checker_pid: int,
                            name_stems: tuple[str, ...] = (),
-                           node_names: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                           node_names: tuple[str, ...] = (),
+                           previously_owned: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]:
     """Select genuine EVE processes from structured /proc evidence."""
     by_pid = {row["pid"]: row for row in proc_rows}
     excluded: set[int] = set()
@@ -244,7 +247,17 @@ def _eve_process_survivors(proc_rows: list[dict[str, Any]], lab_stem: str,
                 if child["pid"] in qemu_pids and child["ppid"] == pid and
                 (not runtime_root or child["pid"] in rooted)
             }
-            if owned_children:
+            rooted_wrapper = bool(runtime_root) and (
+                row["cwd"] == runtime_root or row["cwd"].startswith(runtime_root + "/"))
+            remembered = row.get("starttime") not in (None, "") and any(
+                prior.get("kind") == "wrapper" and
+                prior.get("pid") == pid and
+                prior.get("starttime") is not None and
+                prior["starttime"] == row["starttime"] and
+                prior.get("target") == target and prior.get("cwd") == row["cwd"]
+                for prior in previously_owned
+            )
+            if owned_children or rooted_wrapper or remembered:
                 wrappers.add(pid)
                 wrapper_names[pid] = target
                 matched.update(owned_children)
@@ -470,7 +483,8 @@ class SshEveAdapter:
 
     def process_survivors(self, lab_stem: str, lab_uuid: str,
                           name_stem: str = "",
-                          node_names: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                          node_names: tuple[str, ...] = (),
+                          previously_owned: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]:
         if ((lab_stem and not _SAFE_ID.fullmatch(lab_stem)) or
                 (not lab_stem and not name_stem) or
                 (lab_uuid and not _SAFE_ID.fullmatch(lab_uuid))):
@@ -509,7 +523,8 @@ class SshEveAdapter:
                               "argv": argv, "name": name})
         root = f"{self.TMP}/{lab_uuid}" if lab_uuid else ""
         return _eve_process_survivors(proc_rows, lab_stem, root, checker_pid,
-                                      (name_stem,) if name_stem else (), node_names)
+                                      (name_stem,) if name_stem else (), node_names,
+                                      previously_owned)
 
     def stop_node_process(self, pid: int,
                           evidence: dict[str, Any] | None = None) -> Any:
@@ -595,7 +610,7 @@ else:
                 break
         except (OSError, ValueError, StopIteration):
             continue
-    if not owned_child:
+    if not owned_child and not (cwd == root or cwd.startswith(root + "/")):
         refuse("wrapper has no QEMU child in the expected runtime root")
 try:
     signal.pidfd_send_signal(pidfd, signal.SIGTERM)
@@ -1978,10 +1993,10 @@ class DecommissionService:
         return sorted((j for j in jobs if j), key=lambda j: str(j.get("created_at")), reverse=True)
 
     def _call(self, job: dict[str, Any], plane: str, operation: str,
-              fn: Callable[..., Any], *args: Any) -> Any:
+              fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         started = utcnow()
         try:
-            response = fn(*args)
+            response = fn(*args, **kwargs)
         except Exception as exc:
             self._append(job, "call", plane=plane, operation=operation,
                          started_at=started, ok=False,
@@ -2093,6 +2108,13 @@ class DecommissionService:
                 try:
                     self._execute_plane(job, plane)
                     if not self._verify(job, plane):
+                        if plane == "eve":
+                            remaining = state["verification_readback"].get("processes")
+                            if isinstance(remaining, list) and remaining:
+                                raise RuntimeError(
+                                    "leftover EVE processes still alive after TERM/KILL: " +
+                                    ", ".join(str(r.get("name") or r.get("pid"))
+                                              for r in remaining))
                         raise RuntimeError(f"{plane} post-condition was not observed")
                     for step in job.get("teardown_steps", []):
                         if step.get("plane") == plane and (
@@ -2166,6 +2188,7 @@ class DecommissionService:
             process_stem, process_name = _eve_process_stems(
                 code, name_stem, str(target.get("lab_file") or ""))
             node_names = _eve_node_names(live)
+            state["process_node_names"] = node_names
             survivors = self._call(job, plane, "read-process-survivors-before",
                                    self.adapters.eve.process_survivors, process_stem, lab_uuid,
                                    process_name, node_names)
@@ -2192,7 +2215,7 @@ class DecommissionService:
             try:
                 after_stop = self._call(job, plane, "read-process-survivors-after-stop",
                                         self.adapters.eve.process_survivors, process_stem, lab_uuid,
-                                        process_name, node_names)
+                                        process_name, node_names, previously_owned=survivors)
             except Exception:
                 state["verification_readback"] = {
                     "processes": "unreadable", "ownership_unconfirmed": unconfirmed,
@@ -2204,7 +2227,12 @@ class DecommissionService:
                 state["verification_readback"] = {
                     "processes": after_stop, "ownership_unconfirmed": unconfirmed,
                 }
-                raise RuntimeError("EVE process ownership could not be confirmed before signaling")
+                error = "EVE process ownership could not be confirmed before signaling"
+                if after_stop:
+                    error += ("; leftover EVE processes still alive after TERM/KILL: " +
+                              ", ".join(str(r.get("name") or r.get("pid"))
+                                        for r in after_stop))
+                raise RuntimeError(error)
             if after_stop:
                 state["verification_readback"] = {
                     "processes": after_stop, "ownership_unconfirmed": [],
@@ -2565,9 +2593,14 @@ class DecommissionService:
             process_stem, process_name = (
                 (code, name_stem) if target.get("absence") == ABSENT_VERIFIED
                 else _eve_process_stems(code, name_stem, str(target.get("lab_file") or "")))
+            node_names = (_eve_node_names(live) if live is not None and
+                          (target.get("absence") == ABSENT_VERIFIED or
+                           str(live.get("lab_uuid") or "") == lab_uuid)
+                          else tuple(job["planes"][plane].get("process_node_names", ())))
             survivors = self._call(job, plane, "verify-processes-absent",
                                    self.adapters.eve.process_survivors, process_stem,
-                                   lab_uuid, process_name, _eve_node_names(live))
+                                   lab_uuid, process_name, node_names,
+                                   previously_owned=job["planes"][plane].get("processes_before", ()))
             if target.get("absence") == ABSENT_VERIFIED:
                 ok = lab_absent and not survivors
                 count = int(not lab_absent) + len(survivors)

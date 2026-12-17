@@ -44,7 +44,8 @@ class Eve:
             return self.site_lab
         return self.lab
 
-    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                          previously_owned=()):
         self.log.append("eve.read-processes")
         return list(self.survivors)
     def stop_node_process(self, pid, evidence=None):
@@ -90,7 +91,8 @@ class RuntimeProcessEve(Eve):
         self.signaled = []
         self.node_name_reads = []
 
-    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                          previously_owned=()):
         self.log.append("eve.read-processes")
         self.process_reads += 1
         self.node_name_reads.append(node_names)
@@ -100,7 +102,7 @@ class RuntimeProcessEve(Eve):
             raise RuntimeError("proc unreadable")
         return _eve_process_survivors(
             self.rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
-            (name_stem,) if name_stem else (), node_names)
+            (name_stem,) if name_stem else (), node_names, previously_owned)
 
     def stop_node_process(self, pid, evidence=None):
         self.log.append(f"eve.stop:{pid}")
@@ -846,11 +848,12 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
         def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
             return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
 
-        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
             self.stem_calls.append((stem, name_stem))
             return _eve_process_survivors(
                 self.proc_rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
-                (name_stem,), node_names)
+                (name_stem,), node_names, previously_owned)
 
         def stop_node_process(self, pid, evidence=None):
             self.proc_rows = [row for row in self.proc_rows if row["pid"] != pid]
@@ -911,12 +914,13 @@ def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
             self.log.append("eve.read")
             return adapter.inspect(code, site_name, expected_lab_uuid)
 
-        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
             self.log.append("eve.read-processes")
             return _eve_process_survivors(
                 self.proc_rows, stem,
                 f"/opt/unetlab/tmp/2/{lab_uuid}" if lab_uuid else "",
-                999, (name_stem,) if name_stem else (), node_names)
+                999, (name_stem,) if name_stem else (), node_names, previously_owned)
 
         def stop_node_process(self, pid, evidence=None):
             self.log.append(f"eve.stop:{pid}")
@@ -980,10 +984,11 @@ def test_foreign_site_file_and_wrapper_are_never_removed(tmp_path, runtime):
             self.stopped = []
             self.removed = []
 
-        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
             return _eve_process_survivors(self.rows, stem,
                                           f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
-                                          (name_stem,), node_names)
+                                          (name_stem,), node_names, previously_owned)
 
         def stop_node_process(self, pid, evidence=None):
             self.stopped.append(pid)
@@ -1018,7 +1023,8 @@ def test_presignal_recheck_refuses_unconfirmed_process(tmp_path, failure):
             super().__init__([], survivors=[{"pid": 101, "name": "owned"}])
             self.reads = 0
 
-        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
             self.reads += 1
             if self.reads == 2:
                 if failure == "unreadable":
@@ -1808,6 +1814,84 @@ def test_surviving_owned_wrapper_is_in_final_readback_and_fails_job(tmp_path):
     assert job.get("final_verification") is not True
 
 
+@pytest.mark.parametrize("child_exits_during_wrapper_stop", [False, True])
+def test_wrapper_remains_after_owned_child_exits(tmp_path, child_exits_during_wrapper_stop):
+    class ChildExitEve(RuntimeProcessEve):
+        def stop_node_process(self, pid, evidence=None):
+            self.signaled.append(pid)
+            if pid == 202 or (pid == 201 and child_exits_during_wrapper_stop):
+                self.rows = [row for row in self.rows if row["pid"] != 202]
+
+    eve = ChildExitEve([])
+    for row in eve.rows:
+        row["starttime"] = str(row["pid"] * 10)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert 201 in {row["pid"] for row in state["processes_after"]}
+    assert 201 in {row["pid"] for row in state["verification_readback"]["processes"]}
+    assert "still alive" in state["error"]
+    if child_exits_during_wrapper_stop:
+        assert "could not be confirmed" in state["error"]
+        assert "leftover" in state["error"]
+    assert not {203, 204}.intersection(eve.signaled)
+
+
+@pytest.mark.parametrize("sticky", [False, True])
+def test_rooted_orphan_wrapper_is_stopped_and_sticky_is_reported(tmp_path, sticky):
+    eve = RuntimeProcessEve([], sticky=sticky)
+    eve.rows[0]["cwd"] = "/opt/unetlab/tmp/2/lab-u/1"
+    eve.rows = [row for row in eve.rows if row["pid"] != 202]
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert eve.signaled == [201]
+    assert not {203, 204}.intersection(eve.signaled)
+    assert job["status"] == ("failed" if sticky else "done")
+    if sticky:
+        assert 201 in {row["pid"] for row in state["processes_after"]}
+        assert "still alive" in state["error"]
+
+
+@pytest.mark.parametrize("foreign_lab", [False, True])
+def test_final_verification_remembers_wrapper_after_child_exits(tmp_path, foreign_lab):
+    class ReappearingEve(RuntimeProcessEve):
+        def __init__(self):
+            super().__init__([])
+            for row in self.rows:
+                row["starttime"] = str(row["pid"] * 10)
+            self.wrapper = dict(self.rows[0])
+
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            if self.lab is None and foreign_lab:
+                return {"file": "/opt/unetlab/labs/Lab/foreign.unl",
+                        "lab_uuid": "foreign", "nodes": [{"name": "Foreign-node"}]}
+            return super().inspect(code, site_name, expected_lab_uuid)
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            if self.lab is None:
+                self.rows.insert(0, self.wrapper)
+            return super().process_survivors(stem, lab_uuid, name_stem,
+                                             node_names, previously_owned)
+
+    eve = ReappearingEve()
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert state["processes_after"] == []
+    assert 201 in {row["pid"] for row in state["verification_readback"]["processes"]}
+    assert "leftover" in state["error"] and "still alive" in state["error"]
+    assert not {203, 204}.intersection(eve.signaled)
+
+
 @pytest.mark.parametrize(("source", "pid"), [
     ("wrapper-child", 124),
     ("qemu-cwd", 125),
@@ -2474,6 +2558,50 @@ def test_rooted_non_qemu_and_helpers_are_never_selected():
     assert [row["pid"] for row in _eve_process_survivors(rows, "TST1", root, 999)] == [3]
 
 
+def test_rooted_orphan_wrappers_require_exact_target_and_root_boundary():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": pid, "ppid": 1, "cwd": cwd,
+         "argv": ["qemu_wrapper", "-t", target], "name": "python3"}
+        for pid, cwd, target in [
+            (1, root, "TST1-node"), (2, root + "/1", "tst1-NODE"),
+            (3, "/", "TST1-node"), (4, root + "-foreign/1", "TST1-node"),
+            (5, "/opt/unetlab/tmp/2/foreign/1", "TST1-node"),
+            (6, root + "/1", "TST1-node-extra"),
+        ]
+    ]
+    assert [r["pid"] for r in _eve_process_survivors(
+        rows, "TST1", root, 999, node_names=("TST1-node",))] == [1, 2]
+    assert _eve_process_survivors(rows, "TST1", "", 999,
+                                  node_names=("TST1-node",)) == []
+
+
+def test_previously_owned_wrapper_requires_same_complete_identity():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    wrapper = {"pid": 101, "ppid": 1, "cwd": "/", "starttime": "123",
+               "argv": ["qemu_wrapper", "-t", "TST1-node"], "name": "python3"}
+    child = {"pid": 102, "ppid": 101, "cwd": root + "/1", "starttime": "124",
+             "argv": ["qemu-system-x86_64"], "name": "qemu"}
+    prior = _eve_process_survivors([wrapper, child], "TST1", root, 999,
+                                   node_names=("TST1-node",))
+    select = lambda row, previous=prior, checker=999: _eve_process_survivors(
+        [row], "TST1", root, checker, node_names=("TST1-node",),
+        previously_owned=previous)
+    assert [r["pid"] for r in select(wrapper)] == [101]
+    for changed in (
+        {"pid": 103}, {"starttime": "125"}, {"starttime": None}, {"starttime": ""},
+        {"cwd": "/foreign"}, {"argv": ["qemu_wrapper", "-t", "tst1-NODE"]},
+        {"argv": ["other", "-t", "TST1-node"]},
+    ):
+        assert select({**wrapper, **changed}) == []
+    assert select(wrapper, checker=101) == []
+    assert select(wrapper, [{**prior[0], "starttime": None}]) == []
+    assert select({**wrapper, "starttime": None}, [{**prior[0], "starttime": None}]) == []
+    assert select({**wrapper, "starttime": ""}, [{**prior[0], "starttime": ""}]) == []
+    assert select(wrapper, [{**prior[0], "kind": "qemu"}]) == []
+    assert select(wrapper, [prior[1]]) == []
+
+
 def test_wrapper_target_uses_exact_live_node_name_when_available():
     root = "/opt/unetlab/tmp/2/lab-u"
     rows = [
@@ -2689,6 +2817,47 @@ def test_stop_node_process_revalidates_starttime_and_terminates_only_match(tmp_p
         adapter.stop_node_process(process.pid, evidence)
         process.wait(timeout=3)
         assert process.returncode is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("rooted", [False, True])
+def test_stop_node_process_requires_rooted_cwd_for_childless_wrapper(tmp_path, rooted):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    root = tmp_path / "runtime"
+    root.mkdir()
+    wrapper = tmp_path / "qemu_wrapper"
+    wrapper.write_text("import time\ntime.sleep(30)\n")
+    cwd = root if rooted else tmp_path
+    process = subprocess.Popen(
+        ["python3", str(wrapper), "-t", "TST1-node"], cwd=cwd,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        evidence = {
+            "pid": process.pid, "starttime": stat[stat.rfind(")") + 2:].split()[19],
+            "kind": "wrapper", "target": "TST1-node",
+            "runtime_root": str(root), "cwd": str(cwd),
+        }
+        with pytest.raises(RuntimeError, match="wrapper target changed"):
+            adapter.stop_node_process(process.pid, {**evidence, "target": "TST1-other"})
+        if rooted:
+            adapter.stop_node_process(process.pid, evidence)
+            process.wait(timeout=3)
+            assert process.returncode is not None
+        else:
+            with pytest.raises(RuntimeError, match="wrapper has no QEMU child"):
+                adapter.stop_node_process(process.pid, evidence)
+            assert process.poll() is None
     finally:
         if process.poll() is None:
             process.kill()
