@@ -655,33 +655,71 @@ def _sha256_from(out: str) -> str:
     return match.group(1).lower()
 
 
+_REAP_SCRIPT = """\
+from __future__ import annotations
+import contextlib, io, json, os, re, signal, sys, time
+expected_id, names_json, selected_json = sys.argv[1:]
+node_names = set(json.loads(names_json))
+initial = json.loads(selected_json)
+""" + f"_RUNTIME_CWD_RE = re.compile({_RUNTIME_CWD_RE.pattern!r})\n" + "\n".join(
+    inspect.getsource(func) for func in (
+        _runtime_root, _expected_runtime_root, _is_qemu, _select_site_processes,
+        _parse_process_probe)
+) + f"""
+def snapshot():
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        exec({_PROC_PROBE_SCRIPT!r})
+    rows, checker = _parse_process_probe(output.getvalue())
+    return _select_site_processes(rows, expected_id, node_names, checker, previous=previous)
+""" + """\
+previous = {(row["pid"], row["starttime"]) for row in initial if _is_qemu(row)}
+handles = []
+if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    sys.exit("atomic process signaling is unavailable")
+try:
+    for row in initial:
+        try:
+            handles.append((row, os.pidfd_open(row["pid"])))
+        except OSError:
+            continue
+    for sig, delay in ((signal.SIGTERM, 6), (signal.SIGKILL, 2)):
+        for original, pidfd in handles:
+            current = snapshot()
+            previous.update((row["pid"], row["starttime"]) for row in current if _is_qemu(row))
+            if not any(row["pid"] == original["pid"] and
+                       row["starttime"] == original["starttime"] for row in current):
+                continue
+            try:
+                signal.pidfd_send_signal(pidfd, sig)
+            except ProcessLookupError:
+                pass
+        time.sleep(delay)
+    remaining = len(snapshot())
+    pids = [row["pid"] for row in initial]
+    print(json.dumps({"pids": pids, "count": len(pids), "remaining": remaining}))
+finally:
+    for _, pidfd in handles:
+        os.close(pidfd)
+"""
+
+
 def _reap_orphan_nodes(ctx: Any, exec_fn: Any, lab_uuid: str, node_names: set[str],
                        selected: list[dict[str, Any]]) -> dict[str, Any]:
-    """Kill EVE node processes left behind by a DELETED lab file.
-
-    Called ONLY when the lab file is absent: there is no live lab to
-    protect, and those strays hold this lab's deterministic tap names and
-    console ports, so the fresh boot would collide with them (the ALP1 vEX
-    wrappers survived 27 h after their .unl was deleted and made every
-    later run skip its upload).
-
-    Re-probe after each signal and retain ownership evidence for QEMU
-    children whose wrapper has exited.
-    """
+    """Reap verified processes for a deleted lab using pinned process identities."""
     pids = [row["pid"] for row in selected]
-    previous = {(row["pid"], row["starttime"]) for row in selected if _is_qemu(row)}
-    for signal, delay in (("TERM", 6), ("KILL", 2)):
-        if not selected:
-            break
-        targets = " ".join(str(row["pid"]) for row in selected)
-        exec_fn(f"kill -{signal} {targets} 2>/dev/null || true; sleep {delay}",
-                timeout=60)
-        selected = _probe_site_processes(lab_uuid, node_names, exec_fn,
-                                         previous=previous)
-        previous.update((row["pid"], row["starttime"])
-                        for row in selected if _is_qemu(row))
-    remaining = len(selected)
-    detail = {"pids": pids, "count": len(pids), "remaining": remaining}
+    args = ("python3", "-c", _REAP_SCRIPT, lab_uuid,
+            json.dumps(sorted(node_names)), json.dumps(selected))
+    _, out = exec_fn(" ".join(shlex.quote(arg) for arg in args), timeout=120)
+    try:
+        detail = json.loads(out)
+        if (not isinstance(detail, dict) or detail.get("pids") != pids or
+                type(detail.get("count")) is not int or detail["count"] != len(pids) or
+                type(detail.get("remaining")) is not int or detail["remaining"] < 0):
+            raise ValueError("invalid reaper response")
+    except (ValueError, TypeError) as exc:
+        raise ValueError("unrecognized orphan-reap output — refusing to upload") from exc
+    remaining = detail["remaining"]
     if remaining != 0:
         raise ValueError(
             f"{len(pids)} orphaned {ctx.code} node process(es) held the EVE "
@@ -968,7 +1006,12 @@ def _execute(ctx: BuildContext, io: StageIO, local_lab: Path) -> dict[str, Any]:
         except Exception as exc:
             ledger.finish(seq, status="sftp-error", ok=False,
                           error=scrub(exc))
-            raise ValueError(f"sftp upload failed: {scrub(exc)}") from exc
+            error = f"sftp upload failed: {scrub(exc)}"
+            try:
+                _exec(f"rm -f -- {shlex.quote(tmp_path)}")
+            except ValueError as cleanup_exc:
+                error += f"; temp cleanup failed: {cleanup_exc}"
+            raise ValueError(error) from exc
         ledger.finish(seq, status="uploaded", ok=True)
         try:
             _, out = _exec(_publish_command(tmp_path, remote_path, local_id,

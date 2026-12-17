@@ -551,11 +551,14 @@ class _FakeSession:
                        "cwd": "/", "argv": ["python3"], "name": "python3"}
             return 0, json.dumps({"checker_pid": checker["pid"],
                                   "rows": [checker, *eve.processes]}), ""
-        if command.startswith("kill -"):
-            pids = {int(pid) for pid in command.split(" 2>")[0].split()[2:]}
+        args = shlex.split(command)
+        if len(args) > 2 and args[0:2] == ["python3", "-c"] and args[2] == eve_lab._REAP_SCRIPT:
+            selected = json.loads(args[5])
+            pids = [row["pid"] for row in selected]
             if eve.reap_ok:
                 eve.processes = [row for row in eve.processes if row["pid"] not in pids]
-            return 0, "", ""
+            return 0, json.dumps({"pids": pids, "count": len(pids),
+                                  "remaining": 0 if eve.reap_ok else len(pids)}), ""
         if command.startswith("python3 -c "):
             args = shlex.split(command)
             digest = hashlib.sha256(Path(eve.puts[-1][0]).read_bytes()).hexdigest()
@@ -989,6 +992,46 @@ def test_publish_refusal_is_reported_in_ledger(
     assert io.calls[-1]["ok"] is False
     assert not any(cmd.startswith(("chown ", "chmod ", "sha256sum "))
                    for cmd, _, _ in fake.execs)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_sftp_failure_cleans_exact_partial_temp_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool) -> None:
+    set_eve_env(monkeypatch, tmp_path)
+    labs = tmp_path / "labs with spaces"
+    labs.mkdir()
+    monkeypatch.setattr(eve_lab, "LABS_DIR", str(labs))
+    fake = FakeEve(exists=False)
+
+    class PartialSession(_FakeSession):
+        def sftp_put(self, local_path, remote_tmp):
+            super().sftp_put(local_path, remote_tmp)
+            Path(remote_tmp).write_text("partial")
+            raise OSError("upload interrupted")
+
+        def _answer(self, command):
+            if command.startswith("rm -f -- "):
+                if cleanup_fails:
+                    return 1, "", "permission denied"
+                args = shlex.split(command)
+                assert args[:3] == ["rm", "-f", "--"]
+                Path(args[3]).unlink()
+                return 0, "", ""
+            return super()._answer(command)
+
+    monkeypatch.setattr(eve_lab, "ssh_connect", lambda *args: PartialSession(fake))
+    io = StageIO(dry_run=False, out_dir=tmp_path / "out")
+    result = eve_lab.run(make_ctx(), io)
+    temp = fake.puts[0][1]
+    assert not result.ok
+    assert "sftp upload failed: upload interrupted" in result.summary
+    assert ("temp cleanup failed" in result.summary) == cleanup_fails
+    if cleanup_fails:
+        assert "permission denied" in result.summary
+    assert Path(temp).exists() == cleanup_fails
+    assert fake.execs[-1][0] == f"rm -f -- {shlex.quote(temp)}"
+    assert io.calls[-2]["ok"] is False
+    assert io.calls[-1]["ok"] is not cleanup_fails
 
 
 # ------------------------------------------------------------ happy path
@@ -1624,8 +1667,8 @@ def test_orphan_processes_of_a_deleted_lab_are_reaped_then_uploaded(
     assert exec_cmds[0] == eve_lab._PROC_PROBE_COMMAND
     assert exec_cmds[1] == f"test -f {REMOTE}"
     assert exec_cmds[2] == f"test -f {LABS_DIR}/SPR1.unl"
-    assert exec_cmds[3] == "kill -TERM 900000 900001 2>/dev/null || true; sleep 6"
-    assert exec_cmds[4] == eve_lab._PROC_PROBE_COMMAND
+    assert shlex.split(fake.execs[3][0])[2] == eve_lab._REAP_SCRIPT
+    assert not any(cmd.startswith(("kill -TERM ", "kill -KILL ")) for cmd in exec_cmds)
     # upload path: probe(absent) -> locked publish -> perms -> sha readback
     assert any(cmd.startswith("python3 -c ") for cmd in exec_cmds)
     assert len(fake.puts) == 1
@@ -1774,10 +1817,8 @@ def test_unreapable_orphans_refuse_the_upload(
     assert "refusing to upload" in result.summary
     assert fake.puts == []                     # nothing was written
     assert not any(cmd.startswith("mv ") for cmd, _s, _o in fake.execs)
-    assert [cmd for cmd, _, _ in fake.execs if cmd.startswith("kill ")] == [
-        "kill -TERM 900000 900001 900002 2>/dev/null || true; sleep 6",
-        "kill -KILL 900000 900001 900002 2>/dev/null || true; sleep 2",
-    ]
+    assert any(shlex.split(cmd)[2:3] == [eve_lab._REAP_SCRIPT] for cmd, _, _ in fake.execs)
+    assert not any(cmd.startswith(("kill -TERM ", "kill -KILL ")) for cmd, _, _ in fake.execs)
 
 
 def _process(pid: int, ppid: int, cwd: str, *argv: str) -> dict[str, Any]:
@@ -1861,7 +1902,7 @@ def test_wrapperless_qemu_in_expected_root_is_reaped(
 
     assert result.ok, result.summary
     assert execute_detail(tmp_path)["orphan_nodes_reaped"]["pids"] == [12345]
-    assert any(cmd.startswith("kill -TERM 12345 ") for cmd, _, _ in fake.execs)
+    assert any(shlex.split(cmd)[2:3] == [eve_lab._REAP_SCRIPT] for cmd, _, _ in fake.execs)
 
 
 def test_preflight_uses_node_names_from_local_lab(
@@ -1881,7 +1922,7 @@ def test_preflight_uses_node_names_from_local_lab(
     detail = eve_lab._execute(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"), local_lab)
 
     assert detail["orphan_nodes_reaped"]["pids"] == [12345]
-    assert any(cmd.startswith("kill -TERM 12345 ") for cmd, _, _ in fake.execs)
+    assert any(shlex.split(cmd)[2:3] == [eve_lab._REAP_SCRIPT] for cmd, _, _ in fake.execs)
 
 
 def test_overlapping_site_in_foreign_root_is_not_reaped(
@@ -1903,40 +1944,102 @@ def test_overlapping_site_in_foreign_root_is_not_reaped(
     assert not any(cmd.startswith("kill ") for cmd, _, _ in fake.execs)
 
 
-def test_reap_tracks_qemu_after_wrapper_exits() -> None:
+def _run_reaper_with_snapshots(tmp_path: Path, selected: list[dict[str, Any]],
+                               snapshots: list[list[dict[str, Any]]], *,
+                               open_fails: bool = False
+                               ) -> tuple[subprocess.CompletedProcess, list[list[int]]]:
+    checker = _process(999, 1, "/", "python3")
+    probe = (
+        "global probe_index\n"
+        f"snapshots = {snapshots!r}\n"
+        f"checker = {checker!r}\n"
+        "rows = snapshots[min(probe_index, len(snapshots) - 1)]\n"
+        "probe_index += 1\n"
+        "print(json.dumps({'checker_pid': 999, 'rows': [checker, *rows]}))\n"
+    )
+    events = tmp_path / "signals.jsonl"
+    injection = (
+        "probe_index = 0\n"
+        "def fake_open(pid):\n"
+        f"    if {open_fails!r}:\n"
+        "        raise ProcessLookupError('gone')\n"
+        "    return pid\n"
+        "def fake_signal(pid, sig):\n"
+        f"    with open({str(events)!r}, 'a') as f:\n"
+        "        print(json.dumps([pid, int(sig)]), file=f)\n"
+    )
+    script = eve_lab._REAP_SCRIPT.replace(repr(eve_lab._PROC_PROBE_SCRIPT), repr(probe))
+    script = script.replace("def snapshot():", injection + "def snapshot():")
+    script = script.replace('os.pidfd_open(row["pid"])', 'fake_open(row["pid"])')
+    script = script.replace("signal.pidfd_send_signal(pidfd, sig)", "fake_signal(pidfd, sig)")
+    script = script.replace("time.sleep(delay)", "pass")
+    script = script.replace("os.close(pidfd)", "pass")
+    result = subprocess.run(
+        ["python3", "-c", script, "lab-uuid", json.dumps(["SPR1-ecv01"]),
+         json.dumps(selected)], text=True, capture_output=True)
+    signals = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+    return result, signals
+
+
+def test_reap_tracks_qemu_after_wrapper_exits(tmp_path: Path) -> None:
+    import signal
+
     root = "/opt/unetlab/tmp/2/lab-uuid"
     wrapper = _process(101, 1, root, "qemu_wrapper", "-t", "SPR1-ecv01")
     qemu = _process(102, 101, "/elsewhere", "qemu-system-x86_64")
-    checker = _process(999, 1, "/", "python3")
-    calls: list[str] = []
-
-    def execute(command: str, *, timeout: float) -> tuple[int, str]:
-        calls.append(command)
-        if command == eve_lab._PROC_PROBE_COMMAND:
-            rows = [checker, qemu] if len(calls) == 2 else [checker]
-            return 0, json.dumps({"checker_pid": 999, "rows": rows})
-        return 0, ""
-
-    detail = eve_lab._reap_orphan_nodes(
-        make_ctx(), execute, "lab-uuid", {"SPR1-ecv01"}, [wrapper, qemu])
-    assert detail == {"pids": [101, 102], "count": 2, "remaining": 0}
-    assert calls[2] == "kill -KILL 102 2>/dev/null || true; sleep 2"
+    result, signals = _run_reaper_with_snapshots(
+        tmp_path, [wrapper, qemu], [[wrapper, qemu], [qemu], [qemu], [qemu], []])
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"pids": [101, 102], "count": 2, "remaining": 0}
+    assert signals == [[101, signal.SIGTERM], [102, signal.SIGTERM], [102, signal.SIGKILL]]
 
 
-def test_reap_refuses_malformed_survivor_probe() -> None:
+@pytest.mark.parametrize("fresh", ["reused", "gone", "foreign"])
+def test_reap_never_signals_reused_or_unverified_pid(tmp_path: Path, fresh: str) -> None:
     wrapper = _process(101, 1, "/opt/unetlab/tmp/2/lab-uuid",
                        "qemu_wrapper", "-t", "SPR1-ecv01")
-    calls: list[str] = []
+    changed = dict(wrapper)
+    if fresh == "reused":
+        changed["starttime"] += 1
+    elif fresh == "foreign":
+        changed["cwd"] = "/tmp"
+    rows = [] if fresh == "gone" else [changed]
+    result, signals = _run_reaper_with_snapshots(tmp_path, [wrapper], [rows])
+    assert result.returncode == 0, result.stderr
+    assert not signals
+    assert json.loads(result.stdout)["remaining"] == (1 if fresh == "reused" else 0)
 
-    def execute(command: str, *, timeout: float) -> tuple[int, str]:
-        calls.append(command)
-        return 0, "garbage" if command == eve_lab._PROC_PROBE_COMMAND else ""
 
-    with pytest.raises(ValueError, match="unrecognized running-check.*refusing to write"):
+def test_reap_rechecks_identity_before_kill(tmp_path: Path) -> None:
+    import signal
+
+    wrapper = _process(101, 1, "/opt/unetlab/tmp/2/lab-uuid",
+                       "qemu_wrapper", "-t", "SPR1-ecv01")
+    reused = dict(wrapper, starttime=wrapper["starttime"] + 1)
+    result, signals = _run_reaper_with_snapshots(
+        tmp_path, [wrapper], [[wrapper], [reused], [reused]])
+    assert result.returncode == 0, result.stderr
+    assert signals == [[101, signal.SIGTERM]]
+    assert json.loads(result.stdout)["remaining"] == 1
+
+
+def test_reap_skips_pidfd_open_failure_and_reports_survivor(tmp_path: Path) -> None:
+    wrapper = _process(101, 1, "/opt/unetlab/tmp/2/lab-uuid",
+                       "qemu_wrapper", "-t", "SPR1-ecv01")
+    result, signals = _run_reaper_with_snapshots(
+        tmp_path, [wrapper], [[wrapper]], open_fails=True)
+    assert result.returncode == 0, result.stderr
+    assert signals == []
+    assert json.loads(result.stdout)["remaining"] == 1
+
+
+def test_reap_refuses_malformed_response() -> None:
+    wrapper = _process(101, 1, "/opt/unetlab/tmp/2/lab-uuid",
+                       "qemu_wrapper", "-t", "SPR1-ecv01")
+    with pytest.raises(ValueError, match="unrecognized orphan-reap output.*refusing to upload"):
         eve_lab._reap_orphan_nodes(
-            make_ctx(), execute, "lab-uuid", {"SPR1-ecv01"}, [wrapper])
-    assert calls == ["kill -TERM 101 2>/dev/null || true; sleep 6",
-                     eve_lab._PROC_PROBE_COMMAND]
+            make_ctx(), lambda *args, **kwargs: (0, "garbage"),
+            "lab-uuid", {"SPR1-ecv01"}, [wrapper])
 
 
 @pytest.mark.parametrize("output", ["", "garbage", "0", "{}", '{"checker_pid": 123, "rows": []}',
