@@ -2063,8 +2063,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
 
     A caller-supplied ``before_open`` guard runs before every fresh
     connection, not ready-session reuse; its exceptions abort, not retry.
-    ``stop_on_lockout`` makes an explicit account lockout fail immediately
-    instead of waiting for the stated unlock window and retrying.
+    ``stop_on_lockout`` makes an explicit account lockout fail immediately,
+    even without an unlock timer, instead of waiting and retrying.
 
     Three failure KINDS, three budgets:
 
@@ -2230,6 +2230,14 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                     ) from exc
                 time.sleep(int(lock.group(1)) * 60.0)
                 continue
+            if stop_on_lockout and re.search(
+                    r"account\s+is\s+locked", str(exc), re.IGNORECASE):
+                raise ValueError(
+                    f"console for {appliance} (port {port}) reports "
+                    "explicit account lockout (account is locked; "
+                    "no unlock timer reported); "
+                    "stopping without waiting or retrying"
+                ) from exc
             if _is_transient_no_prompt(exc):
                 # [LIVE — run 7ec22e73] a prompt WAS visible and a later
                 # prompt read still timed out with build/version text:

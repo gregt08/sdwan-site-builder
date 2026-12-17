@@ -1295,6 +1295,31 @@ def test_cold_lockout_does_not_reconnect(
     assert len(console.sessions) == 1
 
 
+def test_cold_lockout_without_timer_does_not_reconnect(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    locked = ["box login:", "Password:",
+              "account is locked\nbox login:"]
+    console = FakeConsole({51701: [locked]})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path, tree=[]))
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert "account is locked" in result.summary
+    assert "no unlock timer reported" in result.summary
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert len(console.sessions) == 1
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert not any(command.startswith(("configure terminal", "interface ",
+                                       "write memory", "reboot"))
+                   for command in console.sessions[0].sent)
+
+
 def test_cold_post_reboot_lockout_is_verify_failure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A cold verify login also stops at the lockout without reopening."""
