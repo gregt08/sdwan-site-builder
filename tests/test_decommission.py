@@ -2864,6 +2864,111 @@ def test_stop_node_process_requires_rooted_cwd_for_childless_wrapper(tmp_path, r
             process.wait()
 
 
+@pytest.fixture
+def local_wrapper(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    root = tmp_path / "runtime"
+    root.mkdir()
+    wrapper = tmp_path / "qemu_wrapper"
+    wrapper.write_text(
+        "import signal, sys, time\n"
+        "if sys.argv[3] == 'ignore': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    processes = []
+
+    def start(ignore_term=True):
+        process = subprocess.Popen(
+            ["python3", str(wrapper), "-t", "TST1-node",
+             "ignore" if ignore_term else "default"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        processes.append(process)
+        assert process.stdout.readline().strip() == "ready"
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        evidence = {
+            "pid": process.pid, "starttime": stat[stat.rfind(")") + 2:].split()[19],
+            "kind": "wrapper", "target": "TST1-node",
+            "runtime_root": str(root), "cwd": str(root),
+        }
+        return adapter, process, evidence
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+
+
+def _unreadable_after_validation_script(monkeypatch):
+    script = SshEveAdapter._stop_node_process_script()
+    original = "def read_process():\n"
+    assert script.count(original) == 1
+    script = script.replace(
+        original,
+        "read_count = 0\n"
+        "def read_process():\n"
+        "    global read_count\n"
+        "    read_count += 1\n"
+        "    if read_count > 1: raise OSError('injected /proc failure')\n",
+    )
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+    return script
+
+
+@pytest.mark.parametrize("ignore_term", [False, True])
+def test_stop_node_process_confirms_exit_when_proc_unreadable(
+        local_wrapper, monkeypatch, ignore_term):
+    adapter, process, evidence = local_wrapper(ignore_term)
+    _unreadable_after_validation_script(monkeypatch)
+
+    adapter.stop_node_process(process.pid, evidence)
+    process.wait(timeout=3)
+    assert process.returncode == (-9 if ignore_term else -15)
+
+
+def test_stop_node_process_fails_when_exit_unconfirmed(local_wrapper, monkeypatch):
+    adapter, process, evidence = local_wrapper()
+    script = _unreadable_after_validation_script(monkeypatch)
+    assert script.count("send_signal(signal.SIGKILL)") == 1
+    script = script.replace("send_signal(signal.SIGKILL)", "pass")
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+
+    with pytest.raises(RuntimeError, match="could not confirm process exit"):
+        adapter.stop_node_process(process.pid, evidence)
+    assert process.poll() is None
+
+
+@pytest.mark.parametrize("poll_result", [
+    "raise OSError('injected poll failure')",
+    "events = [(pidfd, select.POLLERR)]",
+    "events = [(pidfd, select.POLLNVAL)]",
+])
+def test_stop_node_process_fails_on_pidfd_poll_error(
+        local_wrapper, monkeypatch, poll_result):
+    adapter, process, evidence = local_wrapper()
+    script = _unreadable_after_validation_script(monkeypatch)
+    original = "events = poller.poll(max(1, int(remaining * 1000)))"
+    assert script.count(original) == 1
+    script = script.replace(original, poll_result)
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+
+    with pytest.raises(RuntimeError, match="pidfd poll error"):
+        adapter.stop_node_process(process.pid, evidence)
+    assert process.poll() is None
+
+
 # ---------------------------------------------------------------------------
 # Issue #241 review regressions (all offline).
 

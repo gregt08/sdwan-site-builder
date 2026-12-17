@@ -526,22 +526,9 @@ class SshEveAdapter:
                                       (name_stem,) if name_stem else (), node_names,
                                       previously_owned)
 
-    def stop_node_process(self, pid: int,
-                          evidence: dict[str, Any] | None = None) -> Any:
-        if not isinstance(pid, int) or pid <= 1 or not isinstance(evidence, dict):
-            raise ValueError("EVE process ownership evidence is required")
-        starttime = evidence.get("starttime")
-        root, cwd, kind, target = (
-            evidence.get("runtime_root"), evidence.get("cwd"),
-            evidence.get("kind"), evidence.get("target"))
-        if (evidence.get("pid") != pid or not isinstance(starttime, str) or
-                not starttime.isdigit() or not isinstance(root, str) or not root.startswith("/") or
-                not isinstance(cwd, str) or not cwd.startswith("/") or
-                kind not in ("qemu", "wrapper") or not isinstance(target, str) or
-                (kind == "wrapper" and not target) or
-                (kind == "qemu" and target)):
-            raise ValueError("invalid EVE process ownership evidence")
-        script = """import os, signal, sys, time
+    @staticmethod
+    def _stop_node_process_script() -> str:
+        return """import os, select, signal, sys, time
 pid = int(sys.argv[1])
 expected_start, root, expected_cwd, kind, target = sys.argv[2:]
 def read_process():
@@ -612,41 +599,55 @@ else:
             continue
     if not owned_child and not (cwd == root or cwd.startswith(root + "/")):
         refuse("wrapper has no QEMU child in the expected runtime root")
-try:
-    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-except ProcessLookupError:
-    sys.exit(0)
-deadline = time.monotonic() + 2
-while time.monotonic() < deadline:
+def send_signal(sig):
     try:
-        start, argv, cwd, state = read_process()
-        if start != expected_start or state == "Z":
-            sys.exit(0)
-    except (OSError, IndexError, ValueError):
+        signal.pidfd_send_signal(pidfd, sig)
+    except ProcessLookupError:
         sys.exit(0)
-    time.sleep(0.1)
-try:
-    start, argv, cwd, state = read_process()
-    if start != expected_start or state == "Z":
-        sys.exit(0)
-except (OSError, IndexError, ValueError):
-    sys.exit(0)
-try:
-    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-except ProcessLookupError:
-    sys.exit(0)
-deadline = time.monotonic() + 2
-while time.monotonic() < deadline:
+    except (OSError, ValueError) as exc:
+        refuse(f"could not signal process: {exc}")
+def wait_for_exit():
     try:
-        start, argv, cwd, state = read_process()
-        if start != expected_start or state == "Z":
-            sys.exit(0)
-    except (OSError, IndexError, ValueError):
-        sys.exit(0)
-    time.sleep(0.1)
-refuse("process survived SIGKILL")
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        deadline = time.monotonic() + 2
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            events = poller.poll(max(1, int(remaining * 1000)))
+            for fd, event in events:
+                if fd != pidfd or event & (select.POLLERR | select.POLLNVAL):
+                    refuse("could not confirm process exit: pidfd poll error")
+                if event & (select.POLLIN | select.POLLHUP):
+                    return True
+    except (OSError, ValueError) as exc:
+        refuse(f"could not confirm process exit: pidfd poll error: {exc}")
+send_signal(signal.SIGTERM)
+if wait_for_exit():
+    sys.exit(0)
+send_signal(signal.SIGKILL)
+if wait_for_exit():
+    sys.exit(0)
+refuse("process survived SIGKILL; could not confirm process exit")
 """
-        command = "python3 -c " + shlex.quote(script) + " " + " ".join(
+
+    def stop_node_process(self, pid: int,
+                          evidence: dict[str, Any] | None = None) -> Any:
+        if not isinstance(pid, int) or pid <= 1 or not isinstance(evidence, dict):
+            raise ValueError("EVE process ownership evidence is required")
+        starttime = evidence.get("starttime")
+        root, cwd, kind, target = (
+            evidence.get("runtime_root"), evidence.get("cwd"),
+            evidence.get("kind"), evidence.get("target"))
+        if (evidence.get("pid") != pid or not isinstance(starttime, str) or
+                not starttime.isdigit() or not isinstance(root, str) or not root.startswith("/") or
+                not isinstance(cwd, str) or not cwd.startswith("/") or
+                kind not in ("qemu", "wrapper") or not isinstance(target, str) or
+                (kind == "wrapper" and not target) or
+                (kind == "qemu" and target)):
+            raise ValueError("invalid EVE process ownership evidence")
+        command = "python3 -c " + shlex.quote(self._stop_node_process_script()) + " " + " ".join(
             shlex.quote(str(value)) for value in
             (pid, starttime, root, cwd, kind, target))
         return self._exec(command)
