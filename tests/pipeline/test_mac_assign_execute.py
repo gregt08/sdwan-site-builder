@@ -320,7 +320,8 @@ class FakeSession:
         self.read_timeouts.append(timeout)
         return self._pop([pattern])
 
-    def read_until_any(self, patterns: list[str], timeout: float) -> str:
+    def read_until_any(self, patterns: list[str], timeout: float, *,
+                       preserve_leading: bool = False) -> str:
         self.read_timeouts.append(timeout)
         return self._pop(patterns)
 
@@ -798,10 +799,12 @@ def test_cold_boot_prompt_after_poll_timeout_uses_one_session(
     node = "Spring-Taylor-ec01"
 
     class DelayedSession(FakeSession):
-        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        def read_until_any(self, patterns: list[str], timeout: float, *,
+                           preserve_leading: bool = False) -> str:
             if not self.read_timeouts and timeout < 6.0:
                 raise TimeoutError("prompt not yet available")
-            return super().read_until_any(patterns, timeout)
+            return super().read_until_any(
+                patterns, timeout, preserve_leading=preserve_leading)
 
     session = DelayedSession(fast_sessions(node)[0])
     opens: list[tuple[str, int]] = []
@@ -3281,9 +3284,11 @@ def test_cold_full_flow_uses_shared_budget_after_reboot(
             self._guard_login_reply(pattern, timeout)
             return super().read_until(pattern, timeout)
 
-        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+        def read_until_any(self, patterns: list[str], timeout: float, *,
+                           preserve_leading: bool = False) -> str:
             self._guard_login_reply(patterns, timeout)
-            return super().read_until_any(patterns, timeout)
+            return super().read_until_any(
+                patterns, timeout, preserve_leading=preserve_leading)
 
     node = "Spring-Taylor-ec01"
     session = LoginBudgetSession(set_sessions(

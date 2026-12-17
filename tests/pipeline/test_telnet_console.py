@@ -223,6 +223,17 @@ def test_read_span_keeps_multi_line_command_output() -> None:
     assert " #" in span
 
 
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, "node #"),
+    ({"preserve_leading": False}, "node #"),
+    ({"preserve_leading": True}, "\r\n  node #"),
+])
+def test_read_until_any_preserves_leading_only_when_requested(
+        options: dict[str, bool], expected: str) -> None:
+    client, _wire = connect([b"\r\n  node # "])
+    assert client.read_until_any([" #"], timeout=1.0, **options) == expected
+
+
 # ------------------------------------------- chunk-split IAC sequences
 def test_iac_option_split_across_two_chunks_is_reassembled() -> None:
     """The chunk boundary lands INSIDE a command: ``IAC DO`` in chunk
@@ -337,9 +348,9 @@ def test_show_read_continues_after_banner_with_shared_budget(
     read = client.read_until_any
     budgets: list[float] = []
 
-    def timed_read(patterns: list[str], timeout: float) -> str:
+    def timed_read(patterns: list[str], timeout: float, **kwargs: bool) -> str:
         budgets.append(timeout)
-        text = read(patterns, timeout)
+        text = read(patterns, timeout, **kwargs)
         clock.now += 37.0
         return text
 
@@ -353,6 +364,49 @@ def test_show_read_continues_after_banner_with_shared_budget(
     assert raw.endswith("silverpeak-0b18dc #")
     assert wire.sent == [HANDSHAKE, b"show interfaces\r\n"]
     assert budgets == [180.0, 143.0, 106.0]
+    assert not wire._chunks
+
+
+def test_show_read_preserves_line_separator_after_false_prompt(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages import mac_assign
+
+    addresses = {
+        "lan0": "52:01:00:01:16:01",
+        "mgmt0": "52:01:00:01:16:00",
+        "wan0": "52:01:00:01:16:02",
+        "wan1": "52:01:00:01:16:03",
+    }
+    dump = "show interfaces\r\n" + "".join(
+        f"Interface {name} state\r\n   HW address: {address}\r\n"
+        for name, address in addresses.items()
+    ) + "License reference #"
+    client, wire = connect([
+        dump.encode(),
+        b"\r\nSAN1-ec01 # ",
+    ])
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(mac_assign, "time",
+                        SimpleNamespace(monotonic=lambda: clock.now))
+    read = client.read_until_any
+    budgets: list[float] = []
+
+    def timed_read(patterns: list[str], timeout: float, **kwargs: bool) -> str:
+        budgets.append(timeout)
+        assert len(budgets) <= 2, "unexpected read after final prompt"
+        text = read(patterns, timeout, **kwargs)
+        clock.now += 37.0
+        return text
+
+    monkeypatch.setattr(client, "read_until_any", timed_read)
+    client.send_line("show interfaces")
+    raw = mac_assign._read_show(
+        client, "ec01", 34655, "verify", expected_hosts=("SAN1-ec01",))
+
+    assert raw == dump + "\r\nSAN1-ec01 #"
+    assert mac_assign._parse_show_interfaces(raw, tuple(addresses)) == addresses
+    assert wire.sent == [HANDSHAKE, b"show interfaces\r\n"]
+    assert budgets == [180.0, 143.0]
     assert not wire._chunks
 
 

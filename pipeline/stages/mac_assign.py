@@ -573,7 +573,8 @@ def _send(session: Any, line: str, appliance: Appliance, port: int,
 
 def _read(session: Any, appliance: Appliance, port: int, phase: str,
           prompts: Any = READ_PROMPTS, *,
-          timeout: float = CONSOLE_READ_TIMEOUT_S) -> str:
+          timeout: float = CONSOLE_READ_TIMEOUT_S,
+          preserve_leading: bool = False) -> str:
     """One prompt-bounded console read (operator / configure /
     privileged, or an explicit landmark list such as the reboot banner).
 
@@ -585,6 +586,9 @@ def _read(session: Any, appliance: Appliance, port: int, phase: str,
     response budget; the reboot wait explicitly uses its longer budget.
     """
     try:
+        if preserve_leading:
+            return session.read_until_any(
+                list(prompts), timeout, preserve_leading=True)
         return session.read_until_any(list(prompts), timeout)
     except (TimeoutError, OSError) as exc:
         raise _phase_failure(exc, appliance, port, phase) from exc
@@ -711,7 +715,8 @@ def _read_show(session: Any, appliance: Appliance, port: int,
                 "ever answers prompts is stuck: check the appliance "
                 "console on the EVE host"
             )
-        chunk = _read(session, appliance, port, phase, timeout=remaining)
+        chunk = _read(session, appliance, port, phase, timeout=remaining,
+                      preserve_leading=True)
         raw += chunk
         trailing = raw.rsplit("\n", 1)[-1].strip()
         if (_BLOCK_RE.search(raw)
