@@ -44,10 +44,10 @@ class Eve:
             return self.site_lab
         return self.lab
 
-    def process_survivors(self, stem, lab_uuid, name_stem=""):
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
         self.log.append("eve.read-processes")
         return list(self.survivors)
-    def stop_node_process(self, pid):
+    def stop_node_process(self, pid, evidence=None):
         self.log.append(f"eve.stop:{pid}")
         if not self.sticky:
             self.survivors = [r for r in self.survivors if r["pid"] != pid]
@@ -77,30 +77,32 @@ class RuntimeProcessEve(Eve):
         super().__init__(log, sticky=sticky)
         self.rows = [
             {"pid": 201, "ppid": 1, "cwd": "/", "name": "python3",
-             "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+             "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
             {"pid": 202, "ppid": 201, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
              "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
             {"pid": 203, "ppid": 1, "cwd": "/", "name": "python3",
-             "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+             "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
             {"pid": 204, "ppid": 203, "cwd": "/opt/unetlab/tmp/2/foreign/1",
              "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
         ]
         self.process_reads = 0
         self.recheck_failure = recheck_failure
         self.signaled = []
+        self.node_name_reads = []
 
-    def process_survivors(self, stem, lab_uuid, name_stem=""):
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
         self.log.append("eve.read-processes")
         self.process_reads += 1
+        self.node_name_reads.append(node_names)
         if self.process_reads == 2 and self.recheck_failure == "disappeared":
             self.rows = [row for row in self.rows if row["pid"] != 202]
         elif self.process_reads == 2 and self.recheck_failure == "unreadable":
             raise RuntimeError("proc unreadable")
         return _eve_process_survivors(
             self.rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
-            (name_stem,) if name_stem else ())
+            (name_stem,) if name_stem else (), node_names)
 
-    def stop_node_process(self, pid):
+    def stop_node_process(self, pid, evidence=None):
         self.log.append(f"eve.stop:{pid}")
         self.signaled.append(pid)
         if not self.sticky:
@@ -829,8 +831,10 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
         def __init__(self, log):
             super().__init__(log)
             self.proc_rows = [
-                {"pid": 101, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/lab-u/1", "name": "python3",
-                 "argv": ["qemu_wrapper", "-t", "West Campus-ec01"]},
+                {"pid": 101, "ppid": 1, "cwd": "/", "name": "python3",
+                 "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
+                {"pid": 103, "ppid": 101, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
                 {"pid": 102, "ppid": 1, "cwd": "/", "name": "python3",
                  "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
             ]
@@ -842,13 +846,13 @@ def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
         def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
             return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
 
-        def process_survivors(self, stem, lab_uuid, name_stem=""):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
             self.stem_calls.append((stem, name_stem))
             return _eve_process_survivors(
                 self.proc_rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
-                (name_stem,))
+                (name_stem,), node_names)
 
-        def stop_node_process(self, pid):
+        def stop_node_process(self, pid, evidence=None):
             self.proc_rows = [row for row in self.proc_rows if row["pid"] != pid]
 
     eve = FileEve([])
@@ -895,6 +899,10 @@ def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
                  "cwd": "/opt/unetlab/tmp/2/foreign/1",
                  "name": "qemu_wrapper",
                  "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+                {"pid": 103, "ppid": 101,
+                 "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu-system-x86_64",
+                 "argv": ["qemu-system-x86_64"]},
             ]
             self.mount_rows = ["/opt/unetlab/tmp/2/lab-u/1"]
             self.remove_lab_calls = []
@@ -903,14 +911,14 @@ def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
             self.log.append("eve.read")
             return adapter.inspect(code, site_name, expected_lab_uuid)
 
-        def process_survivors(self, stem, lab_uuid, name_stem=""):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
             self.log.append("eve.read-processes")
             return _eve_process_survivors(
                 self.proc_rows, stem,
                 f"/opt/unetlab/tmp/2/{lab_uuid}" if lab_uuid else "",
-                999, (name_stem,) if name_stem else ())
+                999, (name_stem,) if name_stem else (), node_names)
 
-        def stop_node_process(self, pid):
+        def stop_node_process(self, pid, evidence=None):
             self.log.append(f"eve.stop:{pid}")
             self.proc_rows = [row for row in self.proc_rows
                               if row["pid"] != pid]
@@ -933,6 +941,9 @@ def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
 
     assert service.view(job["job_id"])["status"] == "done"
     assert [row["pid"] for row in eve.proc_rows] == [102]
+    assert "eve.stop:101" in eve.log
+    assert "eve.stop:103" in eve.log
+    assert "eve.stop:102" not in eve.log
     assert eve.runtime is False
     assert eve.mount_rows == []
     assert eve.remove_lab_calls == []
@@ -969,11 +980,12 @@ def test_foreign_site_file_and_wrapper_are_never_removed(tmp_path, runtime):
             self.stopped = []
             self.removed = []
 
-        def process_survivors(self, stem, lab_uuid, name_stem=""):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
             return _eve_process_survivors(self.rows, stem,
-                                          f"/opt/unetlab/tmp/2/{lab_uuid}", 999, (name_stem,))
+                                          f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+                                          (name_stem,), node_names)
 
-        def stop_node_process(self, pid):
+        def stop_node_process(self, pid, evidence=None):
             self.stopped.append(pid)
             self.rows = [row for row in self.rows if row["pid"] != pid]
 
@@ -1006,7 +1018,7 @@ def test_presignal_recheck_refuses_unconfirmed_process(tmp_path, failure):
             super().__init__([], survivors=[{"pid": 101, "name": "owned"}])
             self.reads = 0
 
-        def process_survivors(self, stem, lab_uuid, name_stem=""):
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=()):
             self.reads += 1
             if self.reads == 2:
                 if failure == "unreadable":
@@ -1133,12 +1145,21 @@ def test_discovered_row_without_id_refuses_in_preview(tmp_path):
 
 
 def test_lowercase_eve_node_survivor_is_matched_by_name_stem():
-    rows = [{"pid": 7, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
-             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst1-ecv01"]},
-            {"pid": 8, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
-             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst10-ecv01"]}]
+    rows = [
+        {"pid": 7, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+         "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst1-ecv01"]},
+        {"pid": 8, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+         "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst10-ecv01"]},
+        {"pid": 9, "ppid": 7, "cwd": "", "name": "qemu-system-x86_64",
+         "argv": ["qemu-system-x86_64"]},
+    ]
     assert _eve_process_survivors(rows, "TST1", "", 999,
-                                  ("Test-Taylor",)) == [{"pid": 7, "name": "tst1-ecv01"}]
+                                  ("Test-Taylor",)) == [
+        {"pid": 7, "name": "tst1-ecv01", "starttime": None,
+         "kind": "wrapper", "target": "tst1-ecv01", "runtime_root": "", "cwd": ""},
+        {"pid": 9, "name": "qemu-system-x86_64", "starttime": None,
+         "kind": "qemu", "target": "", "runtime_root": "", "cwd": ""},
+    ]
 
 
 def test_report_contains_ordered_teardown_steps(tmp_path):
@@ -1738,10 +1759,16 @@ def test_owned_wrapper_is_rechecked_and_foreign_wrapper_is_never_signaled(tmp_pa
     state = job["planes"]["eve"]
     assert job["status"] == "done"
     assert state["processes_before"] == [
-        {"pid": 201, "name": "TST1-ec01"},
-        {"pid": 202, "name": "qemu-system-x86_64"},
+        {"pid": 201, "name": "Test-EC01", "starttime": None,
+         "kind": "wrapper", "target": "Test-EC01",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/"},
+        {"pid": 202, "name": "qemu-system-x86_64", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
     ]
     assert eve.signaled == [201, 202]
+    assert ("Test-EC01",) in eve.node_name_reads
     assert not {203, 204}.intersection(eve.signaled)
     assert state["processes_after"] == []
 
@@ -2371,9 +2398,11 @@ def test_mount_unmount_failure_stops_before_runtime_removal(tmp_path):
 def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     adapter = object.__new__(SshEveAdapter)
     commands = []
-    def encoded(pid, ppid, cwd, argv, name):
+    def encoded(pid, ppid, cwd, argv, name, starttime="9876"):
         encode = lambda value: base64.b64encode(value).decode()
-        return f"{pid}\t{ppid}\t{encode(cwd.encode())}\t{encode(b''.join(arg.encode() + bytes([0]) for arg in argv))}\t{encode(name.encode())}"
+        return (f"{pid}\t{ppid}\t{starttime}\t{encode(cwd.encode())}\t"
+                f"{encode(b''.join(arg.encode() + bytes([0]) for arg in argv))}\t"
+                f"{encode(name.encode())}")
     adapter._exec = lambda command: commands.append(command) or \
         "\n".join(["SELF\t999",
                     encoded(101, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
@@ -2382,12 +2411,21 @@ def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
                     encoded(104, 103, "/opt/unetlab/tmp/2/foreign/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
     rows = adapter.process_survivors("TST1", "lab-u")
     assert [row["pid"] for row in rows] == [101, 102]
+    assert rows[0] == {
+        "pid": 101, "name": "TST1-node", "starttime": "9876",
+        "kind": "wrapper", "target": "TST1-node",
+        "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/",
+    }
     command = commands[0]
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
     assert "case \"$cwd\"" in command
-    assert adapter.process_survivors("", "lab-u", "West Campus") == [
-        {"pid": 102, "name": "qemu-system-x86_64"}]
+    assert adapter.process_survivors("", "lab-u", "West Campus") == [{
+        "pid": 102, "name": "qemu-system-x86_64", "starttime": "9876",
+        "kind": "qemu", "target": "",
+        "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+        "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+    }]
 
 
 def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
@@ -2403,12 +2441,54 @@ def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
 def test_survivor_filter_keeps_genuine_wrapper_qemu_and_wrapper_child():
     rows = [
         {"pid": 101, "ppid": 1, "cwd": "/", "argv": ["/opt/unetlab/wrappers/qemu_wrapper", "-t", "TST1-ec01", "-C", "57981"], "name": "python3"},
-        {"pid": 102, "ppid": 101, "cwd": "/", "argv": ["helper"], "name": "helper"},
+        {"pid": 102, "ppid": 101, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu"},
+        {"pid": 104, "ppid": 101, "cwd": "/", "argv": ["helper"], "name": "helper"},
         {"pid": 103, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/lab-u/1", "argv": ["/usr/bin/qemu-system-x86_64"], "name": "qemu-system-x86"},
     ]
     assert _eve_process_survivors(rows, "TST1", "/opt/unetlab/tmp/2/lab-u", 999) == [
-        {"pid": 103, "name": "qemu-system-x86"},
+        {"pid": 101, "name": "TST1-ec01", "starttime": None,
+         "kind": "wrapper", "target": "TST1-ec01",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/"},
+        {"pid": 102, "name": "qemu", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
+        {"pid": 103, "name": "qemu-system-x86", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
     ]
+
+
+def test_rooted_non_qemu_and_helpers_are_never_selected():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": 1, "ppid": 10, "cwd": f"{root}/1", "argv": ["/bin/sleep", "30"],
+         "name": "sleep"},
+        {"pid": 2, "ppid": 10, "cwd": f"{root}/1", "argv": ["sh", "-c", "helper"],
+         "name": "sh"},
+        {"pid": 3, "ppid": 10, "cwd": f"{root}/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+    ]
+    assert [row["pid"] for row in _eve_process_survivors(rows, "TST1", root, 999)] == [3]
+
+
+def test_wrapper_target_uses_exact_live_node_name_when_available():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": 11, "ppid": 1, "cwd": "/", "argv": ["qemu_wrapper", "-t", "TST1-node"],
+         "name": "python3"},
+        {"pid": 12, "ppid": 11, "cwd": f"{root}/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+        {"pid": 13, "ppid": 1, "cwd": "/", "argv": ["qemu_wrapper", "-t", "TST1-node-extra"],
+         "name": "python3"},
+        {"pid": 14, "ppid": 13, "cwd": f"{root}/2",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+    ]
+    rows_out = _eve_process_survivors(
+        rows, "TST1", root, 999, node_names=("tst1-NODE",))
+    assert [row["pid"] for row in rows_out] == [11, 12, 14]
 
 
 def _partial_service(tmp_path, *, group_block="created", eve_evidence=True):
@@ -2563,6 +2643,56 @@ def test_stem_only_survivor_sweep_omits_runtime_cwd_match():
     adapter._exec = lambda command: commands.append(command) or ""
     assert adapter.process_survivors("TST1", "") == []
     assert "readlink" not in commands[0]
+
+
+def test_stop_node_process_revalidates_starttime_and_terminates_only_match(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    def start_qemu():
+        process = subprocess.Popen(
+            ["qemu-system-x86_64", "30"], executable="/bin/sleep",
+            cwd=runtime_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                stat = Path(f"/proc/{process.pid}/stat").read_text()
+                starttime = stat[stat.rfind(")") + 2:].split()[19]
+                break
+            except (FileNotFoundError, IndexError):
+                time.sleep(0.01)
+        else:
+            process.kill()
+            process.wait()
+            pytest.fail("subprocess did not become visible in /proc")
+        return process, {
+            "pid": process.pid, "name": "qemu-system-x86_64",
+            "starttime": starttime, "kind": "qemu", "target": "",
+            "runtime_root": str(runtime_root), "cwd": str(runtime_root),
+        }
+
+    process, evidence = start_qemu()
+    try:
+        stale = {**evidence, "starttime": str(int(evidence["starttime"]) + 1)}
+        with pytest.raises(RuntimeError, match="start time changed"):
+            adapter.stop_node_process(process.pid, stale)
+        assert process.poll() is None
+
+        adapter.stop_node_process(process.pid, evidence)
+        process.wait(timeout=3)
+        assert process.returncode is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
 
 
 # ---------------------------------------------------------------------------
