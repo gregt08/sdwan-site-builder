@@ -53,8 +53,9 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
   default vs "Build & execute" with a second confirm naming the live providers.)*
 - `tests/conftest.py` autouse fixture blocks ALL AF_INET/AF_INET6 sockets + DNS for the whole suite
   (network fence). Any execute-path test must stub at the HttpShim layer.
-- `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` only —
-  `EVE_HOST/EVE_USER/EVE_PASS` are named in `builds.SECRET_ENV` but **not** passed by compose (gap for eve execute).
+- `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` plus the
+  EVE-NG transport variables `EVE_HOST`, `EVE_SSH_USER`, and `EVE_SSH_KEY` (the in-container SSH key
+  PATH) for the `eve_lab` execute stage.
 
 ## 1. Target endpoints — per stage
 
@@ -73,9 +74,10 @@ Base notes (verified live):
   (sha256 round-trip + node/uuid count). Historical procedure = **Phase 4 step 5** of the
   `eve-edgeconnect-lab-build` skill ("Install as www-data:www-data mode 644, keeping the pre-identity
   backup; read back via MCP: node count, fresh QEMU UUIDs, unique MAC bases, stopped state. Do not start nodes").
-  Transport **[U]**: no ssh lib in `requirements.txt` (fastapi/uvicorn/pydantic/jinja2/pyyaml only) →
-  recommended: add `paramiko` and use `EVE_HOST/EVE_USER/EVE_PASS` (already in SECRET_ENV; compose passthrough
-  to be added). Alternative: EVE REST `POST /api/auth/login` + undocumented upload — not recommended for v1.
+  Transport: `eve_lab` uses `paramiko` (already in `requirements.txt`) with `EVE_HOST`, `EVE_SSH_USER`,
+  and `EVE_SSH_KEY` — a PATH to the SSH private key inside the CT, passed by `docker-compose.yml`; the
+  key VALUE never enters a log, record, or artifact. Alternative: EVE REST `POST /api/auth/login` +
+  undocumented upload — not recommended for v1.
 - **Idempotency:** output is deterministic (uuid5/firstmac per code) → re-run is a byte-identical overwrite.
   MAC bases use `52:01:<site-hi>:<node>:<site-lo>:00`, reserving the last octet for each node's interfaces.
   Dry runs write `identity-map.dry-run.json`; only verified executes write the ownership `identity-map.json`.
