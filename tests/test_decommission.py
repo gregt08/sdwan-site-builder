@@ -181,6 +181,36 @@ def ownership(group="22.Network"):
     }
 
 
+@pytest.mark.parametrize("live_serial", [
+    "40e3e520f654c73024b2997a3bb09271",
+    "40E3E520F654C73024B2997A3BB09271",
+])
+def test_mist_identity_accepts_opaque_live_serial_for_recorded_hardware_serial(
+        live_serial):
+    assert DecommissionService._mist_identity_error(
+        {"name": "TST1-EC01", "serial": "001bbc463425"},
+        {"name": "TST1-EC01", "serial": live_serial}) is None
+
+
+def test_mist_identity_opaque_serial_does_not_override_name_mismatch():
+    assert DecommissionService._mist_identity_error(
+        {"name": "TST1-EC01", "serial": "001bbc463425"},
+        {"name": "other", "serial": "40e3e520f654c73024b2997a3bb09271"}) == (
+            "unproven ownership: live device name disagrees with the build record")
+
+
+@pytest.mark.parametrize(("recorded_serial", "live_serial"), [
+    ("001bbc463425", "001bbc463426"),
+    ("40e3e520f654c73024b2997a3bb09271",
+     "50e3e520f654c73024b2997a3bb09271"),
+])
+def test_mist_identity_refuses_real_serial_mismatches(recorded_serial, live_serial):
+    assert DecommissionService._mist_identity_error(
+        {"name": "TST1-EC01", "serial": recorded_serial},
+        {"name": "TST1-EC01", "serial": live_serial}) == (
+            "unproven ownership: live device serial disagrees with the build record")
+
+
 def make(tmp_path: Path, *, name="Test-Taylor", evidence=None, eve=None,
          orch=None, clock=None, quiet=0.0, quiet_interval=1.0,
          quiet_budget=10.0):
@@ -1394,6 +1424,31 @@ def test_recorded_ecvs_and_vex_complete_but_mixed_unrecorded_switch_stops(tmp_pa
                    ("mist.unassign", "mist.delete-inventory", "mist.delete-site"))
     assert mist.inv == inventory_rows() + [
         {"mac": "020009999999", "site_id": "mist-site", "model": "EX4100"}]
+
+
+def test_opaque_mist_ecv_serial_passes_preview_and_execution_revalidation(tmp_path):
+    evidence = ownership()
+    evidence["mist"] = {
+        "site_id": "mist-site",
+        "macs": ["aabbccddee01"],
+        "devices": [{
+            "kind": "ec-v", "mac": "aabbccddee01", "name": "TST1-EC01",
+            "serial": "001bbc4633b5", "nePk": "83.NE",
+            "source": "mist-site-execute.json",
+        }],
+    }
+    service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
+    mist.inv = [{
+        "mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site",
+        "name": "TST1-EC01", "model": "EC-V",
+        "serial": "40e3e520f654c73024b2997a3bb09271",
+    }]
+
+    preview = service.preview("TST1", actor="tester")
+
+    assert preview["refusals"] == []
+    job = run_confirmed(service)
+    assert job["status"] == "done"
 
 
 def test_owned_template_deleted_shared_template_preserved(tmp_path):

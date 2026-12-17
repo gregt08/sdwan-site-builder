@@ -976,6 +976,13 @@ class DecommissionService:
         recorded_serial = re.sub(r"[^0-9a-f]", "", str(
             recorded.get("serial") or "").lower())
         live_serial = re.sub(r"[^0-9a-f]", "", str(live.get("serial") or "").lower())
+        live_opaque_token = bool(re.fullmatch(r"[0-9a-f]{32}", live_serial))
+        recorded_opaque_token = bool(
+            re.fullmatch(r"[0-9a-f]{32}", recorded_serial))
+        # BER1 EC01 was recorded as 001bbc463425, while Mist returned
+        # 40e3e520f654c73024b2997a3bb09271; this opaque token is not ownership evidence.
+        if live_opaque_token and not recorded_opaque_token:
+            return None
         if recorded_serial and live_serial and recorded_serial != live_serial:
             return "unproven ownership: live device serial disagrees with the build record"
         return None
