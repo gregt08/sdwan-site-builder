@@ -102,7 +102,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -1871,7 +1871,8 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             try:
                 session, login_evidence, shell_prompt = _console_login(
                     host, port, appliance, secrets=(key, account),
-                    attempt=attempt)
+                    attempt=attempt,
+                    expected_hosts=expected_prompt_hosts(ctx, appliance))
                 post_authentication = True
                 # ---- pre-check (idempotency flavor 2): is the tag set?
                 _pace()
@@ -2052,17 +2053,91 @@ def _is_transient_no_prompt(exc: BaseException | None) -> bool:
     return True
 
 
+_TERMINAL_PROMPT_RE = re.compile(
+    r"(?P<host>[A-Za-z0-9_.-]+)(?:\s*\(config\))?(?:\s+login:|\s*[>#])"
+)
+#: Factory EC-V hostname (live: silverpeak-0b18dc, silverpeak-911816).
+_FACTORY_HOST_RE = re.compile(r"silverpeak-[0-9a-f]{6}", re.IGNORECASE)
+
+
+def expected_prompt_hosts(ctx: BuildContext, appliance: Appliance
+                          ) -> tuple[str, ...]:
+    """Prompt identities for *appliance*: the configured site hostname."""
+    return (ctx.hostnames[appliance],)
+
+
+def prompt_line_matches(line: str, expected_hosts: Sequence[str],
+                        appliance: str | None = None) -> bool:
+    """True when *line* is a prompt whose host token is a known identity.
+
+    Known identities: any of *expected_hosts* (case-insensitive), the
+    factory ``silverpeak-<6 hex>`` form, and, only when no expected hosts
+    are supplied, the legacy appliance-suffix form.
+    """
+    found = _TERMINAL_PROMPT_RE.fullmatch(line)
+    if found is None:
+        return False
+    host = found.group("host").lower()
+    if _FACTORY_HOST_RE.fullmatch(host):
+        return True
+    if host in {name.strip().lower() for name in expected_hosts if name}:
+        return True
+    return (not expected_hosts and bool(appliance)
+            and host.endswith(f"-{str(appliance).lower()}"))
+
+
+def read_until_terminal_prompt(session: Any, patterns: list[str],
+                               timeout: float, *,
+                               expected_hosts: Sequence[str],
+                               appliance: str | None = None) -> str:
+    """Accumulate landmark reads until the trailing line is a prompt.
+
+    The trailing line only counts as a prompt when its host token is an
+    expected identity; prompt-looking banner prose is never accepted.
+    """
+    def is_prompt(line: str) -> bool:
+        return prompt_line_matches(line, expected_hosts, appliance)
+
+    reader = getattr(session, "read_terminal_prompt", None)
+    if callable(reader) and getattr(session, "_sock", None) is not None:
+        return reader(patterns, timeout, is_prompt)
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    text = ""
+    while True:
+        if len(patterns) == 1:
+            text += session.read_until(patterns[0], remaining)
+        else:
+            text += session.read_until_any(list(patterns), remaining)
+        line = text.rsplit("\n", 1)[-1].strip()
+        if is_prompt(line):
+            return text
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"console never showed any of {patterns!r} within "
+                f"{timeout:.0f}s (last output: {text[-120:]!r})"
+            )
+
+
 def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_session: Any = None,
                    ready_prompt: str | None = None,
                    before_open: Callable[[], None] | None = None,
                    secrets: tuple[str, ...] = (),
                    attempt: int | None = None,
-                   stop_on_lockout: bool = False):
+                   stop_on_lockout: bool = False,
+                   expected_hosts: Sequence[str] = ()):
     """R4 — cold-box console session at a shell prompt, admin/admin.
 
     A caller-supplied ``before_open`` guard runs before every fresh
     connection, not ready-session reuse; its exceptions abort, not retry.
+    ``ready_prompt`` may contain a full boot/EULA banner.  Only the
+    trailing prompt line is classified, with an explicit trailing
+    ``login:`` taking precedence over shell-like text.
+    ``expected_hosts`` are the configured prompt identities; the factory
+    ``silverpeak-<hex>`` form and the ``-<appliance>`` suffix are always
+    accepted, so a banner fragment never reads as a prompt.
     ``stop_on_lockout`` makes an explicit account lockout fail immediately,
     even without an unlock timer, instead of waiting and retrying.
 
@@ -2111,6 +2186,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 text = text.replace(secret, "<REDACTED>")
         return redact_console_text(text).strip()[:120]
 
+    identity = {"expected_hosts": tuple(expected_hosts),
+                "appliance": str(appliance)}
     deadline = time.monotonic() + CONSOLE_SETTLE_BUDGET_S
     last = "never connected"
     rejections = 0
@@ -2136,9 +2213,9 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 # sees silence until nudged.  A bare newline reprints
                 # whatever prompt the guest tty is at.
                 session.send_line("")
-                first = session.read_until_any(
+                first = read_until_terminal_prompt(session,
                     [LOGIN_PROMPT, *READ_PROMPTS],
-                    CONSOLE_READ_TIMEOUT_S)
+                    CONSOLE_READ_TIMEOUT_S, **identity)
         except Exception as exc:
             # silence / refused / reset — a mid-boot console, not a
             # credential failure: settle-retry within the budget.
@@ -2167,20 +2244,26 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             time.sleep(CONSOLE_SETTLE_INTERVAL_S)
             continue
         try:
-            if PROMPT_CONF in first or PROMPT_CONF_COMPACT in first:
+            # Reads end at the matched landmark; earlier banner lines
+            # may contain shell-like text without being a shell prompt.
+            trailing_prompt = first.rsplit("\n", 1)[-1].strip("\r")
+            is_login = trailing_prompt.rstrip().endswith(LOGIN_PROMPT)
+            if not is_login and (PROMPT_CONF in trailing_prompt
+                                 or PROMPT_CONF_COMPACT in trailing_prompt):
                 step = "login:config-exit"
                 session.send_line("exit")
-                shell_prompt = session.read_until(
-                    PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
+                shell_prompt = read_until_terminal_prompt(
+                    session, [PROMPT_PRIV], LOGIN_RESPONSE_TIMEOUT_S,
+                    **identity)
                 return session, evidence(first), evidence(shell_prompt)
-            elif PROMPT_OP in first:
+            elif not is_login and PROMPT_OP in trailing_prompt:
                 # Already authenticated at OPERATOR level: an earlier
                 # session's login persists on the guest tty (live
                 # evidence: a failed attempt left the console at
                 # 'silverpeak-xxxxxx > ').  That is state, not a guess
                 # — escalate from here, never re-credential.
                 prompt_line = first
-            elif PROMPT_PRIV in first:
+            elif not is_login and PROMPT_PRIV in trailing_prompt:
                 # Adopted ALREADY-PRIVILEGED: nothing to escalate.
                 return session, evidence(first), evidence(first)
             else:
@@ -2191,7 +2274,9 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                                    LOGIN_RESPONSE_TIMEOUT_S)
                 step = "login:password"
                 session.send_line(CONSOLE_PASSWORD)
-                session.read_until(PROMPT_OP, LOGIN_RESPONSE_TIMEOUT_S)
+                read_until_terminal_prompt(
+                    session, [PROMPT_OP], LOGIN_RESPONSE_TIMEOUT_S,
+                    **identity)
             # [2026-12-08 live calibration] `configure terminal` and
             # `show system registration` exist ONLY at the privileged
             # prompt; `enable` escalates there with NO password on a
@@ -2199,8 +2284,9 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
             # fails loudly here instead of misreading every reply.
             step = "login:enable"
             session.send_line("enable")
-            shell_prompt = session.read_until(
-                PROMPT_PRIV, LOGIN_RESPONSE_TIMEOUT_S)
+            shell_prompt = read_until_terminal_prompt(
+                session, [PROMPT_PRIV], LOGIN_RESPONSE_TIMEOUT_S,
+                **identity)
             return session, evidence(prompt_line), evidence(shell_prompt)
         except Exception as exc:
             # The raw tail may carry console bytes — redact it the same
