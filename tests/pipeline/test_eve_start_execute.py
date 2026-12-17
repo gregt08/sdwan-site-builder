@@ -88,6 +88,9 @@ NODE_PORTS: dict[str, int] = {
 #: ``|| true`` keeps grep's no-match at exit 0 so a live-but-quiet host
 #: is readable, while a real ssh failure still propagates nonzero.
 FULL_PS_COMMAND = "ps -eo args | grep qemu_wrapper | grep -v grep || true"
+LAB_FILENAME = "Spring-Taylor.unl"
+LAB_API_PATH = f"/api/labs/Lab/{LAB_FILENAME}"
+LAB_REMOTE_PATH = f"/opt/unetlab/labs/Lab/{LAB_FILENAME}"
 
 #: The host-level phantom reset (live-proven ORO1 2026-12-11, run
 #: ce0cfd999ebe): ``-m`` is mandatory for stop, the lab path comes from
@@ -95,7 +98,7 @@ FULL_PS_COMMAND = "ps -eo args | grep qemu_wrapper | grep -v grep || true"
 #: the ORO1 roster; SPR1's map is asserted per-test, never hardcoded).
 def wrapper_stop(node_id: int | str) -> str:
     return (f"/opt/unetlab/wrappers/unl_wrapper -a stop -T 2 "
-            f"-F /opt/unetlab/labs/Lab/SPR1.unl -D {node_id} -m 1")
+            f"-F {LAB_REMOTE_PATH} -D {node_id} -m 1")
 
 
 def ps_world(*names: str) -> str:
@@ -136,8 +139,13 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("site_name,filename", [
+    ("Spring-Taylor", "Spring-Taylor.unl"),
+    ("Spring Taylor é", "Spring%20Taylor%20%C3%A9.unl"),
+])
 def test_live_lab_node_map_authenticates_and_logs_out(
-        monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+        monkeypatch: pytest.MonkeyPatch, nested: bool,
+        site_name: str, filename: str) -> None:
     for key, value in EVE_ENV.items():
         monkeypatch.setenv(key, value)
     calls: list[tuple[str, str, dict[str, str] | None]] = []
@@ -154,11 +162,13 @@ def test_live_lab_node_map_authenticates_and_logs_out(
         return 200, {}, (), {}
 
     monkeypatch.setattr(eve_start, "api_call", api)
-    ctx = BuildContext.from_manifest(spring_manifest(), source_lab=SOURCE_LAB)
+    manifest = spring_manifest()
+    manifest["site"]["name"] = site_name
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
     assert eve_start.live_lab_node_map(ctx) == nodes
     assert [(method, path) for method, path, _ in calls] == [
         ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", f"/api/labs/Lab/{filename}/nodes"),
         ("GET", "/api/auth/logout"),
     ]
     assert calls[1][2] == calls[2][2] == COOKIE_FIXTURES
@@ -304,7 +314,7 @@ class FakeApi:
             return (200, {"code": 200, "status": "success",
                           "message": "User logged in (fake)."},
                     COOKIE_NAMES, dict(COOKIE_FIXTURES))
-        if path == "/api/labs/Lab/SPR1.unl/nodes":
+        if path == f"{LAB_API_PATH}/nodes":
             # LIVE-VERIFIED shape (2026-12-08): the node map rides
             # directly under "data", NOT "data.nodes"
             return (200, {"code": 200, "status": "success",
@@ -430,6 +440,31 @@ def no_secrets_anywhere(*texts: str) -> None:
 
 
 # ------------------------------------------------------------ happy path
+@pytest.mark.parametrize("site_name,filename", [
+    ("Spring Taylor", "Spring%20Taylor.unl"),
+    ("Spring Taylor é", "Spring%20Taylor%20%C3%A9.unl"),
+])
+def test_spaced_site_uses_encoded_runtime_api_paths(tmp_path, monkeypatch, site_name, filename):
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setitem(globals(), "LAB_API_PATH", f"/api/labs/Lab/{filename}")
+    manifest = spring_manifest()
+    manifest["site"]["name"] = site_name
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    nodes = lab_nodes()
+    for node in nodes.values():
+        node["name"] = node["name"].replace("Spring-Taylor", site_name)
+    ports = {name.replace("Spring-Taylor", site_name): port
+             for name, port in NODE_PORTS.items()}
+    api, _, _ = install_seams(monkeypatch, api=FakeApi(nodes=nodes),
+                              ssh=FakeSsh(ports=ports))
+    result = eve_start.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    paths = [path for _, path, _, _ in api.calls]
+    assert f"/api/labs/Lab/{filename}/nodes" in paths
+    assert f"/api/labs/Lab/{filename}/nodes/1/start" in paths
+
+
 def test_execute_happy_path_exact_sequence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AC1: login -> node map -> full-ps evidence -> three staggered start
@@ -448,10 +483,10 @@ def test_execute_happy_path_exact_sequence(
     # ---- EXACT web-API sequence (method, path, body, cookies) --------
     assert [(m, p) for m, p, _b, _c in api.calls] == [
         ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes/1/start"),    # ec01 -> id 1
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes/6/start"),    # ec02 -> id 6
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes/5/start"),    # vex  -> id 5
+        ("GET", f"{LAB_API_PATH}/nodes"),
+        ("GET", f"{LAB_API_PATH}/nodes/1/start"),    # ec01 -> id 1
+        ("GET", f"{LAB_API_PATH}/nodes/6/start"),    # ec02 -> id 6
+        ("GET", f"{LAB_API_PATH}/nodes/5/start"),    # vex  -> id 5
         ("GET", "/api/auth/logout"),
     ]
     # the login body is the only one carrying credentials, in-process
@@ -509,7 +544,7 @@ def test_execute_happy_path_exact_sequence(
     # ---- execute-only artifact -----------------------------------------
     detail = execute_detail(tmp_path)
     assert detail["code"] == "SPR1"
-    assert detail["lab"] == "SPR1.unl"
+    assert detail["lab"] == LAB_FILENAME
     assert detail["login"] == {"ok": True,
                                "cookie_names": list(COOKIE_NAMES)}
     assert detail["running_check"] == {"live_process_lines": 0}
@@ -530,7 +565,7 @@ def test_execute_happy_path_exact_sequence(
     assert vex["template"] == "vjunosswitch"
 
     # ---- summary ---------------------------------------------------------
-    assert result.summary.startswith("lab boot plan for SPR1.unl: ec01")
+    assert result.summary.startswith(f"lab boot plan for {LAB_FILENAME}: ec01")
     assert "started ec01, ec02, vex" in result.summary
     assert "Spring-Taylor-ecv01:51701" in result.summary
     assert "every console ready at a login prompt" in result.summary
@@ -563,7 +598,7 @@ def test_execute_nodes_already_up_zero_start_calls(
     # zero writes: login -> node map -> logout only
     assert [(m, p) for m, p, _b, _c in api.calls] == [
         ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", f"{LAB_API_PATH}/nodes"),
         ("GET", "/api/auth/logout"),
     ]
     assert api.starts == []
@@ -673,7 +708,7 @@ def test_vex_phantom_with_ecs_running_recovers_and_goes_green(
 
     assert result.ok, result.summary
     # ONLY the phantom node was started — the live EC-Vs were skipped
-    assert api.starts == ["/api/labs/Lab/SPR1.unl/nodes/5/start"]
+    assert api.starts == [f"{LAB_API_PATH}/nodes/5/start"]
     # exact ssh strings: full-ps, the wrapper stop for node 5 (id from
     # the node map), then one port grep per node
     assert ssh.calls == [
@@ -732,7 +767,7 @@ def test_foreign_bare_vex_line_does_not_satisfy_liveness(
     result = eve_start.run(make_ctx(), io)
 
     assert result.ok, result.summary
-    assert api.starts == ["/api/labs/Lab/SPR1.unl/nodes/5/start"]
+    assert api.starts == [f"{LAB_API_PATH}/nodes/5/start"]
     assert ssh.calls[0] == FULL_PS_COMMAND
     assert ssh.calls[1] == wrapper_stop(5)
     assert sleeps == [30.0]
@@ -790,7 +825,7 @@ def test_plan_artifact_shape(tmp_path: Path) -> None:
         (tmp_path / "out" / "eve-start-plan.json").read_text(
             encoding="utf-8"))
     assert plan["site"] == "SPR1"
-    assert plan["lab"] == "SPR1.unl"
+    assert plan["lab"] == LAB_FILENAME
     assert plan["roles"] == ["ec01", "ec02", "vex"]
     assert plan["node_resolution"]["ec01"] == {
         "template": "silveredge", "name_pattern": "ec[v]?01"}
@@ -837,7 +872,7 @@ def test_execute_start_504_maps_server_error_and_releases_session(
     released (logout lands in the ledger after the failure)."""
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
-    api = FakeApi(fail={"/api/labs/Lab/SPR1.unl/nodes/1/start": ServerError(
+    api = FakeApi(fail={f"{LAB_API_PATH}/nodes/1/start": ServerError(
         504, "GET", f"https://{EVE_ENV['EVE_HOST']}/nodes/1/start",
         "gateway timeout")})
     api, ssh, _console = install_seams(monkeypatch, api=api)
@@ -850,9 +885,9 @@ def test_execute_start_504_maps_server_error_and_releases_session(
     # calls: login, node map, full-ps evidence, failed start, logout
     assert [(c["method"], c["path"]) for c in io.calls] == [
         ("POST", "/api/auth/login"),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes"),
+        ("GET", f"{LAB_API_PATH}/nodes"),
         ("SSH-EXEC", FULL_PS_COMMAND),
-        ("GET", "/api/labs/Lab/SPR1.unl/nodes/1/start"),
+        ("GET", f"{LAB_API_PATH}/nodes/1/start"),
         ("GET", "/api/auth/logout"),
     ]
     assert [c["ok"] for c in io.calls] == [True, True, True, False, True]
@@ -876,7 +911,7 @@ def test_execute_build_failure_skips_later_stages(
         monkeypatch.setenv(key, value)
     patch_sleep(monkeypatch)
     install_seams(monkeypatch, api=FakeApi(fail={
-        "/api/labs/Lab/SPR1.unl/nodes/1/start": ServerError(
+        f"{LAB_API_PATH}/nodes/1/start": ServerError(
             504, "GET", f"https://{EVE_ENV['EVE_HOST']}/nodes/1/start",
             "gateway timeout")}))
 
@@ -1119,6 +1154,38 @@ def test_console_budget_expiry_names_the_cpu_check(
 
 
 # ------------------------------------------------- node resolution rules
+@pytest.mark.parametrize("node_prefix", ["Straße-Taylor", "STRASSE-TAYLOR"])
+def test_unicode_site_name_resolves_both_ha_roles(node_prefix: str) -> None:
+    nodes = {
+        "1": {"id": 1, "name": f"{node_prefix}-ec01", "template": "silveredge"},
+        "6": {"id": 6, "name": f"{node_prefix}-ec02", "template": "silveredge"},
+    }
+    resolved = eve_start._resolve_targets(nodes, ["ec01", "ec02"], "Straße-Taylor")
+    assert resolved["ec01"]["id"] == 1
+    assert resolved["ec02"]["id"] == 6
+
+
+def test_site_name_containing_role_boots_both_ecs(tmp_path, monkeypatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setitem(globals(), "LAB_API_PATH", "/api/labs/Lab/EC02-West.unl")
+    manifest = spring_manifest()
+    manifest["site"]["name"] = "EC02-West"
+    ctx = BuildContext.from_manifest(manifest, source_lab=SOURCE_LAB)
+    nodes = lab_nodes()
+    names = {"1": "EC02-West-ec01", "6": "EC02-West-ec02",
+             "5": "EC02-West-vEX"}
+    for node_id, name in names.items():
+        nodes[node_id]["name"] = name
+    ports = {names["1"]: 51701, names["6"]: 51702, names["5"]: 51703}
+    api, _, _ = install_seams(monkeypatch, api=FakeApi(nodes=nodes),
+                              ssh=FakeSsh(ports=ports))
+    result = eve_start.run(ctx, StageIO(dry_run=False, out_dir=tmp_path / "out"))
+    assert result.ok, result.summary
+    assert api.starts == [f"{LAB_API_PATH}/nodes/{node_id}/start"
+                          for node_id in (1, 6, 5)]
+
+
 def test_resolve_targets_never_hardcodes_ids() -> None:
     """ORO1 shape (ecv01=1, ecv02=6) AND a different per-file id layout
     both resolve by template + name — ids are per-file, never baked in."""
@@ -1286,13 +1353,13 @@ def test_wrapper_stop_command_rejects_noncanonical_node_ids(
         bad_id: Any) -> None:
     with pytest.raises(ValueError, match="invalid EVE node id"):
         eve_start.wrapper_stop_command(
-            "/opt/unetlab/labs/Lab/SPR1.unl", bad_id)
+            LAB_REMOTE_PATH, bad_id)
 
 
 def test_wrapper_stop_command_accepts_canonical_ids() -> None:
     for good in (3, "3"):
         command = eve_start.wrapper_stop_command(
-            "/opt/unetlab/labs/Lab/SPR1.unl", good)
+            LAB_REMOTE_PATH, good)
         assert " -D 3 " in command
         assert command.endswith(" -m 1")
 
@@ -1362,7 +1429,7 @@ def test_empty_node_map_refuses_with_eve_lab_hint(
     result = eve_start.run(make_ctx(), io)
 
     assert result.ok is False
-    assert "node map for SPR1.unl came back empty" in result.summary
+    assert f"node map for {LAB_FILENAME} came back empty" in result.summary
     assert "run eve_lab first" in result.summary
     # the session was still released
     assert api.calls[-1][1] == "/api/auth/logout"

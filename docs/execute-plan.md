@@ -53,8 +53,9 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
   default vs "Build & execute" with a second confirm naming the live providers.)*
 - `tests/conftest.py` autouse fixture blocks ALL AF_INET/AF_INET6 sockets + DNS for the whole suite
   (network fence). Any execute-path test must stub at the HttpShim layer.
-- `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` only —
-  `EVE_HOST/EVE_USER/EVE_PASS` are named in `builds.SECRET_ENV` but **not** passed by compose (gap for eve execute).
+- `docker-compose.yml` passes `ORCH_HOST, ORCH_API_KEY, MIST_TOKEN, MIST_ORG_ID, UNIFI_*` plus the
+  EVE-NG transport variables `EVE_HOST`, `EVE_SSH_USER`, and `EVE_SSH_KEY` (the in-container SSH key
+  PATH) for the `eve_lab` execute stage.
 
 ## 1. Target endpoints — per stage
 
@@ -68,19 +69,22 @@ Base notes (verified live):
   (`eve-ng` skill: "lacks a complete contract for file upload/download").
 
 ### Stage 1 — `eve_lab` (file operation, not HTTP)
-- **Real op:** upload the transformed `out/<CODE>.unl` to EVE `/opt/unetlab/labs/Lab/<CODE>.unl`,
+- **Real op:** upload the transformed `out/<SITE-NAME>.unl` to EVE `/opt/unetlab/labs/Lab/<SITE-NAME>.unl`,
   ownership `www-data:www-data`, mode `644`, keep a pre-existing backup (`.bak-<ts>`), then read back
   (sha256 round-trip + node/uuid count). Historical procedure = **Phase 4 step 5** of the
   `eve-edgeconnect-lab-build` skill ("Install as www-data:www-data mode 644, keeping the pre-identity
   backup; read back via MCP: node count, fresh QEMU UUIDs, unique MAC bases, stopped state. Do not start nodes").
-  Transport **[U]**: no ssh lib in `requirements.txt` (fastapi/uvicorn/pydantic/jinja2/pyyaml only) →
-  recommended: add `paramiko` and use `EVE_HOST/EVE_USER/EVE_PASS` (already in SECRET_ENV; compose passthrough
-  to be added). Alternative: EVE REST `POST /api/auth/login` + undocumented upload — not recommended for v1.
+  Transport: `eve_lab` uses `paramiko` (already in `requirements.txt`) with `EVE_HOST`, `EVE_SSH_USER`,
+  and `EVE_SSH_KEY` — a PATH to the SSH private key inside the CT, passed by `docker-compose.yml`; the
+  key VALUE never enters a log, record, or artifact. Alternative: EVE REST `POST /api/auth/login` +
+  undocumented upload — not recommended for v1.
 - **Idempotency:** output is deterministic (uuid5/firstmac per code) → re-run is a byte-identical overwrite.
+  MAC bases use `52:01:<site-hi>:<node>:<site-lo>:00`, reserving the last octet for each node's interfaces.
+  Dry runs write `identity-map.dry-run.json`; only verified executes write the ownership `identity-map.json`.
   Semantics: if the target lab is currently running the upload is SKIPPED (a running lab is never
   overwritten, and the chain proceeds against the live lab — the orchestrator/Mist stages need it
   up); overwrite with backup otherwise; never add bridge networks (stage already asserts 0 adds, no id remap).
-- **report.json:** one call record `{op: "eve.upload", dest: "/opt/unetlab/labs/Lab/<CODE>.unl", sha256,
+- **report.json:** one call record `{op: "eve.upload", dest: "/opt/unetlab/labs/Lab/<SITE-NAME>.unl", sha256,
   bytes, status: uploaded|skipped-running|failed, error}`.
   **[Amended 2026-12-07] superseded by chunk 9 (PR #46) and the running-skip follow-up (PR #52): the
   shipped implementation is the chunk-2 call ledger (shared record shape) plus an `eve-lab-execute.json`
@@ -332,7 +336,7 @@ New `pipeline/http.py` (or extend `HttpShim` in `pipeline/stages/__init__.py`):
 | 6 | `orch_extras` execute: GET-merge patterns (SSE `.enabled`, appexpress), ids read-merge-write, templateGroups gate, license two-step (stage `adv_sec_unlimited` → `{"action":"grant"}` per the corrected `/license/portal/appliance/ec/account/license` route) | `pipeline/stages/orch_extras.py` (+160), `tests/pipeline/test_orch_extras_execute.py` (~180) |
 | 7 | `mist_site` execute: guarded site create + readback, broadcastCli, registration-code (value never logged), registration apply, inventory assign; console steps stay runbook | `pipeline/stages/mist_site.py` (+130), `tests/pipeline/test_mist_site_execute.py` (~160) |
 | 8 | `mist_switch_template` execute: template create gate + GET-merge-PUT site vars (needs site_id plumbing) | `pipeline/stages/mist_switch_template.py` (+80), `tests/pipeline/test_mist_switch_execute.py` (~110) |
-| 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<CODE>.unl`, www-data:www-data 644, backup, sha256 readback, skip-when-running (PR #52); compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
+| 9 | `eve_lab` execute: paramiko upload to `/opt/unetlab/labs/Lab/<SITE-NAME>.unl`, www-data:www-data 644, backup, sha256 readback, skip-when-running (PR #52); compose gains `EVE_*` passthrough | `pipeline/stages/eve_lab.py` (+110), `requirements.txt` (+1), `docker-compose.yml`, `tests/pipeline/test_eve_execute.py` (~130) |
 | 10 | App + UI: `execute` flag end-to-end, mode-aware confirm, relabel, Test run removal (after consumer check), docs | `app/builds.py`, `app/main.py`, `app/static/index.html`, `docs/build-api.md` (+200), `tests/test_build.py`/`test_api.py` (+220) |
 | 11 | (follow-up) `verify` execute of read-only GET checks + `stages_skipped` semantics for preconfig_ztp ordering | `pipeline/stages/verify.py` (+120), tests (~150) |
 

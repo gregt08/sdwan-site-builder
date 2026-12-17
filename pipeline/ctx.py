@@ -21,7 +21,7 @@ Provenance (all values are the ones proven in the real builds):
 - nePk allocation starts at 19.NE — SPR1 took 19.NE/20.NE
   (``spr1/appexpress-body.json``).
 - Deterministic identity regeneration: uuid5 over ``<code>:node:<id>:uuid``
-  and firstmac ``52:01:00:NN:<site-byte>:00`` — port of
+  and firstmac ``52:01:<site-hi>:NN:<site-lo>:00`` — port of
   ``sunnyvale-lab/transform_eve_identities.py`` (random uuid4 there; made
   deterministic here so repeated dry runs are byte-identical).
 """
@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
+import unicodedata
 import uuid
 from app.storage import Snapshot
 from dataclasses import dataclass, field
@@ -43,6 +45,26 @@ Appliance = Literal["ec01", "ec02"]
 #: and CI — working on machines without the volatile scratch dir.
 SCRATCH_SPR1 = Path("/root/.hermes/cache/scratch/spr1")
 FIXTURE_SPR1 = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "spr1"
+LAB_TEMPLATES_DIR = Path(__file__).resolve().parent / "lab_templates"
+LAB_TEMPLATES: dict[str, Path] = {
+    "edge_ha": LAB_TEMPLATES_DIR / "EdgeHA Site.unl",
+    "standalone": LAB_TEMPLATES_DIR / "Single Appliance Site.unl",
+    "traditional_ha": LAB_TEMPLATES_DIR / "Traditional HA Site.unl",
+}
+
+
+def validate_lab_name(name: str) -> str:
+    """Single rule for a site name used as an EVE ``<name>.unl`` filename."""
+    if isinstance(name, str):
+        name = name.strip()
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or any(c in "/\\" or unicodedata.category(c) == "Cc" for c in name)
+            or len((name + ".unl").encode("utf-8", errors="surrogatepass")) > 255
+            or any(unicodedata.category(c) == "Cs" for c in name)):
+        raise ValueError(
+            f"unsafe site name {name!r} for an EVE lab filename: "
+            "no path separators or control characters; maximum 255 filename bytes")
+    return name
 
 
 def _ref(name: str) -> Path:
@@ -55,7 +77,6 @@ def _ref(name: str) -> Path:
     return FIXTURE_SPR1 / name
 
 
-DEFAULT_SOURCE_LAB = _ref("Yoder-Taylor.unl")
 DEFAULT_SRC_DEPLOYMENT_EC01 = _ref("src-deployment-yoder-ec01.json")
 DEFAULT_SRC_DEPLOYMENT_EC02 = _ref("src-deployment-yoder-ec02.json")
 DEFAULT_IDS_BASELINE = _ref("ids-state-body.json")
@@ -230,12 +251,12 @@ class BuildContext:
     ec01_ip: str
     ec02_ip: str | None
     deployment_type: str
+    source_lab: Path = field(default=None)  # type: ignore[assignment]
     wan_links: tuple[WanLink, ...] = DEFAULT_WAN_LINKS
     ha_links: tuple[HaLink, ...] = DEFAULT_HA_LINKS
     label_ids: dict[str, str] = field(
         default_factory=lambda: dict(WAN_LABEL_IDS)
     )
-    source_lab: Path = DEFAULT_SOURCE_LAB
     src_deployment_ec01: Path = DEFAULT_SRC_DEPLOYMENT_EC01
     src_deployment_ec02: Path = DEFAULT_SRC_DEPLOYMENT_EC02
     ids_baseline: Path | None = DEFAULT_IDS_BASELINE
@@ -269,6 +290,10 @@ class BuildContext:
     manifest_path: Path | None = None
     writeback_snapshot: Snapshot | None = None
 
+    def __post_init__(self) -> None:
+        if self.source_lab is None:
+            self.source_lab = LAB_TEMPLATES[self.deployment_type]
+
     # ---------------------------------------------------------- derived
     @property
     def appliances(self) -> list[Appliance]:
@@ -286,6 +311,11 @@ class BuildContext:
     @property
     def is_standalone(self) -> bool:
         return self.deployment_type == "standalone"
+
+    @property
+    def lab_filename(self) -> str:
+        """EVE lab artifact name (site name, not the site-code identifier)."""
+        return f"{validate_lab_name(self.name)}.unl"
 
     @property
     def lane(self) -> str:
@@ -394,36 +424,49 @@ class BuildContext:
         """
         src_title = lab_name.split("-")[0]
         dst_title = site_name.split("-")[0]
-        pairs = [
-            (lab_name, site_name),
-            (lab_name.lower(), site_name.lower()),
-            (src_title, dst_title),
-            (src_title.lower(), dst_title.lower()),
-        ]
+        replacements = {
+            lab_name: site_name,
+            lab_name.lower(): site_name.lower(),
+            src_title: dst_title,
+            src_title.lower(): dst_title.lower(),
+        }
+        # The literal template token is an explicit placeholder, not a
+        # generated case variant; it must retain the exact site spelling.
+        replacements["sitename"] = site_name
         # Longest first so 'Yoder-Taylor' wins over 'Yoder'.
-        return sorted(set(pairs), key=lambda pair: len(pair[0]), reverse=True)
+        return sorted(replacements.items(),
+                      key=lambda pair: (-len(pair[0]), pair[0]))
 
     @staticmethod
     def apply_tokens(text: str, tokens: list[tuple[str, str]]) -> str:
-        for old, new in tokens:
-            if old:
-                text = text.replace(old, new)
-        return text
+        replacements: dict[str, str] = {}
+        for old, new in sorted(tokens, key=lambda pair: (pair[0], pair[1])):
+            if old and old not in replacements:
+                replacements[old] = new
+        if not replacements:
+            return text
+        pattern = re.compile("|".join(
+            re.escape(old) for old in sorted(
+                replacements, key=lambda old: (-len(old), old))))
+        return pattern.sub(lambda match: replacements[match.group()], text)
 
     @property
-    def site_byte(self) -> str:
-        """Deterministic 4th MAC octet for this site (sha256 of the code)."""
-        return hashlib.sha256(self.code.encode("utf-8")).hexdigest()[:2]
+    def site_mac_token(self) -> str:
+        """Nonzero deterministic two-octet site token from sha256 of the code."""
+        digest = hashlib.sha256(self.code.encode("utf-8")).digest()
+        token = int.from_bytes(digest[:2], "big") or 1
+        return f"{token >> 8:02x}:{token & 0xff:02x}"
 
     def new_uuid(self, node_id: str) -> str:
         return str(uuid.uuid5(_UUID_NAMESPACE, f"{self.code}:node:{node_id}:uuid"))
 
     def new_firstmac(self, old_firstmac: str) -> str:
-        """52:01:00:NN:SS:00 — keep the source prefix, stamp the site byte."""
+        """Stamp the site token around the node octet, reserving an interface pool."""
         parts = old_firstmac.lower().split(":")
         if len(parts) != 6:
             raise ValueError(f"unexpected firstmac shape: {old_firstmac!r}")
-        return ":".join(parts[:4] + [self.site_byte, "00"])
+        site_hi, site_lo = self.site_mac_token.split(":")
+        return ":".join(parts[:2] + [site_hi, parts[3], site_lo, "00"])
 
     def identity_plan(self) -> dict[str, Any]:
         """Derive the EVE identity plan from the source lab (pure, offline).
@@ -436,7 +479,8 @@ class BuildContext:
         """
         rules: dict[str, Any] = {
             "uuid_rule": f"uuid5(<builder-ns>, '{self.code}:node:<id>:uuid')",
-            "firstmac_rule": "52:01:00:NN:<sha256(code)[:2]>:00",
+            "firstmac_rule": "52:01:<site-hi>:NN:<site-lo>:00 "
+                             "(sha256(code) first 16 bits, zero mapped to 1)",
             "network_id_rule": "unchanged — never remap, never add bridges",
         }
         if not self.source_lab.is_file():

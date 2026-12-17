@@ -17,7 +17,16 @@ except ImportError:  # stdlib fallback: only ever parses LOCAL, trusted .unl
     # lab files we ourselves wrote; no untrusted XML crosses this boundary.
     import xml.etree.ElementTree as ET  # type: ignore[no-redef]
 
-__all__ = ["parse_lab", "write_lab", "ET"]
+__all__ = ["parse_lab", "write_lab", "strip_site_prefix", "ET"]
+
+
+def strip_site_prefix(name: str, site_name: str) -> str:
+    """Strip a case-insensitive site name only at its original hyphen boundary."""
+    if site_name:
+        for index, char in enumerate(name):
+            if char == "-" and name[:index].casefold() == site_name.casefold():
+                return name[index + 1:]
+    return name
 
 
 def parse_lab(path: str | Path) -> Any:

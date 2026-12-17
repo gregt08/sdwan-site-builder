@@ -15,7 +15,7 @@ Provenance (live-verified read-only probes, 2026-12-07 — spec §0):
   per user: a run's login invalidates an interactive UI session
   (pitfalls #9), so the stage ALWAYS logs out in a ``finally`` and the
   operator uses the dedicated API identity.
-- ``GET /api/labs/Lab/{CODE}.unl/nodes`` answers the node map DIRECTLY
+- ``GET /api/labs/Lab/{SITE-NAME}.unl/nodes`` answers the node map DIRECTLY
   under ``data`` — ``{"data": {"1": {...}}}`` — keyed by node id, each
   entry carrying ``name, type, template, console, status`` (live-
   verified 2026-12-08; a ``data.nodes`` nesting is tolerated as a
@@ -72,8 +72,10 @@ import shlex
 import sys
 import time
 from typing import Any
+from urllib.parse import quote
 
 from ..ctx import BuildContext
+from ..eve_xml import strip_site_prefix
 from . import StageIO, StageResult
 
 STAGE = "eve_start"
@@ -188,7 +190,7 @@ def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
     network, deterministic bytes."""
     return {
         "site": ctx.code,
-        "lab": f"{ctx.code}.unl",
+        "lab": ctx.lab_filename,
         "roles": list(roles),
         "node_resolution": {
             role: {"template": VEX_TEMPLATE if role == "vex" else EC_TEMPLATE,
@@ -197,7 +199,7 @@ def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
         },
         "node_ids": (
             "resolved at execute time from GET /api/labs/Lab/"
-            f"{ctx.code}.unl/nodes — never hardcoded (ids are per-file)"
+            f"{quote(ctx.lab_filename, safe='')}/nodes — never hardcoded (ids are per-file)"
         ),
         "start_stagger_s": dict(START_DELAY_S),
         "port_discovery": {
@@ -220,7 +222,7 @@ def _boot_plan(ctx: BuildContext, roles: list[str]) -> dict[str, Any]:
 
 
 def _resolve_targets(node_map: dict[str, Any],
-                     roles: list[str]) -> dict[str, dict[str, Any]]:
+                     roles: list[str], site_name: str = "") -> dict[str, dict[str, Any]]:
     """Map each role to its node entry — by TEMPLATE + name, never ids.
 
     Raises a legible :class:`ValueError` when a role is missing or
@@ -244,8 +246,11 @@ def _resolve_targets(node_map: dict[str, Any],
             # A standalone lab carries a single EC — no ambiguity possible.
             targets[role] = candidates[0]
             continue
-        matches = [node for node in candidates
-                   if _NAME_RE[role].search(str(node.get("name") or ""))]
+        matches = []
+        for node in candidates:
+            name = strip_site_prefix(str(node.get("name") or ""), site_name)
+            if _NAME_RE[role].search(name):
+                matches.append(node)
         if len(matches) != 1:
             names = ", ".join(str(node.get("name")) for node in candidates)
             raise ValueError(
@@ -262,7 +267,7 @@ def run(ctx: BuildContext, io: StageIO) -> StageResult:
     roles = [*ctx.appliances, "vex"]
     plan_artifact = io.write_json("eve-start-plan.json", _boot_plan(ctx, roles))
     artifacts = [plan_artifact]
-    base = (f"lab boot plan for {ctx.code}.unl: {', '.join(roles)} "
+    base = (f"lab boot plan for {ctx.lab_filename}: {', '.join(roles)} "
             "(node ids resolve from the EVE node map at execute time)")
 
     if io.dry_run:
@@ -501,7 +506,7 @@ def live_lab_node_map(ctx: BuildContext) -> dict[str, Any]:
             raise ValueError(f"EVE login answered HTTP {status}")
         validate_login_response(status, body, names, jar, host=host)
         status, body, _, _ = api_call(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes",
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes",
             host=host, cookies=jar)
         if (not 200 <= status < 300 or not isinstance(body, dict)
                 or body.get("code", 200) != 200
@@ -637,7 +642,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             f"console port for node {name!r} never appeared in "
             f"qemu_wrapper ps within {PORT_POLL_BUDGET_S:.0f}s — the "
             "start likely failed; check GET /api/labs/Lab/"
-            f"{ctx.code}.unl/nodes and the qemu exit status on the EVE "
+            f"{quote(ctx.lab_filename, safe='')}/nodes and the qemu exit status on the EVE "
             "host (spec §3 diagnostics)"
         )
 
@@ -728,7 +733,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         # The session jar is kept from the login — a response that sets
         # no cookies must never drop the session.
         map_body, _, _ = _api(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", cookies=jar)
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes", cookies=jar)
         # Live-verified shape (2026-12-08 live run post-mortem, EVE
         # 7.4.0-2-PRO): the node map rides DIRECTLY under ``data`` —
         # ``{"data": {"1": {...}, "6": {...}}}`` — NOT under
@@ -743,11 +748,11 @@ def _execute(ctx: BuildContext, io: StageIO,
             node_map = nested if isinstance(nested, dict) and nested else data
         if not isinstance(node_map, dict) or not node_map:
             raise ValueError(
-                f"the EVE node map for {ctx.code}.unl came back empty — "
+                f"the EVE node map for {ctx.lab_filename} came back empty — "
                 "is the lab uploaded? (run eve_lab first; probed "
-                f"/api/labs/Lab/{ctx.code}.unl/nodes)"
+                f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes)"
             )
-        targets = _resolve_targets(node_map, roles)
+        targets = _resolve_targets(node_map, roles, ctx.name)
         # Validate every resolved target BEFORE any process read or
         # write-capable operation: a malformed later id must fail closed
         # before an earlier node is wrapper-stopped or started.
@@ -807,7 +812,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # 2->0 and the start GET below actually spawns qemu.
                 if api_status == 2:
                     _ssh(wrapper_stop_command(
-                        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", node_id))
+                        f"{eve_lab.LABS_DIR}/{ctx.lab_filename}", node_id))
                     entry["phantom_reset"] = True
                     phantom_resets.append(role)
                 delay = START_DELAY_S.get(role, 0.0)
@@ -815,7 +820,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                     time.sleep(delay)
                     entry["start_delay_s"] = delay
                 _api("GET",
-                     f"/api/labs/Lab/{ctx.code}.unl/nodes/{node_id}/start",
+                     f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes/{node_id}/start",
                      cookies=jar)
                 entry["already_running"] = False
                 started.append(role)
@@ -836,7 +841,7 @@ def _execute(ctx: BuildContext, io: StageIO,
 
         detail = {
             "code": ctx.code,
-            "lab": f"{ctx.code}.unl",
+            "lab": ctx.lab_filename,
             "login": {"ok": True, "cookie_names": list(cookie_names)},
             "running_check": {"live_process_lines": stem_lines},
             "nodes": nodes,

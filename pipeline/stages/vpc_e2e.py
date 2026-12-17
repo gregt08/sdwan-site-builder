@@ -45,6 +45,7 @@ import ipaddress
 import inspect
 import time
 from typing import Any
+from urllib.parse import quote
 
 from ..ctx import BuildContext
 from . import StageIO, StageResult
@@ -135,7 +136,7 @@ def eve_nodes(ctx: BuildContext, cleanup_errors: list[str] | None = None
     jar = _login(host, user, password)
     try:
         st, payload, _n, _j = eve_start.api_call(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes", host=host,
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes", host=host,
             cookies=jar)
         if not 200 <= st < 300 or not isinstance(payload, dict):
             raise ValueError(f"EVE node map answered HTTP {st}")
@@ -162,7 +163,7 @@ def start_node(ctx: BuildContext, node_id: Any,
     jar = _login(host, user, password)
     try:
         st, _p, _n, _j = eve_start.api_call(
-            "GET", f"/api/labs/Lab/{ctx.code}.unl/nodes/{validated_node_id}/start",
+            "GET", f"/api/labs/Lab/{quote(ctx.lab_filename, safe='')}/nodes/{validated_node_id}/start",
             host=host, cookies=jar)
         if not 200 <= st < 300:
             raise ValueError(f"starting the VPC node answered HTTP {st}")
@@ -186,7 +187,7 @@ def wrapper_stop(ctx: BuildContext, node_id: Any) -> None:
 
     validated_node_id = eve_start.validate_node_id(node_id)
     command = eve_start.wrapper_stop_command(
-        f"{eve_lab.LABS_DIR}/{ctx.code}.unl", validated_node_id)
+        f"{eve_lab.LABS_DIR}/{ctx.lab_filename}", validated_node_id)
     status, stdout, stderr = eve_start.ssh_exec(command)
     if status != 0:
         message = (stderr or stdout or "no output").strip()

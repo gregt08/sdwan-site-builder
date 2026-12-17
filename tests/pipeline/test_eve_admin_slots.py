@@ -73,7 +73,8 @@ def test_one_occupied_slot_login_proceeds_and_logout_is_attempted(
 
     monkeypatch.setattr(eve_start, "_api_env", lambda: ("eve", "u", "p"))
     monkeypatch.setattr(eve_start, "api_call", fake_api_call)
-    nodes = vpc_e2e.eve_nodes(type("C", (), {"code": "TST3"})())
+    nodes = vpc_e2e.eve_nodes(
+        type("C", (), {"code": "TST3", "lab_filename": "TST3.unl"})())
     assert nodes == {"3": {"id": 3}}
     assert ("GET", "/api/auth/logout") in calls, "the admin slot was leaked"
 
@@ -90,7 +91,8 @@ def test_start_node_releases_the_admin_slot(monkeypatch) -> None:
 
     monkeypatch.setattr(eve_start, "_api_env", lambda: ("eve", "u", "p"))
     monkeypatch.setattr(eve_start, "api_call", fake_api_call)
-    vpc_e2e.start_node(type("C", (), {"code": "TST3"})(), 3)
+    vpc_e2e.start_node(
+        type("C", (), {"code": "TST3", "lab_filename": "TST3.unl"})(), 3)
     assert calls[0] == ("POST", "/api/auth/login")
     assert ("GET", "/api/labs/Lab/TST3.unl/nodes/3/start") in calls
     assert ("GET", "/api/auth/logout") in calls
@@ -111,7 +113,8 @@ def test_a_failed_start_still_releases_the_slot(monkeypatch) -> None:
     monkeypatch.setattr(eve_start, "_api_env", lambda: ("eve", "u", "p"))
     monkeypatch.setattr(eve_start, "api_call", fake_api_call)
     with pytest.raises(ValueError):
-        vpc_e2e.start_node(type("C", (), {"code": "TST3"})(), 3)
+        vpc_e2e.start_node(
+            type("C", (), {"code": "TST3", "lab_filename": "TST3.unl"})(), 3)
     assert ("GET", "/api/auth/logout") in calls
 
 
@@ -158,7 +161,8 @@ def test_logout_failure_is_recorded_without_changing_operation_outcome(
     monkeypatch.setattr(eve_start, "api_call", fake_api_call)
     cleanup_errors: list[str] = []
     nodes = vpc_e2e.eve_nodes(
-        type("C", (), {"code": "TST3"})(), cleanup_errors)
+        type("C", (), {"code": "TST3", "lab_filename": "TST3.unl"})(),
+        cleanup_errors)
     assert nodes == {"3": {"id": 3}}
     assert len(cleanup_errors) == 1
     assert "secret-token" not in cleanup_errors[0]

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import base64
+import ipaddress
+import subprocess
 import time
 from pathlib import Path
 
@@ -15,6 +17,8 @@ from app.decommission import (ABSENT_VERIFIED, Adapters, DecommissionService,
                               _eve_process_survivors)
 from app import main
 from pipeline.http import HttpError, NotFound
+from pipeline.ctx import BuildContext
+from pipeline.stages import StageIO, eve_lab
 
 
 class Eve:
@@ -23,32 +27,88 @@ class Eve:
         self.survivors = list(survivors or [])
         self.runtime = True
         self.mount_rows = []
+        self.site_lab = None
+        self.removed_file = None
         self.lab = {"file": "/opt/unetlab/labs/Lab/TST1.unl", "lab_uuid": "lab-u",
                     "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}]}
 
-    def inspect(self, code):
+    def inspect(self, code, site_name=None, expected_lab_uuid=None):
         self.log.append("eve.read")
+        if site_name and self.site_lab and self.lab:
+            matches = [lab for lab in (self.site_lab, self.lab)
+                       if expected_lab_uuid and lab["lab_uuid"] == expected_lab_uuid]
+            if len(matches) != 1:
+                raise ValueError("ambiguous EVE labs")
+            return matches[0]
+        if site_name and self.site_lab:
+            return self.site_lab
         return self.lab
 
-    def process_survivors(self, stem, lab_uuid, name_stem=""):
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                          previously_owned=()):
         self.log.append("eve.read-processes")
         return list(self.survivors)
-    def stop_node_process(self, pid):
+    def stop_node_process(self, pid, evidence=None):
         self.log.append(f"eve.stop:{pid}")
         if not self.sticky:
             self.survivors = [r for r in self.survivors if r["pid"] != pid]
     def mounts(self, lab_uuid): self.log.append("eve.read-mounts"); return list(self.mount_rows)
     def unmount_lab(self, lab_uuid): self.log.append("eve.unmount"); self.mount_rows = []
 
-    def remove_lab(self, code, lab_uuid):
+    def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
         self.log.append("eve.remove")
-        if not self.sticky:
-            self.lab = None
+        for attr in ("site_lab", "lab"):
+            lab = getattr(self, attr)
+            if lab and lab["file"] == lab_file:
+                if lab["lab_uuid"] != lab_uuid:
+                    raise RuntimeError("EVE lab UUID changed; refusing removal")
+                if not self.sticky:
+                    self.removed_file = lab_file
+                    setattr(self, attr, None)
+                break
         if self.crash:
             self.crash = False
             raise RuntimeError("simulated crash after remove")
     def remove_runtime(self, lab_uuid): self.log.append("eve.remove-runtime"); self.runtime = False
     def runtime_exists(self, lab_uuid): self.log.append("eve.read-runtime"); return self.runtime
+
+
+class RuntimeProcessEve(Eve):
+    def __init__(self, log, *, sticky=False, recheck_failure=None):
+        super().__init__(log, sticky=sticky)
+        self.rows = [
+            {"pid": 201, "ppid": 1, "cwd": "/", "name": "python3",
+             "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
+            {"pid": 202, "ppid": 201, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+             "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
+            {"pid": 203, "ppid": 1, "cwd": "/", "name": "python3",
+             "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
+            {"pid": 204, "ppid": 203, "cwd": "/opt/unetlab/tmp/2/foreign/1",
+             "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
+        ]
+        self.process_reads = 0
+        self.recheck_failure = recheck_failure
+        self.signaled = []
+        self.node_name_reads = []
+
+    def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                          previously_owned=()):
+        self.log.append("eve.read-processes")
+        self.process_reads += 1
+        self.node_name_reads.append(node_names)
+        if self.process_reads == 2 and self.recheck_failure == "disappeared":
+            self.rows = [row for row in self.rows if row["pid"] != 202]
+        elif self.process_reads == 2 and self.recheck_failure == "unreadable":
+            raise RuntimeError("proc unreadable")
+        return _eve_process_survivors(
+            self.rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+            (name_stem,) if name_stem else (), node_names, previously_owned)
+
+    def stop_node_process(self, pid, evidence=None):
+        self.log.append(f"eve.stop:{pid}")
+        self.signaled.append(pid)
+        if not self.sticky:
+            self.rows = [row for row in self.rows if row["pid"] != pid]
 
 
 class Mist:
@@ -301,7 +361,7 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created",
                             eve=True) -> Path:
     """A build that died after ``preconfig_ztp`` (card t_28f33cac, site ACC1).
 
-    Only ``preconfig-execute.json`` (and, when *eve*, ``identity-map.json``)
+    Only ``preconfig-execute.json`` (and, when *eve*, the verified EVE artifacts)
     exist: ``orch_group`` / ``ecv_register`` never ran, so there is no group
     id, no appliance identity and no Mist evidence at all.  The group block
     the preconfig stage writes names the group from ``BuildContext.title``.
@@ -314,6 +374,7 @@ def partial_build_artifacts(tmp_path: Path, *, group_block="created",
             "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
                          "new_name": "Test-EC01", "new_uuid": "node-u"}],
         }))
+        (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
     detail = {"appliances": [
         {"appliance": "ec01", "name": "TST1-EC01", "tag": "TST1-EC01",
          "action": "created", "preconfig_id": 96},
@@ -504,6 +565,525 @@ def test_verified_order_and_record_last(tmp_path):
     assert between.count("orch.read-appliances") >= 2
 
 
+def test_site_name_eve_lab_is_previewed_and_removed(tmp_path):
+    eve = Eve([])
+    eve.lab = None
+    eve.site_lab = {
+        "file": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
+        "lab_uuid": "lab-u",
+        "nodes": [{"id": "1", "name": "Test-EC01", "uuid": "node-u"}],
+    }
+    service, _, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == eve.site_lab["file"]
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert eve.removed_file == "/opt/unetlab/labs/Lab/Test-Taylor.unl"
+    assert eve.site_lab is None
+
+
+def test_legacy_eve_lab_is_found_and_removed_when_site_name_is_absent(tmp_path):
+    service, _, eve, *_ = make(tmp_path, evidence=ownership())
+
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert eve.removed_file == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert eve.lab is None
+
+
+def _eve_context():
+    return BuildContext(
+        manifest={}, code="TST1", name="Test-Taylor", slug="test-taylor",
+        title="Test", lan_net=ipaddress.ip_network("192.168.248.0/24"),
+        lan_vlan=248, gateway="192.168.248.1", ec01_ip="192.168.248.2",
+        ec02_ip="192.168.248.3", deployment_type="edge_ha")
+
+
+def test_verified_identity_survives_later_dry_run_and_decommissions(
+        tmp_path, monkeypatch):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    ctx = _eve_context()
+    monkeypatch.setattr(eve_lab, "_execute", lambda *_: {
+        "skipped": "running", "running_check": {"live_process_lines": 1}})
+    result = eve_lab.run(ctx, StageIO(dry_run=False, out_dir=build))
+    assert result.ok, result.summary
+    identity_path = build / "identity-map.json"
+    original = identity_path.read_bytes()
+    identity = json.loads(original)
+    eve.lab["lab_uuid"] = identity["lab_uuid"]
+    eve.lab["nodes"] = [
+        {"id": row["node_id"], "name": row["new_name"], "uuid": row.get("new_uuid")}
+        for row in identity["changes"] if "node_id" in row]
+
+    dry = eve_lab.run(ctx, StageIO(dry_run=True, out_dir=build))
+    assert dry.ok and dry.artifacts == [ctx.lab_filename, "identity-map.dry-run.json"]
+    assert identity_path.read_bytes() == original
+    assert (build / "identity-map.dry-run.json").is_file()
+    assert run_confirmed(service)["status"] == "done"
+    assert eve.lab is None
+
+
+def test_failed_legacy_migration_keeps_decommission_ownership(tmp_path, monkeypatch):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    eve.lab["nodes"][0]["name"] = "Test-ecv01"
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    identity_path = build / "identity-map.json"
+    original = json.dumps({
+        "lab_uuid": "lab-u", "changes": [
+            {"node_id": "1", "new_name": "Test-ecv01", "new_uuid": "node-u"}],
+    }).encode()
+    identity_path.write_bytes(original)
+    (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
+
+    def refuse(*_):
+        raise ValueError("remove/archive the legacy lab")
+
+    monkeypatch.setattr(eve_lab, "_execute", refuse)
+    result = eve_lab.run(_eve_context(), StageIO(dry_run=False, out_dir=build))
+    assert not result.ok and "remove/archive the legacy lab" in result.summary
+    assert identity_path.read_bytes() == original
+    assert run_confirmed(service)["status"] == "done"
+    assert eve.lab is None
+
+
+@pytest.mark.parametrize("artifact", ["identity-map.json", "identity-map.dry-run.json"])
+def test_unexecuted_identity_is_not_ownership_evidence(tmp_path, artifact):
+    evidence = ownership()
+    del evidence["eve"]
+    service, log, *_ = make(tmp_path, evidence=evidence)
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    (build / artifact).write_text(json.dumps({
+        "lab_uuid": "lab-u", "changes": [
+            {"node_id": "1", "new_name": "Test-EC01", "new_uuid": "node-u"}],
+    }))
+    preview = service.preview("TST1")
+    assert any("unproven ownership" in row["reason"] for row in preview["refusals"])
+    with pytest.raises(PermissionError):
+        service.start("TST1", "TST1", actor="tester", background=False)
+    assert "eve.remove" not in log
+
+
+def test_publish_recovery_artifacts_are_execute_backed_ownership(tmp_path):
+    service, *_ = make(tmp_path, evidence={})
+    build = tmp_path / "builds" / "TST1-20260102T000000Z"
+    build.mkdir(parents=True)
+    identity = {
+        "lab_uuid": "recovery-u",
+        "changes": [{"node_id": "1", "new_name": "Test-EC01",
+                     "new_uuid": "node-recovery"}],
+    }
+    (build / "identity-map.json").write_text(json.dumps(identity))
+    (build / "eve-lab-execute.json").write_text(json.dumps({
+        "publish_recovery": True,
+        "dest": "/opt/unetlab/labs/Lab/Test-Taylor.unl",
+        "lab_uuid": "recovery-u",
+        "error": "rollback failed",
+        "sha256_verified": False,
+    }))
+
+    evidence = service._evidence("TST1", service._manifest("TST1"))
+
+    assert evidence["eve"] == {
+        "lab_uuid": "recovery-u",
+        "nodes": [{"id": "1", "name": "Test-EC01",
+                   "uuid": "node-recovery"}],
+    }
+
+
+def test_newer_unexecuted_identity_does_not_shadow_verified_build(tmp_path):
+    evidence = ownership()
+    del evidence["eve"]
+    service, _, eve, *_ = make(tmp_path, evidence=evidence)
+    old = partial_build_artifacts(tmp_path)
+    newer = tmp_path / "builds" / "TST1-20260102T000000Z"
+    newer.mkdir()
+    (newer / "identity-map.json").write_text(json.dumps({
+        "lab_uuid": "wrong", "changes": []}))
+    assert (old / "eve-lab-execute.json").is_file()
+    assert run_confirmed(service)["status"] == "done"
+    assert eve.lab is None
+
+
+def test_legacy_preview_for_unsafe_filename_site_name(tmp_path):
+    service, _, eve, *_ = make(tmp_path, name="../West", evidence=ownership())
+    preview = service.preview("TST1")
+    assert preview["planes"]["eve"]["lab_file"] == "/opt/unetlab/labs/Lab/TST1.unl"
+    assert preview["planes"]["eve"]["present"]
+    eve.lab = None
+    preview = service.preview("TST1")
+    assert preview["planes"]["eve"]["lab_file"] is None
+
+
+def test_spaced_manifest_name_uses_normalized_lab_path(tmp_path):
+    from app.decommission import _eve_lab_path
+
+    assert _eve_lab_path("/labs", "TST1", "West ") == "/labs/West.unl"
+    assert _eve_lab_path("/labs", "TST1", "   ") == "/labs/TST1.unl"
+    eve = Eve([])
+    eve.lab = None
+    service, _, *_ = make(tmp_path, name="West ", eve=eve)
+    assert service.preview("TST1")["planes"]["eve"]["lab_file"] is None
+
+
+def test_ambiguous_site_and_legacy_eve_labs_refuse_preview(tmp_path):
+    class AmbiguousEve(Eve):
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            raise ValueError("ambiguous EVE labs: resolve before decommissioning")
+
+    service, _, *_ = make(tmp_path, evidence=ownership(), eve=AmbiguousEve([]))
+    preview = service.preview("TST1")
+    assert any("ambiguous EVE labs" in str(r) for r in preview["refusals"])
+
+
+def test_ssh_eve_inspects_and_removes_exact_spaced_or_legacy_path(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    site = tmp_path / "Spring Taylor.unl"
+    legacy = tmp_path / "SPR1.unl"
+    legacy.write_text('<lab id="expected"/>')
+    inspected = adapter.inspect("SPR1", "Spring Taylor")
+    assert inspected["file"] == str(legacy)
+    site.write_text('<lab id="other"/>')
+    adapter.remove_lab("SPR1", "expected", inspected["file"], "Spring Taylor")
+    assert not legacy.exists()
+    assert site.exists()
+    inspected = adapter.inspect("SPR1", "Spring Taylor")
+    assert inspected["file"] == str(site)
+    site.write_text('<lab id="changed"/>')
+    with pytest.raises(RuntimeError, match="UUID changed"):
+        adapter.remove_lab("SPR1", "other", inspected["file"], "Spring Taylor")
+    assert site.exists()
+    legacy.write_text('<lab id="expected"/>')
+    with pytest.raises(ValueError, match="ambiguous EVE labs"):
+        adapter.inspect("SPR1", "Spring Taylor")
+    assert adapter.inspect("SPR1", "Spring Taylor", "expected")["file"] == str(legacy)
+    assert adapter.inspect("SPR1", "Spring Taylor", "changed")["file"] == str(site)
+    assert adapter.inspect("SPR1", "Spring Taylor", "neither") is None
+    site.write_text('<lab id="expected"/>')
+    with pytest.raises(ValueError, match="ambiguous EVE labs"):
+        adapter.inspect("SPR1", "Spring Taylor", "expected")
+    legacy.unlink()
+    (tmp_path / "O'Brien.unl").write_text('<lab id="ob"/>')
+    assert adapter.inspect("SPR1", "O'Brien")["file"] == str(tmp_path / "O'Brien.unl")
+    assert adapter.inspect("SPR1", "../Spring Taylor") is None
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.inspect("../SPR1", "Café West")
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.remove_lab("SPR1", "other", str(tmp_path / "other.unl"), "Spring Taylor")
+
+
+@pytest.mark.parametrize("name", ["Québec", "R&D West"])
+def test_ssh_eve_site_lab_with_unicode_or_ampersand(tmp_path, name):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    site = tmp_path / f"{name}.unl"
+    site.write_text('<lab id="expected"/>')
+    inspected = adapter.inspect("SPR1", name)
+    assert inspected["file"] == str(site)
+    with pytest.raises(ValueError, match="unsafe"):
+        adapter.remove_lab("../SPR1", "expected", str(site), name)
+    adapter.remove_lab("SPR1", "expected", inspected["file"], name)
+    assert not site.exists()
+
+
+def test_collision_preview_and_removal_keep_unrelated_legacy_lab(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path)
+    site = tmp_path / "West Campus.unl"
+    legacy = tmp_path / "TST1.unl"
+    site.write_text('<lab id="lab-u"><node id="1" name="Test-EC01" uuid="node-u"/></lab>')
+    legacy.write_text('<lab id="other"/>')
+
+    class FileEve(Eve):
+        def __init__(self, log):
+            super().__init__(log)
+            self.proc_rows = [
+                {"pid": 101, "ppid": 1, "cwd": "/", "name": "python3",
+                 "argv": ["qemu_wrapper", "-t", "Test-EC01"]},
+                {"pid": 103, "ppid": 101, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu-system-x86_64", "argv": ["qemu-system-x86_64"]},
+                {"pid": 102, "ppid": 1, "cwd": "/", "name": "python3",
+                 "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+            ]
+            self.stem_calls = []
+
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            return adapter.inspect(code, site_name, expected_lab_uuid)
+
+        def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
+            return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            self.stem_calls.append((stem, name_stem))
+            return _eve_process_survivors(
+                self.proc_rows, stem, f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+                (name_stem,), node_names, previously_owned)
+
+        def stop_node_process(self, pid, evidence=None):
+            self.proc_rows = [row for row in self.proc_rows if row["pid"] != pid]
+
+    eve = FileEve([])
+    service, _, _, mist, *_ = make(tmp_path, name="West Campus", evidence=ownership(),
+                                    eve=eve)
+    mist.site_rows[0]["name"] = "West Campus"
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] == str(site)
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "done"
+    assert not site.exists()
+    assert legacy.exists()
+    assert eve.stem_calls and set(eve.stem_calls) == {("", "West Campus")}
+    assert [row["pid"] for row in eve.proc_rows] == [102]
+
+
+def test_missing_owned_site_lab_cleans_recorded_runtime_not_foreign_legacy(
+        tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path / "labs")
+    Path(adapter.LABS).mkdir()
+    foreign = Path(adapter.LABS) / "TST1.unl"
+    foreign_bytes = b'<lab id="foreign"><node id="99"/></lab>\n'
+    foreign.write_bytes(foreign_bytes)
+
+    class RuntimeEve(Eve):
+        def __init__(self, log):
+            super().__init__(log)
+            self.proc_rows = [
+                {"pid": 101, "ppid": 1,
+                 "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu_wrapper",
+                 "argv": ["qemu_wrapper", "-t", "West Campus-ec01"]},
+                {"pid": 102, "ppid": 1,
+                 "cwd": "/opt/unetlab/tmp/2/foreign/1",
+                 "name": "qemu_wrapper",
+                 "argv": ["qemu_wrapper", "-t", "TST1-ec01"]},
+                {"pid": 103, "ppid": 101,
+                 "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                 "name": "qemu-system-x86_64",
+                 "argv": ["qemu-system-x86_64"]},
+            ]
+            self.mount_rows = ["/opt/unetlab/tmp/2/lab-u/1"]
+            self.remove_lab_calls = []
+
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            self.log.append("eve.read")
+            return adapter.inspect(code, site_name, expected_lab_uuid)
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            self.log.append("eve.read-processes")
+            return _eve_process_survivors(
+                self.proc_rows, stem,
+                f"/opt/unetlab/tmp/2/{lab_uuid}" if lab_uuid else "",
+                999, (name_stem,) if name_stem else (), node_names, previously_owned)
+
+        def stop_node_process(self, pid, evidence=None):
+            self.log.append(f"eve.stop:{pid}")
+            self.proc_rows = [row for row in self.proc_rows
+                              if row["pid"] != pid]
+
+        def remove_lab(self, code, lab_uuid, lab_file, site_name=None):
+            self.remove_lab_calls.append(lab_file)
+            return adapter.remove_lab(code, lab_uuid, lab_file, site_name)
+
+    eve = RuntimeEve([])
+    service, _, _, mist, *_ = make(
+        tmp_path, name="West Campus", evidence=ownership(), eve=eve)
+    mist.site_rows[0]["name"] = "West Campus"
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["present"] is False
+    assert preview["planes"]["eve"]["lab_file"] is None
+
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+
+    assert service.view(job["job_id"])["status"] == "done"
+    assert [row["pid"] for row in eve.proc_rows] == [102]
+    assert "eve.stop:101" in eve.log
+    assert "eve.stop:103" in eve.log
+    assert "eve.stop:102" not in eve.log
+    assert eve.runtime is False
+    assert eve.mount_rows == []
+    assert eve.remove_lab_calls == []
+    assert foreign.read_bytes() == foreign_bytes
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_foreign_site_file_and_wrapper_are_never_removed(tmp_path, runtime):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    adapter.LABS = str(tmp_path / "labs")
+    Path(adapter.LABS).mkdir()
+    foreign = Path(adapter.LABS) / "West Campus.unl"
+    original = b'<lab id="foreign"/>'
+    foreign.write_bytes(original)
+
+    class RuntimeEve(Eve):
+        inspect = lambda self, *args: adapter.inspect(*args)
+        inspect_with_foreign = lambda self, *args: adapter.inspect_with_foreign(*args)
+
+        def __init__(self):
+            super().__init__([])
+            self.runtime = runtime
+            self.rows = [{"pid": 102, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/foreign/1",
+                          "name": "foreign", "argv": ["qemu_wrapper", "-t", "West Campus-ec01"]}]
+            if runtime:
+                self.rows.append({"pid": 101, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+                                  "name": "owned", "argv": ["qemu-system-x86_64"]})
+            self.stopped = []
+            self.removed = []
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            return _eve_process_survivors(self.rows, stem,
+                                          f"/opt/unetlab/tmp/2/{lab_uuid}", 999,
+                                          (name_stem,), node_names, previously_owned)
+
+        def stop_node_process(self, pid, evidence=None):
+            self.stopped.append(pid)
+            self.rows = [row for row in self.rows if row["pid"] != pid]
+
+        def remove_lab(self, *args):
+            self.removed.append(args)
+            raise AssertionError("foreign file must not be removed")
+
+    eve = RuntimeEve()
+    service, _, _, mist, *_ = make(tmp_path, name="West Campus", evidence=ownership(), eve=eve)
+    mist.site_rows[0]["name"] = "West Campus"
+    preview = service.preview("TST1")
+    assert preview["refusals"] == []
+    assert preview["planes"]["eve"]["lab_file"] is None
+    assert preview["planes"]["eve"]["foreign_lab_files"] == [str(foreign)]
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(job["job_id"])
+    result = service.view(job["job_id"])
+    assert result["status"] == "done"
+    assert result["planes"]["eve"]["verification_readback"]["foreign_lab_files"] == [str(foreign)]
+    assert eve.stopped == ([101] if runtime else [])
+    assert [row["pid"] for row in eve.rows] == [102]
+    assert eve.removed == []
+    assert foreign.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["changed", "disappeared", "unreadable"])
+def test_presignal_recheck_refuses_unconfirmed_process(tmp_path, failure):
+    class ChangingEve(Eve):
+        def __init__(self):
+            super().__init__([], survivors=[{"pid": 101, "name": "owned"}])
+            self.reads = 0
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            self.reads += 1
+            if self.reads == 2:
+                if failure == "unreadable":
+                    raise RuntimeError("proc unreadable")
+                return []
+            return list(self.survivors)
+
+    eve = ChangingEve()
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert state["state"] == "failed"
+    assert "eve.stop:101" not in log
+    assert state["verification_readback"]["ownership_unconfirmed"][0]["pid"] == 101
+    assert state["verification_readback"]["processes"] == [{"pid": 101, "name": "owned"}]
+
+
+def test_remove_lab_waits_for_shared_lock_and_rechecks_uuid(tmp_path):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True, capture_output=True)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client, adapter.LABS = LocalClient(), str(tmp_path)
+    path = tmp_path / "TST1.unl"
+    path.write_text('<lab id="owned"/>')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with (tmp_path / ".site-builder-upload.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending = pool.submit(adapter.remove_lab, "TST1", "owned", str(path))
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.2)
+            path.write_text('<lab id="foreign"/>')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        with pytest.raises(RuntimeError, match="UUID changed"):
+            pending.result(timeout=5)
+    assert path.read_text() == '<lab id="foreign"/>'
+    path.write_text('<lab id="owned"/>')
+    adapter.remove_lab("TST1", "owned", str(path))
+    assert not path.exists()
+
+
+def test_eve_uuid_changed_after_preview_refuses_teardown(tmp_path):
+    service, log, eve, *_ = make(tmp_path, evidence=ownership())
+    assert service.preview("TST1")["refusals"] == []
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    eve.lab["lab_uuid"] = "changed"
+    service.run(job["job_id"])
+    result = service.view(job["job_id"])
+    assert result["planes"]["eve"]["state"] == "failed"
+    assert "UUID changed" in result["planes"]["eve"]["error"]
+    assert "eve.remove" not in log
+
+
 def discovery(row_id="disc-1", serial="SERIAL-1", tag="TST1-EC01"):
     return {"id": row_id, "applianceInfo": {"serial": serial, "site": tag},
             "hostName": "silverpeak-deadbeef", "nePk": "22.NE"}
@@ -571,12 +1151,21 @@ def test_discovered_row_without_id_refuses_in_preview(tmp_path):
 
 
 def test_lowercase_eve_node_survivor_is_matched_by_name_stem():
-    rows = [{"pid": 7, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
-             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst1-ecv01"]},
-            {"pid": 8, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
-             "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst10-ecv01"]}]
+    rows = [
+        {"pid": 7, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+         "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst1-ecv01"]},
+        {"pid": 8, "ppid": 1, "cwd": "", "name": "qemu_wrapper",
+         "argv": ["/opt/unetlab/bin/qemu_wrapper", "-t", "tst10-ecv01"]},
+        {"pid": 9, "ppid": 7, "cwd": "", "name": "qemu-system-x86_64",
+         "argv": ["qemu-system-x86_64"]},
+    ]
     assert _eve_process_survivors(rows, "TST1", "", 999,
-                                  ("Test-Taylor",)) == [{"pid": 7, "name": "tst1-ecv01"}]
+                                  ("Test-Taylor",)) == [
+        {"pid": 7, "name": "tst1-ecv01", "starttime": None,
+         "kind": "wrapper", "target": "tst1-ecv01", "runtime_root": "", "cwd": ""},
+        {"pid": 9, "name": "qemu-system-x86_64", "starttime": None,
+         "kind": "qemu", "target": "", "runtime_root": "", "cwd": ""},
+    ]
 
 
 def test_report_contains_ordered_teardown_steps(tmp_path):
@@ -1022,6 +1611,7 @@ def build_artifacts(tmp_path: Path, *, portal_identity: bool) -> Path:
         "changes": [{"node_id": "1", "old_name": "yoder-ecv01",
                      "new_name": "Test-EC01", "new_uuid": "node-u"}],
     }))
+    (build / "eve-lab-execute.json").write_text('{"sha256_verified": true}')
     (build / "mist-site-execute.json").write_text(json.dumps({
         "site": {"name": "Test-Taylor", "site_id": "mist-site"},
         "inventory": {"site_id": "mist-site", "assigned": ["aabbccddee01"]},
@@ -1163,6 +1753,143 @@ def test_eve_survivor_that_will_not_die_fails_closed(tmp_path):
     assert job["planes"]["eve"]["state"] == "failed"
     assert "still alive" in job["planes"]["eve"]["error"]
     assert "orch.delete-appliance" not in log
+
+
+def test_owned_wrapper_is_rechecked_and_foreign_wrapper_is_never_signaled(tmp_path):
+    eve = RuntimeProcessEve([])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    assert job["status"] == "done"
+    assert state["processes_before"] == [
+        {"pid": 201, "name": "Test-EC01", "starttime": None,
+         "kind": "wrapper", "target": "Test-EC01",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/"},
+        {"pid": 202, "name": "qemu-system-x86_64", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
+    ]
+    assert eve.signaled == [201, 202]
+    assert ("Test-EC01",) in eve.node_name_reads
+    assert not {203, 204}.intersection(eve.signaled)
+    assert state["processes_after"] == []
+
+
+@pytest.mark.parametrize("failure", ["disappeared", "unreadable"])
+def test_wrapper_without_fresh_owned_child_is_left_unconfirmed(tmp_path, failure):
+    eve = RuntimeProcessEve([], recheck_failure=failure)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    unconfirmed_pids = {
+        row["pid"] for row in state["verification_readback"]["ownership_unconfirmed"]
+    }
+    assert job["status"] == "failed"
+    assert 201 not in eve.signaled
+    assert 201 in unconfirmed_pids
+    assert not {203, 204}.intersection(eve.signaled)
+
+
+def test_surviving_owned_wrapper_is_in_final_readback_and_fails_job(tmp_path):
+    eve = RuntimeProcessEve([], sticky=True)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert state["state"] == "failed"
+    assert 201 in {row["pid"] for row in state["processes_after"]}
+    assert 201 in {
+        row["pid"] for row in state["verification_readback"]["processes"]
+    }
+    assert job.get("final_verification") is not True
+
+
+@pytest.mark.parametrize("child_exits_during_wrapper_stop", [False, True])
+def test_wrapper_remains_after_owned_child_exits(tmp_path, child_exits_during_wrapper_stop):
+    class ChildExitEve(RuntimeProcessEve):
+        def stop_node_process(self, pid, evidence=None):
+            self.signaled.append(pid)
+            if pid == 202 or (pid == 201 and child_exits_during_wrapper_stop):
+                self.rows = [row for row in self.rows if row["pid"] != 202]
+
+    eve = ChildExitEve([])
+    for row in eve.rows:
+        row["starttime"] = str(row["pid"] * 10)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert 201 in {row["pid"] for row in state["processes_after"]}
+    assert 201 in {row["pid"] for row in state["verification_readback"]["processes"]}
+    assert "still alive" in state["error"]
+    if child_exits_during_wrapper_stop:
+        assert "could not be confirmed" in state["error"]
+        assert "leftover" in state["error"]
+    assert not {203, 204}.intersection(eve.signaled)
+
+
+@pytest.mark.parametrize("sticky", [False, True])
+def test_rooted_orphan_wrapper_is_stopped_and_sticky_is_reported(tmp_path, sticky):
+    eve = RuntimeProcessEve([], sticky=sticky)
+    eve.rows[0]["cwd"] = "/opt/unetlab/tmp/2/lab-u/1"
+    eve.rows = [row for row in eve.rows if row["pid"] != 202]
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert eve.signaled == [201]
+    assert not {203, 204}.intersection(eve.signaled)
+    assert job["status"] == ("failed" if sticky else "done")
+    if sticky:
+        assert 201 in {row["pid"] for row in state["processes_after"]}
+        assert "still alive" in state["error"]
+
+
+@pytest.mark.parametrize("foreign_lab", [False, True])
+def test_final_verification_remembers_wrapper_after_child_exits(tmp_path, foreign_lab):
+    class ReappearingEve(RuntimeProcessEve):
+        def __init__(self):
+            super().__init__([])
+            for row in self.rows:
+                row["starttime"] = str(row["pid"] * 10)
+            self.wrapper = dict(self.rows[0])
+
+        def inspect(self, code, site_name=None, expected_lab_uuid=None):
+            if self.lab is None and foreign_lab:
+                return {"file": "/opt/unetlab/labs/Lab/foreign.unl",
+                        "lab_uuid": "foreign", "nodes": [{"name": "Foreign-node"}]}
+            return super().inspect(code, site_name, expected_lab_uuid)
+
+        def process_survivors(self, stem, lab_uuid, name_stem="", node_names=(),
+                              previously_owned=()):
+            if self.lab is None:
+                self.rows.insert(0, self.wrapper)
+            return super().process_survivors(stem, lab_uuid, name_stem,
+                                             node_names, previously_owned)
+
+    eve = ReappearingEve()
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+    assert job["status"] == "failed"
+    assert state["processes_after"] == []
+    assert 201 in {row["pid"] for row in state["verification_readback"]["processes"]}
+    assert "leftover" in state["error"] and "still alive" in state["error"]
+    assert not {203, 204}.intersection(eve.signaled)
 
 
 @pytest.mark.parametrize(("source", "pid"), [
@@ -1755,19 +2482,34 @@ def test_mount_unmount_failure_stops_before_runtime_removal(tmp_path):
 def test_survivor_discovery_unions_wrapper_children_and_qemu_cwd():
     adapter = object.__new__(SshEveAdapter)
     commands = []
-    def encoded(pid, ppid, cwd, argv, name):
+    def encoded(pid, ppid, cwd, argv, name, starttime="9876"):
         encode = lambda value: base64.b64encode(value).decode()
-        return f"{pid}\t{ppid}\t{encode(cwd.encode())}\t{encode(b''.join(arg.encode() + bytes([0]) for arg in argv))}\t{encode(name.encode())}"
+        return (f"{pid}\t{ppid}\t{starttime}\t{encode(cwd.encode())}\t"
+                f"{encode(b''.join(arg.encode() + bytes([0]) for arg in argv))}\t"
+                f"{encode(name.encode())}")
     adapter._exec = lambda command: commands.append(command) or \
         "\n".join(["SELF\t999",
                     encoded(101, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
-                    encoded(102, 1, "/opt/unetlab/tmp/2/lab-u/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
+                    encoded(102, 101, "/opt/unetlab/tmp/2/lab-u/1", ["qemu-system-x86_64"], "qemu-system-x86_64"),
+                    encoded(103, 1, "/", ["qemu_wrapper", "-t", "TST1-node"], "python3"),
+                    encoded(104, 103, "/opt/unetlab/tmp/2/foreign/1", ["qemu-system-x86_64"], "qemu-system-x86_64")])
     rows = adapter.process_survivors("TST1", "lab-u")
     assert [row["pid"] for row in rows] == [101, 102]
+    assert rows[0] == {
+        "pid": 101, "name": "TST1-node", "starttime": "9876",
+        "kind": "wrapper", "target": "TST1-node",
+        "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/",
+    }
     command = commands[0]
     assert "PPid:" in command
     assert 'readlink "/proc/$pid/cwd"' in command
-    assert "cwd=${cwd% (deleted)}" in command
+    assert "case \"$cwd\"" in command
+    assert adapter.process_survivors("", "lab-u", "West Campus") == [{
+        "pid": 102, "name": "qemu-system-x86_64", "starttime": "9876",
+        "kind": "qemu", "target": "",
+        "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+        "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+    }]
 
 
 def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
@@ -1783,14 +2525,98 @@ def test_survivor_filter_excludes_checker_ancestry_and_shell_text_match():
 def test_survivor_filter_keeps_genuine_wrapper_qemu_and_wrapper_child():
     rows = [
         {"pid": 101, "ppid": 1, "cwd": "/", "argv": ["/opt/unetlab/wrappers/qemu_wrapper", "-t", "TST1-ec01", "-C", "57981"], "name": "python3"},
-        {"pid": 102, "ppid": 101, "cwd": "/", "argv": ["helper"], "name": "helper"},
+        {"pid": 102, "ppid": 101, "cwd": "/opt/unetlab/tmp/2/lab-u/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu"},
+        {"pid": 104, "ppid": 101, "cwd": "/", "argv": ["helper"], "name": "helper"},
         {"pid": 103, "ppid": 1, "cwd": "/opt/unetlab/tmp/2/lab-u/1", "argv": ["/usr/bin/qemu-system-x86_64"], "name": "qemu-system-x86"},
     ]
     assert _eve_process_survivors(rows, "TST1", "/opt/unetlab/tmp/2/lab-u", 999) == [
-        {"pid": 101, "name": "TST1-ec01"},
-        {"pid": 102, "name": "helper"},
-        {"pid": 103, "name": "qemu-system-x86"},
+        {"pid": 101, "name": "TST1-ec01", "starttime": None,
+         "kind": "wrapper", "target": "TST1-ec01",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u", "cwd": "/"},
+        {"pid": 102, "name": "qemu", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
+        {"pid": 103, "name": "qemu-system-x86", "starttime": None,
+         "kind": "qemu", "target": "",
+         "runtime_root": "/opt/unetlab/tmp/2/lab-u",
+         "cwd": "/opt/unetlab/tmp/2/lab-u/1"},
     ]
+
+
+def test_rooted_non_qemu_and_helpers_are_never_selected():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": 1, "ppid": 10, "cwd": f"{root}/1", "argv": ["/bin/sleep", "30"],
+         "name": "sleep"},
+        {"pid": 2, "ppid": 10, "cwd": f"{root}/1", "argv": ["sh", "-c", "helper"],
+         "name": "sh"},
+        {"pid": 3, "ppid": 10, "cwd": f"{root}/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+    ]
+    assert [row["pid"] for row in _eve_process_survivors(rows, "TST1", root, 999)] == [3]
+
+
+def test_rooted_orphan_wrappers_require_exact_target_and_root_boundary():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": pid, "ppid": 1, "cwd": cwd,
+         "argv": ["qemu_wrapper", "-t", target], "name": "python3"}
+        for pid, cwd, target in [
+            (1, root, "TST1-node"), (2, root + "/1", "tst1-NODE"),
+            (3, "/", "TST1-node"), (4, root + "-foreign/1", "TST1-node"),
+            (5, "/opt/unetlab/tmp/2/foreign/1", "TST1-node"),
+            (6, root + "/1", "TST1-node-extra"),
+        ]
+    ]
+    assert [r["pid"] for r in _eve_process_survivors(
+        rows, "TST1", root, 999, node_names=("TST1-node",))] == [1, 2]
+    assert _eve_process_survivors(rows, "TST1", "", 999,
+                                  node_names=("TST1-node",)) == []
+
+
+def test_previously_owned_wrapper_requires_same_complete_identity():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    wrapper = {"pid": 101, "ppid": 1, "cwd": "/", "starttime": "123",
+               "argv": ["qemu_wrapper", "-t", "TST1-node"], "name": "python3"}
+    child = {"pid": 102, "ppid": 101, "cwd": root + "/1", "starttime": "124",
+             "argv": ["qemu-system-x86_64"], "name": "qemu"}
+    prior = _eve_process_survivors([wrapper, child], "TST1", root, 999,
+                                   node_names=("TST1-node",))
+    select = lambda row, previous=prior, checker=999: _eve_process_survivors(
+        [row], "TST1", root, checker, node_names=("TST1-node",),
+        previously_owned=previous)
+    assert [r["pid"] for r in select(wrapper)] == [101]
+    for changed in (
+        {"pid": 103}, {"starttime": "125"}, {"starttime": None}, {"starttime": ""},
+        {"cwd": "/foreign"}, {"argv": ["qemu_wrapper", "-t", "tst1-NODE"]},
+        {"argv": ["other", "-t", "TST1-node"]},
+    ):
+        assert select({**wrapper, **changed}) == []
+    assert select(wrapper, checker=101) == []
+    assert select(wrapper, [{**prior[0], "starttime": None}]) == []
+    assert select({**wrapper, "starttime": None}, [{**prior[0], "starttime": None}]) == []
+    assert select({**wrapper, "starttime": ""}, [{**prior[0], "starttime": ""}]) == []
+    assert select(wrapper, [{**prior[0], "kind": "qemu"}]) == []
+    assert select(wrapper, [prior[1]]) == []
+
+
+def test_wrapper_target_uses_exact_live_node_name_when_available():
+    root = "/opt/unetlab/tmp/2/lab-u"
+    rows = [
+        {"pid": 11, "ppid": 1, "cwd": "/", "argv": ["qemu_wrapper", "-t", "TST1-node"],
+         "name": "python3"},
+        {"pid": 12, "ppid": 11, "cwd": f"{root}/1",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+        {"pid": 13, "ppid": 1, "cwd": "/", "argv": ["qemu_wrapper", "-t", "TST1-node-extra"],
+         "name": "python3"},
+        {"pid": 14, "ppid": 13, "cwd": f"{root}/2",
+         "argv": ["qemu-system-x86_64"], "name": "qemu-system-x86_64"},
+    ]
+    rows_out = _eve_process_survivors(
+        rows, "TST1", root, 999, node_names=("tst1-NODE",))
+    assert [row["pid"] for row in rows_out] == [11, 12, 14]
 
 
 def _partial_service(tmp_path, *, group_block="created", eve_evidence=True):
@@ -1931,6 +2757,7 @@ def test_partial_build_without_eve_evidence_verifies_lab_absent(tmp_path):
     service, log, *_ = _partial_service(tmp_path, eve_evidence=False)
     preview = service.preview("TST1")
     assert preview["planes"]["eve"]["absence"] == ABSENT_VERIFIED
+    assert preview["planes"]["eve"]["lab_file"] is None
     job = service.start("TST1", "TST1", actor="tester", background=False)
     service.run(job["job_id"])
     assert service.view(job["job_id"])["status"] == "done"
@@ -1944,6 +2771,202 @@ def test_stem_only_survivor_sweep_omits_runtime_cwd_match():
     adapter._exec = lambda command: commands.append(command) or ""
     assert adapter.process_survivors("TST1", "") == []
     assert "readlink" not in commands[0]
+
+
+def test_stop_node_process_revalidates_starttime_and_terminates_only_match(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    def start_qemu():
+        process = subprocess.Popen(
+            ["qemu-system-x86_64", "30"], executable="/bin/sleep",
+            cwd=runtime_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                stat = Path(f"/proc/{process.pid}/stat").read_text()
+                starttime = stat[stat.rfind(")") + 2:].split()[19]
+                break
+            except (FileNotFoundError, IndexError):
+                time.sleep(0.01)
+        else:
+            process.kill()
+            process.wait()
+            pytest.fail("subprocess did not become visible in /proc")
+        return process, {
+            "pid": process.pid, "name": "qemu-system-x86_64",
+            "starttime": starttime, "kind": "qemu", "target": "",
+            "runtime_root": str(runtime_root), "cwd": str(runtime_root),
+        }
+
+    process, evidence = start_qemu()
+    try:
+        stale = {**evidence, "starttime": str(int(evidence["starttime"]) + 1)}
+        with pytest.raises(RuntimeError, match="start time changed"):
+            adapter.stop_node_process(process.pid, stale)
+        assert process.poll() is None
+
+        adapter.stop_node_process(process.pid, evidence)
+        process.wait(timeout=3)
+        assert process.returncode is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("rooted", [False, True])
+def test_stop_node_process_requires_rooted_cwd_for_childless_wrapper(tmp_path, rooted):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    root = tmp_path / "runtime"
+    root.mkdir()
+    wrapper = tmp_path / "qemu_wrapper"
+    wrapper.write_text("import time\ntime.sleep(30)\n")
+    cwd = root if rooted else tmp_path
+    process = subprocess.Popen(
+        ["python3", str(wrapper), "-t", "TST1-node"], cwd=cwd,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        evidence = {
+            "pid": process.pid, "starttime": stat[stat.rfind(")") + 2:].split()[19],
+            "kind": "wrapper", "target": "TST1-node",
+            "runtime_root": str(root), "cwd": str(cwd),
+        }
+        with pytest.raises(RuntimeError, match="wrapper target changed"):
+            adapter.stop_node_process(process.pid, {**evidence, "target": "TST1-other"})
+        if rooted:
+            adapter.stop_node_process(process.pid, evidence)
+            process.wait(timeout=3)
+            assert process.returncode is not None
+        else:
+            with pytest.raises(RuntimeError, match="wrapper has no QEMU child"):
+                adapter.stop_node_process(process.pid, evidence)
+            assert process.poll() is None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.fixture
+def local_wrapper(tmp_path):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+    root = tmp_path / "runtime"
+    root.mkdir()
+    wrapper = tmp_path / "qemu_wrapper"
+    wrapper.write_text(
+        "import signal, sys, time\n"
+        "if sys.argv[3] == 'ignore': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    processes = []
+
+    def start(ignore_term=True):
+        process = subprocess.Popen(
+            ["python3", str(wrapper), "-t", "TST1-node",
+             "ignore" if ignore_term else "default"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        processes.append(process)
+        assert process.stdout.readline().strip() == "ready"
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        evidence = {
+            "pid": process.pid, "starttime": stat[stat.rfind(")") + 2:].split()[19],
+            "kind": "wrapper", "target": "TST1-node",
+            "runtime_root": str(root), "cwd": str(root),
+        }
+        return adapter, process, evidence
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+
+
+def _unreadable_after_validation_script(monkeypatch):
+    script = SshEveAdapter._stop_node_process_script()
+    original = "def read_process():\n"
+    assert script.count(original) == 1
+    script = script.replace(
+        original,
+        "read_count = 0\n"
+        "def read_process():\n"
+        "    global read_count\n"
+        "    read_count += 1\n"
+        "    if read_count > 1: raise OSError('injected /proc failure')\n",
+    )
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+    return script
+
+
+@pytest.mark.parametrize("ignore_term", [False, True])
+def test_stop_node_process_confirms_exit_when_proc_unreadable(
+        local_wrapper, monkeypatch, ignore_term):
+    adapter, process, evidence = local_wrapper(ignore_term)
+    _unreadable_after_validation_script(monkeypatch)
+
+    adapter.stop_node_process(process.pid, evidence)
+    process.wait(timeout=3)
+    assert process.returncode == (-9 if ignore_term else -15)
+
+
+def test_stop_node_process_fails_when_exit_unconfirmed(local_wrapper, monkeypatch):
+    adapter, process, evidence = local_wrapper()
+    script = _unreadable_after_validation_script(monkeypatch)
+    assert script.count("send_signal(signal.SIGKILL)") == 1
+    script = script.replace("send_signal(signal.SIGKILL)", "pass")
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+
+    with pytest.raises(RuntimeError, match="could not confirm process exit"):
+        adapter.stop_node_process(process.pid, evidence)
+    assert process.poll() is None
+
+
+@pytest.mark.parametrize("poll_result", [
+    "raise OSError('injected poll failure')",
+    "events = [(pidfd, select.POLLERR)]",
+    "events = [(pidfd, select.POLLNVAL)]",
+])
+def test_stop_node_process_fails_on_pidfd_poll_error(
+        local_wrapper, monkeypatch, poll_result):
+    adapter, process, evidence = local_wrapper()
+    script = _unreadable_after_validation_script(monkeypatch)
+    original = "events = poller.poll(max(1, int(remaining * 1000)))"
+    assert script.count(original) == 1
+    script = script.replace(original, poll_result)
+    monkeypatch.setattr(SshEveAdapter, "_stop_node_process_script",
+                        staticmethod(lambda: script))
+
+    with pytest.raises(RuntimeError, match="pidfd poll error"):
+        adapter.stop_node_process(process.pid, evidence)
+    assert process.poll() is None
 
 
 # ---------------------------------------------------------------------------
