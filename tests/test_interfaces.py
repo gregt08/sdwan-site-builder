@@ -245,6 +245,42 @@ def test_interface_mode_ignores_poisoned_legacy_fields() -> None:
     }
 
 
+def test_standalone_interface_gateway_and_wizard(tmp_path: Path) -> None:
+    rows = [dict(row) for row in INTERFACES]
+    rows[0]["gateway"] = "192.168.40.9"
+    rows[1]["gateway"] = "192.168.41.8"
+    site = iface_site(deployment_type="standalone", interfaces=rows)
+    assert iface_errors(site, tmp_path) == {}
+    manifest = build_manifest(site, generated_utc=GENERATED)
+    assert manifest["lan"]["ec01_ip"] == "192.168.40.9"
+    for row, gateway in zip(manifest["interfaces"][:2],
+                            ("192.168.40.9", "192.168.41.8")):
+        assert (row["gateway"], row["ec01_ip"], row["ec02_ip"]) == (gateway, gateway, None)
+        row["ec01_ip"] = row["gateway"].rsplit(".", 1)[0] + ".2"
+        row["ec02_ip"] = "192.168.40.3"
+    ctx = BuildContext.from_manifest(manifest)
+    assert [row["ec01_ip"] for row in ctx.manifest["interfaces"][:2]] == [
+        "192.168.40.9", "192.168.41.8"]
+    assert all(row["ec02_ip"] is None for row in ctx.manifest["interfaces"][:2])
+    payload = orch_deploy.build_deployment(ctx, "ec01")
+    assert _addrs(payload, "rtr1")[0]["ip"] == "192.168.40.9"
+    assert _addrs(payload, "rtr5")[0]["ip"] == "192.168.41.8"
+    row = dict(ctx.manifest["interfaces"][0])
+    row.pop("ec01_ip")
+    assert orch_deploy._interface_lan_address(
+        ctx, "ec01", _addrs(payload, "rtr1")[0], row)["ip"] == "192.168.40.9"
+    row.pop("gateway")
+    assert orch_deploy._interface_lan_address(
+        ctx, "ec01", _addrs(payload, "rtr1")[0], row)["ip"] == "192.168.40.1"
+
+
+def test_standalone_interface_real_duplicate_still_rejected(tmp_path: Path) -> None:
+    rows = [dict(row) for row in INTERFACES]
+    rows[1]["cidr"] = rows[0]["cidr"]
+    site = iface_site(deployment_type="standalone", interfaces=rows)
+    assert any("duplicate address" in msg for msg in iface_errors(site, tmp_path)["interfaces"])
+
+
 # ------------------------------------- (c) multi-LAN + multi-WAN pipeline
 def _addrs(payload: dict, devnum: str) -> list[dict]:
     entry = next(e for e in payload["modeIfs"] if e["devNum"] == devnum)

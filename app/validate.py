@@ -501,6 +501,9 @@ def _validate_interfaces(
                     addrs["gateway"] = gateway
             if standalone:
                 addrs.pop("ec02_ip", None)  # no second appliance
+                if iface.role == "lan":
+                    # The gateway and EC01 are the same owner on this row.
+                    addrs.pop("ec01_ip", None)
             for field, ip in addrs.items():
                 owners.setdefault(ip, []).append(
                     (number, iface.role, field)
@@ -855,9 +858,12 @@ def validate_submission(
             if net is not None:
                 wanted: list[tuple[str, str, str | None, int]] = [
                     ("gateway_ip", "Gateway IP", site.gateway_ip, 1),
-                    ("ec01_ip", "EC01 IP", site.ec01_ip, 2),
                 ]
-                if site.deployment_type != "standalone":
+                if site.deployment_type == "standalone":
+                    if site.ec01_ip and str(site.ec01_ip).strip():
+                        wanted.append(("ec01_ip", "EC01 IP", site.ec01_ip, 1))
+                else:
+                    wanted.append(("ec01_ip", "EC01 IP", site.ec01_ip, 2))
                     wanted.append(("ec02_ip", "EC02 IP", site.ec02_ip, 3))
                 resolved: dict[str, str] = {}
                 for field, label, raw, index in wanted:
@@ -865,7 +871,8 @@ def validate_submission(
                     if msg:
                         errs[field] = [f"{label}: {msg}"]
                     elif ip is not None:
-                        resolved[field] = ip
+                        if field != "ec01_ip" or site.deployment_type != "standalone":
+                            resolved[field] = ip
                 for (fa, ia), (fb, ib) in _pairs(resolved):
                     if ia == ib:
                         errs.setdefault(fa, []).append(

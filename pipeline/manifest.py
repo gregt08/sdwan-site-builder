@@ -213,7 +213,10 @@ def validate_manifest(data: Any) -> tuple[dict[str, list[str]], dict[str, list[s
                 resolved[field] = str(addr)
         seen: dict[str, str] = {}  # value -> owning field
         for field, value in resolved.items():
-            if value in seen:
+            if value in seen and not (
+                deployment == "standalone"
+                and field == "ec01_ip" and seen[value] == "gateway"
+            ):
                 _err(
                     errors,
                     f"lan.{field}",
@@ -364,7 +367,14 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     if deployment == "standalone":
         out["vrrp"] = None
         lan = out.setdefault("lan", {})
+        if lan.get("gateway"):
+            lan["ec01_ip"] = str(lan["gateway"])
         lan["ec02_ip"] = None
+        for row in out.get("interfaces") or []:
+            if isinstance(row, dict) and row.get("role") == "lan":
+                if row.get("gateway"):
+                    row["ec01_ip"] = str(row["gateway"])
+                row["ec02_ip"] = None
     else:
         vrrp = out.get("vrrp")
         if not isinstance(vrrp, dict):

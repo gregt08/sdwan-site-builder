@@ -57,6 +57,7 @@ Key order (contract): `schema_version, generated_utc, site, lan, edge_ha, deploy
 | `standalone` | ec01 only | `false` | `null` | `null` |
 
 - `edge_ha` is now **derived**: `true` only when `deployment_type == "edge_ha"`. It stays in the manifest for pipeline compatibility — new pipelines should read `deployment_type`.
+- Standalone EC01 owns the LAN gateway: `lan.ec01_ip == lan.gateway` (default `.1`), with `lan.ec02_ip: null`. Legacy standalone manifests with EC01 `.2` normalize to the gateway on load. HA deployments retain gateway/VIP `.1` and EC01/EC02 `.2`/`.3`.
 - Legacy input (v1 API clients): a bare `edge_ha: true` maps to `edge_ha`, `edge_ha: false` maps to `standalone`; an explicit `deployment_type` always wins. An HA payload with **no** `vrrp.instances` is not rejected — a default lan-side instance is derived (VIP = LAN gateway `.1`, `group` = legacy `vrrp_group` else the LAN VLAN), exactly as the UI prefills.
 
 ### `vrrp` instance list
@@ -159,10 +160,11 @@ site.
 ### Derived values (never user-entered)
 
 Appliance addresses are computed from the row's `cidr` at manifest build
-time by `app.schemas.interface_addresses`:
+time, with standalone LAN addresses following each row's gateway:
 
-- **LAN rows**: gateway `.1`, ec01 `.2`, ec02 `.3` — e.g.
-  `192.168.40.0/24` → gateway `192.168.40.1`, ec01 `.2`, ec02 `.3`.
+- **LAN rows**: gateway `.1`; standalone EC01 owns the gateway, while HA
+  EC01 and EC02 use `.2` and `.3`. A gateway override also sets the
+  standalone EC01 address.
 - **WAN rows**: nexthop `.1`, ec01 `.30`, ec02 `.31` — e.g.
   `192.168.92.0/24` → nexthop `192.168.92.1`, ec01 `.30`, ec02 `.31`.
 - A **LAN row's VRRP VIP is always its gateway** (`.1`, or the `gateway`

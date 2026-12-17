@@ -1011,6 +1011,61 @@ def _function_source(script: str, name: str) -> str:
     raise AssertionError(f"unterminated function {name}")
 
 
+def test_standalone_lan_ui_derivation_and_edit_roundtrip() -> None:
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+    script = _script_source()
+    functions = "\n".join(_function_source(script, name) for name in (
+        "parseLan", "defaultVlan", "suggestCode", "derivedEc01",
+        "refreshDerived", "manifestToSite", "handleFieldEvent"))
+    harness = """
+const assert = require("assert");
+const sites = [];
+const cardsEl = {querySelector: () => ({})};
+function setField() {}
+function clearMsg() {}
+function isMultiField() { return false; }
+function validateLan() {}
+""" + functions + """
+function manifest(dep, ec1, gw = "192.168.40.1") {
+  return {deployment_type: dep, site: {name: "Test", code: "TST1"},
+    lan: {cidr: "192.168.40.0/24", vlan: 40, gateway: gw,
+          ec01_ip: ec1, ec02_ip: dep === "standalone" ? null : "192.168.40.3"}};
+}
+for (const old of ["192.168.40.1", "192.168.40.2"]) {
+  const s = manifestToSite(manifest("standalone", old, "192.168.40.9"));
+  assert.equal(s.ec1, "192.168.40.9");
+  assert.equal(s.ipOverride.ec01, false);
+}
+const ha = manifestToSite(manifest("edge_ha", "192.168.40.2"));
+assert.equal(ha.ec1, "192.168.40.2");
+assert.equal(ha.ipOverride.ec01, false);
+for (const dep of ["standalone", "edge_ha"]) {
+  const s = manifestToSite(manifest(dep, "192.168.40.2"));
+  s.ec1 = ""; sites[0] = s; refreshDerived(0);
+  assert.equal(s.ec1, dep === "standalone" ? "192.168.40.1" : "192.168.40.2");
+  s.gw = "192.168.40.9"; s.ipOverride.gateway = true; refreshDerived(0);
+  assert.equal(s.ec1, dep === "standalone" ? "192.168.40.9" : "192.168.40.2");
+}
+const card = {dataset: {idx: "0"}, querySelector: () => null,
+              classList: {toggle() {}}};
+const s = manifestToSite(manifest("standalone", "192.168.40.2"));
+sites[0] = s;
+function edit(field, value) {
+  handleFieldEvent({dataset: {field}, value, closest: () => card});
+}
+edit("lan_cidr", "192.168.41.0/24");
+assert.equal(s.ec1, "192.168.41.1");
+edit("gateway_ip", "192.168.41.9");
+assert.equal(s.ec1, "192.168.41.9");
+s.ipOverride.ec01 = true;
+edit("gateway_ip", "192.168.41.8");
+assert.equal(s.ec1, "192.168.41.9");
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+
 def _skip_string(src: str, i: int) -> int:
     quote = src[i]
     i += 1

@@ -226,13 +226,15 @@ def _interface_lan_address(ctx: BuildContext, appliance: Appliance,
     """One rtr1/lan0 address per LAN interface row (issue #15).
 
     Same dhcpd-server shape the legacy path renders, filled from the row's
-    own subnet; appliance IPs come from the manifest (derived at build time:
-    gateway ``.1``, ec01 ``.2``, ec02 ``.3``).
+    own subnet; standalone EC01 owns the gateway, while HA appliance IPs
+    default to ``.2`` and ``.3``.
     """
     net = ipaddress.ip_network(str(row.get("cidr")), strict=False)
     address = copy.deepcopy(template)
     ip = row.get("ec01_ip") if appliance == "ec01" else row.get("ec02_ip")
-    fallback = net.network_address + (2 if appliance == "ec01" else 3)
+    fallback = (row.get("gateway") or net.network_address + 1
+                if ctx.is_standalone and appliance == "ec01"
+                else net.network_address + (2 if appliance == "ec01" else 3))
     address.update({
         "ip": str(ip) if ip else str(fallback),
         "mask": net.prefixlen,
