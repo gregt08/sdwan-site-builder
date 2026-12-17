@@ -900,17 +900,40 @@ class TranscriptSocket:
         self.closed = True
 
 
+@pytest.mark.parametrize("fragmented", [False, True])
 def test_real_reader_login_accumulates_banner_and_motd(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch: pytest.MonkeyPatch, fragmented: bool) -> None:
+    patch_sleep(monkeypatch)
     node = "silverpeak-0b18dc"
-    banner = BOOT_EULA_BANNER + f"{node} login: "
-    reader = TelnetConsole("host", 54005, _sock=TranscriptSocket([banner]))
+    banner = (BOOT_EULA_BANNER
+              + f"Documentation login: unavailable\r\n{node} login: ")
+    continuation = f" unavailable\r\n{node} login: "
+    banner_chunks = [
+        "Boot progress > ",
+        BOOT_EULA_BANNER.removeprefix("Boot progress > ")
+        + "Documentation login:",
+        continuation,
+    ] if fragmented else [banner]
+    reader_wire = TranscriptSocket([*banner_chunks, None])
+    reader = TelnetConsole("host", 54005, _sock=reader_wire)
     ready = ecv_register.read_until_terminal_prompt(
         reader, [*ecv_register.READ_PROMPTS, ecv_register.LOGIN_PROMPT], 1.0)
-    assert ready.endswith(f"{node} login:")
+    assert ready == banner.rstrip()
+    assert reader._buf == " "
+    assert reader_wire.sent == [b"\xff\xfb\x01\xff\xfb\x03"]
+    assert not reader_wire.chunks
     reader.close()
-    wire = TranscriptSocket([
-        banner, None,
+    assert reader_wire.closed
+
+    class CheckedSocket(TranscriptSocket):
+        def recv(self, size: int) -> bytes:
+            if self.chunks and self.chunks[0] in [
+                    chunk.encode() for chunk in banner_chunks]:
+                assert self.sent[1:] == [b"\r\n"]
+            return super().recv(size)
+
+    wire = CheckedSocket([
+        *banner_chunks, None,
         "Password:",
         f"Welcome > loading profile\r\n{node} > ", None,
         f"License reference # 1\r\n{node} # ",
@@ -922,12 +945,76 @@ def test_real_reader_login_accumulates_banner_and_motd(
     result, _login, prompt = ecv_register._console_login("host", 54005, "ec01")
 
     assert result is session
+    assert " ".join(prompt.split()) == f"License reference # 1 {node} #"
     assert prompt.endswith(f"{node} #")
     assert wire.sent[1:] == [b"\r\n", b"admin\r\n", b"admin\r\n",
                              b"enable\r\n"]
     assert not wire.chunks
     session.close()
     assert wire.closed
+
+
+def test_real_reader_reconnect_accumulates_fragmented_banner(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "LOGIN_RESPONSE_TIMEOUT_S", 0.02)
+    node = "silverpeak-0b18dc"
+    continuation = f" unavailable\r\n{node} login: "
+    banner_chunks = [
+        "Boot progress > ",
+        BOOT_EULA_BANNER.removeprefix("Boot progress > ")
+        + "Documentation login:",
+        continuation,
+    ]
+
+    class CheckedSocket(TranscriptSocket):
+        def recv(self, size: int) -> bytes:
+            if self.chunks and self.chunks[0] in [
+                    chunk.encode() for chunk in banner_chunks]:
+                assert self.sent[1:] == [b"\r\n"]
+            return super().recv(size)
+
+    first_wire = CheckedSocket([
+        *banner_chunks, None, "Password:",
+        "ECOS build still starting\r\n",
+    ])
+    second_wire = CheckedSocket([
+        *banner_chunks, None, "Password:", f"{node} > ", None,
+        f"{node} # ",
+    ])
+    wires = [first_wire, second_wire]
+    sessions: list[TelnetConsole] = []
+    opens: list[tuple[str, int]] = []
+
+    def open_console(host: str, port: int) -> TelnetConsole:
+        if sessions:
+            assert first_wire.closed
+            assert first_wire.sent[1:] == [
+                b"\r\n", b"admin\r\n", b"admin\r\n"]
+        wire = wires[len(opens)]
+        opens.append((host, port))
+        session = TelnetConsole(host, port, _sock=wire)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(ecv_register, "open_console", open_console)
+
+    result, _login, prompt = ecv_register._console_login("host", 54005, "ec01")
+
+    assert opens == [("host", 54005), ("host", 54005)]
+    assert sessions[0] is not sessions[1]
+    assert result is sessions[1]
+    assert first_wire.closed
+    assert sessions[0]._buf == "ECOS build still starting\r\n"
+    assert sleeps == [ecv_register.LOGIN_RETRY_INTERVAL_S]
+    assert first_wire.sent[1:] == [b"\r\n", b"admin\r\n", b"admin\r\n"]
+    assert second_wire.sent[1:] == [
+        b"\r\n", b"admin\r\n", b"admin\r\n", b"enable\r\n"]
+    assert prompt == f"{node} #"
+    assert not first_wire.chunks
+    assert not second_wire.chunks
+    result.close()
+    assert second_wire.closed
 
 
 @pytest.mark.parametrize("chunks", [
