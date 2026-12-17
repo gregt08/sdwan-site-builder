@@ -35,9 +35,9 @@ from `mist-site-execute.json` and the vEX MAC from
 id and name. Orchestrator ownership is the group id and every appliance's recorded
 `portalObjectId`, `nePk`, serial, and recorded tag; approval/discovery ids and live-only attributes
 are not substitutes. Every recorded identity must agree with live state.
-Mist may return a 32-hex opaque serial token for an EC-V inventory row; ownership
-still requires the recorded MAC/name/site binding, and hardware-serial mismatches
-continue to refuse.
+The opaque-serial exception is limited to Mist EC-V inventory rows whose live
+token is 32-hex and whose recorded EC-V serial has the 12-hex hardware-serial
+shape. Hardware-serial mismatches otherwise continue to refuse.
 
 Artifact-derived Mist ownership must belong to the same saved site instance.
 Only build directories at or after the manifest's `generated_utc` are eligible.

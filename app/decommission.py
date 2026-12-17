@@ -979,9 +979,17 @@ class DecommissionService:
         live_opaque_token = bool(re.fullmatch(r"[0-9a-f]{32}", live_serial))
         recorded_opaque_token = bool(
             re.fullmatch(r"[0-9a-f]{32}", recorded_serial))
+        recorded_hardware_serial = bool(
+            re.fullmatch(r"[0-9a-f]{12}", recorded_serial))
+        recorded_is_ecv = str(recorded.get("kind") or "").strip().lower() == "ec-v"
+        live_is_ecv_gateway = (
+            str(live.get("model") or "").strip().upper() == "EC-V" and
+            str(live.get("type") or "").strip().lower() == "gateway")
         # BER1 EC01 was recorded as 001bbc463425, while Mist returned
-        # 40e3e520f654c73024b2997a3bb09271; this opaque token is not ownership evidence.
-        if live_opaque_token and not recorded_opaque_token:
+        # 40e3e520f654c73024b2997a3bb09271; ignore that token only with EC-V provenance.
+        if (live_opaque_token and not recorded_opaque_token and
+                recorded_hardware_serial and recorded_is_ecv and
+                live_is_ecv_gateway):
             return None
         if recorded_serial and live_serial and recorded_serial != live_serial:
             return "unproven ownership: live device serial disagrees with the build record"

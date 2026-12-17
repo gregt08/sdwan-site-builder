@@ -188,15 +188,44 @@ def ownership(group="22.Network"):
 def test_mist_identity_accepts_opaque_live_serial_for_recorded_hardware_serial(
         live_serial):
     assert DecommissionService._mist_identity_error(
-        {"name": "TST1-EC01", "serial": "001bbc463425"},
-        {"name": "TST1-EC01", "serial": live_serial}) is None
+        {"kind": "ec-v", "name": "TST1-EC01", "serial": "00-1B-BC-46-34-25"},
+        {"name": "TST1-EC01", "model": "ec-v", "type": "gateway",
+         "serial": live_serial}) is None
 
 
 def test_mist_identity_opaque_serial_does_not_override_name_mismatch():
     assert DecommissionService._mist_identity_error(
-        {"name": "TST1-EC01", "serial": "001bbc463425"},
-        {"name": "other", "serial": "40e3e520f654c73024b2997a3bb09271"}) == (
+        {"kind": "ec-v", "name": "TST1-EC01", "serial": "001bbc463425"},
+        {"name": "other", "model": "EC-V", "type": "gateway",
+         "serial": "40e3e520f654c73024b2997a3bb09271"}) == (
             "unproven ownership: live device name disagrees with the build record")
+
+
+@pytest.mark.parametrize(("recorded", "live"), [
+    ({"kind": "ec-v", "serial": "001bbc463425"},
+     {"model": "EX4100", "type": "gateway",
+      "serial": "40e3e520f654c73024b2997a3bb09271"}),
+    ({"kind": "ec-v", "serial": "001bbc463425"},
+     {"model": "EC-V", "type": "switch",
+      "serial": "40e3e520f654c73024b2997a3bb09271"}),
+    ({"kind": "ec-v", "serial": "001bbc463425"},
+     {"model": "EC-V", "serial": "40e3e520f654c73024b2997a3bb09271"}),
+    ({"serial": "001bbc463425"},
+     {"model": "EC-V", "type": "gateway",
+      "serial": "40e3e520f654c73024b2997a3bb09271"}),
+    ({"kind": "switch", "serial": "001bbc463425"},
+     {"model": "EC-V", "type": "gateway",
+      "serial": "40e3e520f654c73024b2997a3bb09271"}),
+    ({"kind": "ec-v", "serial": "40e3e520f654c73024b2997a3bb09271"},
+     {"model": "EC-V", "type": "gateway",
+      "serial": "50e3e520f654c73024b2997a3bb09271"}),
+    ({"kind": "ec-v", "serial": "001bbc463425"},
+     {"model": "EC-V", "type": "gateway", "serial": "001bbc463426"}),
+])
+def test_mist_identity_does_not_allow_unproven_opaque_serial_mismatch(
+        recorded, live):
+    assert DecommissionService._mist_identity_error(recorded, live) == (
+        "unproven ownership: live device serial disagrees with the build record")
 
 
 @pytest.mark.parametrize(("recorded_serial", "live_serial"), [
@@ -1440,7 +1469,7 @@ def test_opaque_mist_ecv_serial_passes_preview_and_execution_revalidation(tmp_pa
     service, _, _, mist, *_ = make(tmp_path, evidence=evidence)
     mist.inv = [{
         "mac": "aa:bb:cc:dd:ee:01", "site_id": "mist-site",
-        "name": "TST1-EC01", "model": "EC-V",
+        "name": "TST1-EC01", "model": "EC-V", "type": "gateway",
         "serial": "40e3e520f654c73024b2997a3bb09271",
     }]
 
