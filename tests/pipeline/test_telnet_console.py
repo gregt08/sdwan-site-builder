@@ -304,3 +304,21 @@ def test_read_span_preserves_the_trailing_prompt_space() -> None:
     assert first.endswith("silverpeak-9341c8 > ")
     assert "> " in first                 # the adopt test, live shape
     assert "login:" not in first
+
+
+def test_prompt_probe_continues_through_split_telnet_negotiation() -> None:
+    from pipeline.stages.ecv_register import read_until_terminal_prompt
+
+    client, wire = connect([
+        b"Documentation login:",
+        bytes((IAC, DO)),
+        bytes((ECHO,)),
+        b" unavailable\r\nnode login: ",
+    ])
+
+    text = read_until_terminal_prompt(client, ["login:"], 1.0)
+
+    assert text == "Documentation login: unavailable\r\nnode login:"
+    assert client._buf == " "
+    assert wire.sent == [HANDSHAKE, bytes((IAC, WILL, ECHO))]
+    assert not wire._chunks

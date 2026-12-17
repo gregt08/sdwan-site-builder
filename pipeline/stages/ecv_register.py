@@ -2060,6 +2060,10 @@ _TERMINAL_PROMPT_RE = re.compile(
 def read_until_terminal_prompt(session: Any, patterns: list[str],
                                timeout: float) -> str:
     """Accumulate landmark reads until the trailing line is a prompt."""
+    reader = getattr(session, "read_terminal_prompt", None)
+    if callable(reader) and getattr(session, "_sock", None) is not None:
+        return reader(patterns, timeout,
+                      lambda line: bool(_TERMINAL_PROMPT_RE.fullmatch(line)))
     deadline = time.monotonic() + timeout
     remaining = timeout
     text = ""

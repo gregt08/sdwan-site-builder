@@ -868,20 +868,26 @@ def test_console_login_boot_banner_does_not_skip_auth(
 class TranscriptSocket:
     """In-memory socket for exercising the real telnet reader."""
 
-    def __init__(self, chunks: list[str]) -> None:
-        self.chunks = [chunk.encode() for chunk in chunks]
+    def __init__(self, chunks: list[str | None]) -> None:
+        self.chunks = [chunk.encode() if chunk is not None else None
+                       for chunk in chunks]
         self.sent: list[bytes] = []
         self.closed = False
+        self.timeouts: list[float] = []
 
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
 
     def settimeout(self, value: float) -> None:
-        pass
+        self.timeouts.append(value)
 
     def recv(self, size: int) -> bytes:
-        assert self.chunks, "unexpected extra socket read"
-        return self.chunks.pop(0)
+        if not self.chunks:
+            raise TimeoutError("no data available")
+        chunk = self.chunks.pop(0)
+        if chunk is None:
+            raise TimeoutError("no data available")
+        return chunk
 
     def close(self) -> None:
         self.closed = True
@@ -897,9 +903,9 @@ def test_real_reader_login_accumulates_banner_and_motd(
     assert ready.endswith(f"{node} login:")
     reader.close()
     wire = TranscriptSocket([
-        banner,
+        banner, None,
         "Password:",
-        f"Welcome > loading profile\r\n{node} > ",
+        f"Welcome > loading profile\r\n{node} > ", None,
         f"License reference # 1\r\n{node} # ",
     ])
     session = TelnetConsole("host", 54005, _sock=wire)
@@ -915,6 +921,36 @@ def test_real_reader_login_accumulates_banner_and_motd(
     assert not wire.chunks
     session.close()
     assert wire.closed
+
+
+@pytest.mark.parametrize("chunks", [
+    ["Documentation login:", " unavailable\r\nnode login: "],
+    ["Documentation login:", " ", "unavailable\r\nnode login: "],
+    ["Documentation login: unavailable\r\nnode login: "],
+])
+def test_real_reader_rejects_fragmented_prompt_line(
+        chunks: list[str]) -> None:
+    wire = TranscriptSocket(chunks)
+    session = TelnetConsole("host", 54005, _sock=wire)
+
+    text = ecv_register.read_until_terminal_prompt(session, ["login:"], 1.0)
+
+    assert text == "Documentation login: unavailable\r\nnode login:"
+    assert session._buf == " "
+    assert not wire.chunks
+    assert wire.timeouts[-1] == 1.0
+    assert any(value <= 0.05 for value in wire.timeouts)
+
+
+def test_real_reader_timeout_keeps_rejected_candidate_and_continuation() -> None:
+    wire = TranscriptSocket(["Documentation login:", " unavailable"])
+    session = TelnetConsole("host", 54005, _sock=wire)
+
+    with pytest.raises(TimeoutError, match="Documentation login: unavailable"):
+        ecv_register.read_until_terminal_prompt(session, ["login:"], 0.01)
+
+    assert wire.timeouts[-1] == 1.0
+    assert all(0 < value <= 0.01 for value in wire.timeouts[1:-1])
 
 
 def test_prompt_reader_shares_deadline_and_preserves_timeout(
@@ -961,11 +997,23 @@ def test_real_reader_cold_flow_with_boot_and_reboot_banners(
     patch_sleep(monkeypatch)
     node = "silverpeak-0b18dc"
     script = set_sessions(node, before="unassigned", after="assigned")[0]
-    script[0] = BOOT_EULA_BANNER + f"{node} login: "
+    script[0] = BOOT_EULA_BANNER + "Documentation login:"
     script[script.index(reboot_banner(node)) + 1] = (
         "\r\n" + BOOT_EULA_BANNER
         + f"Documentation login: unavailable\r\n{node} login: ")
-    wire = TranscriptSocket([text + "\r\n" for text in script])
+    continuation = f" unavailable\r\n{node} login: "
+    chunks: list[str | None] = [
+        script[0], continuation, None,
+        *(text + "\r\n" for text in script[1:]),
+    ]
+
+    class CheckedSocket(TranscriptSocket):
+        def recv(self, size: int) -> bytes:
+            if self.chunks and self.chunks[0] == continuation.encode():
+                assert b"admin\r\n" not in self.sent
+            return super().recv(size)
+
+    wire = CheckedSocket(chunks)
     session = TelnetConsole("host", 51701, _sock=wire)
     opens: list[tuple[str, int]] = []
 

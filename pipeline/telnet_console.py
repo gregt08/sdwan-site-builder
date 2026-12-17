@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import socket
 import time
-from typing import Any
+from typing import Any, Callable
 
 # Telnet protocol bytes (RFC 854/855).
 IAC = 255
@@ -47,6 +47,8 @@ SGA = 3    # suppress go-ahead: character-at-a-time interaction
 #: terminates would otherwise grow without bound; beyond this the tail
 #: is dropped, exactly as the stateless filter always did.
 _MAX_IAC_TAIL = 4096
+
+_PROMPT_QUIET_WINDOW_S = 0.05
 
 
 class TelnetConsole:
@@ -164,6 +166,63 @@ class TelnetConsole:
                 )
             self._buf += self._recv_some()
 
+    def read_terminal_prompt(self, patterns: list[str], timeout: float,
+                             is_prompt: Callable[[str], bool]) -> str:
+        """Read a prompt landmark and check that its line has finished."""
+        deadline = time.monotonic() + timeout
+        text = ""
+        try:
+            while True:
+                hit = None
+                for pattern in patterns:
+                    index = self._buf.find(pattern)
+                    if index != -1 and (hit is None or index < hit[0]):
+                        hit = (index, pattern)
+                if hit is not None:
+                    index, pattern = hit
+                    end = index + len(pattern)
+                    span, self._buf = self._buf[:end], self._buf[end:]
+                    text += span if text else span.lstrip()
+                    if is_prompt(text.rsplit("\n", 1)[-1].strip()):
+                        if self._prompt_line_complete(deadline):
+                            return text
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if len(patterns) == 1:
+                        landmark = repr(patterns[0])
+                    else:
+                        landmark = f"any of {patterns!r}"
+                    raise TimeoutError(
+                        f"console never showed {landmark} within "
+                        f"{timeout:.0f}s (last output: "
+                        f"{(text + self._buf)[-120:]!r})"
+                    )
+                self._sock.settimeout(min(1.0, remaining))
+                self._buf += self._recv_some()
+        finally:
+            self._sock.settimeout(1.0)
+
+    def _prompt_line_complete(self, deadline: float) -> bool:
+        quiet_deadline = min(deadline, time.monotonic() + _PROMPT_QUIET_WINDOW_S)
+        while True:
+            line, separator, _rest = self._buf.partition("\n")
+            if line.strip():
+                return False
+            if separator:
+                return True
+            remaining = quiet_deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            self._sock.settimeout(remaining)
+            try:
+                chunk = self._sock.recv(4096)
+            except TimeoutError:
+                return True
+            if not chunk:
+                return True
+            self._buf += self._decode_chunk(chunk)
+
     def send_text(self, text: str) -> None:
         """Raw console text with NO line terminator.
 
@@ -201,6 +260,9 @@ class TelnetConsole:
             return ""
         if not chunk:
             return ""  # EOF: the deadline in read_until decides the verdict
+        return self._decode_chunk(chunk)
+
+    def _decode_chunk(self, chunk: bytes) -> str:
         text, replies, tail = _filter_iac_parts(self._iac_tail + chunk)
         if len(tail) > _MAX_IAC_TAIL:  # pragma: no cover - pathological peer
             tail = b""  # never-terminated SB: fall back to the old drop
