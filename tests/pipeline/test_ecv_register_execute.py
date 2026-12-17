@@ -1789,9 +1789,54 @@ def test_post_write_timeout_rechecks_before_retry(
     no_secrets_anywhere(result.summary, json.dumps(io.calls), json.dumps(detail))
 
 
+def test_slow_first_boot_login_uses_longer_response_timeout(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    class SlowLoginSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__(["node login:", "Password:", "node > ",
+                              "node # "])
+            self.reads: list[tuple[str, float]] = []
+            self.settle_timeout: float | None = None
+
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            self.settle_timeout = timeout
+            return super().read_until_any(patterns, timeout)
+
+        def read_until(self, pattern: str, timeout: float) -> str:
+            self.reads.append((pattern, timeout))
+            if pattern == ecv_register.PROMPT_OP and timeout <= 20:
+                raise TimeoutError("console never showed '> ' within 20s")
+            return super().read_until(pattern, timeout)
+
+    session = SlowLoginSession()
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+    monkeypatch.setattr(ecv_register.time, "sleep", lambda seconds: None)
+
+    result, login_evidence, shell_prompt = ecv_register._console_login(
+        "unused", 51701, "ec01")
+
+    assert result is session
+    assert login_evidence == "node login:"
+    assert shell_prompt == "node #"
+    assert session.sent == ["", "admin", "admin", "enable"]
+    assert session.settle_timeout == ecv_register.CONSOLE_READ_TIMEOUT_S == 20.0
+    assert ecv_register.LOGIN_RESPONSE_TIMEOUT_S >= 60.0
+    assert session.reads == [
+        (ecv_register.PASSWORD_PROMPT, ecv_register.LOGIN_RESPONSE_TIMEOUT_S),
+        (ecv_register.PROMPT_OP, ecv_register.LOGIN_RESPONSE_TIMEOUT_S),
+        (ecv_register.PROMPT_PRIV, ecv_register.LOGIN_RESPONSE_TIMEOUT_S),
+    ]
+
+
 @pytest.mark.parametrize("config_prompt", ["(config)#", "(config) # "])
 def test_ready_config_prompt_is_normalized(config_prompt: str) -> None:
-    session = FakeSession(["Spring-Taylor-ecv01 # "])
+    class ConfigSession(FakeSession):
+        def read_until(self, pattern: str, timeout: float) -> str:
+            assert timeout == ecv_register.LOGIN_RESPONSE_TIMEOUT_S
+            return super().read_until(pattern, timeout)
+
+    session = ConfigSession(["Spring-Taylor-ecv01 # "])
     prompt = f"Spring-Taylor-ecv01 {config_prompt}"
 
     result, login_evidence, shell_prompt = ecv_register._console_login(
