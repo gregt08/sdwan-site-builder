@@ -207,6 +207,8 @@ def test_mist_identity_opaque_serial_does_not_override_name_mismatch():
      "unproven ownership: live device serial disagrees with the build record"),
     ("001bbc463426",
      "unproven ownership: live device serial disagrees with the build record"),
+    ("",
+     "unproven ownership: live device serial disagrees with the build record"),
 ])
 def test_mist_identity_enforces_authorized_opaque_serial(live_serial, expected):
     assert DecommissionService._mist_identity_error(
@@ -1536,6 +1538,24 @@ def test_opaque_mist_serial_drift_during_unassign_stops_before_delete(tmp_path):
     assert job["status"] == "failed"
     assert "disagrees" in job["planes"]["mist"]["error"]
     assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.delete-inventory" not in log
+    assert "mist.delete-site" not in log
+
+
+def test_opaque_mist_blank_serial_during_unassign_stops_before_delete(tmp_path):
+    service, log, mist, _ = opaque_mist_service(tmp_path)
+
+    def unassign(site_id, macs):
+        result = Mist.unassign(mist, site_id, macs)
+        mist.inv[0]["serial"] = ""
+        return result
+
+    mist.unassign = unassign
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert "disagrees" in job["planes"]["mist"]["error"]
+    assert "review required" in job["planes"]["mist"]["error"]
+    assert "mist.unassign" in log
     assert "mist.delete-inventory" not in log
     assert "mist.delete-site" not in log
 
