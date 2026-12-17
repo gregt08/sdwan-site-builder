@@ -310,6 +310,51 @@ def test_read_span_preserves_the_trailing_prompt_space() -> None:
     assert "login:" not in first
 
 
+def test_show_read_continues_after_banner_with_shared_budget(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages import mac_assign
+
+    addresses = {
+        "lan0": "52:01:00:01:16:01",
+        "mgmt0": "52:01:00:01:16:00",
+        "wan0": "52:01:00:01:16:02",
+        "wan1": "52:01:00:01:16:03",
+    }
+
+    def block(name: str) -> str:
+        return f"Interface {name} state\r\n   HW address: {addresses[name]}\r\n"
+
+    client, wire = connect([
+        ("show interfaces\r\n" + block("lan0")
+         + "License reference # 1\r\n").encode(),
+        ("".join(block(name) for name in ("mgmt0", "wan0", "wan1"))
+         + "silverpeak-0b18dc # ").encode(),
+    ])
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(mac_assign, "time",
+                        SimpleNamespace(monotonic=lambda: clock.now))
+    read = client.read_until_any
+    budgets: list[float] = []
+
+    def timed_read(patterns: list[str], timeout: float) -> str:
+        budgets.append(timeout)
+        text = read(patterns, timeout)
+        clock.now += 37.0
+        return text
+
+    monkeypatch.setattr(client, "read_until_any", timed_read)
+    client.send_line("show interfaces")
+    raw = mac_assign._read_show(
+        client, "ec01", 34655, "verify", expected_hosts=("SAN1-ec01",))
+
+    assert mac_assign._parse_show_interfaces(raw, tuple(addresses)) == addresses
+    assert "License reference #" in raw
+    assert raw.endswith("silverpeak-0b18dc #")
+    assert wire.sent == [HANDSHAKE, b"show interfaces\r\n"]
+    assert budgets == [180.0, 143.0]
+    assert not wire._chunks
+
+
 def test_prompt_probe_continues_through_split_telnet_negotiation() -> None:
     from pipeline.stages.ecv_register import read_until_terminal_prompt
 

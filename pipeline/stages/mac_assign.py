@@ -70,8 +70,8 @@ already sitting at ``#`` cannot hand the ``show interfaces`` read its
 residual prompt (live repro: a 19-byte, 0.0 s instant return) — but
 the drain's own nudge then manufactures a SECOND prompt that survives
 the drain (runs 196a7580 / d390059d: the deterministic refusal again),
-which is why the show read is a LOOP that re-reads a prompt-only
-chunk until a real block header arrives.
+which is why the show read is a LOOP that accumulates chunks until a
+block header and the appliance's terminal prompt have both arrived.
 
 Fast path (re-run doctrine): the first ``show interfaces`` shows EVERY
 target already carrying a valid MAC -> zero writes, no ``write
@@ -662,7 +662,7 @@ def _wait_for_boot_prompt(host: str, port: int, appliance: Appliance,
 
 
 def _read_show(session: Any, appliance: Appliance, port: int,
-               phase: str) -> str:
+               phase: str, *, expected_hosts: tuple[str, ...] = ()) -> str:
     """ONE ``show interfaces`` read as a LOOP over prompt-bounded chunks.
 
     [LIVE — runs 196a7580 / d390059d, the drain's off-by-one] the
@@ -680,13 +680,10 @@ def _read_show(session: Any, appliance: Appliance, port: int,
     - each iteration reads with ``timeout=remaining`` of the single
       :data:`SHOW_INTERFACES_READ_TIMEOUT_S` budget (the live stream
       is ~37 KB at ~400 B/s ≈ 90-100 s), accumulating chunks;
-    - a chunk with NO block header is stale (a prompt) — loop and read
-      again from the same stream, no re-send: the box has already
-      printed the command's output after the stray prompt;
-    - return as soon as :data:`_BLOCK_RE` hits anywhere in the
-      accumulated text: a real block header means this chunk IS the
-      output, and it ends at the output's own final prompt, so it is
-      complete;
+    - stale prompts and prompt-like text within the dump end individual
+      chunks, not the command: keep reading without re-sending;
+    - return only once a block header and an identity-matching trailing
+      prompt have both arrived;
     - budget expiry fails LOUDLY, phase- and box-naming, in the same
       style as every other failure here.
     """
@@ -695,6 +692,14 @@ def _read_show(session: Any, appliance: Appliance, port: int,
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if _BLOCK_RE.search(raw):
+                raise ValueError(
+                    f"mac_assign {phase} phase failed for {appliance} "
+                    f"(port {port}): `show interfaces` returned incomplete "
+                    f"or unconfirmed output within "
+                    f"{SHOW_INTERFACES_READ_TIMEOUT_S:.0f}s "
+                    "(terminal identity prompt not seen)"
+                )
             raise ValueError(
                 f"mac_assign {phase} phase failed for {appliance} "
                 f"(port {port}): `show interfaces` never returned an "
@@ -708,7 +713,10 @@ def _read_show(session: Any, appliance: Appliance, port: int,
             )
         chunk = _read(session, appliance, port, phase, timeout=remaining)
         raw += chunk
-        if _BLOCK_RE.search(raw):
+        trailing = raw.rsplit("\n", 1)[-1].strip()
+        if (_BLOCK_RE.search(raw)
+                and ecv_register.prompt_line_matches(
+                    trailing, expected_hosts, str(appliance))):
             return raw
 
 
@@ -826,7 +834,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
 
         # ---- ONE read: the pool AND every target's current state ----
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read_show(session, appliance, port, phase)
+        raw = _read_show(session, appliance, port, phase, expected_hosts=hosts)
         state = _parse_show_interfaces(raw, (*POOL_IFS, *targets))
         pool = [str(state.get(eth) or "") for eth in POOL_IFS]
         current = {t: str(state.get(t) or "") for t in targets}
@@ -942,7 +950,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # same stale-prompt drain as the set-phase login.
         _drain_prompt(session, appliance, port, phase)
         _send(session, "show interfaces", appliance, port, phase)
-        raw = _read_show(session, appliance, port, phase)
+        raw = _read_show(session, appliance, port, phase, expected_hosts=hosts)
         after = _parse_show_interfaces(raw, targets)
         problems: list[str] = []
         for target in targets:

@@ -662,7 +662,7 @@ def show_interfaces(node: str, macs: dict[str, str]) -> str:
         parts.append(_BLOCKS[name].strip("\n").replace("__MAC__",
                                                         macs[name]))
     parts.append(f"{node} # ")
-    return "\n".join(parts) + "\n"
+    return "\n".join(parts)
 
 
 def macs_for(*, targets: str) -> dict[str, str]:
@@ -1919,6 +1919,79 @@ def test_show_read_skips_a_stale_prompt_chunk(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
+
+
+@pytest.mark.parametrize("false_prompt", [
+    "Other-Site-ec01 #",
+    "License reference #",
+])
+def test_show_read_requires_identity_prompt(false_prompt: str) -> None:
+    node = "Spring-Taylor-ec01"
+    session = FakeSession([
+        "Interface lan0 state\n   HW address: 52:01:00:01:16:01\n"
+        + false_prompt,
+        f"\n{node.upper()} #",
+    ])
+
+    raw = mac_assign._read_show(
+        session, "ec01", 51701, "verify", expected_hosts=(node,))
+
+    assert raw.endswith(f"{node.upper()} #")
+    assert not session.script
+    assert len(session.read_timeouts) == 2
+
+
+def test_show_read_timeout_reports_unconfirmed_blocks(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = iter([100.0, 100.0, 280.0])
+    monkeypatch.setattr(mac_assign, "time",
+                        SimpleNamespace(monotonic=lambda: next(clock)))
+    session = FakeSession(["Interface lan0 state\nOther-Site-ec01 #"])
+
+    with pytest.raises(ValueError, match=(
+            r"mac_assign verify phase failed for ec01 \(port 51701\): "
+            r".*unconfirmed.*180s")):
+        mac_assign._read_show(
+            session, "ec01", 51701, "verify",
+            expected_hosts=("Spring-Taylor-ec01",))
+
+
+def test_console_flow_reads_complete_set_and_verify_dumps(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    set_dump = show_interfaces(node, macs_for(targets="unassigned"))
+    first, rest = set_dump.split("\nInterface wan0 state", 1)
+    set_index = script.index(set_dump)
+    script[set_index:set_index + 1] = [
+        first + "\nOther-Site-ec01 #",
+        "\nInterface wan0 state" + rest,
+    ]
+
+    after = macs_for(targets="assigned")
+    def block(name: str) -> str:
+        return _BLOCKS[name].strip("\n").replace("__MAC__", after[name])
+
+    verify_dump = show_interfaces(node, after)
+    verify_index = script.index(verify_dump)
+    script[verify_index:verify_index + 1] = [
+        f"{node} # show interfaces\n{block('lan0')}\nLicense reference #",
+        " 1\n" + "\n".join(block(name) for name in ("mgmt0", "wan0", "wan1"))
+        + f"\n{node} #",
+    ]
+    session = FakeSession(script)
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert detail["writes"] == [
+        {"ifname": name, "mac": POOL[i]} for i, name in enumerate(TARGETS)]
+    assert detail["macs"] == dict(zip(TARGETS, POOL))
+    assert session.sent.count("show interfaces") == 2
+    assert not session.script
 
 
 def test_pool_short_refuses_before_configure(
