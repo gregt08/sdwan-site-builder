@@ -37,8 +37,9 @@ Covered here:
 7. the two LIVE read fixes (run 4ab5556e): every login's
    stale-prompt drain read (nudge + read, so a console already at
    ``#`` cannot hand its residual prompt to ``show interfaces``), and
-   the 180 s streaming cap carried by BOTH ``show interfaces`` reads
-   while every other read keeps the shared 20 s budget;
+   the 180 s streaming cap carried by BOTH ``show interfaces`` reads;
+   login replies use the shared 60 s response budget, other short
+   command replies keep the 20 s budget;
 8. the drain's off-by-one (runs 196a7580 / d390059d): the drain's
    nudge manufactures a prompt P2 that SURVIVES the drain, so the
    show read is a LOOP that re-reads a prompt-only chunk (extra read,
@@ -881,8 +882,9 @@ def test_execute_full_set_save_reboot_verify(
 
     # ---- read budgets: ONLY the two show interfaces reads carry the
     # 180 s streaming cap (live: ~37 KB at ~400 B/s = 90-100 s); the
-    # Login, drain, config and reboot-banner reads keep the shared 20 s
-    # cap; the same-session reboot wait uses the reboot budget.
+    # login replies use the shared 60 s response budget, drain/config/
+    # reboot-banner replies keep the 20 s cap, and the same-session
+    # reboot wait uses the reboot budget.
     for session in console.sessions:
         assert len(session.read_timeouts) == 19
         assert 170.0 <= session.read_timeouts[5] <= 180.0
@@ -891,8 +893,11 @@ def test_execute_full_set_save_reboot_verify(
         assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert session.read_timeouts[1:4] == [
             ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+        assert session.read_timeouts[14:17] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 1, 2, 3, 5, 13, 18)] == [20.0] * 12
+                if i not in (0, 1, 2, 3, 5, 13, 14, 15, 16, 18)] \
+            == [20.0] * 9
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
@@ -1381,8 +1386,11 @@ def test_show_read_skips_a_stale_prompt_chunk(
         assert 0.0 <= session.read_timeouts[0] <= 0.01
         assert session.read_timeouts[1:4] == [
             ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+        assert session.read_timeouts[15:18] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 1, 2, 3, 5, 6, 14, 19)] == [20.0] * 12
+                if i not in (0, 1, 2, 3, 5, 6, 14, 15, 16, 17, 19)] \
+            == [20.0] * 9
 
     # past the pool guard: 4 writes per box, then save + reboot
     assert sleeps == [0.0] * 14
@@ -2520,5 +2528,97 @@ def test_cold_login_uses_console_login_and_retries_transient(
     assert calls[0]["ready_session"] is first
     assert f"{node} login:" in calls[0]["ready_prompt"]
     assert first.closed
+
+
+def test_cold_full_flow_uses_shared_budget_after_reboot(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    class LoginBudgetSession(FakeSession):
+        def _guard_login_reply(self, patterns: Any, timeout: float) -> None:
+            login_landmarks = {
+                ecv_register.PASSWORD_PROMPT,
+                ecv_register.PROMPT_OP,
+                ecv_register.PROMPT_PRIV,
+            }
+            if isinstance(patterns, str):
+                requested = {patterns}
+            else:
+                requested = set(patterns)
+            if (len(requested) == 1 and requested <= login_landmarks
+                    and timeout < ecv_register.LOGIN_RESPONSE_TIMEOUT_S):
+                self.read_timeouts.append(timeout)
+                raise TimeoutError("slow login response exceeded its budget")
+
+        def read_until(self, pattern: str, timeout: float) -> str:
+            self._guard_login_reply(pattern, timeout)
+            return super().read_until(pattern, timeout)
+
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            self._guard_login_reply(patterns, timeout)
+            return super().read_until_any(patterns, timeout)
+
+    node = "Spring-Taylor-ec01"
+    session = LoginBudgetSession(set_sessions(
+        node, before="unassigned", after="assigned")[0])
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert [write["ifname"] for write in detail["writes"]] == TARGETS
+    assert detail["macs"] == dict(zip(TARGETS, POOL))
+    assert session.read_timeouts[1:4] == [
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+    assert session.read_timeouts[14:17] == [
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+    assert session.read_timeouts.count(
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S) == 6
+    with pytest.raises(TimeoutError):
+        session.read_until_any(
+            [ecv_register.PROMPT_OP], ecv_register.CONSOLE_READ_TIMEOUT_S)
+    assert ecv_register.CONSOLE_READ_TIMEOUT_S \
+        < ecv_register.LOGIN_RESPONSE_TIMEOUT_S
+    assert session.closed
+
+
+def test_cold_post_reboot_login_retries_transient_no_prompt(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.01)
+    monkeypatch.setattr(ecv_register, "LOGIN_RETRY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_PACE_S", 0.0)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
+    monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+
+    node = "Spring-Taylor-ec01"
+    full_script = set_sessions(
+        node, before="unassigned", after="assigned")[0]
+    reboot_ready_index = (
+        len(login_script(node)) + 1 + 1 + 1 + len(TARGETS) + 1 + 1)
+    first = full_script[:reboot_ready_index] + [
+        f"{node} login:",
+        "Password:",
+        TimeoutError("console never showed '> ' (last output: 'build 1-dev')"),
+    ]
+    retry = login_script(node) + [
+        drain_prompt(node),
+        show_interfaces(node, macs_for(targets="assigned")),
+    ]
+    console = FakeConsole({51701: [first, retry]})
+    install_seams(monkeypatch, console=console)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert console.consumed()
+    assert console.opens == [("host", 51701), ("host", 51701)]
+    assert len(console.sessions) == 2
+    assert console.sessions[0].closed and console.sessions[1].closed
+    assert console.sessions[1].sent == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+    assert all(seconds == 0.0 for seconds in sleeps)
 
 
