@@ -1512,6 +1512,7 @@ def test_verify_failure_names_the_box_and_phase(
 def test_cold_post_reboot_password_timeout_is_verify_failure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "LOGIN_ATTEMPTS", 1)
     node = "Spring-Taylor-ec01"
     sessions = set_sessions(node, before="unassigned", after="assigned")
     reboot_index = sessions[0].index(reboot_banner(node))
