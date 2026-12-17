@@ -15,8 +15,9 @@ day — this is ground truth, not a derivation):
 - **Console login ladder** — ``login:`` -> ``admin`` -> ``Password:``
   -> ``admin`` -> operator prompt ``hostname >`` -> ``enable`` (no
   password) -> privileged ``hostname #`` -> ``configure terminal`` ->
-  ``(config)#``.  Cold login uses the same credentials and landmarks as
-  ``ecv_register``, without its reconnect retries.
+  ``(config)#``.  Cold initial and post-reboot verification logins use
+  ``ecv_register``'s shared response budgets and retry policy, including
+  transient fresh-session retries and lockout handling.
 - **Ports** for cold boxes come from the identity-matched live EVE node
   URL; mixed edge HA also requires their ps entries before probing enrolled boxes.
 - **One read = pool + target state**: ``show interfaces``'s
@@ -61,8 +62,10 @@ loop that spends :data:`SHOW_INTERFACES_READ_TIMEOUT_S` (a 180 s
 safety cap) as the REMAINING budget of each chunk instead of
 ``ecv_register``'s 20 s per-read budget: 20 s truncated the stream
 before the target blocks (16-20 KB in) and every target parsed as
-absent -> Unassigned -> the pool refusal.  After EACH login the flow
-also nudges and reads once (:func:`_drain_prompt`) so a console
+absent -> Unassigned -> the pool refusal.  Login responses use
+``ecv_register``'s shared 60 s response budget; other command replies
+retain the 20 s budget.  After EACH login the flow also nudges and reads
+once (:func:`_drain_prompt`) so a console
 already sitting at ``#`` cannot hand the ``show interfaces`` read its
 residual prompt (live repro: a 19-byte, 0.0 s instant return) — but
 the drain's own nudge then manufactures a SECOND prompt that survives
@@ -574,11 +577,11 @@ def _read(session: Any, appliance: Appliance, port: int, phase: str,
     privileged, or an explicit landmark list such as the reboot banner).
 
     ``timeout`` is the CAP, not a wait: a read returns the moment a
-    landmark arrives, and only the ``show interfaces`` reads widen it —
-    :func:`_read_show` passes the REMAINING
+    landmark arrives.  Only ``show interfaces`` reads widen the normal
+    command-reply budget here — :func:`_read_show` passes the REMAINING
     :data:`SHOW_INTERFACES_READ_TIMEOUT_S` budget on each loop
-    iteration.  Every other reply here is short and keeps the shared
-    20 s budget.
+    iteration.  Login responses use ``_console_login``'s shared
+    response budget; the reboot wait explicitly uses its longer budget.
     """
     try:
         return session.read_until_any(list(prompts), timeout)
@@ -793,26 +796,15 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         else:
             session, ready = _wait_for_boot_prompt(host, port, appliance)
         try:
-            if cold:
-                if ecv_register.PROMPT_OP in ready:
-                    session.send_line("enable")
-                    session.read_until(ecv_register.PROMPT_PRIV,
-                                       CONSOLE_READ_TIMEOUT_S)
-                elif ecv_register.PROMPT_PRIV not in ready:
-                    session.send_line(ecv_register.CONSOLE_USER)
-                    session.read_until(ecv_register.PASSWORD_PROMPT,
-                                       CONSOLE_READ_TIMEOUT_S)
-                    session.send_line(ecv_register.CONSOLE_PASSWORD)
-                    session.read_until(ecv_register.PROMPT_OP,
-                                       CONSOLE_READ_TIMEOUT_S)
-                    session.send_line("enable")
-                    session.read_until(ecv_register.PROMPT_PRIV,
-                                       CONSOLE_READ_TIMEOUT_S)
-            else:
-                session, _login_evidence, _prompt_evidence = _console_login(
-                    host, port, appliance, ready_session=session,
-                    ready_prompt=ready)
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance, ready_session=session,
+                ready_prompt=ready,
+                before_open=listener_check if cold else None,
+                stop_on_lockout=cold)
         except Exception as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith(
+                    "mac_assign listener phase failed "):
+                raise
             tail = (_console_tail(exc)
                     or f"{type(exc).__name__} (console output redacted)")
             raise ValueError(
@@ -908,8 +900,9 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _read(session, appliance, port, phase, prompts=REBOOT_BANNER)
         if cold:
             _send(session, "", appliance, port, phase)
-            _read(session, appliance, port, phase, prompts=[LOGIN_PROMPT],
-                  timeout=REBOOT_WAIT_BUDGET_S)
+            login_ready = _read(
+                session, appliance, port, phase, prompts=[LOGIN_PROMPT],
+                timeout=REBOOT_WAIT_BUDGET_S)
             if listener_check is not None:
                 listener_check()
         else:
@@ -926,15 +919,10 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         # still read a valid MAC, never ``Unassigned``.
         if cold:
             phase = "verify"
-            _send(session, ecv_register.CONSOLE_USER, appliance, port, phase)
-            _read(session, appliance, port, phase,
-                  prompts=[ecv_register.PASSWORD_PROMPT])
-            _send(session, ecv_register.CONSOLE_PASSWORD, appliance, port, phase)
-            _read(session, appliance, port, phase,
-                  prompts=[ecv_register.PROMPT_OP])
-            _send(session, "enable", appliance, port, phase)
-            _read(session, appliance, port, phase,
-                  prompts=[ecv_register.PROMPT_PRIV])
+            session, _login_evidence, _prompt_evidence = _console_login(
+                host, port, appliance, ready_session=session,
+                ready_prompt=login_ready, before_open=listener_check,
+                stop_on_lockout=True)
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)

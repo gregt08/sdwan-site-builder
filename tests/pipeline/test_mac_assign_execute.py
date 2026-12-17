@@ -37,8 +37,9 @@ Covered here:
 7. the two LIVE read fixes (run 4ab5556e): every login's
    stale-prompt drain read (nudge + read, so a console already at
    ``#`` cannot hand its residual prompt to ``show interfaces``), and
-   the 180 s streaming cap carried by BOTH ``show interfaces`` reads
-   while every other read keeps the shared 20 s budget;
+   the 180 s streaming cap carried by BOTH ``show interfaces`` reads;
+   login replies use the shared 60 s response budget, other short
+   command replies keep the 20 s budget;
 8. the drain's off-by-one (runs 196a7580 / d390059d): the drain's
    nudge manufactures a prompt P2 that SURVIVES the drain, so the
    show read is a LOOP that re-reads a prompt-only chunk (extra read,
@@ -100,6 +101,8 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
     monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.01)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
 
 
 # ------------------------------------------------------------- fixtures
@@ -881,16 +884,22 @@ def test_execute_full_set_save_reboot_verify(
 
     # ---- read budgets: ONLY the two show interfaces reads carry the
     # 180 s streaming cap (live: ~37 KB at ~400 B/s = 90-100 s); the
-    # Login, drain, config and reboot-banner reads keep the shared 20 s
-    # cap; the same-session reboot wait uses the reboot budget.
+    # login replies use the shared 60 s response budget, drain/config/
+    # reboot-banner replies keep the 20 s cap, and the same-session
+    # reboot wait uses the reboot budget.
     for session in console.sessions:
         assert len(session.read_timeouts) == 19
         assert 170.0 <= session.read_timeouts[5] <= 180.0
         assert session.read_timeouts[13] == mac_assign.REBOOT_WAIT_BUDGET_S
         assert 170.0 <= session.read_timeouts[18] <= 180.0
         assert 0.0 <= session.read_timeouts[0] <= 0.01
+        assert session.read_timeouts[1:4] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+        assert session.read_timeouts[14:17] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 5, 13, 18)] == [20.0] * 15
+                if i not in (0, 1, 2, 3, 5, 13, 14, 15, 16, 18)] \
+            == [20.0] * 9
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
@@ -1255,15 +1264,15 @@ def test_tree_row_absent_keeps_factory_login_path(
 
 def test_cold_lockout_does_not_reconnect(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed login never reconnects or reaches MAC writes."""
+    """A cold MAC login stops immediately on an explicit account lockout."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
+    marker = "SENSITIVE_LOCKOUT_MARKER"
     locked = ["box login:", "Password:",
-              "account is locked; 2 minute left to unlock\nbox login:"]
-    rejected = rejected_login_sessions(1)[0]
+              f"account is locked; diagnostic={marker}; "
+              "2 minute left to unlock\nbox login:"]
     console = FakeConsole({
-        51701: [locked, rejected,
-                *fast_sessions("Spring-Taylor-ec01")],
+        51701: [locked],
         51702: fast_sessions("Spring-Taylor-ec02"),
     })
     install_seams(monkeypatch, console=console)
@@ -1272,8 +1281,97 @@ def test_cold_lockout_does_not_reconnect(
 
     assert not result.ok
     assert "mac_assign set phase failed for ec01" in result.summary
-    assert [port for _host, port in console.opens] == [51701]
-    assert sleeps == []
+    assert "account is locked" in result.summary
+    assert "2 minute" in result.summary
+    assert marker not in result.summary
+    assert marker not in str(io.calls)
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert not any(command.startswith(("configure terminal", "interface ",
+                                       "write memory", "reboot"))
+                   for command in console.sessions[0].sent)
+    assert len(console.sessions) == 1
+
+
+def test_cold_lockout_without_timer_does_not_reconnect(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    locked = ["box login:", "Password:",
+              "account is locked\nbox login:"]
+    console = FakeConsole({51701: [locked]})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path, tree=[]))
+
+    assert not result.ok
+    assert "mac_assign set phase failed for ec01" in result.summary
+    assert "account is locked" in result.summary
+    assert "no unlock timer reported" in result.summary
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert len(console.sessions) == 1
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert not any(command.startswith(("configure terminal", "interface ",
+                                       "write memory", "reboot"))
+                   for command in console.sessions[0].sent)
+
+
+def test_cold_post_reboot_lockout_is_verify_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold verify login also stops at the lockout without reopening."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    reboot_index = sessions[0].index(reboot_banner(node))
+    sessions[0] = sessions[0][:reboot_index + 1] + [
+        f"{node} login:", "Password:",
+        "account is locked; 2 minute left to unlock\nbox login:",
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "mac_assign reboot phase failed" not in result.summary
+    assert "account is locked" in result.summary
+    assert "2 minute" in result.summary
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].sent[-4:] == [
+        "reboot noconfirm", "", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert sleeps == [0.0] * 7
+    reboot_sent = console.sessions[0].sent.index("reboot noconfirm")
+    assert "show interfaces" not in console.sessions[0].sent[reboot_sent + 1:]
+    assert not any(command.startswith("interface ") for command in
+                   console.sessions[0].sent[reboot_sent + 1:])
+
+
+def test_console_login_lockout_waits_by_default(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared helper preserves its lockout wait-and-retry default."""
+    sleeps = patch_sleep(monkeypatch)
+    locked = ["box login:", "Password:",
+              "account is locked; 2 minute left to unlock\nbox login:"]
+    successful = login_script("Spring-Taylor-ec01")
+    console = FakeConsole({51701: [locked, successful]})
+    monkeypatch.setattr(ecv_register, "open_console", console)
+
+    session, _login, prompt = ecv_register._console_login(
+        "host", 51701, "ec01")
+
+    assert session is console.sessions[1]
+    assert "Spring-Taylor-ec01 #" in prompt
+    assert console.opens == [("host", 51701), ("host", 51701)]
+    assert console.sessions[0].closed
+    assert console.sessions[1].closed is False
+    assert 120.0 in sleeps
     assert console.sessions[0].sent == ["", "admin", "admin"]
 
 
@@ -1377,8 +1475,13 @@ def test_show_read_skips_a_stale_prompt_chunk(
         assert session.read_timeouts[14] == mac_assign.REBOOT_WAIT_BUDGET_S
         assert 170.0 <= session.read_timeouts[19] <= 180.0
         assert 0.0 <= session.read_timeouts[0] <= 0.01
+        assert session.read_timeouts[1:4] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+        assert session.read_timeouts[15:18] == [
+            ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
         assert [t for i, t in enumerate(session.read_timeouts)
-                if i not in (0, 5, 6, 14, 19)] == [20.0] * 15
+                if i not in (0, 1, 2, 3, 5, 6, 14, 15, 16, 17, 19)] \
+            == [20.0] * 9
 
     # past the pool guard: 4 writes per box, then save + reboot
     assert sleeps == [0.0] * 14
@@ -1500,6 +1603,7 @@ def test_verify_failure_names_the_box_and_phase(
 def test_cold_post_reboot_password_timeout_is_verify_failure(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "LOGIN_ATTEMPTS", 1)
     node = "Spring-Taylor-ec01"
     sessions = set_sessions(node, before="unassigned", after="assigned")
     reboot_index = sessions[0].index(reboot_banner(node))
@@ -2458,5 +2562,230 @@ def test_mixed_non_edge_ha_only_processes_cold_appliance(
     assert console.consumed()
     assert [entry["appliance"] for entry in mac_detail(tmp_path)["interface_macs"]] == ["ec02"]
     assert [call["method"] for call in io.calls] == ["GET", "TELNET", "SSH-EXEC"]
+
+
+class SlowLoginSession(FakeSession):
+    """A fresh-boot EC-V whose login replies arrive after 20-60 s."""
+
+    def read_until(self, pattern: str, timeout: float) -> str:
+        if pattern in (ecv_register.PROMPT_OP, ecv_register.PROMPT_PRIV) \
+                and timeout < ecv_register.LOGIN_RESPONSE_TIMEOUT_S:
+            self.read_timeouts.append(timeout)
+            raise TimeoutError(
+                f"console never showed {pattern!r} within {timeout:.0f}s "
+                "(last output: ' \\r\\n')")
+        return super().read_until(pattern, timeout)
+
+
+def test_cold_slow_login_reply_uses_login_response_budget(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    session = SlowLoginSession(fast_sessions(node)[0])
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"]
+    assert ecv_register.CONSOLE_READ_TIMEOUT_S \
+        < ecv_register.LOGIN_RESPONSE_TIMEOUT_S
+    assert ecv_register.LOGIN_RESPONSE_TIMEOUT_S in session.read_timeouts
+
+
+def test_cold_login_uses_console_login_and_retries_transient(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    first = FakeSession([f"{node} login:", "Password:",
+                         TimeoutError("console never showed '> ' "
+                                      "(last output: 'build 1-dev')")])
+    retry = FakeSession(fast_sessions(node)[0])
+    queue = [first, retry]
+    calls: list[dict[str, Any]] = []
+    real = mac_assign._console_login
+
+    def spy(host: str, port: int, appliance: str, **kw: Any):
+        calls.append(kw)
+        return real(host, port, appliance, **kw)
+
+    monkeypatch.setattr(mac_assign, "_console_login", spy)
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: queue.pop(0))
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"]
+    assert calls[0]["ready_session"] is first
+    assert f"{node} login:" in calls[0]["ready_prompt"]
+    assert first.closed
+
+
+def test_cold_initial_login_retry_refuses_mismatched_listener(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    row = intended_row()
+    good = listener_record("1111", wrapper_cmdline(row, 51701))
+    foreign = listener_record(
+        "2222", wrapper_cmdline(
+            {"new_name": "Other-ECV01", "new_uuid": row["new_uuid"]}, 51701))
+    console = FakeConsole({51701: [
+        [f"{node} login:", "Password:",
+         TimeoutError("console never showed '> ' (last output: 'build 1-dev')")],
+        fast_sessions(node)[0],
+    ]})
+    ssh, console = install_seams(
+        monkeypatch, ssh=FakeSsh(listeners=[good], listeners_after=[foreign]),
+        console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert ("mac_assign listener phase failed for ec01 (port 51701):"
+            in result.summary)
+    assert "prompt seen but login failed" not in result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert sleeps == [ecv_register.LOGIN_RETRY_INTERVAL_S]
+
+
+def test_cold_post_reboot_login_retry_refuses_mismatched_listener(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    row = intended_row()
+    good = listener_record("1111", wrapper_cmdline(row, 51701))
+    foreign = listener_record(
+        "2222", wrapper_cmdline(
+            {"new_name": "Other-ECV01", "new_uuid": row["new_uuid"]}, 51701))
+
+    class ChangedListenerSsh(FakeSsh):
+        def _listener_answer(self, command: str) -> str:
+            if len(self.listener_calls) == 3:
+                self.listeners_after = [foreign]
+            return super()._listener_answer(command)
+
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    reboot_index = script.index(reboot_banner(node))
+    script[reboot_index + 3] = TimeoutError(
+        "console never showed '> ' (last output: 'build 1-dev')")
+    console = FakeConsole({51701: [script, fast_sessions(node)[0]]})
+    ssh, console = install_seams(
+        monkeypatch, ssh=ChangedListenerSsh(listeners=[good]), console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert ("mac_assign listener phase failed for ec01 (port 51701):"
+            in result.summary)
+    # Pre-open, post-reboot reuse, then the newly guarded fresh retry.
+    assert len(ssh.listener_calls) == 3
+    assert len(console.opens) == 1
+    session = console.sessions[0]
+    assert session.sent.count("show interfaces") == 1
+    assert [line for line in session.sent if line.startswith("interface ")] == [
+        f"interface {name} mac address {POOL[i]}"
+        for i, name in enumerate(TARGETS)]
+    assert "write memory" in session.sent
+    assert session.sent[session.sent.index("reboot noconfirm") + 1:] == [
+        "", "admin", "admin"]
+    assert session.closed
+    assert sleeps == [0.0] * 7 + [ecv_register.LOGIN_RETRY_INTERVAL_S]
+
+
+def test_cold_full_flow_uses_shared_budget_after_reboot(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    class LoginBudgetSession(FakeSession):
+        def _guard_login_reply(self, patterns: Any, timeout: float) -> None:
+            login_landmarks = {
+                ecv_register.PASSWORD_PROMPT,
+                ecv_register.PROMPT_OP,
+                ecv_register.PROMPT_PRIV,
+            }
+            if isinstance(patterns, str):
+                requested = {patterns}
+            else:
+                requested = set(patterns)
+            if (len(requested) == 1 and requested <= login_landmarks
+                    and timeout < ecv_register.LOGIN_RESPONSE_TIMEOUT_S):
+                self.read_timeouts.append(timeout)
+                raise TimeoutError("slow login response exceeded its budget")
+
+        def read_until(self, pattern: str, timeout: float) -> str:
+            self._guard_login_reply(pattern, timeout)
+            return super().read_until(pattern, timeout)
+
+        def read_until_any(self, patterns: list[str], timeout: float) -> str:
+            self._guard_login_reply(patterns, timeout)
+            return super().read_until_any(patterns, timeout)
+
+    node = "Spring-Taylor-ec01"
+    session = LoginBudgetSession(set_sessions(
+        node, before="unassigned", after="assigned")[0])
+    monkeypatch.setattr(ecv_register, "open_console",
+                        lambda host, port: session)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert [write["ifname"] for write in detail["writes"]] == TARGETS
+    assert detail["macs"] == dict(zip(TARGETS, POOL))
+    assert session.read_timeouts[1:4] == [
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+    assert session.read_timeouts[14:17] == [
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S] * 3
+    assert session.read_timeouts.count(
+        ecv_register.LOGIN_RESPONSE_TIMEOUT_S) == 6
+    with pytest.raises(TimeoutError):
+        session.read_until_any(
+            [ecv_register.PROMPT_OP], ecv_register.CONSOLE_READ_TIMEOUT_S)
+    assert ecv_register.CONSOLE_READ_TIMEOUT_S \
+        < ecv_register.LOGIN_RESPONSE_TIMEOUT_S
+    assert session.closed
+
+
+def test_cold_post_reboot_login_retries_transient_no_prompt(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.01)
+    monkeypatch.setattr(ecv_register, "LOGIN_RETRY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_PACE_S", 0.0)
+    monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
+    monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+
+    node = "Spring-Taylor-ec01"
+    full_script = set_sessions(
+        node, before="unassigned", after="assigned")[0]
+    reboot_ready_index = (
+        len(login_script(node)) + 1 + 1 + 1 + len(TARGETS) + 1 + 1)
+    first = full_script[:reboot_ready_index] + [
+        f"{node} login:",
+        "Password:",
+        TimeoutError("console never showed '> ' (last output: 'build 1-dev')"),
+    ]
+    retry = login_script(node) + [
+        drain_prompt(node),
+        show_interfaces(node, macs_for(targets="assigned")),
+    ]
+    console = FakeConsole({51701: [first, retry]})
+    install_seams(monkeypatch, console=console)
+
+    detail = mac_assign._console_flow(make_ctx(), "ec01", "host", 51701,
+                                      cold=True)
+
+    assert detail["assigned"] and detail["rebooted"] and detail["verified"]
+    assert console.consumed()
+    assert console.opens == [("host", 51701), ("host", 51701)]
+    assert len(console.sessions) == 2
+    assert console.sessions[0].closed and console.sessions[1].closed
+    assert console.sessions[1].sent == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+    assert all(seconds == 0.0 for seconds in sleeps)
 
 
