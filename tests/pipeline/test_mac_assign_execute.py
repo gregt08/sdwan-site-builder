@@ -1264,15 +1264,13 @@ def test_tree_row_absent_keeps_factory_login_path(
 
 def test_cold_lockout_does_not_reconnect(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A locked login waits the stated window in the shared helper, then a
-    persistent rejection fails before MAC writes."""
+    """A cold MAC login stops immediately on an explicit account lockout."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
     locked = ["box login:", "Password:",
               "account is locked; 2 minute left to unlock\nbox login:"]
-    rejected = rejected_login_sessions(1)[0]
     console = FakeConsole({
-        51701: [locked, rejected, rejected],
+        51701: [locked],
         51702: fast_sessions("Spring-Taylor-ec02"),
     })
     install_seams(monkeypatch, console=console)
@@ -1281,7 +1279,69 @@ def test_cold_lockout_does_not_reconnect(
 
     assert not result.ok
     assert "mac_assign set phase failed for ec01" in result.summary
-    assert {port for _host, port in console.opens} == {51701}
+    assert "account is locked" in result.summary
+    assert "2 minute" in result.summary
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert not any(command.startswith(("configure terminal", "interface ",
+                                       "write memory", "reboot"))
+                   for command in console.sessions[0].sent)
+    assert len(console.sessions) == 1
+
+
+def test_cold_post_reboot_lockout_is_verify_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold verify login also stops at the lockout without reopening."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(node, before="unassigned", after="assigned")
+    reboot_index = sessions[0].index(reboot_banner(node))
+    sessions[0] = sessions[0][:reboot_index + 1] + [
+        f"{node} login:", "Password:",
+        "account is locked; 2 minute left to unlock\nbox login:",
+    ]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert "mac_assign verify phase failed for ec01" in result.summary
+    assert "mac_assign reboot phase failed" not in result.summary
+    assert "account is locked" in result.summary
+    assert "2 minute" in result.summary
+    assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
+    assert console.sessions[0].sent[-4:] == [
+        "reboot noconfirm", "", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert 120.0 not in sleeps
+    assert sleeps == [0.0] * 7
+    reboot_sent = console.sessions[0].sent.index("reboot noconfirm")
+    assert "show interfaces" not in console.sessions[0].sent[reboot_sent + 1:]
+    assert not any(command.startswith("interface ") for command in
+                   console.sessions[0].sent[reboot_sent + 1:])
+
+
+def test_console_login_lockout_waits_by_default(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared helper preserves its lockout wait-and-retry default."""
+    sleeps = patch_sleep(monkeypatch)
+    locked = ["box login:", "Password:",
+              "account is locked; 2 minute left to unlock\nbox login:"]
+    successful = login_script("Spring-Taylor-ec01")
+    console = FakeConsole({51701: [locked, successful]})
+    monkeypatch.setattr(ecv_register, "open_console", console)
+
+    session, _login, prompt = ecv_register._console_login(
+        "host", 51701, "ec01")
+
+    assert session is console.sessions[1]
+    assert "Spring-Taylor-ec01 #" in prompt
+    assert console.opens == [("host", 51701), ("host", 51701)]
+    assert console.sessions[0].closed
+    assert console.sessions[1].closed is False
     assert 120.0 in sleeps
     assert console.sessions[0].sent == ["", "admin", "admin"]
 

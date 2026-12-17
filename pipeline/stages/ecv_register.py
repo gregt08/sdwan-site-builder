@@ -2057,11 +2057,14 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_prompt: str | None = None,
                    before_open: Callable[[], None] | None = None,
                    secrets: tuple[str, ...] = (),
-                   attempt: int | None = None):
+                   attempt: int | None = None,
+                   stop_on_lockout: bool = False):
     """R4 — cold-box console session at a shell prompt, admin/admin.
 
     A caller-supplied ``before_open`` guard runs before every fresh
     connection, not ready-session reuse; its exceptions abort, not retry.
+    ``stop_on_lockout`` makes an explicit account lockout fail immediately
+    instead of waiting for the stated unlock window and retrying.
 
     Three failure KINDS, three budgets:
 
@@ -2093,8 +2096,10 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
       is a transient console STATE in the handoff window — never a
       payload bug and never a credential verdict.
     - **lockout** (``account is locked ... N minute left to unlock``) —
-      waits the stated window and retries factory without burning one of
-      :data:`FACTORY_ATTEMPTS` (four rapid live failures locked both boxes).
+      by default, waits the stated window and retries factory without
+      burning one of :data:`FACTORY_ATTEMPTS` (four rapid live failures
+      locked both boxes).  ``stop_on_lockout=True`` instead fails
+      immediately for callers that must not wait or retry.
     - **rejection** (a prompt IS visible but login loops back to
       ``login:``) — retried ONCE (:data:`FACTORY_ATTEMPTS`), then the cold
       path STOPS loudly.  NEVER retried by the transient budget above.
@@ -2215,6 +2220,12 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 r"account\s+is\s+locked.*?(\d+)\s+minute",
                 str(exc), re.IGNORECASE | re.DOTALL)
             if lock is not None:
+                if stop_on_lockout:
+                    raise ValueError(
+                        f"console for {appliance} (port {port}) reports "
+                        f"explicit account lockout ({lock.group(0)}); "
+                        "stopping without waiting or retrying"
+                    ) from exc
                 time.sleep(int(lock.group(1)) * 60.0)
                 continue
             if _is_transient_no_prompt(exc):

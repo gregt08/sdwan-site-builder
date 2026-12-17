@@ -799,7 +799,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance, ready_session=session,
                 ready_prompt=ready,
-                before_open=listener_check if cold else None)
+                before_open=listener_check if cold else None,
+                stop_on_lockout=cold)
         except Exception as exc:
             if isinstance(exc, ValueError) and str(exc).startswith(
                     "mac_assign listener phase failed "):
@@ -920,7 +921,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             phase = "verify"
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance, ready_session=session,
-                ready_prompt=login_ready, before_open=listener_check)
+                ready_prompt=login_ready, before_open=listener_check,
+                stop_on_lockout=True)
         else:
             session, _login_evidence, _prompt_evidence = _console_login(
                 host, port, appliance)
