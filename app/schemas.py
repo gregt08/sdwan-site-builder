@@ -499,6 +499,7 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
     net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
     vlan = site.vlan
     deployment = site.deployment_type
+    gateway = _host(site.gateway_ip, net, 1)
 
     if generated_utc is None:
         generated_utc = datetime.now(timezone.utc).isoformat()
@@ -561,8 +562,8 @@ def build_manifest(site: SiteInput, generated_utc: str | None = None) -> dict[st
         "lan": {
             "cidr": str(net),
             "vlan": vlan,
-            "gateway": _host(site.gateway_ip, net, 1),
-            "ec01_ip": _host(site.ec01_ip, net, 2),
+            "gateway": gateway,
+            "ec01_ip": gateway if deployment == "standalone" else _host(site.ec01_ip, net, 2),
             "ec02_ip": ec02_ip,
         },
         # Derived: true only for edge_ha — kept for pipeline compat.
@@ -626,7 +627,7 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
             "cidr": str(net),
             "vlan": first.vlan,
             "gateway": first_addrs["gateway"],
-            "ec01_ip": first_addrs["ec01_ip"],
+            "ec01_ip": first_addrs["gateway"] if standalone else first_addrs["ec01_ip"],
             "ec02_ip": None if standalone else first_addrs["ec02_ip"],
         }
     else:
@@ -634,11 +635,12 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
         # legacy fields so this fails exactly like the legacy path would
         # (blank lan_cidr) instead of inventing a new error type.
         net = ipaddress.ip_network(str(site.lan_cidr).strip(), strict=False)
+        gateway = _host(site.gateway_ip, net, 1)
         lan_block = {
             "cidr": str(net),
             "vlan": site.vlan,
-            "gateway": _host(site.gateway_ip, net, 1),
-            "ec01_ip": _host(site.ec01_ip, net, 2),
+            "gateway": gateway,
+            "ec01_ip": gateway if standalone else _host(site.ec01_ip, net, 2),
             "ec02_ip": None if standalone else _host(site.ec02_ip, net, 3),
         }
 
@@ -663,7 +665,7 @@ def _build_interface_manifest(site: SiteInput, generated_utc: str | None) -> dic
                 "cidr": str(inet) if inet is not None else "",
                 "dhcp": bool(iface.dhcp),
                 "gateway": addrs["gateway"],
-                "ec01_ip": addrs["ec01_ip"],
+                "ec01_ip": addrs["gateway"] if standalone else addrs["ec01_ip"],
                 "ec02_ip": None if standalone else addrs["ec02_ip"],
             }
             vip = addrs["gateway"] if iface.vrrp else ""

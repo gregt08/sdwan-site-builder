@@ -127,6 +127,15 @@ def test_a_lease_inside_the_lan_with_vip_gateway_and_pings_passes(
     assert "192.168.25.100" in result.summary
 
 
+def test_standalone_lease_uses_the_ec_gateway(fake_console, tmp_path) -> None:
+    ctx = make_ctx(deployment_type="standalone", edge_ha=False)
+    assert ctx.ec01_ip == vpc_e2e.lan_gateway(ctx) == "192.168.25.1"
+    fake_console({"ip dhcp": DORA, "ping 192.168.25.1": FIVE,
+                  f"ping {vpc_e2e.INTERNET_PROBE}": FIVE})
+    result = vpc_e2e.run(ctx, make_io(tmp_path))
+    assert result.ok, result.summary
+
+
 def test_a_lease_outside_the_site_lan_fails(fake_console, tmp_path) -> None:
     fake_console({"ip dhcp": "DDORA IP 10.9.9.100/24 GW 10.9.9.1\nVPCS> "})
     result = vpc_e2e.run(make_ctx(), make_io(tmp_path))

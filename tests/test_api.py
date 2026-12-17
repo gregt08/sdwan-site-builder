@@ -351,7 +351,7 @@ def test_edge_ha_off_manifest_shape(client: TestClient, tmp_path: Path):
     assert m["edge_ha"] is False
     assert m["lan"]["ec02_ip"] is None
     assert m["lan"]["gateway"] == "192.168.100.1"
-    assert m["lan"]["ec01_ip"] == "192.168.100.2"
+    assert m["lan"]["ec01_ip"] == "192.168.100.1"
     assert m["vrrp"] is None
     # everything else still present
     assert m["site"]["code"] == "SG1"
@@ -542,7 +542,7 @@ def test_standalone_drops_vrrp_and_ec02(client: TestClient, tmp_path: Path):
     assert m["edge_ha"] is False
     assert m["vrrp"] is None
     assert m["lan"]["ec02_ip"] is None
-    assert m["lan"]["ec01_ip"] == "192.168.90.2"
+    assert m["lan"]["ec01_ip"] == "192.168.90.1"
     # ids/license warning logic is unchanged for every deployment type
     warned = client.post("/api/validate", json={"sites": [site(
         code="ALN2", deployment_type="standalone",
@@ -551,6 +551,36 @@ def test_standalone_drops_vrrp_and_ec02(client: TestClient, tmp_path: Path):
     )]}).json()
     assert warned["valid"] is True
     assert "ids_mode" in warned["warnings"]["0"]
+
+
+@pytest.mark.parametrize("ec01", ["192.168.90.1", "192.168.90.2", None])
+def test_standalone_gateway_is_saved_as_ec01(client: TestClient, ec01):
+    payload = site(code="ALN1", deployment_type="standalone",
+                   lan_cidr="192.168.90.0/24", vlan=90,
+                   gateway_ip="192.168.90.1", ec01_ip=ec01)
+    assert client.post("/api/validate", json={"sites": [payload]}).json()["valid"]
+    response = save(client, payload)
+    assert response.status_code == 200, response.text
+    lan = client.get("/api/sites/ALN1/manifest").json()["lan"]
+    assert (lan["gateway"], lan["ec01_ip"], lan["ec02_ip"]) == (
+        "192.168.90.1", "192.168.90.1", None)
+
+
+def test_standalone_custom_gateway_is_saved_as_ec01(client: TestClient):
+    payload = site(code="ALN1", deployment_type="standalone",
+                   lan_cidr="192.168.90.0/24", vlan=90,
+                   gateway_ip="192.168.90.9", ec01_ip="192.168.90.2")
+    response = save(client, payload)
+    assert response.status_code == 200, response.text
+    lan = client.get("/api/sites/ALN1/manifest").json()["lan"]
+    assert lan["gateway"] == lan["ec01_ip"] == "192.168.90.9"
+
+
+def test_ha_gateway_conflict_still_rejected(client: TestClient):
+    payload = site(gateway_ip="192.168.40.1", ec01_ip="192.168.40.1")
+    result = client.post("/api/validate", json={"sites": [payload]}).json()
+    assert not result["valid"]
+    assert "ec01_ip" in result["errors"]["0"]
 
 
 # ------------------------------------------------------------ IDS/AdvSec rule

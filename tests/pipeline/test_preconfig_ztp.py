@@ -998,6 +998,47 @@ def test_lan_dhcp_dns_defaults_on_a_standalone_site_too() -> None:
     assert "dhcpHA" not in entry
 
 
+def test_ber1_legacy_gateway_normalizes_and_renders() -> None:
+    from pipeline.manifest import normalize, validate_manifest
+    from pipeline.stages import orch_deploy, vpc_e2e
+
+    raw = fixture_manifest("standalone", lan={
+        "cidr": "192.168.246.0/24", "vlan": 246,
+        "gateway": "192.168.246.1", "ec01_ip": "192.168.246.2",
+        "ec02_ip": None,
+    }, lan_dhcp={"ha_failover": True})
+    assert not validate_manifest(raw)[0]
+    normalized = normalize(raw)
+    assert normalized["lan"]["ec01_ip"] == "192.168.246.1"
+    assert raw["lan"]["ec01_ip"] == "192.168.246.2"
+    assert not validate_manifest(normalized)[0]
+    ctx = BuildContext.from_manifest(raw, source_lab=FIXTURE_LAB)
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    deployment = doc["deploymentInfo"]
+    lan = next(i for i in deployment["deploymentInterfaces"]
+               if i["interfaceName"] == "lan0.246")
+    assert lan["ipAddressMask"] == "192.168.246.1/24"
+    dhcp = deployment["dhcpInfo"][0]
+    assert dhcp["gatewayIpAddress"] == "192.168.246.1"
+    assert "dhcpHA" not in dhcp
+    assert preconfig_ztp._lan_dhcp(ctx, "ec01")["own_ip"] == "192.168.246.1"
+    assert preconfig_ztp._lan_dhcp(ctx, "ec01")["gateway"] == vpc_e2e.lan_gateway(ctx)
+    wizard = orch_deploy.build_deployment(ctx, "ec01")
+    lan_addr = next(i for i in wizard["modeIfs"] if i["devNum"] == "rtr1")["applianceIPs"][0]
+    assert lan_addr["ip"] == "192.168.246.1"
+    assert lan_addr["dhcpd"]["server"]["gw"] == ["192.168.246.1"]
+    assert not lan_addr["dhcpd"]["server"]["failover"]
+
+
+def test_manifest_ha_gateway_conflict_is_still_invalid() -> None:
+    from pipeline.manifest import validate_manifest
+
+    raw = fixture_manifest()
+    assert not validate_manifest(raw)[0]
+    raw["lan"]["ec01_ip"] = raw["lan"]["gateway"]
+    assert "lan.ec01_ip" in validate_manifest(raw)[0]
+
+
 def test_lan_dhcp_hands_clients_the_vrrp_vip_as_gateway() -> None:
     ctx = make_ctx(deployment_lane="preconfig_ztp")
     ctx.manifest.pop("lan_dhcp", None)
