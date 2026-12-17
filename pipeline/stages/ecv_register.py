@@ -102,7 +102,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
@@ -2055,9 +2055,13 @@ def _is_transient_no_prompt(exc: BaseException | None) -> bool:
 def _console_login(host: str, port: int, appliance: Appliance, *,
                    ready_session: Any = None,
                    ready_prompt: str | None = None,
+                   before_open: Callable[[], None] | None = None,
                    secrets: tuple[str, ...] = (),
                    attempt: int | None = None):
     """R4 — cold-box console session at a shell prompt, admin/admin.
+
+    A caller-supplied ``before_open`` guard runs before every fresh
+    connection, not ready-session reuse; its exceptions abort, not retry.
 
     Three failure KINDS, three budgets:
 
@@ -2110,6 +2114,8 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
     while True:
         session = ready_session
         step = "login:prompt"
+        if ready_prompt is None and before_open is not None:
+            before_open()
         try:
             if ready_prompt is not None:
                 # A caller may perform a longer appliance-boot wait and

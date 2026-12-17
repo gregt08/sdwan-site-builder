@@ -101,6 +101,8 @@ def _short_console_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mac_assign, "BOOT_WAIT_BUDGET_S", 0.01)
     monkeypatch.setattr(mac_assign, "BOOT_POLL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(mac_assign, "CONSOLE_PACE_S", 0.0)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_BUDGET_S", 0.01)
+    monkeypatch.setattr(ecv_register, "CONSOLE_SETTLE_INTERVAL_S", 0.0)
 
 
 # ------------------------------------------------------------- fixtures
@@ -2529,6 +2531,81 @@ def test_cold_login_uses_console_login_and_retries_transient(
     assert calls[0]["ready_session"] is first
     assert f"{node} login:" in calls[0]["ready_prompt"]
     assert first.closed
+
+
+def test_cold_initial_login_retry_refuses_mismatched_listener(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    row = intended_row()
+    good = listener_record("1111", wrapper_cmdline(row, 51701))
+    foreign = listener_record(
+        "2222", wrapper_cmdline(
+            {"new_name": "Other-ECV01", "new_uuid": row["new_uuid"]}, 51701))
+    console = FakeConsole({51701: [
+        [f"{node} login:", "Password:",
+         TimeoutError("console never showed '> ' (last output: 'build 1-dev')")],
+        fast_sessions(node)[0],
+    ]})
+    ssh, console = install_seams(
+        monkeypatch, ssh=FakeSsh(listeners=[good], listeners_after=[foreign]),
+        console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert ("mac_assign listener phase failed for ec01 (port 51701):"
+            in result.summary)
+    assert "prompt seen but login failed" not in result.summary
+    assert len(ssh.listener_calls) == 2
+    assert len(console.opens) == 1
+    assert console.sessions[0].sent == ["", "admin", "admin"]
+    assert console.sessions[0].closed
+    assert sleeps == [ecv_register.LOGIN_RETRY_INTERVAL_S]
+
+
+def test_cold_post_reboot_login_retry_refuses_mismatched_listener(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = patch_sleep(monkeypatch)
+    node = "Spring-Taylor-ec01"
+    row = intended_row()
+    good = listener_record("1111", wrapper_cmdline(row, 51701))
+    foreign = listener_record(
+        "2222", wrapper_cmdline(
+            {"new_name": "Other-ECV01", "new_uuid": row["new_uuid"]}, 51701))
+
+    class ChangedListenerSsh(FakeSsh):
+        def _listener_answer(self, command: str) -> str:
+            if len(self.listener_calls) == 3:
+                self.listeners_after = [foreign]
+            return super()._listener_answer(command)
+
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    reboot_index = script.index(reboot_banner(node))
+    script[reboot_index + 3] = TimeoutError(
+        "console never showed '> ' (last output: 'build 1-dev')")
+    console = FakeConsole({51701: [script, fast_sessions(node)[0]]})
+    ssh, console = install_seams(
+        monkeypatch, ssh=ChangedListenerSsh(listeners=[good]), console=console)
+
+    result = mac_assign.run(make_ctx(), make_io(tmp_path))
+
+    assert not result.ok
+    assert ("mac_assign listener phase failed for ec01 (port 51701):"
+            in result.summary)
+    # Pre-open, post-reboot reuse, then the newly guarded fresh retry.
+    assert len(ssh.listener_calls) == 3
+    assert len(console.opens) == 1
+    session = console.sessions[0]
+    assert session.sent.count("show interfaces") == 1
+    assert [line for line in session.sent if line.startswith("interface ")] == [
+        f"interface {name} mac address {POOL[i]}"
+        for i, name in enumerate(TARGETS)]
+    assert "write memory" in session.sent
+    assert session.sent[session.sent.index("reboot noconfirm") + 1:] == [
+        "", "admin", "admin"]
+    assert session.closed
+    assert sleeps == [0.0] * 7 + [ecv_register.LOGIN_RETRY_INTERVAL_S]
 
 
 def test_cold_full_flow_uses_shared_budget_after_reboot(
