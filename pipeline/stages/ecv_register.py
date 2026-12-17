@@ -2221,9 +2221,11 @@ def _console_login(host: str, port: int, appliance: Appliance, *,
                 str(exc), re.IGNORECASE | re.DOTALL)
             if lock is not None:
                 if stop_on_lockout:
+                    minutes = int(lock.group(1))
                     raise ValueError(
                         f"console for {appliance} (port {port}) reports "
-                        f"explicit account lockout ({lock.group(0)}); "
+                        f"explicit account lockout (account is locked; "
+                        f"{minutes} minute(s) remaining); "
                         "stopping without waiting or retrying"
                     ) from exc
                 time.sleep(int(lock.group(1)) * 60.0)

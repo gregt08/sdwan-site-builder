@@ -1267,8 +1267,10 @@ def test_cold_lockout_does_not_reconnect(
     """A cold MAC login stops immediately on an explicit account lockout."""
     set_eve_env(monkeypatch)
     sleeps = patch_sleep(monkeypatch)
+    marker = "SENSITIVE_LOCKOUT_MARKER"
     locked = ["box login:", "Password:",
-              "account is locked; 2 minute left to unlock\nbox login:"]
+              f"account is locked; diagnostic={marker}; "
+              "2 minute left to unlock\nbox login:"]
     console = FakeConsole({
         51701: [locked],
         51702: fast_sessions("Spring-Taylor-ec02"),
@@ -1281,6 +1283,8 @@ def test_cold_lockout_does_not_reconnect(
     assert "mac_assign set phase failed for ec01" in result.summary
     assert "account is locked" in result.summary
     assert "2 minute" in result.summary
+    assert marker not in result.summary
+    assert marker not in str(io.calls)
     assert console.opens == [(EVE_ENV["EVE_HOST"], 51701)]
     assert console.sessions[0].sent == ["", "admin", "admin"]
     assert console.sessions[0].closed
