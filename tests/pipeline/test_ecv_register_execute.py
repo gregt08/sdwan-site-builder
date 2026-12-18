@@ -212,6 +212,7 @@ def make_ctx(**manifest_overrides: Any) -> BuildContext:
 
 def make_saved_instance_ctx(
         tmp_path: Path, created_utc: str,
+        *, sidecar_extra: dict[str, Any] | None = None,
         **manifest_overrides: Any) -> BuildContext:
     sites_dir = tmp_path / "sites"
     manifest_path = sites_dir / "SPR1.json"
@@ -224,6 +225,7 @@ def make_saved_instance_ctx(
     sidecar_path.write_text(json.dumps({
         "instance_id": "instance-uuid-for-test",
         "created_utc": created_utc,
+        **(sidecar_extra or {}),
     }), encoding="utf-8")
     return BuildContext.from_manifest(
         manifest, source_lab=SOURCE_LAB,
@@ -1223,6 +1225,13 @@ def test_same_site_instance_rows_keep_zero_console_fast_path(
     # creation time; integer Orchestrator timestamps are intentionally valid.
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00.500000+00:00",
+        sidecar_extra={
+            "instance_devices": {
+                "ec01": {"serial": "1111222233330091"},
+                "ec02": {"serial": "1111222233330092"},
+            },
+            "other_metadata": {"preserved": True},
+        },
         deployment_lane="wizard")
     discovered = [_owned_row(91, "SPR1-EC01", 1797552000)]
     approved = [_owned_row(92, "SPR1-EC02", 1797552663)]
@@ -1241,6 +1250,226 @@ def test_same_site_instance_rows_keep_zero_console_fast_path(
                for entry in detail["appliances"])
     assert detail["discovery"]["polls"] == 0
     assert len(fake.seen) == 3
+    sidecar = json.loads(
+        (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
+    assert sidecar["other_metadata"] == {"preserved": True}
+    assert sidecar["instance_devices"]["ec01"]["serial"] == "1111222233330091"
+    assert sidecar["instance_devices"]["ec02"]["serial"] == "1111222233330092"
+
+
+@pytest.mark.parametrize(
+    ("sidecar_extra", "serial", "row_identity"),
+    [
+        ({"deployed_devices": [["19.NE", "old-serial", "spring-taylor-ec01"]]},
+         "new-serial", {}),
+        ({"instance_devices": {"ec01": {"serial": "old-serial"}}},
+         "new-serial", {}),
+        ({"instance_devices": {"ec01": {"serial": "old-serial"}}},
+         "", {}),
+        ({"instance_devices": {"ec01": {"serial": "old-serial"}}},
+         "000000000000", {}),
+        ({"instance_devices": {"ec01": {"serial": "old-serial"}}},
+         "0", {}),
+        ({"instance_devices": {"ec01": {
+            "serial": "old-serial", "portalObjectId": "portal-old"}}},
+         "OLD-SERIAL", {"portalObjectId": "portal-new"}),
+        ({"deployed_devices": [["19.NE", "old-serial", "spring-taylor-ec01"]]},
+         "old-serial", {"nePk": "20.NE"}),
+        ({"instance_devices": {"ec01": {
+            "serial": "old-serial", "portalObjectId": "portal-old"}}},
+         "old-serial", {"portalObjectId": ""}),
+    ],
+)
+def test_republished_row_must_match_pinned_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sidecar_extra: dict[str, Any], serial: str,
+        row_identity: dict[str, Any]) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", sidecar_extra=sidecar_extra)
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    row["applianceInfo"]["serial"] = serial
+    row.update(row_identity)
+    fake = FakeTransport().add(ok(portal_config()), ok([row]), ok([]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "pinned device identity" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert all(call["method"] == "GET" for call in fake.seen)
+
+
+def test_deployed_device_pins_accept_normalized_serial_and_optional_ids(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"deployed_devices": [
+            ["19.NE", "  ABC123  ", "spring-taylor-ec01"],
+            ["20.NE", "def456", "spring-taylor-ec02"]]})
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows[0]["applianceInfo"]["serial"] = "abc123"
+    rows[0]["nePk"] = "19.NE"
+    rows[1]["applianceInfo"]["serial"] = "DEF456"
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    sidecar = json.loads(
+        (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
+    assert sidecar["deployed_devices"][0][1] == "  ABC123  "
+    assert sidecar["instance_devices"]["ec01"]["serial"] == "abc123"
+
+
+def test_changed_instance_sidecar_is_not_overwritten(tmp_path: Path) -> None:
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    boundary = ecv_register._read_instance_boundary(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    record = json.loads(path.read_text())
+    record["instance_id"] = "replacement-instance"
+    path.write_text(json.dumps(record))
+
+    with pytest.raises(ValueError, match="changed during registration"):
+        ecv_register._pin_instance_devices(
+            ctx, boundary, {"ec01": _owned_row(91, "SPR1-EC01", 1797552663)})
+    assert json.loads(path.read_text()) == record
+
+
+@pytest.mark.parametrize("serial", ["", "000000000000"])
+def test_missing_serial_cannot_be_pinned(
+        tmp_path: Path, serial: str) -> None:
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    boundary = ecv_register._read_instance_boundary(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    row["applianceInfo"]["serial"] = serial
+
+    with pytest.raises(ValueError, match="missing or zero serial"):
+        ecv_register._pin_instance_devices(ctx, boundary, {"ec01": row})
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("record", [
+    None,
+    {"code": "OTHER", "site_instance_id": "instance-uuid-for-test", "status": "ok"},
+    {"code": "SPR1", "site_instance_id": "other-instance", "status": "ok"},
+    {"code": "SPR1", "site_instance_id": "instance-uuid-for-test", "status": "failed"},
+    {"code": "SPR1", "site_instance_id": "instance-uuid-for-test", "status": "ok"},
+])
+def test_unpinned_legacy_adoption_requires_successful_instance_build(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        record: dict[str, str] | None) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    if record is not None:
+        builds = tmp_path / "builds"
+        builds.mkdir()
+        (builds / "build.json").write_text(json.dumps(record))
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    if record and record == {"code": "SPR1",
+                             "site_instance_id": "instance-uuid-for-test",
+                             "status": "ok"}:
+        assert result.ok, result.summary
+        sidecar = json.loads(
+            (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
+        assert sidecar["instance_devices"]["ec01"]["serial"] == "1111222233330091"
+    else:
+        _assert_ownership_refusal(result, "SPR1-EC01")
+        assert "no durable device identity" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def test_new_registration_pins_devices_for_zero_console_rerun(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"unrelated": "keep"})
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows[0].update({"nePk": "19.NE", "portalObjectId": "portal-19"})
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+                               ok([]), ok([]), ok(rows), ok([]))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert ssh.calls and len(console.sessions) == 2
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    sidecar = json.loads(path.read_text())
+    assert sidecar["unrelated"] == "keep"
+    assert sidecar["instance_devices"] == {
+        "ec01": {"serial": "1111222233330091", "nePk": "19.NE",
+                 "portalObjectId": "portal-19"},
+        "ec02": {"serial": "1111222233330092"},
+    }
+
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+    assert result.ok, result.summary
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert all(entry["already_registered"]
+               for entry in execute_detail(tmp_path)["appliances"])
+    assert json.loads(path.read_text()) == sidecar
+
+
+@pytest.mark.parametrize("old_first", [True, False])
+def test_stale_rows_all_checked_before_any_deny(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_first: bool) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"instance_devices": {
+            "ec01": {"serial": "1111222233330091"},
+            "ec02": {"serial": "1111222233330092"}}})
+    ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1000)]
+    if old_first:
+        rows.reverse()
+    fake = FakeTransport().add(ok(portal_config()), ok(rows))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC02")
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def test_missing_saved_instance_sidecar_fails_before_orchestrator_calls(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    sidecar_path.unlink()
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([_owned_row(91, "SPR1-EC01", 1000)]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert str(sidecar_path) in result.summary and "missing" in result.summary.lower()
+    assert fake.seen == []
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
 
 
 @pytest.mark.parametrize(

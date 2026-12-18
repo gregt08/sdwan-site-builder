@@ -103,6 +103,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -380,8 +381,10 @@ def _row_serial(row: dict[str, Any]) -> str:
     return str((info or {}).get("serial") or "").strip() if isinstance(info, dict) else ""
 
 
-def _read_instance_boundary(
-        ctx: BuildContext) -> tuple[Path, str, float] | None:
+InstanceBoundary = tuple[Path, str, float, dict[str, Any]]
+
+
+def _read_instance_boundary(ctx: BuildContext) -> InstanceBoundary | None:
     """Read the immutable saved-site creation boundary, if one exists."""
     manifest_path = getattr(ctx, "manifest_path", None)
     if manifest_path is None:
@@ -391,6 +394,9 @@ def _read_instance_boundary(
         with sidecar.open(encoding="utf-8") as handle:
             record = json.load(handle)
     except FileNotFoundError:
+        manifest = Path(manifest_path)
+        if manifest.parent.name == "sites" and manifest.name == f"{ctx.code}.json":
+            raise ValueError(f"missing site instance sidecar {sidecar}")
         return None
     except OSError as exc:
         raise ValueError(
@@ -403,7 +409,7 @@ def _read_instance_boundary(
     if not isinstance(record, dict):
         raise ValueError(
             f"site instance sidecar {sidecar} must contain a JSON object")
-    if not isinstance(record.get("instance_id"), str):
+    if not isinstance(record.get("instance_id"), str) or not record["instance_id"].strip():
         raise ValueError(
             f"site instance sidecar {sidecar} is missing a string instance_id")
     created_utc = record.get("created_utc")
@@ -422,17 +428,120 @@ def _read_instance_boundary(
         raise ValueError(
             f"site instance sidecar {sidecar} has unparseable "
             f"created_utc {created_utc!r}: {exc}") from exc
-    return sidecar, created_utc, created_epoch
+    return sidecar, created_utc, created_epoch, record
+
+
+def _normalized_identity(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _valid_serial(value: Any) -> bool:
+    serial = _normalized_identity(value)
+    return bool(serial and serial.strip("0"))
+
+
+def _pinned_devices(ctx: BuildContext, record: dict[str, Any]
+                    ) -> dict[str, list[dict[str, Any]]]:
+    pins: dict[str, list[dict[str, Any]]] = {}
+    precise = record.get("instance_devices")
+    if precise is not None:
+        if not isinstance(precise, dict):
+            raise ValueError("invalid instance_devices in site instance sidecar")
+        for appliance, pin in precise.items():
+            if not isinstance(pin, dict):
+                raise ValueError(f"invalid pinned device for {appliance}")
+            pins.setdefault(str(appliance).lower(), []).append(pin)
+    deployed = record.get("deployed_devices")
+    if deployed is not None:
+        if not isinstance(deployed, list):
+            raise ValueError("invalid deployed_devices in site instance sidecar")
+        for device in deployed:
+            if not isinstance(device, (list, tuple)) or len(device) < 3:
+                raise ValueError("invalid deployed device in site instance sidecar")
+            ne_pk, serial, hostname = device[:3]
+            pins.setdefault("", [])
+            for appliance in ctx.appliances:
+                if _normalized_identity(hostname) == _normalized_identity(
+                        ctx.hostnames[appliance]):
+                    pin = {"serial": serial}
+                    if _normalized_identity(ne_pk):
+                        pin["nePk"] = ne_pk
+                    pins.setdefault(appliance, []).append(pin)
+    return pins
+
+
+def _has_prior_success(ctx: BuildContext, instance_id: str) -> bool:
+    builds = Path(ctx.manifest_path).parent.parent / "builds"
+    for path in builds.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (isinstance(record, dict) and record.get("code") == ctx.code
+                and record.get("site_instance_id") == instance_id
+                and record.get("status") == "ok"):
+            return True
+    return False
+
+
+def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
+                          rows: dict[str, dict[str, Any]]) -> None:
+    if boundary is None:
+        return
+    path, _created, _epoch, original = boundary
+    current_boundary = _read_instance_boundary(ctx)
+    if current_boundary is None or current_boundary[3]["instance_id"] != original["instance_id"]:
+        raise ValueError(f"site instance sidecar {path} changed during registration")
+    record = current_boundary[3]
+    existing = record.get("instance_devices", {})
+    if not isinstance(existing, dict):
+        raise ValueError(f"site instance sidecar {path} has invalid instance_devices")
+    devices = dict(existing)
+    for appliance, row in rows.items():
+        _check_row_instance_ownership(
+            ctx, appliance, ctx.expected_tags[appliance], row,
+            current_boundary, freshly_registered=True)
+        serial = _row_serial(row)
+        if not _valid_serial(serial):
+            raise ValueError(f"cannot pin missing or zero serial for {appliance} in {path}")
+        pin = devices.get(appliance, {})
+        if not isinstance(pin, dict):
+            raise ValueError(f"invalid pinned device for {appliance} in {path}")
+        values = {"serial": serial}
+        values.update({key: row[key] for key in ("nePk", "portalObjectId")
+                       if row.get(key) is not None and str(row[key]).strip()})
+        merged = dict(pin)
+        for key, value in values.items():
+            if (key in merged and _normalized_identity(merged[key])
+                    and _normalized_identity(merged[key]) != _normalized_identity(value)):
+                raise ValueError(f"conflicting pinned {key} for {appliance} in {path}")
+            if not _normalized_identity(merged.get(key)):
+                merged[key] = value
+        devices[appliance] = merged
+    if devices == existing:
+        return
+    record["instance_devices"] = devices
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(record, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _check_row_instance_ownership(
         ctx: BuildContext, appliance: Appliance, tag: str,
         row: dict[str, Any],
-        boundary: tuple[Path, str, float] | None) -> None:
+        boundary: InstanceBoundary | None, *, freshly_registered: bool = False) -> None:
     """Refuse adopting a tag-matched row not proven to belong to this site."""
     if boundary is None:
         return
-    _sidecar, created_utc, created_epoch = boundary
+    _sidecar, created_utc, created_epoch, record = boundary
     row_epoch: float | None = None
     raw_timestamp: Any = None
     for candidate in (row.get("discoveredTime"), row.get("approvedTime")):
@@ -462,9 +571,6 @@ def _check_row_instance_ownership(
     elif raw_timestamp is not None:
         row_timestamp = f"unparseable ({raw_timestamp!r})"
 
-    if row_epoch is not None and row_epoch >= int(created_epoch):
-        return
-
     identifiers = []
     if row.get("id") is not None:
         identifiers.append(f"id {row['id']}")
@@ -473,12 +579,25 @@ def _check_row_instance_ownership(
         identifiers.append(f"serial {serial}")
     identity = f" ({', '.join(identifiers)})" if identifiers else ""
     appliance_name = ctx.hostnames.get(appliance, appliance)
-    raise ValueError(
-        f"Ownership refusal for appliance {appliance_name} expected tag "
+    prefix = (f"Ownership refusal for appliance {appliance_name} expected tag "
         f"{tag}{identity}: row timestamp {row_timestamp}; site instance "
-        f"created_utc {created_utc}. This pre-existing appliance row "
-        f"predates or lacks ownership for the current site instance; "
-        f"refusing adoption.")
+        f"created_utc {created_utc}. This pre-existing appliance row ")
+    if row_epoch is None or row_epoch < int(created_epoch):
+        raise ValueError(prefix + "predates or lacks ownership for the current site instance; refusing adoption.")
+
+    pins = _pinned_devices(ctx, record)
+    if pins:
+        serial = _normalized_identity(_row_serial(row))
+        if (not _valid_serial(serial)
+                or not any(
+                    serial == _normalized_identity(pin.get("serial"))
+                    and all(key not in row or key not in pin
+                            or _normalized_identity(row[key]) == _normalized_identity(pin[key])
+                            for key in ("nePk", "portalObjectId"))
+                    for pin in pins.get(appliance, []))):
+            raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
+    elif not freshly_registered and not _has_prior_success(ctx, record["instance_id"]):
+        raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
 
 
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
@@ -548,7 +667,8 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
                              ctx: BuildContext, appliance: Appliance,
                              tag: str, rows: list[dict[str, Any]],
                              cache: dict[str, Any],
-                             boundary: tuple[Path, str, float] | None
+                             boundary: InstanceBoundary | None, *,
+                             freshly_registered: bool = False
                              ) -> tuple[dict[str, Any] | None, str]:
     """Accept a zero-serial row carrying OUR tag ONLY on tree corroboration.
 
@@ -568,7 +688,8 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     row = _zero_serial_row(rows, tag)
     if row is None:
         return None, ""
-    _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
+    _check_row_instance_ownership(ctx, appliance, tag, row, boundary,
+                                  freshly_registered=freshly_registered)
     if "tree" not in cache:
         cache["tree"] = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
@@ -1591,11 +1712,14 @@ def _execute(ctx: BuildContext, io: StageIO,
     stale_tags = {tags[appliance] for appliance in ctx.appliances
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
     if stale_tags:
+        stale_rows = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):
             tag = _row_site(row)
             if tag not in stale_tags:
                 continue
+            appliance = next(app for app in ctx.appliances if tags[app] == tag)
+            _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
             discovered_at = row.get("discoveredTime") or 0
             try:
                 discovered_at = float(discovered_at)
@@ -1606,6 +1730,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             row_id = row.get("id")
             if row_id is None:
                 continue
+            stale_rows.append((tag, row_id, row))
+        for tag, row_id, row in stale_rows:
             io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
                     params={"id": row_id})
             retired_rows[tag] = {"id": row_id, "serial": _row_serial(row)}
@@ -1626,6 +1752,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
     entries: dict[str, dict[str, Any]] = {}
+    identity_rows: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     tree_cache: dict[str, Any] = {}
     for appliance in ctx.appliances:
@@ -1634,6 +1761,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         if row is not None:
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary)
+            identity_rows[appliance] = row
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1654,6 +1782,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         if row is not None:
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary)
+            identity_rows[appliance] = row
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1675,6 +1804,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             io, ctx, appliance, tag, rows + approved_rows, tree_cache,
             boundary)
         if row is not None:
+            identity_rows[appliance] = row
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1817,7 +1947,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                 source = "approved"
             if row is not None:
                 _check_row_instance_ownership(
-                    ctx, appliance, tag, row, boundary)
+                    ctx, appliance, tag, row, boundary,
+                    freshly_registered=True)
             if row is None:
                 # a tag-carrying row whose portal serial never populated:
                 # accept ONLY when the appliance tree independently proves
@@ -1825,9 +1956,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # fresh EVERY iteration — never a stale tree read.
                 row, source = _corroborate_zero_serial(
                     io, ctx, appliance, tag, last_rows + last_approved,
-                    tree_probe, boundary)
+                    tree_probe, boundary, freshly_registered=True)
             if row is None:
                 continue
+            identity_rows[appliance] = row
             matched_on[appliance] = attempts
             matched_list[appliance] = source
             still_pending.remove(appliance)
@@ -1897,6 +2029,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                                    gate.get("appliances") or [])
     if cluster_profile is not None:
         detail["cluster_profile"] = cluster_profile
+    _pin_instance_devices(ctx, boundary, identity_rows)
     return detail
 
 
