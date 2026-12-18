@@ -1617,6 +1617,57 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     assert "mac_assignment_recovery" not in sidecar
 
 
+def test_fresh_context_adopts_replacement_seen_with_old_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    clock = [1797552664.5]
+    monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    replacement = registration._owned_row(101, "SPR1-EC01", 1797552664)
+    second = registration._owned_row(102, "SPR1-EC02", 1797552664)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"instance_devices": {
+            "ec02": {"serial": second["applianceInfo"]["serial"]}}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old]))
+
+    assert result.ok, result.summary
+    assert json.loads(path.read_text())["mac_assignment_recovery_confirmed_at"] == {
+        "SPR1-EC01": 1797552664.5}
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    clock[0] = 1797552665.8
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old, replacement]), registration.ok(None),
+        registration.ok([replacement, second]), registration.ok([]))
+    ssh, register_console = registration.install_seams(monkeypatch)
+
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+    assert not ssh.calls and not register_console.opens
+    assert all(entry["already_registered"] for entry in
+               registration.execute_detail(tmp_path)["appliances"])
+    sidecar = json.loads(path.read_text())
+    assert sidecar["instance_devices"]["ec01"]["serial"] == \
+        replacement["applianceInfo"]["serial"]
+    assert "mac_assignment_recovery" not in sidecar
+    assert "mac_assignment_recovery_confirmed_at" not in sidecar
+
+
 @pytest.mark.parametrize("rerun_mac", [False, True])
 def test_partial_assignment_journal_survives_fresh_context(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -479,6 +479,20 @@ def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, Any]]]
     return journal
 
 
+def _recovery_confirmed_at(record: dict[str, Any]) -> dict[str, float]:
+    boundaries = record.get("mac_assignment_recovery_confirmed_at", {})
+    if not isinstance(boundaries, dict):
+        raise ValueError("invalid mac_assignment_recovery_confirmed_at in site instance sidecar")
+    for tag, timestamp in boundaries.items():
+        if (not isinstance(tag, str) or not tag.strip()
+                or tag != _normalized_tag(tag)
+                or isinstance(timestamp, bool)
+                or not isinstance(timestamp, (int, float))
+                or not math.isfinite(timestamp) or timestamp <= 0):
+            raise ValueError("invalid mac_assignment_recovery_confirmed_at entry in site instance sidecar")
+    return boundaries
+
+
 def _write_instance_record(ctx: BuildContext, path: Path,
                            record: dict[str, Any]) -> None:
     snap = getattr(ctx, "writeback_snapshot", None)
@@ -538,6 +552,7 @@ def load_mac_assignment_evidence(
     if current is None:
         return set()
     journal = _recovery_journal(current[3])
+    _recovery_confirmed_at(current[3])
     confirmed_tags: set[str] = set()
     for tag, identities in journal.items():
         for identity in identities:
@@ -560,6 +575,7 @@ def persist_mac_assignment_evidence(
         return
     path, _created, _epoch, record = current
     journal = _recovery_journal(record)
+    _recovery_confirmed_at(record)
     merged = list(journal.get(tag, []))
     for identity in identities:
         if "mac_change_confirmed" in identity:
@@ -583,6 +599,7 @@ def confirm_mac_assignment_evidence(
         return
     path, _created, _epoch, record = current
     journal = _recovery_journal(record)
+    boundaries = _recovery_confirmed_at(record)
     matching = [key for key in journal
                 if _normalized_tag(key) == _normalized_tag(tag)]
     if not matching:
@@ -597,6 +614,11 @@ def confirm_mac_assignment_evidence(
                 identity["mac_change_confirmed"] = True
                 changed = True
     if changed:
+        confirmed_at = time.time()
+        if not math.isfinite(confirmed_at) or confirmed_at <= 0:
+            raise ValueError("invalid MAC assignment confirmation time")
+        boundaries[_normalized_tag(tag)] = confirmed_at
+        record["mac_assignment_recovery_confirmed_at"] = boundaries
         _write_instance_record(ctx, path, record)
     load_mac_assignment_evidence(ctx, boundary)
 
@@ -610,6 +632,7 @@ def clear_mac_assignment_evidence(
         return
     path, _created, _epoch, record = current
     journal = _recovery_journal(record)
+    boundaries = _recovery_confirmed_at(record)
     matching_keys = [key for key in journal
                      if _normalized_tag(key) == _normalized_tag(tag)]
     if not matching_keys:
@@ -625,6 +648,15 @@ def clear_mac_assignment_evidence(
         record["mac_assignment_recovery"] = journal
     else:
         record.pop("mac_assignment_recovery", None)
+    if not any(identity.get("mac_change_confirmed") is True
+               for key, identities in journal.items()
+               if _normalized_tag(key) == _normalized_tag(tag)
+               for identity in identities):
+        boundaries.pop(_normalized_tag(tag), None)
+    if boundaries:
+        record["mac_assignment_recovery_confirmed_at"] = boundaries
+    else:
+        record.pop("mac_assignment_recovery_confirmed_at", None)
     _write_instance_record(ctx, path, record)
 
 
@@ -1945,6 +1977,37 @@ def _execute(ctx: BuildContext, io: StageIO,
         _normalized_tag(tags[appliance]): appliance
         for appliance in ctx.appliances
     }
+
+    def _check_replacement_ambiguity(*groups: list[dict[str, Any]]) -> None:
+        for row_tag in journal_tags & stale_tags_norm:
+            appliance = appliance_by_tag_norm[row_tag]
+            captured = _captured_identities(ctx, tags[appliance])
+            if (not captured or (boundary is not None
+                    and _pinned_devices(ctx, boundary[3]).get(appliance))):
+                continue
+            candidates = [
+                [row for row in group if orch_group._tag_of(row) == row_tag
+                 and _valid_serial(_row_serial(row))
+                 and not any(_matches_captured_identity(row, identity)
+                             for identity in captured)]
+                for group in groups]
+            serials = {_normalized_identity(_row_serial(row))
+                       for group in candidates for row in group}
+            portal_ids = {_normalized_identity(row.get("portalObjectId"))
+                          for group in candidates for row in group
+                          if _normalized_identity(row.get("portalObjectId"))}
+            distinct_per_group = [
+                {(_normalized_identity(row.get("id")),
+                  _normalized_identity(_row_serial(row)),
+                  _normalized_identity(row.get("portalObjectId")))
+                 for row in group}
+                for group in candidates]
+            if (len(serials) > 1 or len(portal_ids) > 1
+                    or any(len(identities) > 1 for identities in distinct_per_group)):
+                raise ValueError(
+                    f"Ownership refusal for appliance {appliance} tag {row_tag}: "
+                    "ambiguous same-tag replacement candidates; refusing adoption.")
+
     if stale_tags_norm:
         for row_tag in stale_tags_norm:
             appliance = appliance_by_tag_norm[row_tag]
@@ -1960,8 +2023,11 @@ def _execute(ctx: BuildContext, io: StageIO,
                     f"({len(distinct)} distinct; IDs and serials redacted); "
                     "refusing stale cleanup.")
         stale_rows = []
-        for row in orch_group._discovered_rows(
-                io.call(STAGE, "orch", "GET", "/appliance/discovered")):
+        initial_rows = orch_group._discovered_rows(
+            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        _check_replacement_ambiguity(initial_rows)
+        journal = _recovery_journal(boundary[3]) if boundary is not None else {}
+        for row in initial_rows:
             row_tag = orch_group._tag_of(row)
             if row_tag not in stale_tags_norm:
                 continue
@@ -1974,12 +2040,27 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = 0.0
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
+            captured = _captured_identities(ctx, tag)
+            matches_captured = any(_matches_captured_identity(row, identity)
+                                   for identity in captured)
             if (row_tag in journal_tags and boundary is not None
                     and _pinned_devices(ctx, boundary[3]).get(appliance)
-                    and not any(_matches_captured_identity(row, captured)
-                                for captured in _captured_identities(ctx, tag))):
+                    and not matches_captured):
                 _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
                 continue  # replacement was pinned before an interrupted journal clear
+            if captured and not matches_captured:
+                if any(_matches_captured_identity(row, identity)
+                       for key, identities in journal.items()
+                       if _normalized_tag(key) == row_tag
+                       for identity in identities
+                       if identity.get("mac_change_confirmed") is not True):
+                    raise ValueError(
+                        f"Ownership refusal for appliance {appliance} tag {tag}: "
+                        f"pre-existing appliance row has unconfirmed mac_assign "
+                        f"pre-assignment identity evidence; site instance created_utc "
+                        f"{boundary[1] if boundary else 'unknown'}; "
+                        "refusing stale cleanup.")
+                continue
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary,
                 current_build_stale_cleanup=True)
@@ -2007,6 +2088,34 @@ def _execute(ctx: BuildContext, io: StageIO,
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    _check_replacement_ambiguity(rows, approved_rows)
+
+    def _check_precheck_ownership(appliance: Appliance, tag: str,
+                                  row: dict[str, Any]) -> None:
+        normalized_tag = _normalized_tag(tag)
+        captured = _captured_identities(ctx, tag)
+        record = boundary[3] if boundary is not None else {}
+        confirmation = _recovery_confirmed_at(record).get(normalized_tag)
+        replacement = (normalized_tag in journal_tags and captured
+                       and not _pinned_devices(ctx, record).get(appliance)
+                       and not any(_matches_captured_identity(row, identity)
+                                   for identity in captured))
+        if replacement and any(
+                _matches_captured_identity(row, identity)
+                for key, identities in _recovery_journal(record).items()
+                if _normalized_tag(key) == normalized_tag
+                for identity in identities
+                if identity.get("mac_change_confirmed") is not True):
+            raise ValueError(
+                f"Ownership refusal for appliance {appliance} tag {tag}: "
+                "unconfirmed mac_assign pre-assignment identity evidence; "
+                "refusing adoption.")
+        if replacement and confirmation is not None:
+            _check_row_instance_ownership(
+                ctx, appliance, tag, row, boundary, freshly_registered=True,
+                fresh_registration_started=confirmation)
+        else:
+            _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
 
     def _pin_replacement(appliance: Appliance, row: dict[str, Any],
                          observed: list[dict[str, Any]]) -> None:
@@ -2030,8 +2139,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         tag = tags[appliance]
         row = match_discovered_row(rows, tag)
         if row is not None:
-            _check_row_instance_ownership(
-                ctx, appliance, tag, row, boundary)
+            _check_precheck_ownership(appliance, tag, row)
             identity_rows[appliance] = row
             _pin_replacement(appliance, row, rows + approved_rows)
             entries[appliance] = {
@@ -2052,8 +2160,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             continue
         row = match_discovered_row(approved_rows, tag)
         if row is not None:
-            _check_row_instance_ownership(
-                ctx, appliance, tag, row, boundary)
+            _check_precheck_ownership(appliance, tag, row)
             identity_rows[appliance] = row
             _pin_replacement(appliance, row, rows + approved_rows)
             entries[appliance] = {
