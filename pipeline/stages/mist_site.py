@@ -797,6 +797,36 @@ def _persist_device_ids(ctx: BuildContext,
     return detail
 
 
+def _persist_site_identity(ctx: BuildContext, io: StageIO,
+                           site: dict[str, Any]) -> None:
+    """Atomically persist the site identity once Mist readback is verified."""
+    code = str((ctx.manifest.get("site") or {}).get("code") or "").strip()
+    name = site.get("name")
+    site_id = site.get("site_id")
+    if not code or not isinstance(name, str) or not name.strip():
+        raise ValueError("verified Mist site identity is missing its code or name")
+    if not isinstance(site_id, str) or not site_id.strip():
+        raise ValueError("verified Mist site identity is missing its site_id")
+
+    path = io.out_dir / "mist-site-identity.json"
+    payload = {
+        "schema_version": 1,
+        "code": code,
+        "name": name,
+        "site_id": site_id,
+    }
+    fd, tmp = tempfile.mkstemp(dir=str(io.out_dir),
+                               prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 7); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -928,6 +958,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         f"compared {len(_SITE_READBACK_KEYS) + 2} requested field(s) — "
         f"all match"
     )
+    _persist_site_identity(ctx, io, site_detail)
 
     # ---- current Mist state: the evidence gate for both writes --------
     ne_pk_list = [ne_pks[app] for app in ctx.appliances]

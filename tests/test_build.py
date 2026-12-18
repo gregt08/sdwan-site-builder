@@ -861,6 +861,91 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
     assert response.status_code == 409 and "Mist" in response.json()["detail"]
 
 
+def test_stale_code_retry_accepts_durable_mist_identity(
+        client: TestClient, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed execute's verified identity admits a retry against refreshed
+    inventory, without accepting an unverified site-code collision."""
+    from app import instances, main
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+
+    directory = tmp_path / "builds" / "SPR1-20261218T000000Z"
+    directory.mkdir(parents=True)
+    (directory / "mist-site-identity.json").write_text(json.dumps({
+        "schema_version": 1, "code": "SPR1",
+        "name": "Riverbend", "site_id": "verified-site",
+    }))
+    (tmp_path / "builds" / "failed-build.json").write_text(json.dumps({
+        "build_id": "failed-build", "code": "SPR1",
+        "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory),
+    }))
+
+    calls = {"mist": 0, "lans": 0}
+    def mist():
+        calls["mist"] += 1
+        return [{"id": "verified-site", "name": "Riverbend", "code": "SPR1"}]
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE"}]
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "192.168.40.2", "mask": 24}]}]}
+
+    def lans():
+        calls["lans"] += 1
+        return read
+
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(
+        fetchers={"mist": mist, "lans": lans,
+                  "orchestrator": lambda: {},
+                  "unifi": lambda: [{"ip_subnet": "10.1.0.1/24"}]},
+        clock=lambda: 100.0))
+    loaded = install_stages(monkeypatch)
+
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 200, response.text
+    final = wait_build(client, response.json()["build_id"])
+    assert final["status"] == "ok", final
+    assert loaded == ZTP_STAGES
+    assert calls == {"mist": 1, "lans": 1}
+
+
+@pytest.mark.parametrize("identity", [
+    {"schema_version": 2, "code": "SPR1", "name": "Riverbend",
+     "site_id": "site"},
+    {"schema_version": 1, "code": "SUN1", "name": "Riverbend",
+     "site_id": "site"},
+    {"schema_version": 1, "code": "SPR1", "name": " ",
+     "site_id": "site"},
+    {"schema_version": 1, "code": "SPR1", "name": "Riverbend",
+     "site_id": " "},
+])
+def test_malformed_or_unrelated_mist_identity_is_not_owned(
+        client: TestClient, tmp_path: Path,
+        identity: dict[str, Any]) -> None:
+    from app import instances
+
+    save(client, site(code="SPR1"))
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    directory = tmp_path / "builds" / "SPR1-20261218T000000Z"
+    directory.mkdir(parents=True)
+    (directory / "mist-site-identity.json").write_text(json.dumps(identity))
+    (tmp_path / "builds" / "failed-build.json").write_text(json.dumps({
+        "build_id": "failed-build", "code": "SPR1",
+        "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory),
+    }))
+
+    assert builds.instance_mist_site_ids("SPR1") == set()
+
+
 def test_execute_build_runs_pipeline_with_mocked_stages(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """{execute:true} + faked env + mocked stages -> dry_run False end to end.

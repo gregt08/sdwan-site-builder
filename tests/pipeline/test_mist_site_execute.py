@@ -387,6 +387,36 @@ def assert_no_jwt_leak(*texts: str) -> None:
 
 
 # ------------------------------------------------- review regression (gate)
+def test_verified_site_identity_survives_later_failure_and_rerun(
+        tmp_path: Path) -> None:
+    """The durable identity survives a later gate failure and skips create
+    on a re-run, while the completed execute artifact remains absent."""
+    ctx = make_ctx()
+    failed = FakeTransport().add(
+        *happy_outcomes(ctx)[:7],  # through successful site readback
+        http_error(500, b"inventory unavailable"),
+    )
+    result = mist_site.run(ctx, make_io(tmp_path, failed))
+
+    identity_path = tmp_path / "out" / "mist-site-identity.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    assert result.ok is False
+    assert identity == {
+        "schema_version": 1, "code": "SPR1",
+        "name": ctx.name, "site_id": SITE_ID,
+    }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    assert any(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in failed.seen)
+
+    rerun = FakeTransport().add(*rerun_outcomes(ctx))
+    rerun_result = mist_site.run(ctx, make_io(tmp_path, rerun))
+    assert rerun_result.ok is True, rerun_result.summary
+    assert not any(call["method"] == "POST" and call["url"] == SITES_URL
+                   for call in rerun.seen)
+    assert (tmp_path / "out" / "mist-site-execute.json").is_file()
+
+
 def test_execute_apply_failure_echoing_code_is_redacted(
         tmp_path: Path) -> None:
     """Review regression (PR #44 gate): a FAILED apply whose 4xx body
@@ -748,6 +778,7 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert len(fake.seen) == 7
     assert fake.outcomes == [ok(True)]
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
 
 
 def test_execute_existing_site_drift_is_converged_by_put(

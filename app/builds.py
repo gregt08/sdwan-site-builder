@@ -336,12 +336,29 @@ def instance_mist_site_ids(code: str) -> set[str]:
             directory = Path(record["out_dir"]).resolve()
             if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
                 continue
-            artifact = json.loads((directory / "mist-site-execute.json").read_text(encoding="utf-8"))
-            site = artifact.get("site")
-            if isinstance(site, dict) and isinstance(site.get("site_id"), str):
-                site_id = site["site_id"].strip()
-                if site_id:
-                    ids.add(site_id)
+            identity_path = directory / "mist-site-identity.json"
+            if identity_path.is_file() and identity_path.resolve().parent == directory:
+                try:
+                    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    identity = None
+                if (isinstance(identity, dict)
+                        and type(identity.get("schema_version")) is int
+                        and identity.get("schema_version") == 1
+                        and identity.get("code") == code
+                        and isinstance(identity.get("name"), str)
+                        and identity["name"].strip()
+                        and isinstance(identity.get("site_id"), str)
+                        and identity["site_id"].strip()):
+                    ids.add(identity["site_id"].strip())
+            execute_path = directory / "mist-site-execute.json"
+            if execute_path.is_file() and execute_path.resolve().parent == directory:
+                artifact = json.loads(execute_path.read_text(encoding="utf-8"))
+                site = artifact.get("site")
+                if isinstance(site, dict) and isinstance(site.get("site_id"), str):
+                    site_id = site["site_id"].strip()
+                    if site_id:
+                        ids.add(site_id)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return ids
