@@ -1629,6 +1629,47 @@ def test_recovery_journal_merges_and_preserves_nonempty_entries(tmp_path: Path) 
     assert fresh.mac_assigned_identities["SPR1-EC01"] == [first, second]
 
 
+def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_mac_assign_execute as assignment
+
+    assignment.patch_sleep(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    console = assignment.make_console({
+        node: assignment.fast_sessions(node) for node in assignment.NODE_PORTS})
+    assignment.install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, assignment.make_io(tmp_path, discovered=[row]))
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(session.sent == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+        for session in console.sessions)
+    assert all(not detail["writes"] and not detail["rebooted"]
+               and not detail["verified"]
+               for detail in assignment.mac_detail(tmp_path)["interface_macs"])
+    assert path.read_text() == original_sidecar
+    assert "mac_assignment_recovery" not in json.loads(path.read_text())
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ssh, register_console = install_seams(monkeypatch)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert not ssh.calls and not register_console.opens
+    assert path.read_text() == original_sidecar
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+
+
 def test_reboot_timeout_recovers_through_fresh_context_mac_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import test_mac_assign_execute as assignment

@@ -823,6 +823,58 @@ def test_cold_boot_prompt_after_poll_timeout_uses_one_session(
     assert session.closed
 
 
+@pytest.mark.parametrize("scenario", [
+    "already-assigned", "write", "callback-error", "invalid-pool", "read-error",
+])
+def test_console_flow_mutation_callback_boundary(
+        monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    node = "Spring-Taylor-ec01"
+    if scenario == "already-assigned":
+        script = fast_sessions(node)[0]
+    else:
+        script = set_sessions(node, before="unassigned", after="assigned")[0]
+    if scenario == "invalid-pool":
+        macs = macs_for(targets="unassigned")
+        macs["eth0"] = "Unassigned"
+        script[5] = show_interfaces(node, macs)
+    elif scenario == "read-error":
+        script[5] = TimeoutError("show failed")
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    seen: list[list[str]] = []
+    callback_error = RuntimeError("journal failed")
+
+    def before_mutation() -> None:
+        seen.append(list(console.sessions[0].sent))
+        if scenario == "callback-error":
+            raise callback_error
+
+    if scenario in {"callback-error", "invalid-pool", "read-error"}:
+        with pytest.raises(Exception) as exc:
+            mac_assign._console_flow(
+                make_ctx(), "ec01", "host", 51701, cold=True,
+                before_mac_mutation=before_mutation)
+        if scenario == "callback-error":
+            assert exc.value is callback_error
+    else:
+        detail = mac_assign._console_flow(
+            make_ctx(), "ec01", "host", 51701, cold=True,
+            before_mac_mutation=before_mutation)
+        assert bool(detail["writes"]) == (scenario == "write")
+
+    sent = console.sessions[0].sent
+    writes = [line for line in sent if line.startswith("interface ")]
+    if scenario in {"write", "callback-error"}:
+        assert len(seen) == 1
+        assert seen[0][-1] == "configure terminal"
+        assert not any(line.startswith("interface ") for line in seen[0])
+        assert bool(writes) == (scenario == "write")
+        if writes:
+            assert sent[len(seen[0])] == writes[0]
+    else:
+        assert seen == [] and writes == []
+
+
 def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

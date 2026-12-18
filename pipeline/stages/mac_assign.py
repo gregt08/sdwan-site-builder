@@ -758,7 +758,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        host: str, port: int, ledger: Any,
                        _adopt: Any, *, cold: bool = False,
                        targets: list[str] | None = None,
-                       listener_check: Callable[[], None] | None = None
+                       listener_check: Callable[[], None] | None = None,
+                       before_mac_mutation: Callable[[], None] | None = None
                        ) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
@@ -772,7 +773,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     try:
         detail = _console_flow(ctx, appliance, host, port, cold=cold,
                                targets=targets,
-                               listener_check=listener_check)
+                               listener_check=listener_check,
+                               before_mac_mutation=before_mac_mutation)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -789,7 +791,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 def _console_flow(ctx: BuildContext, appliance: Appliance,
                   host: str, port: int, *, cold: bool = False,
                   targets: list[str] | None = None,
-                  listener_check: Callable[[], None] | None = None
+                  listener_check: Callable[[], None] | None = None,
+                  before_mac_mutation: Callable[[], None] | None = None
                   ) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
@@ -801,6 +804,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                      else _targets(ctx, appliance)))
     phase = "set"
     session = None
+    callback_failed = False
     hosts = ecv_register.expected_prompt_hosts(ctx, appliance)
     try:
         if cold:
@@ -894,8 +898,14 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _pace()
         _send(session, "configure terminal", appliance, port, phase)
         _read(session, appliance, port, phase)          # -> (config)#
-        for write in detail["writes"]:
+        for index, write in enumerate(detail["writes"]):
             _pace()
+            if index == 0 and before_mac_mutation is not None:
+                try:
+                    before_mac_mutation()
+                except Exception:
+                    callback_failed = True
+                    raise
             _send(session, f"interface {write['ifname']} mac address "
                            f"{write['mac']}", appliance, port, phase)
             reply = _read(session, appliance, port, phase)
@@ -980,6 +990,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         })
         return detail
     except Exception as exc:
+        if callback_failed:
+            raise
         if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
             raise   # already phase-named (our own refusal / the wait)
         raise _phase_failure(exc, appliance, port, phase) from exc
@@ -1190,6 +1202,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             and row.get("id") is not None
             and ecv_register._row_serial(row)
         ]
+        def before_mac_mutation() -> None:
+            ecv_register.persist_mac_assignment_evidence(
+                ctx, tag, identities, recovery_boundary)
+
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
                                         ledger, _adopt)
@@ -1234,12 +1250,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     f"mac_assign set phase failed for {appliance}: {evidence}; "
                     "console port is unavailable, so the required bounded "
                     "factory console flow cannot run")
-            # The console may mutate MACs and reboot before verification fails.
-            ecv_register.persist_mac_assignment_evidence(
-                ctx, tag, identities, recovery_boundary)
             try:
                 detail = _assign_on_console(
-                    ctx, appliance, host, ports[appliance], ledger, _adopt)
+                    ctx, appliance, host, ports[appliance], ledger, _adopt,
+                    before_mac_mutation=before_mac_mutation)
             except Exception as exc:
                 text = _error_chain_text(exc)
                 if ("login incorrect" in text or "credential" in text
@@ -1259,12 +1273,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 _verify_cold_listener(ledger, _adopt, appliance, cold_host,
                                       cold_port, cold_name, cold_uuid)
 
-            ecv_register.persist_mac_assignment_evidence(
-                ctx, tag, identities, recovery_boundary)
             detail = _assign_on_console(
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
-                listener_check=listener_check)
+                listener_check=listener_check,
+                before_mac_mutation=before_mac_mutation)
         if detail.get("rebooted") and detail.get("verified"):
             ctx.mac_assigned_tags.add(tag)
             ecv_register.persist_mac_assignment_evidence(
