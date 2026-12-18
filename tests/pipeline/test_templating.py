@@ -509,7 +509,9 @@ def test_traditional_ha_variant(tmp_path: Path) -> None:
 
     other = orch_deploy.build_deployment(ctx, "ec02")
     assert other is not None
-    assert other["modeIfs"][1]["applianceIPs"][0]["ip"] == "192.168.92.31"
+    assert [(a["vlan"], a["label"], a["ip"])
+            for a in other["modeIfs"][1]["applianceIPs"]] == [
+        (93, "19", "192.168.93.31"), (92, "18", "192.168.92.31")]
     assert other["dhcpFailover"]["lan0"]["role"] == "secondary"
 
     rows = orch_deploy.build_vrrp(ctx, "ec01", payload)

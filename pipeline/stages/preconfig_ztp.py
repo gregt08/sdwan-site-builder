@@ -354,8 +354,8 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     NAMES in the ``orch_deploy._vrrp_interface`` convention:
 
     - ``lan0.<lan_vlan>`` — Trusted, LAN segment, this appliance's LAN IP;
-    - ``wan0.<vlan>`` — Untrusted, primary WAN segment (both peers share it,
-      the label NAME differs per appliance — the 18/19 rule);
+    - ``wan0.<vlan>`` — Untrusted, primary WAN segment (shared by both
+      peers in edge_ha, where labels differ — the 18/19 rule);
     - ``traditional_ha``: one extra ``wan0.<vlan>`` per additional WAN label;
     - ``edge_ha``: NO cross-connect entries — [live validator calibration
       2026-12-09, probe battery J1-J4] a YAML that stages haConfig AND
@@ -396,7 +396,9 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
     # `ipAddressMask:` / `nextHop:` KEYS present but EMPTY (omitting the
     # mode, or the keys, makes the edge-HA apply die with "Index 1 out of
     # bounds for length 1" — the HA engine indexes both).
-    primary = ctx.wan_links[0]
+    # Edge HA deliberately shares the primary segment despite differing labels.
+    primary = (ctx.wan_links[0] if ctx.is_edge_ha
+               else ctx.wan_link_for(labels[0] if labels else ""))
     interfaces.append(_wan_interface(
         name=f"wan0.{primary.vlan}",
         ip_address_mask="",
@@ -409,8 +411,8 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
 
     if ctx.is_traditional_ha:
         # Each box has its OWN WAN: one address per WAN label (PITT1 pattern).
-        for position, label in enumerate(labels[1:], start=1):
-            link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
+        for label in labels[1:]:
+            link = ctx.wan_link_for(label)
             # same rule as the primary WAN: the lane DHCPs, always
             interfaces.append(_wan_interface(
                 name=f"wan0.{link.vlan}",

@@ -1902,8 +1902,6 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     """Chunk-11 verify: the post-build read-only world (every check
     passes; the mist_stage outcomes above are the state verify re-reads
     — site assigned MACs, staged license rows, merged ids/overlays)."""
-    payloads = {app: orch_deploy.build_deployment(ctx, app)
-                for app in ctx.appliances}
     return [
         ok(approved_rows()),                                # approved
         ok(approved_rows()),   # GET /appliance tree join (verify join)
@@ -1998,7 +1996,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "15 check(s): 14 pass, 0 fail, 1 skipped" \
+    assert "16 check(s): 14 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []

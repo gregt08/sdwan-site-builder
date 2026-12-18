@@ -35,9 +35,7 @@ every live route below is in the §2b probe log, all GETs):
   lane**: ``lab-identity`` (file inspection) is recorded ``skipped``
   with its runbook reason, not silently dropped.
 
-Dry-run parity: ``verify-checklist.json`` and the summary stay
-byte-identical to the pre-execute era — every live addition lives ONLY
-in the execute block (plus ``verify-execute.json``).
+Dry run includes the same checklist entry without making any reads.
 
 Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 ``execution_order`` Phase 7 (VERIFY) + the Mist readback gate in
@@ -46,6 +44,7 @@ Provenance: gate items 1-10 of ``spr1/plan.json::gate_item_7_cloud_side`` +
 from __future__ import annotations
 
 import base64
+import ipaddress
 import time
 from typing import Any, Mapping
 
@@ -130,6 +129,13 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "how": "GET /group/new siblings + GET /regions/appliances",
             "expected": f"group '{ctx.title}' (parent 6), region "
                         f"{ctx.manifest.get('region')}",
+        },
+        {
+            "id": "orch-wan-leases",
+            "area": "orchestrator",
+            "check": "every DHCP WAN interface holds a lease (no 0.0.0.0) on every appliance",
+            "how": "per-appliance GET /appliance/rest?nePk=<nePk>&url=deployment",
+            "expected": "rendered DHCP WAN subinterfaces all hold a non-0.0.0.0 IPv4 address",
         },
         {
             "id": "orch-tunnels",
@@ -1135,6 +1141,87 @@ def _execute(ctx: BuildContext, io: StageIO,
         except Exception as exc:  # noqa: BLE001 - readback shapes vary
             record("mist-switch-trunk", "fail",
                    f"readback failed: {type(exc).__name__}")
+
+    # ---- WAN DHCP leases (expectations come from the selected renderer) --
+    if ctx.lane == "preconfig_ztp":
+        from . import preconfig_ztp
+
+        expected_wans = {
+            app: [row for row in preconfig_ztp.interface_plan(ctx, app)
+                  if row.get("type") == "wan"
+                  and row.get("addressing_mode") == "dhcpv4"
+                  and row.get("dhcp") is True]
+            for app in ctx.appliances
+        }
+    else:
+        from . import orch_deploy
+
+        label_names = {str(label_id): name
+                       for name, label_id in ctx.label_ids.items()}
+        expected_wans = {}
+        for app in ctx.appliances:
+            deployment = orch_deploy.build_deployment(ctx, app)
+            if deployment is None:
+                raise ValueError(f"no deployment rendered for {app}")
+            expected_wans[app] = [
+                {"name": f"wan0.{row['vlan']}",
+                 "label": label_names.get(str(row.get("label")), row.get("label"))}
+                for modeif in deployment["modeIfs"]
+                for row in modeif["applianceIPs"]
+                if row.get("dhcp") is True
+                and row.get("intf_mode") == "dhcpv4"
+            ]
+    if not any(expected_wans.values()):
+        record("orch-wan-leases", "skipped", None,
+               reason=f"{ctx.lane} renderer has no DHCP-expected WAN subinterfaces")
+    else:
+        observed_wans = []
+        leases_ok = True
+        for app in ctx.appliances:
+            if not expected_wans[app]:
+                continue
+            payload = _call(io, aggregate, "GET", "/appliance/rest",
+                            params={"nePk": ne_pks[app], "url": "deployment"})
+            modeifs = payload.get("modeIfs") if isinstance(payload, dict) else None
+            readable = isinstance(modeifs, list)
+            rows = []
+            if readable:
+                for modeif in modeifs:
+                    if not isinstance(modeif, dict) or not isinstance(
+                            modeif.get("applianceIPs"), list):
+                        readable = False
+                        break
+                    if not all(isinstance(row, dict)
+                               for row in modeif["applianceIPs"]):
+                        readable = False
+                        break
+                    rows.extend(modeif["applianceIPs"])
+            for expected in expected_wans[app]:
+                vlan = expected["name"].rsplit(".", 1)[-1]
+                matches = [row for row in rows
+                           if row.get("wanSide") is True
+                           and str(row.get("vlan")) == vlan
+                           and row.get("dhcp") is True
+                           and row.get("intf_mode") == "dhcpv4"]
+                ips = [row.get("ip") for row in matches]
+                valid = readable and bool(ips)
+                for ip in ips:
+                    try:
+                        valid = (valid and isinstance(ip, str)
+                                 and not ipaddress.IPv4Address(ip).is_unspecified)
+                    except ipaddress.AddressValueError:
+                        valid = False
+                leases_ok = leases_ok and valid
+                observed_wans.append({
+                    "nePk": ne_pks[app], "interface": expected["name"],
+                    "label": expected["label"],
+                    "ip": ips[0] if len(ips) == 1 else (
+                        ips if ips else "<missing>" if readable else "<unreadable>"),
+                    "valid": valid,
+                    "readback_readable": readable,
+                })
+        record("orch-wan-leases", "pass" if leases_ok else "fail",
+               observed_wans)
 
     # ---- lab identity: file inspection, not a GET ----------------------
     if "lab-identity" in items:
