@@ -503,6 +503,21 @@ def _unverified_mac_assignments(record: dict[str, Any]) -> dict[str, str]:
     return markers
 
 
+def _pending_mac_assignments(record: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    pending = record.get("mac_assignment_pending", {})
+    if not isinstance(pending, dict):
+        raise ValueError("invalid mac_assignment_pending in site instance sidecar")
+    for tag, identities in pending.items():
+        if (not isinstance(tag, str) or not tag or tag != _normalized_tag(tag)
+                or not isinstance(identities, list)):
+            raise ValueError("invalid mac_assignment_pending entry in site instance sidecar")
+        if identities:
+            _recovery_journal({"mac_assignment_recovery": {tag: identities}})
+            if any("mac_change_confirmed" in identity for identity in identities):
+                raise ValueError("invalid mac_assignment_pending identity in site instance sidecar")
+    return pending
+
+
 def _write_instance_record(ctx: BuildContext, path: Path,
                            record: dict[str, Any]) -> None:
     snap = getattr(ctx, "writeback_snapshot", None)
@@ -564,6 +579,7 @@ def load_mac_assignment_evidence(
     journal = _recovery_journal(current[3])
     _recovery_confirmed_at(current[3])
     ctx.mac_assignment_unverified_tags.update(_unverified_mac_assignments(current[3]))
+    ctx.mac_assignment_pending = _pending_mac_assignments(current[3])
     confirmed_tags: set[str] = set()
     for tag, identities in journal.items():
         for identity in identities:
@@ -576,6 +592,101 @@ def load_mac_assignment_evidence(
                 ctx.mac_assigned_tags.add(tag)
                 confirmed_tags.add(_normalized_tag(tag))
     return confirmed_tags
+
+
+def start_mac_assignment(ctx: BuildContext, tag: str,
+                         identities: list[dict[str, Any]],
+                         boundary: InstanceBoundary | None = None) -> None:
+    normalized = _normalized_tag(tag)
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is None:
+        ctx.mac_assignment_pending.setdefault(normalized, [dict(i) for i in identities])
+        if not identities:
+            mark_mac_assignment_unverified(ctx, tag, boundary, confirmed=False)
+        return
+    path, _created, _epoch, record = current
+    pending = _pending_mac_assignments(record)
+    if normalized in pending:
+        ctx.mac_assignment_pending = pending
+        return
+    journal = _recovery_journal(record)
+    _recovery_confirmed_at(record)
+    if identities:
+        merged = list(journal.get(tag, []))
+        for identity in identities:
+            if "mac_change_confirmed" in identity:
+                raise ValueError("confirmation is not permitted in pre-write evidence")
+            if not any({key: value for key, value in entry.items()
+                        if key != "mac_change_confirmed"} == identity for entry in merged):
+                merged.append(dict(identity))
+        journal[tag] = merged
+        record["mac_assignment_recovery"] = journal
+        _recovery_journal(record)
+    else:
+        markers = _unverified_mac_assignments(record)
+        if markers.get(normalized) != "confirmed":
+            markers[normalized] = "pending"
+        record["mac_assignment_unverified"] = markers
+    pending[normalized] = [dict(identity) for identity in identities]
+    record["mac_assignment_pending"] = pending
+    _pending_mac_assignments(record)
+    _write_instance_record(ctx, path, record)
+    ctx.mac_assignment_pending = pending
+    if not identities:
+        ctx.mac_assignment_unverified_tags[normalized] = markers[normalized]
+
+
+def finish_mac_assignment(ctx: BuildContext, tag: str,
+                          boundary: InstanceBoundary | None = None) -> None:
+    normalized = _normalized_tag(tag)
+    current = _current_recovery_boundary(ctx, boundary)
+    pending = (_pending_mac_assignments(current[3]) if current is not None
+               else ctx.mac_assignment_pending)
+    if normalized not in pending:
+        raise ValueError(f"missing pending MAC assignment for tag {normalized}")
+    identities = pending[normalized]
+    if current is not None:
+        path, _created, _epoch, record = current
+        journal = _recovery_journal(record)
+        boundaries = _recovery_confirmed_at(record)
+        if identities:
+            for identity in identities:
+                matches = [entry for key, entries in journal.items()
+                           if _normalized_tag(key) == normalized
+                           for entry in entries
+                           if {k: v for k, v in entry.items()
+                               if k != "mac_change_confirmed"} == identity]
+                if not matches:
+                    raise ValueError(f"missing pending MAC assignment evidence for tag {normalized}")
+                for entry in matches:
+                    entry["mac_change_confirmed"] = True
+            confirmed_at = time.time()
+            if not math.isfinite(confirmed_at) or confirmed_at <= 0:
+                raise ValueError("invalid MAC assignment confirmation time")
+            boundaries[normalized] = confirmed_at
+            record["mac_assignment_recovery_confirmed_at"] = boundaries
+        else:
+            markers = _unverified_mac_assignments(record)
+            markers[normalized] = "confirmed"
+            record["mac_assignment_unverified"] = markers
+        del pending[normalized]
+        if pending:
+            record["mac_assignment_pending"] = pending
+        else:
+            record.pop("mac_assignment_pending", None)
+        _write_instance_record(ctx, path, record)
+        ctx.mac_assignment_pending = pending
+        load_mac_assignment_evidence(ctx, boundary)
+    else:
+        del pending[normalized]
+        if identities:
+            ctx.mac_assigned_tags.add(tag)
+            existing = ctx.mac_assigned_identities.setdefault(tag, [])
+            for identity in identities:
+                if identity not in existing:
+                    existing.append(dict(identity))
+        else:
+            ctx.mac_assignment_unverified_tags[normalized] = "confirmed"
 
 
 def mark_mac_assignment_unverified(
@@ -2200,6 +2311,12 @@ def _execute(ctx: BuildContext, io: StageIO,
     """
     boundary = _read_instance_boundary(ctx)
     journal_tags = load_mac_assignment_evidence(ctx, boundary)
+    pending_tags = {_normalized_tag(ctx.expected_tags[appliance])
+                    for appliance in ctx.appliances} & ctx.mac_assignment_pending.keys()
+    if pending_tags:
+        raise ValueError(
+            "Ownership refusal: unconfirmed MAC mutation attempt pending save, reboot and "
+            f"verification for {', '.join(sorted(pending_tags))}; rows left untouched.")
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
