@@ -792,14 +792,33 @@ def _execute(ctx: BuildContext, io: StageIO,
         # live cluster and the check false-positives.
         pair = _cluster_pair_in_list(payload, ne_pks)
         members = pair is not None
+        in_sync = (members and isinstance(pair[1], dict)
+                   and pair[1].get("inSync") is True)
+        if ctx.is_traditional_ha and members:
+            observed_in_sync = (pair[1].get("inSync", "<missing>")
+                                if isinstance(pair[1], dict)
+                                else "<unavailable>")
+            cluster_status = "pass" if in_sync else "fail"
+            cluster_observed = (
+                f"cluster '{pair[0]}' carries both pair nePks in "
+                f"GET /cluster?cached="
+                f"{'true' if cached_fallback else 'false'}"
+                if in_sync else
+                f"cluster '{pair[0]}' carries both pair nePks "
+                f"{', '.join(site_pks)} but inSync={observed_in_sync!r} in "
+                f"GET /cluster?cached="
+                f"{'true' if cached_fallback else 'false'}")
+        else:
+            cluster_status = "pass" if members else "fail"
+            cluster_observed = (
+                f"cluster '{pair[0]}' carries both pair nePks in "
+                f"GET /cluster?cached={'true' if cached_fallback else 'false'}"
+                if members else
+                "no cluster in GET /cluster?cached="
+                f"{'true (cached fallback)' if cached_fallback else 'false'} "
+                "carries BOTH pair nePks")
         record(
-            "orch-cluster", "pass" if members else "fail",
-            (f"cluster '{pair[0]}' carries both pair nePks in "
-            f"GET /cluster?cached={'true' if cached_fallback else 'false'}"
-            if members else
-            "no cluster in GET /cluster?cached="
-            f"{'true (cached fallback)' if cached_fallback else 'false'} "
-            "carries BOTH pair nePks"),
+            "orch-cluster", cluster_status, cluster_observed,
             inSync=(pair[1].get("inSync")
                     if pair and isinstance(pair[1], dict) else None),
         )

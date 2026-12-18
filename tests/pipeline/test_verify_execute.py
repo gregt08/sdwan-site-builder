@@ -766,6 +766,39 @@ def test_execute_traditional_ha_reads_cluster_pair(
     assert any(call["url"] == CLUSTER_URL for call in fake.seen)
 
 
+@pytest.mark.parametrize(
+    ("cluster_detail", "observed_sync"),
+    [
+        ({"inSync": False}, "inSync=False"),
+        ({}, "inSync='<missing>'"),
+    ],
+)
+def test_execute_traditional_ha_cluster_requires_insync(
+        tmp_path: Path, cluster_detail: dict[str, Any],
+        observed_sync: str) -> None:
+    ctx = traditional_ctx()
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
+    FakeTransport.FALLBACKS["/networktemplates"] = [
+        {"id": "tmpl-1", "name": "SPR01-vEX-Baseline",
+         "port_usages": {"trunk": {"mode": "trunk",
+                                   "networks": ["LAB-CORE", "SPR01"],
+                                   "stp_edge": False}}},
+    ]
+    outcomes = verify_outcomes(ctx)
+    outcomes[4] = ok({ctx.code: {
+        "clusterName": ctx.code, **cluster_detail, "members": list(ctx.ne_pks)}})
+    fake = FakeTransport().add(*outcomes)
+    result = verify.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    cluster = next(check for check in verify_detail(tmp_path)["checks"]
+                   if check["id"] == "orch-cluster")
+    assert cluster["status"] == "fail"
+    assert observed_sync in cluster["observed"]
+    assert all(ne_pk in cluster["observed"] for ne_pk in ctx.ne_pks)
+    assert cluster["inSync"] is cluster_detail.get("inSync")
+
+
 def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
     """AC2: live state != expected -> the check is RECORDED as fail with
     observed vs expected, the stage keeps collecting every remaining

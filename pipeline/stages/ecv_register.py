@@ -918,24 +918,60 @@ def _ensure_traditional_ha_cluster_profile(
             "unreadable GET /cluster/profileMapping; observed mapping "
             f"type {type(mapping).__name__}")
 
-    sites = mapping.get(profile_id, [])
-    if not isinstance(sites, list):
-        raise ValueError(
-            f"unreadable site list for profile {profile_id!r} in "
-            f"GET /cluster/profileMapping; observed {type(sites).__name__}")
+    for key, sites in mapping.items():
+        if not isinstance(sites, list):
+            raise ValueError(
+                f"unreadable site list for profile {str(key)!r} in "
+                f"GET /cluster/profileMapping; observed "
+                f"{type(sites).__name__}")
+    merged = {str(key): list(sites) for key, sites in mapping.items()}
+    initial_mapping = {key: list(sites) for key, sites in merged.items()}
+    sites = merged.get(profile_id, [])
+    for other_profile_id, other_sites in merged.items():
+        if (other_profile_id != profile_id
+                and ctx.code in [str(site) for site in other_sites]):
+            raise ValueError(
+                f"site {ctx.code!r} is already mapped to conflicting "
+                f"cluster profile {other_profile_id!r}; refusing to move "
+                f"it to {profile_id!r}")
     if ctx.code in [str(site) for site in sites]:
         return {"name": expected, "profile_id": profile_id,
                 "mapped": False, "site": ctx.code}
 
+    merged.setdefault(profile_id, []).append(ctx.code)
     io.call(STAGE, "orch", "PUT", "/cluster/profileMapping",
-            json={profile_id: [ctx.code]})
+            json=merged)
     readback = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
-    observed_sites: list[str] = []
-    if isinstance(readback, dict):
-        value = readback.get(profile_id, [])
-        if isinstance(value, list):
-            observed_sites = [str(site) for site in value]
-    if ctx.code not in observed_sites:
+    if not isinstance(readback, dict):
+        raise ValueError(
+            "unreadable GET /cluster/profileMapping readback; observed "
+            f"type {type(readback).__name__}")
+    observed_mapping = {str(key): value for key, value in readback.items()}
+    for existing_profile_id, existing_sites in initial_mapping.items():
+        if existing_profile_id not in observed_mapping:
+            raise ValueError(
+                f"Traditional-HA profile mapping readback dropped profile "
+                f"{existing_profile_id!r}")
+        observed_sites = observed_mapping[existing_profile_id]
+        if not isinstance(observed_sites, list):
+            raise ValueError(
+                f"Traditional-HA profile mapping readback for profile "
+                f"{existing_profile_id!r} has unreadable site list "
+                f"{type(observed_sites).__name__}")
+        remaining = list(observed_sites)
+        for existing_site in existing_sites:
+            for index, observed_site in enumerate(remaining):
+                if observed_site == existing_site:
+                    del remaining[index]
+                    break
+            else:
+                raise ValueError(
+                    f"Traditional-HA profile mapping readback dropped site "
+                    f"{existing_site!r} from profile "
+                    f"{existing_profile_id!r}")
+    observed_sites = observed_mapping.get(profile_id)
+    if not isinstance(observed_sites, list) or ctx.code not in [
+            str(site) for site in observed_sites]:
         raise ValueError(
             f"Traditional-HA profile mapping readback for profile "
             f"{profile_id!r} did not include site {ctx.code!r}; observed "
