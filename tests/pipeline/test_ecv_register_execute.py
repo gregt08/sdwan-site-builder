@@ -1486,11 +1486,12 @@ def test_missing_serial_cannot_be_pinned(
     {"code": "OTHER", "site_instance_id": "instance-uuid-for-test", "status": "ok"},
     {"code": "SPR1", "site_instance_id": "other-instance", "status": "ok"},
     {"code": "SPR1", "site_instance_id": "instance-uuid-for-test", "status": "failed"},
-    {"code": "SPR1", "site_instance_id": "instance-uuid-for-test", "status": "ok"},
+    {"code": "SPR1", "site_instance_id": "instance-uuid-for-test",
+     "status": "ok", "artifacts": []},
 ])
 def test_unpinned_legacy_adoption_requires_successful_instance_build(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        record: dict[str, str] | None) -> None:
+        record: dict[str, Any] | None) -> None:
     set_eve_env(monkeypatch)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
@@ -1498,6 +1499,8 @@ def test_unpinned_legacy_adoption_requires_successful_instance_build(
         builds = tmp_path / "builds"
         builds.mkdir()
         (builds / "build.json").write_text(json.dumps(record))
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = sidecar_path.read_text()
     rows = [_owned_row(91, "SPR1-EC01", 1797552663),
             _owned_row(92, "SPR1-EC02", 1797552663)]
     fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
@@ -1505,16 +1508,148 @@ def test_unpinned_legacy_adoption_requires_successful_instance_build(
 
     result = ecv_register.run(ctx, make_io(tmp_path, fake))
 
-    if record and record == {"code": "SPR1",
-                             "site_instance_id": "instance-uuid-for-test",
-                             "status": "ok"}:
-        assert result.ok, result.summary
-        sidecar = json.loads(
-            (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
-        assert sidecar["instance_devices"]["ec01"]["serial"] == "1111222233330091"
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "explicit ownership migration" in result.summary.lower()
+    assert sidecar_path.read_text() == original_sidecar
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def _write_prior_success_build(tmp_path: Path, entries: list[dict[str, Any]],
+                               *, build_name: str = "build.json",
+                               artifact_name: str = "ecv-register-execute.json",
+                               artifact_content: str | None = None,
+                               artifact_listed: bool = True) -> Path:
+    builds = tmp_path / "builds"
+    out_dir = builds / (Path(build_name).stem + "-out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "code": "SPR1",
+        "site_instance_id": "instance-uuid-for-test",
+        "status": "ok",
+        "out_dir": str(out_dir),
+        "artifacts": [artifact_name] if artifact_listed else [],
+        "stages": [{
+            "name": "ecv_register",
+            "artifacts": [artifact_name] if artifact_listed else [],
+        }],
+    }
+    (builds / build_name).write_text(json.dumps(record), encoding="utf-8")
+    artifact = out_dir / artifact_name
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text(
+        artifact_content if artifact_content is not None
+        else json.dumps({"appliances": entries}),
+        encoding="utf-8")
+    return artifact
+
+
+def test_unpinned_legacy_adoption_uses_matching_build_artifact_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows[0].update({"nePk": "19.NE", "portalObjectId": "portal-19"})
+    rows[1].update({"nePk": "20.NE", "portalObjectId": "portal-20"})
+    _write_prior_success_build(tmp_path, [
+        {"appliance": "ec01", "serial": rows[0]["applianceInfo"]["serial"],
+         "nePk": "19.NE", "portalObjectId": "portal-19"},
+        {"appliance": "ec02", "serial": rows[1]["applianceInfo"]["serial"],
+         "nePk": "20.NE", "portalObjectId": "portal-20"},
+    ])
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    pins = json.loads(sidecar_path.read_text())["instance_devices"]
+    assert pins["ec01"] == {
+        "serial": "1111222233330091",
+        "nePk": "19.NE",
+        "portalObjectId": "portal-19",
+    }
+    assert pins["ec02"] == {
+        "serial": "1111222233330092",
+        "nePk": "20.NE",
+        "portalObjectId": "portal-20",
+    }
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+@pytest.mark.parametrize("failure", [
+    "different-serial", "missing-artifact", "status-only", "unreadable-artifact",
+    "missing-entry", "missing-serial", "nepk-mismatch", "portal-id-mismatch",
+    "conflicting-builds",
+])
+def test_legacy_adoption_refuses_unproven_build_artifact_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        failure: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows[0].update({"nePk": "19.NE", "portalObjectId": "portal-19"})
+    rows[1].update({"nePk": "20.NE", "portalObjectId": "portal-20"})
+    entries = [
+        {"appliance": "ec01", "serial": rows[0]["applianceInfo"]["serial"],
+         "nePk": "19.NE", "portalObjectId": "portal-19"},
+        {"appliance": "ec02", "serial": rows[1]["applianceInfo"]["serial"],
+         "nePk": "20.NE", "portalObjectId": "portal-20"},
+    ]
+    if failure == "different-serial":
+        entries[0]["serial"] = "9999888877776666"
+        _write_prior_success_build(tmp_path, entries)
+    elif failure == "missing-entry":
+        _write_prior_success_build(tmp_path, entries[1:])
+    elif failure == "missing-serial":
+        entries[0]["serial"] = ""
+        _write_prior_success_build(tmp_path, entries)
+    elif failure == "nepk-mismatch":
+        rows[0]["nePk"] = "wrong.NE"
+        _write_prior_success_build(tmp_path, entries)
+    elif failure == "portal-id-mismatch":
+        rows[0]["portalObjectId"] = "wrong-portal"
+        _write_prior_success_build(tmp_path, entries)
+    elif failure == "missing-artifact":
+        _write_prior_success_build(
+            tmp_path, entries, artifact_listed=False)
+    elif failure == "status-only":
+        builds = tmp_path / "builds"
+        builds.mkdir()
+        (builds / "build.json").write_text(json.dumps({
+            "code": "SPR1", "site_instance_id": "instance-uuid-for-test",
+            "status": "ok"}), encoding="utf-8")
+    elif failure == "unreadable-artifact":
+        _write_prior_success_build(
+            tmp_path, entries, artifact_content="{ not json")
     else:
-        _assert_ownership_refusal(result, "SPR1-EC01")
-        assert "no durable device identity" in result.summary.lower()
+        _write_prior_success_build(tmp_path, entries)
+        conflicting = [dict(entry) for entry in entries]
+        conflicting[0]["serial"] = "9999888877776666"
+        _write_prior_success_build(
+            tmp_path, conflicting, build_name="second-build.json")
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = sidecar_path.read_text()
+    original_rows = json.loads(json.dumps(rows))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "explicit ownership migration" in result.summary.lower()
+    assert sidecar_path.read_text() == original_sidecar
+    assert rows == original_rows
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
     assert ssh.calls == [] and console.opens == [] and console.sessions == []
 
 
@@ -1802,17 +1937,18 @@ def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
     set_eve_env(monkeypatch)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
-    if prior_success:
-        builds = tmp_path / "builds"
-        builds.mkdir()
-        (builds / "build.json").write_text(json.dumps({
-            "code": "SPR1", "site_instance_id": "instance-uuid-for-test",
-            "status": "ok"}))
     ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
     stale_rows = [
         _owned_row(91, "SPR1-EC01", 1797552663),
         _owned_row(92, "SPR1-EC02", 1797552663),
     ]
+    if prior_success:
+        _write_prior_success_build(tmp_path, [
+            {"appliance": "ec01",
+             "serial": stale_rows[0]["applianceInfo"]["serial"]},
+            {"appliance": "ec02",
+             "serial": stale_rows[1]["applianceInfo"]["serial"]},
+        ])
     original_rows = json.loads(json.dumps(stale_rows))
     sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
     original_sidecar = sidecar_path.read_text()
@@ -2614,16 +2750,14 @@ def test_stale_cleanup_accepts_durable_identity_proof(
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={"instance_devices": pins} if proof == "pins" else None)
-    if proof == "prior-success":
-        builds = tmp_path / "builds"
-        builds.mkdir()
-        (builds / "build.json").write_text(json.dumps({
-            "code": "SPR1", "site_instance_id": "instance-uuid-for-test",
-            "status": "ok"}))
     ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
     rows = [_owned_row(91, "SPR1-EC01", 1797552663),
             _owned_row(92, "SPR1-EC02", 1797552663)]
     if proof == "prior-success":
+        _write_prior_success_build(tmp_path, [
+            {"appliance": "ec01", "serial": rows[0]["applianceInfo"]["serial"]},
+            {"appliance": "ec02", "serial": rows[1]["applianceInfo"]["serial"]},
+        ])
         ctx.mac_assigned_identities = {
             row["applianceInfo"]["site"]: [{
                 "id": str(row["id"]), "serial": row["applianceInfo"]["serial"]}]

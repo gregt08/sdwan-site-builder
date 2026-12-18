@@ -699,18 +699,168 @@ def _pinned_devices(ctx: BuildContext, record: dict[str, Any]
     return pins
 
 
-def _has_prior_success(ctx: BuildContext, instance_id: str) -> bool:
-    builds = Path(ctx.manifest_path).parent.parent / "builds"
+def _recorded_appliance_identities(
+        payload: dict[str, Any], appliance: Appliance
+        ) -> list[dict[str, Any]]:
+    """Read only explicitly named per-appliance identity from build data."""
+    found: list[dict[str, Any]] = []
+    identity_keys = ("identity", "device_identity", "deviceIdentity",
+                     "applianceInfo")
+
+    def add(value: Any) -> None:
+        if not isinstance(value, dict):
+            return
+        identity = dict(value)
+        for key in identity_keys:
+            nested = value.get(key)
+            if isinstance(nested, dict):
+                identity = {**nested, **identity}
+                break
+        if any(key in identity for key in ("serial", "nePk", "portalObjectId")):
+            found.append(identity)
+
+    def add_named(value: Any) -> None:
+        if isinstance(value, list):
+            for entry in value:
+                if (isinstance(entry, dict)
+                        and str(entry.get("appliance", entry.get("name", "")))
+                        .casefold() == appliance.casefold()):
+                    add(entry)
+        elif isinstance(value, dict):
+            entry = value.get(appliance)
+            if entry is None:
+                entry = next((item for key, item in value.items()
+                              if str(key).casefold() == appliance.casefold()),
+                             None)
+            add(entry)
+
+    add_named(payload.get("appliances"))
+    for key in ("instance_devices", "appliance_identities",
+                "device_identities", "devices"):
+        add_named(payload.get(key))
+    for key in identity_keys:
+        value = payload.get(key)
+        if isinstance(value, dict) and any(
+                str(name).casefold() == appliance.casefold()
+                for name in value):
+            add_named(value)
+    return found
+
+
+def _ecv_execute_artifact_paths(record: dict[str, Any],
+                                out_dir: Path) -> list[Path]:
+    """Resolve the EC-V execute artifact paths actually recorded by a build."""
+    raw_paths: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    if Path(item).name == "ecv-register-execute.json":
+                        raw_paths.append(item)
+                elif isinstance(item, dict):
+                    collect(item.get("artifacts"))
+        elif isinstance(value, dict):
+            collect(value.get("artifacts"))
+
+    collect(record.get("artifacts"))
+    stages = record.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if (isinstance(stage, dict)
+                    and stage.get("name") == STAGE):
+                collect(stage.get("artifacts"))
+
+    paths: list[Path] = []
+    for raw in raw_paths:
+        path = Path(raw)
+        resolved = path if path.is_absolute() else out_dir / path
+        if resolved not in paths:
+            paths.append(resolved)
+    return paths
+
+
+def _legacy_build_identity(ctx: BuildContext, instance_id: str,
+                           appliance: Appliance
+                           ) -> tuple[dict[str, Any] | None, str]:
+    """Recover an appliance identity only from successful builds of this instance."""
+    manifest_path = getattr(ctx, "manifest_path", None)
+    if manifest_path is None:
+        return None, "saved build directory is unavailable"
+    builds = Path(manifest_path).parent.parent / "builds"
+    identities: list[dict[str, Any]] = []
+    found_record = False
     for path in builds.glob("*.json"):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
             continue
-        if (isinstance(record, dict) and record.get("code") == ctx.code
-                and record.get("site_instance_id") == instance_id
-                and record.get("status") == "ok"):
-            return True
-    return False
+        if (not isinstance(record, dict) or record.get("code") != ctx.code
+                or record.get("site_instance_id") != instance_id
+                or record.get("status") != "ok"):
+            continue
+        found_record = True
+        raw_out_dir = record.get("out_dir")
+        if not isinstance(raw_out_dir, str) or not raw_out_dir.strip():
+            return None, "successful build record has no recorded output directory"
+        out_dir = Path(raw_out_dir)
+        if not out_dir.is_absolute():
+            out_dir = builds.parent / out_dir
+        artifact_paths = _ecv_execute_artifact_paths(record, out_dir)
+        if not artifact_paths:
+            return None, "successful build record has no recorded EC-V execute artifact"
+        record_identities: list[dict[str, Any]] = []
+        for artifact_path in artifact_paths:
+            try:
+                artifact = json.loads(
+                    artifact_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return None, "recorded EC-V execute artifact is unreadable"
+            if not isinstance(artifact, dict):
+                return None, "recorded EC-V execute artifact is invalid"
+            record_identities.extend(
+                _recorded_appliance_identities(artifact, appliance))
+            record_identities.extend(
+                _recorded_appliance_identities(record, appliance))
+        if not record_identities:
+            return None, f"build artifact has no identity for {appliance}"
+        valid = [identity for identity in record_identities
+                 if _valid_serial(identity.get("serial"))]
+        if not valid:
+            return None, f"build artifact has no valid non-zero serial for {appliance}"
+        identities.extend(valid)
+
+    if not found_record:
+        return None, "no successful build record exists for this site instance"
+    if not identities:
+        return None, f"build artifacts have no valid identity for {appliance}"
+
+    merged: dict[str, Any] = {}
+    for key in ("serial", "nePk", "portalObjectId"):
+        values = {_normalized_identity(identity.get(key))
+                  for identity in identities
+                  if _normalized_identity(identity.get(key))}
+        if len(values) > 1:
+            return None, "successful same-instance builds contain conflicting device identities"
+        if values:
+            merged[key] = next(iter(values))
+    if not _valid_serial(merged.get("serial")):
+        return None, f"build artifact has no valid non-zero serial for {appliance}"
+    return merged, ""
+
+
+def _matches_legacy_build_identity(row: dict[str, Any],
+                                   identity: dict[str, Any]) -> bool:
+    serial = _row_serial(row)
+    if (not _valid_serial(serial)
+            or _normalized_identity(serial)
+            != _normalized_identity(identity.get("serial"))):
+        return False
+    return all(
+        not _normalized_identity(identity.get(key))
+        or _normalized_identity(row.get(key))
+        == _normalized_identity(identity[key])
+        for key in ("nePk", "portalObjectId"))
 
 
 def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
@@ -856,9 +1006,19 @@ def _check_row_instance_ownership(
             raise ValueError(prefix + "has no valid current registration attempt boundary; refusing adoption.")
         if not _row_at_or_after_boundary(row_epoch, fresh_registration_started):
             raise ValueError(prefix + "predates or lacks a valid timestamp for the current registration attempt; refusing adoption.")
-    elif (not appliance_pins and not current_build_stale_cleanup
-          and not _has_prior_success(ctx, record["instance_id"])):
-        raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
+    elif not appliance_pins and not current_build_stale_cleanup:
+        identity, evidence_error = _legacy_build_identity(
+            ctx, record["instance_id"], appliance)
+        if identity is None:
+            raise ValueError(
+                prefix + "has no durable device identity proven by a "
+                f"successful same-instance build ({evidence_error}); "
+                "refusing adoption. Use explicit ownership migration.")
+        if not _matches_legacy_build_identity(row, identity):
+            raise ValueError(
+                prefix + "does not match the device identity recorded by a "
+                "successful same-instance build; refusing adoption. Use "
+                "explicit ownership migration.")
 
 
 def _row_identity(row: dict[str, Any]) -> tuple[str, str, str]:
