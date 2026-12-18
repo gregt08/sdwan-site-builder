@@ -1495,6 +1495,142 @@ def test_mist_admission_requires_current_instance_artifact(
     assert instance_path.read_bytes() == before
 
 
+@pytest.mark.parametrize("history", ["provisional", "mixed", "verified"])
+@pytest.mark.parametrize("live_site", ["absent", "missing_code"])
+@pytest.mark.parametrize("entrypoint", ["web", "standalone"])
+def test_absent_provisional_mist_identity_safe_stops_before_launch(
+        client, tmp_path, monkeypatch, capsys, history, live_site, entrypoint):
+    from app import instances, main
+    from app.options import OptionsService
+    from pipeline import build_site
+    from pipeline.stages import StageResult
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "RVB1")
+    identities = [("posted-site", history != "verified")]
+    if history == "mixed":
+        identities.append(("historical-site", False))
+    for index, (site_id, provisional) in enumerate(identities):
+        directory = tmp_path / "builds" / f"RVB1-previous-{index}"
+        directory.mkdir(parents=True)
+        (directory / "mist-site-identity.json").write_text(json.dumps({
+            "schema_version": 1, "code": "RVB1", "name": "Riverbend",
+            "site_id": site_id, "provisional": provisional,
+        }))
+        (directory.parent / f"previous-{index}.json").write_text(json.dumps({
+            "build_id": f"previous-{index}", "code": "RVB1",
+            "site_instance_id": instance["instance_id"],
+            "dry_run": False, "out_dir": str(directory),
+        }))
+    assert builds.instance_provisional_mist_site_ids("RVB1") == (
+        set() if history == "verified" else {"posted-site"})
+    assert builds.instance_mist_site_ids("RVB1") == {value for value, _ in identities}
+
+    rows = [{"id": "posted-site", "name": "Riverbend", "code": "RVB1"}]
+    reads = []
+
+    def mist():
+        reads.append(True)
+        return rows
+
+    service = OptionsService(fetchers={
+        "mist": mist,
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+    }, clock=lambda: 100.0)
+    monkeypatch.setattr(main, "OPTIONS", service)
+    service.snapshot(tmp_path, validation=True)
+    rows[:] = ([{"id": "other-site", "name": "Other", "code": "OTH1"}]
+               if live_site == "absent" else [{"id": "posted-site", "name": "Riverbend"}])
+    before = set((tmp_path / "builds").iterdir())
+    starts = []
+    start_build = builds.start_build
+
+    def record_start(*args, **kwargs):
+        starts.append(kwargs)
+        return start_build(*args, **kwargs)
+
+    monkeypatch.setattr(builds, "start_build", record_start)
+    contexts = []
+
+    def capture_context(ctx, io):
+        contexts.append((ctx.admitted_mist_site_id, ctx.owned_mist_site_ids))
+        return StageResult("eve_lab", True, [], "captured")
+
+    loaded = install_stages(monkeypatch, {"eve_lab": capture_context})
+    if entrypoint == "web":
+        response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+        if history == "verified":
+            assert response.status_code == 200, response.text
+            assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+        else:
+            assert response.status_code == 409, response.text
+            detail = response.json()["detail"]
+    else:
+        result = build_site.main(_cli_args(tmp_path) + ["--execute"])
+        assert result == (0 if history == "verified" else 2)
+        detail = capsys.readouterr().err
+    if history == "verified":
+        assert loaded == (ZTP_STAGES if entrypoint == "web" else ["eve_lab"])
+        assert contexts == [(None, ("posted-site",))]
+        assert len(reads) == 3
+    else:
+        assert all(text in detail.lower() for text in
+                   ("provisional", "safe stop", "fresh mist inventory", "reconcile", "rerun admission"))
+        assert not starts and not loaded and not contexts and not builds._BUILDS
+        assert set((tmp_path / "builds").iterdir()) == before
+        assert not (tmp_path / "cli").exists()
+        assert len(reads) == 2
+
+
+@pytest.mark.parametrize("entrypoint", ["web", "standalone"])
+def test_provisional_mist_disappearing_before_dispatch_safe_stops(
+        client, tmp_path, monkeypatch, capsys, entrypoint):
+    from app import instances, main
+    from app.options import OptionsService
+    from pipeline import build_site
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "RVB1")
+    directory = tmp_path / "builds/RVB1-failed"
+    directory.mkdir(parents=True)
+    (directory / "mist-site-identity.json").write_text(json.dumps({
+        "schema_version": 1, "code": "RVB1", "name": "Riverbend",
+        "site_id": "posted-site", "provisional": True,
+    }))
+    (directory.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "RVB1",
+        "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory),
+    }))
+    reads = []
+
+    def mist():
+        reads.append(True)
+        return ([{"id": "posted-site", "code": "RVB1", "name": "Riverbend"}]
+                if len(reads) == 1 else [{"id": "other-site", "name": "Other", "code": "OTH1"}])
+
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": mist,
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+    }, clock=lambda: 100.0))
+    loaded = install_stages(monkeypatch)
+    if entrypoint == "web":
+        response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+        assert response.status_code == 200, response.text
+        final = wait_build(client, response.json()["build_id"])
+        assert final["status"] == "failed", final
+        assert all(stage["status"] == "skipped" for stage in final["stages"])
+        detail = final["error"]
+    else:
+        assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
+        detail = capsys.readouterr().err
+    assert all(text in detail.lower() for text in
+               ("ownership revalidation failed", "provisional", "safe stop", "reconcile"))
+    assert len(reads) == 2 and not loaded
+
+
 @pytest.mark.parametrize("intent_state", ["current", "old", "malformed"])
 @pytest.mark.parametrize("live_site", ["matching", "absent", "same_name_no_code"])
 def test_mist_diagnostic_intent_never_authorizes_or_blocks_admission(
@@ -1640,6 +1776,7 @@ def test_malformed_or_unrelated_mist_identity_is_not_owned(
     }))
 
     assert builds.instance_mist_site_ids("SPR1") == set()
+    assert builds.instance_provisional_mist_site_ids("SPR1") == set()
 
 
 @pytest.mark.parametrize("foreign_field", ["site_instance_id", "code"])
@@ -1666,6 +1803,100 @@ def test_provisional_mist_identity_rejects_foreign_build(
 
     assert builds.instance_mist_site_ids("SPR1") == set()
     assert builds.instance_mist_site_ids("SUN1") == set()
+    assert builds.instance_provisional_mist_site_ids("SPR1") == set()
+    assert builds.instance_provisional_mist_site_ids("SUN1") == set()
+
+
+@pytest.mark.parametrize("ignored", [
+    "foreign_code", "previous_instance", "dry_run", "mismatched_build_id",
+    "no_record", "sidecar_only", "execute_only", "malformed_record",
+    "malformed_json", "malformed_identity", "boolean_schema", "nonstring_name",
+    "nonstring_id", "provisional_string", "provisional_integer",
+    "identity_symlink", "record_symlink", "directory_symlink", "foreign_directory",
+    "builds_symlink",
+])
+def test_ignored_provisional_mist_artifacts_do_not_block_new_create(
+        client, tmp_path, monkeypatch, ignored):
+    from app import instances, main
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    root = tmp_path / "builds"
+    directory = root / "SPR1-failed"
+    directory.mkdir(parents=True)
+    identity_path = directory / "mist-site-identity.json"
+    identity = {
+        "schema_version": 1, "code": "SPR1", "name": "Riverbend",
+        "site_id": "posted-site", "provisional": True,
+    }
+    if ignored == "malformed_identity":
+        identity["site_id"] = " "
+    elif ignored == "boolean_schema":
+        identity["schema_version"] = True
+    elif ignored == "nonstring_name":
+        identity["name"] = ["Riverbend"]
+    elif ignored == "nonstring_id":
+        identity["site_id"] = ["posted-site"]
+    elif ignored == "provisional_string":
+        identity["provisional"] = "true"
+    elif ignored == "provisional_integer":
+        identity["provisional"] = 1
+    identity_path.write_text(json.dumps(identity))
+    record_path = root / "failed.json"
+    record = {
+        "build_id": "failed", "code": "SPR1",
+        "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory),
+    }
+    if ignored == "foreign_code":
+        record["code"] = "SUN1"
+    elif ignored == "previous_instance":
+        record["site_instance_id"] = "previous-instance"
+    elif ignored == "dry_run":
+        record["dry_run"] = True
+    elif ignored == "mismatched_build_id":
+        record["build_id"] = "foreign"
+    elif ignored == "foreign_directory":
+        foreign = tmp_path / "SPR1-foreign"
+        directory.rename(foreign)
+        record["out_dir"] = str(foreign)
+    record_path.write_text(json.dumps(record))
+    if ignored == "no_record":
+        record_path.unlink()
+    elif ignored in ("sidecar_only", "execute_only"):
+        identity_path.unlink()
+        if ignored == "sidecar_only":
+            (tmp_path / "sites/.instances/SPR1.json").write_text(json.dumps({
+                **instance, "provisional_mist_site_ids": ["posted-site"],
+            }))
+        else:
+            (directory / "mist-site-execute.json").write_text(json.dumps({
+                "site": {"site_id": "posted-site", "provisional": True},
+            }))
+    elif ignored == "malformed_record":
+        record_path.write_text("{")
+    elif ignored == "malformed_json":
+        identity_path.write_text("{")
+    elif ignored in ("identity_symlink", "record_symlink", "directory_symlink"):
+        path = {"identity_symlink": identity_path, "record_symlink": record_path,
+                "directory_symlink": directory}[ignored]
+        target = path.with_name(path.name + "-target")
+        path.rename(target)
+        path.symlink_to(target, target_is_directory=ignored == "directory_symlink")
+    elif ignored == "builds_symlink":
+        target = tmp_path / "linked-builds"
+        root.rename(target)
+        root.symlink_to(target, target_is_directory=True)
+
+    assert builds.instance_provisional_mist_site_ids("SPR1") == set()
+    assert main._execute_code_inventory_check("SPR1") is None
+    loaded = install_stages(monkeypatch)
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 200, response.text
+    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert loaded == ZTP_STAGES
+    assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] is None
 
 
 def test_execute_build_runs_pipeline_with_mocked_stages(

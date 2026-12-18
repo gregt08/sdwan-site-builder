@@ -322,24 +322,41 @@ def _site_instance_id(code: str) -> str | None:
 
 def instance_mist_site_ids(code: str) -> set[str]:
     """Mist IDs bound to this instance by execute-build artifacts."""
+    return _instance_mist_site_ids(code, provisional_only=False)
+
+
+def instance_provisional_mist_site_ids(code: str) -> set[str]:
+    """Unverified POST IDs bound to this instance by identity artifacts."""
+    return _instance_mist_site_ids(code, provisional_only=True)
+
+
+def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
     instance_id = _site_instance_id(code)
     if not instance_id:
         return set()
     root = data_dir() / "builds"
+    if root.is_symlink():
+        return set()
     ids: set[str] = set()
     for path in root.glob("*.json"):
         try:
+            if path.is_symlink():
+                continue
             record = json.loads(path.read_text(encoding="utf-8"))
             if (not isinstance(record, dict) or record.get("code") != code
                     or record.get("site_instance_id") != instance_id
                     or record.get("dry_run") is not False
                     or record.get("build_id") != path.stem):
                 continue
-            directory = Path(record["out_dir"]).resolve()
+            directory = Path(record["out_dir"])
+            if directory.is_symlink():
+                continue
+            directory = directory.resolve()
             if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
                 continue
             identity_path = directory / "mist-site-identity.json"
-            if identity_path.is_file() and identity_path.resolve().parent == directory:
+            if (not identity_path.is_symlink() and identity_path.is_file()
+                    and identity_path.resolve().parent == directory):
                 try:
                     identity = json.loads(identity_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -351,10 +368,14 @@ def instance_mist_site_ids(code: str) -> set[str]:
                         and isinstance(identity.get("name"), str)
                         and identity["name"].strip()
                         and isinstance(identity.get("site_id"), str)
-                        and identity["site_id"].strip()):
+                        and identity["site_id"].strip()
+                        and (not provisional_only or identity.get("provisional") is True)):
                     ids.add(identity["site_id"].strip())
+            if provisional_only:
+                continue
             execute_path = directory / "mist-site-execute.json"
-            if execute_path.is_file() and execute_path.resolve().parent == directory:
+            if (not execute_path.is_symlink() and execute_path.is_file()
+                    and execute_path.resolve().parent == directory):
                 artifact = json.loads(execute_path.read_text(encoding="utf-8"))
                 site = artifact.get("site")
                 if isinstance(site, dict) and isinstance(site.get("site_id"), str):

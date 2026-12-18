@@ -708,6 +708,13 @@ def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]
 
     admitted_mist_site_id = None
     mist_collision = any(matches(value) for value in options["mist_codes"])
+    if not mist_collision and builds.instance_provisional_mist_site_ids(code):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Safe stop: a provisional Mist site exists for this instance ({code}) "
+            "but is absent from fresh Mist inventory. Inspect/reconcile it in Mist "
+            "manually, then rerun admission; do not create a duplicate.",
+        )
     if mist_collision:
         sites = options.get("mist_sites")
         matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []
