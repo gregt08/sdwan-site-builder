@@ -665,6 +665,7 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
     def snapshot(root, *, validation=False, refresh_code_inventory=False):
         calls.append((root, validation, refresh_code_inventory))
         return {"identity_complete": True, "code_inventory_complete": True,
+                "code_claims": [],
                 "options": {"mist_codes": [], "orchestrator_codes": []}}
 
     monkeypatch.setattr(main.OPTIONS, "snapshot", snapshot)
@@ -689,6 +690,7 @@ def test_stale_code_live_launch_refuses_before_start(
     _fake_execute_env(monkeypatch)
     loaded = install_stages(monkeypatch)
     evidence = {"identity_complete": True, "code_inventory_complete": True,
+                "code_claims": [],
                 "options": {"mist_codes": [], "orchestrator_codes": []},
                 "occupied": []}
     if failure == "mist":

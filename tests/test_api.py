@@ -315,7 +315,9 @@ def test_stale_code_reuse_requires_complete_mist_inventory(
     def complete_snapshot(_data_dir, *, validation=False):
         evidence_events.append(("snapshot", True))
         return {
-            "options": {"mist_codes": []},
+            "options": {"mist_codes": [], "orchestrator_codes": []},
+            "code_claims": [],
+            "code_inventory_complete": True,
             "occupied": [],
             "lan_complete": True,
             "identity_complete": True,
@@ -361,7 +363,9 @@ def test_stale_code_inventory_collision_blocks_validate_and_save(
 
     def complete_snapshot(_data_dir, *, validation=False):
         return {
-            "options": {"mist_codes": [code]},
+            "options": {"mist_codes": [code], "orchestrator_codes": []},
+            "code_claims": [],
+            "code_inventory_complete": True,
             "occupied": [],
             "lan_complete": True,
             "identity_complete": True,
@@ -393,6 +397,8 @@ def test_stale_code_without_complete_inventory_is_unverified(
     def incomplete_snapshot(_data_dir, *, validation=False):
         return {
             "options": {},
+            "code_claims": [],
+            "code_inventory_complete": False,
             "occupied": [],
             "lan_complete": True,
             "identity_complete": False,
@@ -411,6 +417,88 @@ def test_stale_code_without_complete_inventory_is_unverified(
     assert saved.status_code == 400
     assert expected in saved.json()["errors"]["0"]["code"]
     assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("claims", "codes", "allowed"), [
+    ([{"source": "orchestrator", "site_code": "spr1"}], ["SPR1"], False),
+    ([], ["spr1"], False),
+    (None, ["SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "SPR1"}], [], False),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "OTHER"}], ["SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "spr1", "owner_code": "SPR1"}], ["SPR1"], True),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2,
+     ["SPR1", "SPR1"], True),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"},
+      {"source": "orchestrator", "site_code": "SPR1"}], ["SPR1", "SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}],
+     ["SPR1", "SPR1"], False),
+    ([{"source": "unifi", "site_code": "SPR1", "owner_code": "SPR1"}], ["SPR1"], False),
+])
+@pytest.mark.parametrize("editing", [False, True])
+def test_orchestrator_code_claims_gate_validate_and_save(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    claims, codes, allowed: bool, editing: bool,
+):
+    from app import main
+
+    candidate = site(code="SPR1")
+    path = tmp_path / "sites" / "SPR1.json"
+    if editing:
+        assert save(client, candidate).status_code == 200
+    before = path.read_bytes() if path.exists() else None
+    candidate["notes"] = "updated"
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": codes},
+        "code_claims": claims,
+        "occupied": [],
+        "lan_complete": True,
+        "identity_complete": True,
+        "code_inventory_complete": True,
+        "verified": {},
+    })
+    admitted = editing and allowed
+    validated = client.post("/api/validate" + ("?exclude=SPR1" if editing else ""),
+                            json={"sites": [candidate]})
+    saved = (client.put("/api/sites/SPR1", json={"sites": [candidate]})
+             if editing else save(client, candidate))
+    assert saved.status_code == (200 if admitted else 400), saved.text
+    for response in (validated, saved):
+        body = response.json()
+        assert body["valid"] is admitted, body
+        if not admitted:
+            assert any("already exists on an Orchestrator appliance" in message
+                       for message in body["errors"]["0"]["code"])
+            assert set(body["errors"]["0"]) == {"code"}
+    if admitted:
+        assert json.loads(path.read_text())["site"]["notes"] == "updated"
+    else:
+        assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize("completeness", [{}, {"code_inventory_complete": False},
+                                         {"code_inventory_complete": None},
+                                         {"code_inventory_complete": 1}])
+def test_orchestrator_code_inventory_must_be_explicitly_complete(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completeness,
+):
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": []},
+        "code_claims": [], "occupied": [], "lan_complete": True,
+        "identity_complete": True, "verified": {}, **completeness,
+    })
+    candidates = [site(code="SPR1"), site(code="SUN1", lan_cidr="192.168.41.0/24", vlan=41)]
+    for response in (client.post("/api/validate", json={"sites": candidates}),
+                     save(client, *candidates)):
+        body = response.json()
+        assert not body["valid"]
+        for index in ("0", "1"):
+            assert body["errors"][index]["code"] == [
+                "Cannot verify site code availability because Orchestrator inventory is incomplete"
+            ]
+    assert response.status_code == 400
+    assert not list((tmp_path / "sites").glob("*.json"))
 
 
 def test_code_already_saved_is_rejected(client: TestClient):

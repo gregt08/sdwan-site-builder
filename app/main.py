@@ -258,6 +258,7 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
     evidence = OPTIONS.snapshot(root, validation=True)
     errors, warnings = validate_submission(
         sites, root, options=evidence["options"], occupied=evidence["occupied"],
+        code_claims=evidence.get("code_claims"),
         exclude_codes=exclude_codes or set(),
     )
     for index, site in enumerate(sites):
@@ -267,6 +268,10 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
         if not evidence["identity_complete"]:
             errors.setdefault(str(index), {}).setdefault("code", []).append(
                 "Cannot verify site identity because Mist inventory is incomplete"
+            )
+        if evidence.get("code_inventory_complete") is not True:
+            errors.setdefault(str(index), {}).setdefault("code", []).append(
+                "Cannot verify site code availability because Orchestrator inventory is incomplete"
             )
     return errors, warnings, evidence["verified"]
 
