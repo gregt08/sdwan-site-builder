@@ -299,6 +299,12 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     ``appliance_macs``, the builder never guesses a MAC)."""
     payloads = {app: orch_deploy.build_deployment(ctx, app)
                 for app in ctx.appliances}
+    for payload in payloads.values():
+        assert payload is not None
+        for modeif in payload["modeIfs"]:
+            for row in modeif["applianceIPs"]:
+                if row.get("wanSide") is True and str(row.get("vlan")) == "92":
+                    row.update(dhcp=True, intf_mode="dhcpv4")
     return [
         ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
              "applianceInfo": {"hostname": ctx.hostnames[app]}}
@@ -346,6 +352,7 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
                  "mode": "trunk",
                  "networks": ["LAB-CORE", ctx.code],
                  "stp_edge": False}}}]),                     # switch trunk
+        *[ok(payloads[app]) for app in ctx.appliances],
     ]
 
 
@@ -776,7 +783,7 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     # (the ecv check skips: the chunk-8 manifest carries no
     # appliance_macs — the vEX row check still runs; -2: verify no
     # longer reads vrrp)
-    assert report["landed_calls"] == 19
+    assert report["landed_calls"] == 21
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     stage = by_name["mist_switch_template"]
@@ -785,11 +792,11 @@ def test_execute_build_happy_path_report(tmp_path: Path,
     assert "site vars merged into 'Spring-Taylor'" in stage["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "15 check(s): 13 pass, 0 fail, 2 skipped" \
+    assert "16 check(s): 14 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
-    assert len(fake.seen) == 19   # +1: verify orch-swg SSE read
+    assert len(fake.seen) == 21
     # AC8: no provider token VALUE reaches the report
     report_text = json.dumps(report)
     assert ENV["MIST_TOKEN"] not in report_text

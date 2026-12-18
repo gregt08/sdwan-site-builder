@@ -458,6 +458,55 @@ def test_spr01_traditional_ha_render_contract() -> None:
         entries["ec02"]["dhcpHA"]["foRelationshipName"]
 
 
+@pytest.mark.parametrize("ec01_labels", [
+    ["LOCAL_INET", "LOCAL_INET2"],
+    ["LOCAL_INET2", "LOCAL_INET"],
+])
+def test_traditional_ha_wan_labels_resolve_by_name(ec01_labels: list[str]) -> None:
+    ctx = make_ctx(
+        "traditional_ha", deployment_lane="preconfig_ztp",
+        wan_labels={"ec01": ec01_labels,
+                    "ec02": ["LOCAL_INET2", "LOCAL_INET"]},
+    )
+    for app in ctx.appliances:
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+        wan = [row for row in doc["deploymentInfo"]["deploymentInterfaces"]
+               if row["interfaceType"] == "wan"]
+        assert len(wan) == 2
+        assert {row["interfaceName"]: row["interfaceLabel"] for row in wan} == {
+            "wan0.92": "LOCAL_INET", "wan0.93": "LOCAL_INET2"}
+
+
+def test_edge_ha_wan_labels_share_primary_segment() -> None:
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    for app, label in (("ec01", "LOCAL_INET"), ("ec02", "LOCAL_INET2")):
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+        wan = [row for row in doc["deploymentInfo"]["deploymentInterfaces"]
+               if row["interfaceType"] == "wan"]
+        assert [(row["interfaceName"], row["interfaceLabel"]) for row in wan] == [
+            ("wan0.92", label)]
+
+
+def test_standalone_primary_wan_label_resolves_by_name() -> None:
+    ctx = make_ctx("standalone", wan_labels={"ec01": ["LOCAL_INET2"]})
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    wan = [row for row in doc["deploymentInfo"]["deploymentInterfaces"]
+           if row["interfaceType"] == "wan"]
+    assert [(row["interfaceName"], row["interfaceLabel"]) for row in wan] == [
+        ("wan0.93", "LOCAL_INET2")]
+
+
+def test_traditional_ha_unmapped_third_label_falls_back_to_primary() -> None:
+    labels = ["LOCAL_INET", "LOCAL_INET2", "INET1"]
+    ctx = make_ctx("traditional_ha", wan_labels={"ec01": labels, "ec02": labels})
+    doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    wan = [row for row in doc["deploymentInfo"]["deploymentInterfaces"]
+           if row["interfaceType"] == "wan"]
+    assert [(row["interfaceName"], row["interfaceLabel"]) for row in wan] == [
+        ("wan0.92", "LOCAL_INET"), ("wan0.93", "LOCAL_INET2"),
+        ("wan0.92", "INET1")]
+
+
 @pytest.mark.parametrize("case", [
     ({"lan_dhcp": {"ha_failover": False}}, "192.168.245.1"),
     ({"vrrp": {"instances": [

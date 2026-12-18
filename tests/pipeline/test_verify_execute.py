@@ -481,6 +481,13 @@ def traditional_ctx() -> BuildContext:
     return BuildContext.from_manifest(manifest)
 
 
+def preconfig_edge_ha_ctx() -> BuildContext:
+    ctx = BuildContext.from_manifest({
+        **spring_manifest(), "deployment_lane": "preconfig_ztp"})
+    ctx.mist_org_id = MIST_ORG
+    return ctx
+
+
 # ------------------------------------------------------- scripted worlds
 def approved_rows(ec01_pk: str = "19.NE",
                   ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
@@ -555,8 +562,8 @@ def inventory_rows(ctx: BuildContext) -> list[dict[str, Any]]:
 def verify_outcomes(ctx: BuildContext) -> list[Any]:
     """The full post-build world every check passes against — the same
     ordering the execute block dispatches (exact list asserted)."""
-    payloads = {app: orch_deploy.build_deployment(ctx, app)
-                for app in ctx.appliances}
+    from pipeline.stages import preconfig_ztp
+
     outcomes = [
         ok(approved_rows()),                     # 1 reconcile + appliance-state
         ok(approved_rows()),   # 2 GET /appliance tree join (verify join)
@@ -584,6 +591,27 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
     if ctx.manifest.get("mist_onboarding", True):
         outcomes.append(ok([YODER_ROW, site_row(ctx)]))        # sites
         outcomes.append(ok(inventory_rows(ctx)))               # inventory
+    for app in ctx.appliances:
+        payload = orch_deploy.build_deployment(ctx, app)
+        assert payload is not None
+        rows = [row for modeif in payload["modeIfs"]
+                for row in modeif["applianceIPs"]]
+        if ctx.lane == "preconfig_ztp":
+            vlans = {row["name"].rsplit(".", 1)[-1]
+                     for row in preconfig_ztp.interface_plan(ctx, app)
+                     if row.get("type") == "wan"
+                     and row.get("addressing_mode") == "dhcpv4"
+                     and row.get("dhcp") is True}
+            for row in rows:
+                if row.get("wanSide") is True and str(row.get("vlan")) in vlans:
+                    row.update(dhcp=True, intf_mode="dhcpv4")
+            has_dhcp = bool(vlans)
+        else:
+            has_dhcp = any(row.get("dhcp") is True
+                           and row.get("intf_mode") == "dhcpv4"
+                           for row in rows)
+        if has_dhcp:
+            outcomes.append(ok(payload))
     return outcomes
 
 
@@ -609,6 +637,8 @@ def edge_ha_dispatch(ctx: BuildContext) -> list[str]:
         PRECONFIG_URL,
         APPEXPRESS_URL,
         NETWORKTEMPLATES_URL,
+        *([ORCH_BASE + f"/appliance/rest?nePk={ctx.ne_pk(app)}&url=deployment"
+           for app in ctx.appliances] if ctx.lane == "preconfig_ztp" else []),
     ]
 
 
@@ -659,9 +689,11 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
         "mist-vex-connected",
         "preconfig-sections", "orch-idsips", "orch-appexpress",
         "mist-switch-trunk",
+        "orch-wan-leases",
         "lab-identity",
     ]
-    assert all(c["status"] == "pass" for c in checks[:-1])
+    assert all(c["status"] == "pass" for c in checks[:-2])
+    assert checks[-2]["status"] == "skipped"
     assert checks[-1]["status"] == "skipped"
     assert "read-only GET" in checks[-1]["reason"]
     # expected rides verbatim from the checklist item
@@ -697,7 +729,7 @@ def test_execute_happy_path_exact_get_dispatch_list(tmp_path: Path) -> None:
 
     assert result.artifacts == ["verify-checklist.json", "verify-execute.json"]
     assert result.summary == (
-        "15 check(s): 14 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "16 check(s): 14 pass, 0 fail, 2 skipped (read-only GETs only)")
     # no secret VALUE anywhere in the artifacts
     for path in (tmp_path / "out").glob("*.json"):
         text = path.read_text(encoding="utf-8")
@@ -766,6 +798,215 @@ def test_execute_traditional_ha_reads_cluster_pair(
     assert any(call["url"] == CLUSTER_URL for call in fake.seen)
 
 
+@pytest.mark.parametrize("appliance", ["ec01", "ec02"])
+@pytest.mark.parametrize("bad_ip", ["0.0.0.0", "", "not-an-ip"])
+def test_wan_lease_missing_on_either_peer_fails(
+        tmp_path: Path, appliance: str, bad_ip: str) -> None:
+    ctx = traditional_ctx()
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
+    FakeTransport.FALLBACKS["/networktemplates"][0]["name"] = "SPR01-vEX-Baseline"
+    FakeTransport.FALLBACKS["/networktemplates"][0]["port_usages"]["trunk"]["networks"] = [
+        "LAB-CORE", ctx.code]
+    outcomes = verify_outcomes(ctx)
+    index = list(ctx.appliances).index(appliance) - len(ctx.appliances)
+    payload = json.loads(outcomes[index][2])
+    wan = next(row for modeif in payload["modeIfs"]
+               for row in modeif["applianceIPs"]
+               if row.get("wanSide") and str(row.get("vlan")) == "93")
+    wan["vlan"] = "93"
+    wan["ip"] = bad_ip
+    outcomes[index] = ok(payload)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*outcomes)))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert not result.ok
+    assert check["status"] == "fail"
+    assert any(row["nePk"] == ctx.ne_pk(appliance)
+               and row["interface"] == "wan0.93"
+               and row["label"] == "LOCAL_INET2"
+               and row["ip"] == bad_ip and not row["valid"]
+               for row in check["observed"])
+
+
+@pytest.mark.parametrize("bad_payload", [
+    {}, {"modeIfs": "unreadable"},
+    {"modeIfs": [{"applianceIPs": []}]},
+    {"modeIfs": [{"applianceIPs": [None]}]},
+])
+def test_wan_lease_missing_or_unreadable_readback_fails(
+        tmp_path: Path, bad_payload: Any) -> None:
+    ctx = preconfig_edge_ha_ctx()
+    outcomes = verify_outcomes(ctx)
+    outcomes[-1] = ok(bad_payload)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*outcomes)))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert not result.ok
+    assert check["status"] == "fail"
+    assert any(row["nePk"] == ctx.ne_pk("ec02")
+               and row["interface"] == "wan0.92"
+               and row["label"] == "LOCAL_INET2"
+               and not row["valid"] for row in check["observed"])
+
+
+def test_wan_leases_all_rendered_traditional_interfaces_pass(tmp_path: Path) -> None:
+    ctx = traditional_ctx()
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
+    FakeTransport.FALLBACKS["/networktemplates"][0]["name"] = "SPR01-vEX-Baseline"
+    FakeTransport.FALLBACKS["/networktemplates"][0]["port_usages"]["trunk"]["networks"] = [
+        "LAB-CORE", ctx.code]
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*verify_outcomes(ctx))))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert result.ok, result.summary
+    assert check["status"] == "pass"
+    assert {(row["nePk"], row["interface"]) for row in check["observed"]} == {
+        (ctx.ne_pk(app), f"wan0.{vlan}")
+        for app in ctx.appliances for vlan in (92, 93)}
+
+
+def test_wan_lease_wizard_static_lane_skips(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    result = verify.run(ctx, make_io(tmp_path, fake))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert result.ok, result.summary
+    assert check["status"] == "skipped"
+    assert "no DHCP-expected WAN" in check["reason"]
+    assert "wizard" in check["reason"]
+    assert not any("url=deployment" in call["url"] for call in fake.seen)
+
+
+@pytest.mark.parametrize(("lease_ip", "status"), [
+    ("0.0.0.0", "fail"),
+    ("192.168.92.45", "pass"),
+])
+def test_wan_lease_wizard_mixed_static_and_dhcp(
+        tmp_path: Path, lease_ip: str, status: str) -> None:
+    ctx = make_ctx(deployment_type="traditional_ha", edge_ha=False, interfaces=[
+        {"name": "lan0", "role": "lan", "vlan": 248,
+         "cidr": "192.168.248.0/24", "dhcp": True,
+         "gateway": "192.168.248.1", "label": "", "vrrp": True,
+         "vip": "192.168.248.1"},
+        {"name": "wan0", "role": "wan", "vlan": 92, "cidr": "",
+         "dhcp": True, "label": "LOCAL_INET"},
+        {"name": "wan1", "role": "wan", "vlan": 93,
+         "cidr": "192.168.93.0/24", "dhcp": False, "label": "LOCAL_INET2"},
+    ])
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
+    outcomes = verify_outcomes(ctx)
+    for index in range(-len(ctx.appliances), 0):
+        payload = json.loads(outcomes[index][2])
+        rows = [row for modeif in payload["modeIfs"]
+                for row in modeif["applianceIPs"]]
+        dhcp = next(row for row in rows
+                    if row.get("dhcp") is True
+                    and row.get("intf_mode") == "dhcpv4")
+        static = next(row for row in rows if row.get("wanSide") is True
+                      and str(row.get("vlan")) == "93")
+        assert static["ip"] != "0.0.0.0"
+        dhcp["ip"] = lease_ip
+        outcomes[index] = ok(payload)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*outcomes)))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert check["status"] == status
+    assert result.ok is (status == "pass")
+    assert [(row["nePk"], row["interface"], row["label"], row["ip"])
+            for row in check["observed"]] == [
+        (ctx.ne_pk("ec01"), "wan0.92", "LOCAL_INET", lease_ip),
+        (ctx.ne_pk("ec02"), "wan0.92", "LOCAL_INET2", lease_ip)]
+
+
+def test_wan_lease_static_readback_cannot_satisfy_dhcp(tmp_path: Path) -> None:
+    ctx = preconfig_edge_ha_ctx()
+    outcomes = verify_outcomes(ctx)
+    payload = json.loads(outcomes[-1][2])
+    wan = next(row for modeif in payload["modeIfs"]
+               for row in modeif["applianceIPs"]
+               if row.get("wanSide") and str(row.get("vlan")) == "92")
+    wan.update(dhcp=False, intf_mode="static", ip="192.168.92.31")
+    outcomes[-1] = ok(payload)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*outcomes)))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert not result.ok
+    assert check["status"] == "fail"
+    assert check["observed"][1]["ip"] == "<missing>"
+    assert not check["observed"][1]["valid"]
+
+
+def test_wan_lease_static_only_plan_skips(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages import preconfig_ztp
+
+    ctx = preconfig_edge_ha_ctx()
+    original = preconfig_ztp.interface_plan
+
+    def static_plan(ctx: BuildContext, app: str) -> list[dict[str, Any]]:
+        plan = original(ctx, app)
+        for row in plan:
+            if row["type"] == "wan":
+                row.update(addressing_mode="static", dhcp=False)
+        return plan
+
+    monkeypatch.setattr(preconfig_ztp, "interface_plan", static_plan)
+    outcomes = verify_outcomes(ctx)
+    fake = FakeTransport().add(*outcomes)
+    result = verify.run(ctx, make_io(tmp_path, fake))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert result.ok, result.summary
+    assert check["status"] == "skipped"
+    assert "no DHCP-expected WAN" in check["reason"]
+    assert not any("url=deployment" in call["url"] for call in fake.seen)
+
+
+def test_wan_lease_ignores_static_interfaces(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages import preconfig_ztp
+
+    ctx = preconfig_edge_ha_ctx()
+    original = preconfig_ztp.interface_plan
+
+    def mixed_plan(ctx: BuildContext, app: str) -> list[dict[str, Any]]:
+        plan = original(ctx, app)
+        plan.append({"type": "wan", "name": "wan0.93", "label": "LOCAL_INET2",
+                     "addressing_mode": "static", "dhcp": False})
+        return plan
+
+    monkeypatch.setattr(preconfig_ztp, "interface_plan", mixed_plan)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*verify_outcomes(ctx))))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert result.ok, result.summary
+    assert check["status"] == "pass"
+    assert len(check["observed"]) == len(ctx.appliances)
+    assert all(row["interface"] == "wan0.92" for row in check["observed"])
+
+
+def test_wan_lease_edge_ha_checks_only_shared_segment(tmp_path: Path) -> None:
+    ctx = preconfig_edge_ha_ctx()
+    outcomes = verify_outcomes(ctx)
+    payload = json.loads(outcomes[-1][2])
+    wan = next(row for modeif in payload["modeIfs"]
+               for row in modeif["applianceIPs"]
+               if row.get("wanSide") and str(row.get("vlan")) == "92")
+    wan["ip"] = "0.0.0.0"
+    outcomes[-1] = ok(payload)
+    result = verify.run(ctx, make_io(tmp_path, FakeTransport().add(*outcomes)))
+    check = next(c for c in verify_detail(tmp_path)["checks"]
+                 if c["id"] == "orch-wan-leases")
+    assert not result.ok
+    assert check["status"] == "fail"
+    assert [(row["nePk"], row["interface"], row["label"])
+            for row in check["observed"]] == [
+        (ctx.ne_pk("ec01"), "wan0.92", "LOCAL_INET"),
+        (ctx.ne_pk("ec02"), "wan0.92", "LOCAL_INET2")]
+    assert check["observed"][1]["ip"] == "0.0.0.0"
+
+
 @pytest.mark.parametrize(
     ("cluster_detail", "observed_sync"),
     [
@@ -818,7 +1059,7 @@ def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:
     assert len(fake.seen) == 14         # no early exit after the failure
     assert all(call["method"] == "GET" for call in fake.seen)
     assert result.summary == (
-        "15 check(s): 13 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "16 check(s): 13 pass, 1 fail, 2 skipped (read-only GETs only); "
         "FAILED: orch-group-region")
 
     detail = verify_detail(tmp_path)
@@ -933,7 +1174,7 @@ def test_execute_overlay_settle_budget_expiry_names_missing(
         {oid: 0 for oid in ("1", "2", "3", "4", "5")}
     # the stage kept collecting: every other check still reported
     assert result.summary == (
-        "15 check(s): 13 pass, 1 fail, 1 skipped (read-only GETs only); "
+        "16 check(s): 13 pass, 1 fail, 2 skipped (read-only GETs only); "
         "FAILED: orch-tunnels")
     assert checks["orch-ids-state"]["status"] == "pass"
     assert checks["mist-site-readback"]["status"] == "pass"
@@ -1065,7 +1306,7 @@ def test_execute_mist_offboarding_drops_mist_checks(tmp_path: Path) -> None:
     assert "mist_onboarding=false" in mist_checks["mist-ecv-connected"]["reason"]
     assert "did not run" in mist_checks["mist-ecv-connected"]["reason"]
     assert result.summary == (
-        "14 check(s): 10 pass, 0 fail, 4 skipped (read-only GETs only)")
+        "15 check(s): 10 pass, 0 fail, 5 skipped (read-only GETs only)")
 
 
 def test_execute_standalone_manifest(tmp_path: Path) -> None:
@@ -1090,7 +1331,7 @@ def test_execute_standalone_manifest(tmp_path: Path) -> None:
     assert "orch-vrrp" not in statuses
     assert statuses["mist-ecv-connected"] == "pass"
     assert result.summary == (
-        "14 check(s): 13 pass, 0 fail, 1 skipped (read-only GETs only)")
+        "15 check(s): 13 pass, 0 fail, 2 skipped (read-only GETs only)")
 
 
 def test_execute_missing_macs_skips_ecv_check(tmp_path: Path) -> None:
@@ -1211,14 +1452,14 @@ def test_dry_run_output_unchanged(tmp_path: Path) -> None:
     assert result.ok, result.summary
     assert result.artifacts == ["verify-checklist.json"]
     assert result.summary == (
-        "15 verification item(s) across "
+        "16 verification item(s) across "
         "orchestrator/cluster/regions/tunnels/mist")
     assert io.calls == []
     assert not (tmp_path / "out" / "verify-execute.json").exists()
     checklist = json.loads((tmp_path / "out" / "verify-checklist.json")
                            .read_text(encoding="utf-8"))
     assert checklist["live_probes"] == "out of scope — dry-run artifact only"
-    assert len(checklist["checks"]) == 15   # + orch-idsips (2026-12-13)
+    assert len(checklist["checks"]) == 16
 
 
 def test_dry_run_stage_makes_no_call_attempts(tmp_path: Path) -> None:
@@ -1532,8 +1773,7 @@ def test_drifted_manifest_mac_rescues_via_live_device_id(
                     if isinstance(r, dict)):
             outcomes[i] = ok(rows)
     # ...and the two mist/status reads land right after inventory
-    outcomes.append(ok(mist_status("ec01")))
-    outcomes.append(ok(mist_status("ec02")))
+    outcomes.extend([ok(mist_status("ec01")), ok(mist_status("ec02"))])
 
     fake = FakeTransport().add(*outcomes)
     io = make_io(tmp_path, fake)

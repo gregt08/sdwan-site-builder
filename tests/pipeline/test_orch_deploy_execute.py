@@ -197,6 +197,34 @@ def make_ctx(**kwargs: Any) -> BuildContext:
     return BuildContext.from_manifest(spring_manifest(**kwargs))
 
 
+@pytest.mark.parametrize("deployment_type", ["traditional_ha", "standalone"])
+def test_wizard_wan_links_follow_label_names(deployment_type: str) -> None:
+    manifest = spring_manifest()
+    manifest["deployment_type"] = deployment_type
+    manifest["edge_ha"] = False
+    app = "ec02" if deployment_type == "traditional_ha" else "ec01"
+    if deployment_type == "standalone":
+        manifest["wan_labels"]["ec01"] = ["LOCAL_INET2"]
+    ctx = BuildContext.from_manifest(manifest)
+    payload = orch_deploy.build_deployment(ctx, app)
+    wan = next(row for row in payload["modeIfs"] if row["devNum"] == "rtr2")
+    assert {str(row["vlan"]): row["label"] for row in wan["applianceIPs"]} == (
+        {"93": "19", "92": "18"} if deployment_type == "traditional_ha"
+        else {"93": "19"})
+
+
+def test_wizard_unmapped_third_label_falls_back_to_primary() -> None:
+    manifest = spring_manifest()
+    manifest["deployment_type"] = "traditional_ha"
+    manifest["edge_ha"] = False
+    manifest["wan_labels"]["ec01"] = ["LOCAL_INET", "LOCAL_INET2", "INET1"]
+    ctx = BuildContext.from_manifest(manifest)
+    payload = orch_deploy.build_deployment(ctx, "ec01")
+    wan = next(row for row in payload["modeIfs"] if row["devNum"] == "rtr2")
+    assert [(row["vlan"], row["label"]) for row in wan["applianceIPs"]] == [
+        (92, "18"), (93, "19"), (92, "14")]
+
+
 # ------------------------------------------------------- scripted worlds
 def approved_rows(ec01_pk: str = "19.NE",
                   ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
