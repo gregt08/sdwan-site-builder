@@ -105,6 +105,7 @@ import os
 import re
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
@@ -112,6 +113,9 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 from ..ctx import (
     TRADITIONAL_HA_CLUSTER_PROFILE, Appliance, BuildContext,
 )
+from app import storage
+
+from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
 from .eve_start import _NAME_RE
 
@@ -459,20 +463,44 @@ def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, str]]]
     return journal
 
 
-def _write_instance_record(path: Path, record: dict[str, Any]) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=f".{path.name}.", delete=False) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(record, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        tmp_path.replace(path)
-    except OSError as exc:
-        raise ValueError(f"cannot write site instance sidecar {path}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+def _write_instance_record(ctx: BuildContext, path: Path,
+                           record: dict[str, Any]) -> None:
+    snap = getattr(ctx, "writeback_snapshot", None)
+    manifest = getattr(ctx, "manifest_path", None)
+    guarded = (snap is not None and manifest is not None
+               and Path(manifest).parent.name == "sites"
+               and Path(manifest).name == f"{snap.code}.json"
+               and Path(manifest).resolve() == snap.path
+               and path.resolve() == snap.root / "sites" / ".instances" / f"{snap.code}.json")
+    with storage.guard(snap.root, snap.code) if guarded else nullcontext():
+        if guarded:
+            current = storage.Snapshot.read(snap.path, snap.code)
+            if current.manifest != snap.manifest:
+                raise storage.SiteConflict(
+                    f"concurrent manifest change for site {snap.code}")
+            if current.instance != snap.instance:
+                raise storage.SiteConflict(
+                    f"concurrent instance-sidecar change for site {snap.code}")
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=f".{path.name}.", delete=False) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(record, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            tmp_path.replace(path)
+        except OSError as exc:
+            raise ValueError(f"cannot write site instance sidecar {path}: {exc}") from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        if guarded:
+            try:
+                ctx.writeback_snapshot = storage.Snapshot.read(snap.path, snap.code)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"site instance sidecar {path} was written but cannot refresh "
+                    f"manifest writeback snapshot: {exc}") from exc
 
 
 def _current_recovery_boundary(
@@ -522,7 +550,7 @@ def persist_mac_assignment_evidence(
     journal[tag] = merged
     record["mac_assignment_recovery"] = journal
     _recovery_journal(record)
-    _write_instance_record(path, record)
+    _write_instance_record(ctx, path, record)
 
 
 def clear_mac_assignment_evidence(
@@ -540,7 +568,7 @@ def clear_mac_assignment_evidence(
         record["mac_assignment_recovery"] = journal
     else:
         record.pop("mac_assignment_recovery", None)
-    _write_instance_record(path, record)
+    _write_instance_record(ctx, path, record)
 
 
 def _normalized_identity(value: Any) -> str:
@@ -633,7 +661,7 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
     if devices == existing:
         return
     record["instance_devices"] = devices
-    _write_instance_record(path, record)
+    _write_instance_record(ctx, path, record)
 
 
 def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:

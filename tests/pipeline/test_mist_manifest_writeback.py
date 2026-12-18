@@ -17,7 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from pipeline.stages import mist_site
+import pytest
+
+from pipeline.stages import ecv_register, mist_site
 
 SAVED = {
     "site": {"code": "ORO1", "name": "Orono-Taylor"},
@@ -137,3 +139,142 @@ def test_missing_guard_and_failed_replace_preserve_disk_snapshot(tmp_path, monke
     assert path.read_bytes() == before
     assert ctx.manifest["appliance_macs"]["ec01"] == updates["ec01"]
     assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.fixture
+def saved_ctx(tmp_path: Path) -> Any:
+    sites = tmp_path / "sites"
+    instances = sites / ".instances"
+    instances.mkdir(parents=True)
+    path = _write(sites)
+    sidecar = instances / "ORO1.json"
+    sidecar.write_text(json.dumps({
+        "instance_id": "original-instance",
+        "created_utc": "2026-12-18T00:00:00Z",
+        "unrelated": {"keep": "me"},
+    }), encoding="utf-8")
+    ctx = _ctx(path)
+    ctx.code = "ORO1"
+    ctx.appliances = ["ec01", "ec02"]
+    ctx.expected_tags = {"ec01": "ORO1-EC01", "ec02": "ORO1-EC02"}
+    ctx.hostnames = {"ec01": "Orono-Taylor-EC01", "ec02": "Orono-Taylor-EC02"}
+    ctx.mac_assigned_identities = {}
+    return ctx
+
+
+def _pin(ctx: Any) -> None:
+    ecv_register._pin_instance_devices(
+        ctx, ecv_register._read_instance_boundary(ctx), {
+            "ec01": {
+                "applianceInfo": {"site": "ORO1-EC01", "serial": "serial-01"},
+                "discoveredTime": 1797552663,
+                "nePk": "19.NE",
+            },
+        })
+
+
+def test_pinned_sidecar_advances_snapshot_and_allows_manifest_writeback(
+        saved_ctx: Any) -> None:
+    before = saved_ctx.writeback_snapshot
+
+    _pin(saved_ctx)
+
+    advanced = saved_ctx.writeback_snapshot
+    assert advanced.manifest == before.manifest
+    assert advanced.instance != before.instance
+    advanced.validate()
+    sidecar = json.loads(advanced.instance)
+    assert sidecar == {
+        "instance_id": "original-instance",
+        "created_utc": "2026-12-18T00:00:00Z",
+        "unrelated": {"keep": "me"},
+        "instance_devices": {"ec01": {"serial": "serial-01", "nePk": "19.NE"}},
+    }
+
+    updates = {"ec01": "020001c82da2", "ec02": "02000182c897"}
+    detail = mist_site._persist_device_ids(saved_ctx, updates)
+
+    assert detail["verified"] is True
+    assert "skipped" not in detail
+    assert json.loads(advanced.path.read_bytes())["appliance_macs"] == updates
+    path = advanced.root / "sites" / ".instances" / "ORO1.json"
+    assert path.read_bytes() == advanced.instance
+
+
+def test_recovery_journal_writes_each_advance_snapshot(saved_ctx: Any) -> None:
+    before = saved_ctx.writeback_snapshot
+    identity = {"id": "91", "serial": "serial-01"}
+
+    ecv_register.persist_mac_assignment_evidence(
+        saved_ctx, "ORO1-EC01", [identity])
+    persisted = saved_ctx.writeback_snapshot
+    assert persisted.manifest == before.manifest
+    assert json.loads(persisted.instance)["mac_assignment_recovery"] == {
+        "ORO1-EC01": [identity]}
+    persisted.validate()
+
+    _pin(saved_ctx)
+    pinned = saved_ctx.writeback_snapshot
+    ecv_register.clear_mac_assignment_evidence(saved_ctx, "ORO1-EC01")
+    cleared = saved_ctx.writeback_snapshot
+    assert cleared.manifest == before.manifest
+    record = json.loads(cleared.instance)
+    assert "mac_assignment_recovery" not in record
+    assert record["instance_devices"] == json.loads(pinned.instance)["instance_devices"]
+    cleared.validate()
+    assert mist_site._persist_device_ids(
+        saved_ctx, {"ec01": "020001c82da2"})["verified"] is True
+
+
+@pytest.mark.parametrize("changed", ["manifest", "instance-sidecar"])
+def test_concurrent_edits_refuse_sidecar_write_and_snapshot_advance(
+        saved_ctx: Any, changed: str) -> None:
+    before = saved_ctx.writeback_snapshot
+    sidecar = before.root / "sites" / ".instances" / "ORO1.json"
+    path = before.path if changed == "manifest" else sidecar
+    path.write_bytes(path.read_bytes() + b"\n")
+    manifest_bytes = before.path.read_bytes()
+    sidecar_bytes = sidecar.read_bytes()
+
+    with pytest.raises(ValueError, match=f"concurrent {changed} change"):
+        _pin(saved_ctx)
+
+    assert sidecar.read_bytes() == sidecar_bytes
+    assert before.path.read_bytes() == manifest_bytes
+    assert saved_ctx.writeback_snapshot is before
+
+
+def test_sidecar_replace_failure_does_not_advance_snapshot(
+        saved_ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = saved_ctx.writeback_snapshot
+
+    def fail(*args: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    with pytest.raises(ValueError, match="cannot write site instance sidecar.*disk full"):
+        _pin(saved_ctx)
+
+    assert saved_ctx.writeback_snapshot is before
+    before.validate()
+    sidecars = before.root / "sites" / ".instances"
+    assert list(sidecars.iterdir()) == [sidecars / "ORO1.json"]
+
+
+def test_snapshot_refresh_failure_after_sidecar_write_is_explicit(
+        saved_ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = saved_ctx.writeback_snapshot
+    read = Snapshot.read
+
+    def fail_refresh(path: Path, code: str) -> Snapshot:
+        current = read(path, code)
+        if current.instance != before.instance:
+            raise OSError("read failed")
+        return current
+
+    monkeypatch.setattr(Snapshot, "read", fail_refresh)
+    with pytest.raises(ValueError, match="was written but cannot refresh.*read failed"):
+        _pin(saved_ctx)
+
+    assert saved_ctx.writeback_snapshot is before
+    assert json.loads(read(before.path, before.code).instance)["instance_devices"]

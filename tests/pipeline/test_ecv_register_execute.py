@@ -52,6 +52,7 @@ from typing import Any
 
 import pytest
 
+from app.storage import Snapshot
 from pipeline import build_site
 from pipeline.ctx import BuildContext
 from pipeline.http import CallLedger, ExecuteHttp, Provider
@@ -65,7 +66,7 @@ from pipeline.stages import (
     ZTP_LANE_STAGES,
     stages_for_lane,
 )
-from pipeline.stages import ecv_register, mac_assign, orch_group, preconfig_ztp
+from pipeline.stages import ecv_register, mac_assign, mist_site, orch_group, preconfig_ztp
 from pipeline.telnet_console import TelnetConsole
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1403,6 +1404,8 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={"unrelated": "keep"})
+    ctx.writeback_snapshot = Snapshot.read(ctx.manifest_path, ctx.code)
+    original_snapshot = ctx.writeback_snapshot
     rows = [_owned_row(91, "SPR1-EC01", 1797552663),
             _owned_row(92, "SPR1-EC02", 1797552663)]
     rows[0].update({"nePk": "19.NE", "portalObjectId": "portal-19"})
@@ -1431,6 +1434,15 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
     assert ssh.calls == [] and console.opens == [] and console.sessions == []
     assert all(entry["already_registered"]
                for entry in execute_detail(tmp_path)["appliances"])
+    assert json.loads(path.read_text()) == sidecar
+
+    assert ctx.writeback_snapshot.manifest == original_snapshot.manifest
+    assert ctx.writeback_snapshot.instance != original_snapshot.instance
+    updates = {"ec01": "020001c82da2", "ec02": "02000182c897"}
+    detail = mist_site._persist_device_ids(ctx, updates)
+    assert detail["verified"] is True
+    assert "skipped" not in detail
+    assert json.loads(ctx.manifest_path.read_text())["appliance_macs"] == updates
     assert json.loads(path.read_text()) == sidecar
 
 
