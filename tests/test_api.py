@@ -302,13 +302,115 @@ def test_code_format_and_reserved_codes(client: TestClient):
 
 
 @pytest.mark.parametrize(("code", "octet"), [("SPR1", 42), ("SUN1", 43)])
-def test_legacy_seed_codes_are_accepted_by_validate_and_save(
-    client: TestClient, code: str, octet: int,
+def test_stale_code_reuse_requires_complete_mist_inventory(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
 ):
+    """SPR1/SUN1 are stale code reservations: live inventory must verify reuse."""
+    from app import main
+    from app.validate import RESERVED_SUBNETS, SEED_SUBNETS, SEED_TAKEN_CODES, load_seed
+
+    evidence_events: list[tuple[str, bool]] = []
+
+    def complete_snapshot(_data_dir, *, validation=False):
+        evidence_events.append(("snapshot", True))
+        return {
+            "options": {"mist_codes": []},
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": True,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", complete_snapshot)
+    build_manifest = main.build_manifest
+
+    def build_after_inventory(candidate):
+        assert evidence_events[-1] == ("snapshot", True)
+        return build_manifest(candidate)
+
+    monkeypatch.setattr(main, "build_manifest", build_after_inventory)
     candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
     validated = client.post("/api/validate", json={"sites": [candidate]}).json()
     assert validated["valid"] is True, validated["errors"]
     assert save(client, candidate).status_code == 200
+    assert evidence_events == [("snapshot", True), ("snapshot", True)]
+    assert (tmp_path / "sites" / f"{code}.json").is_file()
+
+    seed = load_seed(tmp_path)
+    assert not ({"SPR1", "SUN1"} & set(SEED_TAKEN_CODES))
+    assert not ({"SPR1", "SUN1"} & set(seed["taken_codes"]))
+    assert not ({"SPR1", "SUN1"} & set(json.loads(
+        (PROJECT_ROOT / "data" / "seed.json").read_text(encoding="utf-8")
+    )["taken_codes"]))
+    assert [entry["cidr"] for entry in seed["subnets"]] == [
+        entry["cidr"] for entry in SEED_SUBNETS
+    ]
+    assert [entry["cidr"] for entry in RESERVED_SUBNETS] == [
+        "192.168.254.0/24", "192.168.2.0/24", "192.168.92.0/24",
+        "192.168.93.0/24", "169.254.0.0/16",
+    ]
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 44), ("SUN1", 45)])
+def test_stale_code_inventory_collision_blocks_validate_and_save(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    from app import main
+
+    def complete_snapshot(_data_dir, *, validation=False):
+        return {
+            "options": {"mist_codes": [code]},
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": True,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", complete_snapshot)
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is False
+    assert any("already exists in Mist" in message
+               for message in validated["errors"]["0"]["code"])
+
+    saved = save(client, candidate)
+    assert saved.status_code == 400
+    assert any("already exists in Mist" in message
+               for message in saved.json()["errors"]["0"]["code"])
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 46), ("SUN1", 47)])
+def test_stale_code_without_complete_inventory_is_unverified(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    """Missing live evidence is not treated as either free or statically taken."""
+    from app import main
+
+    def incomplete_snapshot(_data_dir, *, validation=False):
+        return {
+            "options": {},
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": False,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", incomplete_snapshot)
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    expected = "Cannot verify site identity because Mist inventory is incomplete"
+
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is False
+    assert expected in validated["errors"]["0"]["code"]
+
+    saved = save(client, candidate)
+    assert saved.status_code == 400
+    assert expected in saved.json()["errors"]["0"]["code"]
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
 
 
 def test_code_already_saved_is_rejected(client: TestClient):
