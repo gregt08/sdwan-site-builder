@@ -1474,6 +1474,8 @@ def test_execute_full_set_save_reboot_verify(
 
 def test_verified_cold_assignment_captures_pre_assignment_rows(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
     patch_sleep(monkeypatch)
     console = make_console({
         node: set_sessions(node, before="unassigned", after="assigned")
@@ -1489,7 +1491,10 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
         {"id": 93, "applianceInfo": {"site": "SPR1-EC01", "serial": " "}},
         {"id": 94, "applianceInfo": {"site": "OTHER-EC02", "serial": "other"}},
     ]
-    ctx = make_ctx()
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": "OLD-91", "portalObjectId": "123"}])
     io = make_io(tmp_path, discovered=rows)
 
     result = mac_assign.run(ctx, io)
@@ -1537,7 +1542,7 @@ def test_ambiguous_discovery_refuses_before_any_console_or_journal(
 
 
 @pytest.mark.parametrize("lowercase_manifest", [False, True])
-def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
+def test_corroborated_mac_assignment_then_registration_retires_exact_old_rows(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         lowercase_manifest: bool) -> None:
     import test_ecv_register_execute as registration
@@ -1562,6 +1567,10 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
         "SPR1-EC01" if lowercase_manifest else "spr1-ec01")
     for row in stale_rows:
         row["portalObjectId"] = f"old-portal-{row['id']}"
+    registration._write_prior_success_build(tmp_path, [
+        {"appliance": f"ec0{i}", "serial": row["applianceInfo"]["serial"],
+         "portalObjectId": row["portalObjectId"]}
+        for i, row in enumerate(stale_rows, 1)])
     console = make_console({
         node: set_sessions(node, before="unassigned", after="assigned")
         for node in NODE_PORTS
@@ -1633,6 +1642,8 @@ def test_fresh_context_adopts_replacement_seen_with_old_row(
     old = registration._owned_row(91, "SPR1-EC01", 1797552663)
     replacement = registration._owned_row(101, "SPR1-EC01", 1797552664.75)
     second = registration._owned_row(102, "SPR1-EC02", 1797552664)
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"]}])
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={"instance_devices": {
@@ -1687,6 +1698,9 @@ def test_prewrite_refresh_and_fresh_registration_recovery(
     old = registration._owned_row(91, "SPR1-EC01", 1797552663)
     replacement = registration._owned_row(101, "SPR1-EC01", 1797552664.75)
     second = registration._owned_row(102, "SPR1-EC02", 1797552664)
+    if capture:
+        registration._write_prior_success_build(tmp_path, [{
+            "appliance": "ec01", "serial": old["applianceInfo"]["serial"]}])
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={"unrelated": {"keep": True}, "instance_devices": {
@@ -1768,11 +1782,167 @@ def test_prewrite_refresh_and_fresh_registration_recovery(
         message = result.summary.lower()
         assert all(fragment in message for fragment in (
             "late pre-assignment row", "after mac mutation",
-            "identity could not be verified", "left untouched",
+            "ownership could not be verified", "left untouched",
             "operator recovery", "before rerunning"))
         assert not posts and [old] == original_rows
         assert path.read_text() == original_sidecar
         assert json.loads(fresh.writeback_snapshot.instance) == record
+
+
+@pytest.mark.parametrize("lookup", ["initial", "retry"])
+@pytest.mark.parametrize("evidence", [
+    "missing", "serial-mismatch", "nepk-mismatch", "portal-missing",
+    "conflicting-builds", "unreadable-artifact", "missing-artifact",
+    "conflicting-pins", "invalid-pin", "pin-and-conflicting-build",
+])
+def test_uncorroborated_row_is_never_authorized_for_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        lookup: str, evidence: str) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old.update({"nePk": "19.NE", "portalObjectId": "portal-91"})
+    serial = old["applianceInfo"]["serial"]
+    pin: Any = {"serial": serial, "nePk": "19.NE",
+                "portalObjectId": "portal-91"}
+    extra: dict[str, Any] = {"unrelated": {"keep": True}}
+    if evidence == "serial-mismatch":
+        pin = {"serial": "another-serial"}
+    elif evidence == "nepk-mismatch":
+        pin = {"serial": serial, "nePk": "wrong"}
+    elif evidence == "portal-missing":
+        old.pop("portalObjectId")
+    elif evidence == "invalid-pin":
+        pin = "invalid"
+    if evidence in ("serial-mismatch", "nepk-mismatch", "portal-missing",
+                    "invalid-pin", "pin-and-conflicting-build"):
+        extra["instance_devices"] = {"ec01": pin}
+    elif evidence == "conflicting-pins":
+        extra["instance_devices"] = {"ec01": pin}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra=extra)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    if evidence == "conflicting-pins":
+        record = json.loads(path.read_text())
+        record["deployed_devices"] = [
+            ["19.NE", "different-serial", ctx.hostnames["ec01"]]]
+        path.write_text(json.dumps(record))
+    entry = {"appliance": "ec01", "serial": serial, "nePk": "19.NE",
+             "portalObjectId": "portal-91"}
+    if evidence in ("conflicting-builds", "unreadable-artifact",
+                    "missing-artifact", "pin-and-conflicting-build"):
+        artifact = registration._write_prior_success_build(tmp_path, [entry])
+        if evidence == "unreadable-artifact":
+            artifact.write_text("invalid")
+        elif evidence == "missing-artifact":
+            artifact.unlink()
+        else:
+            registration._write_prior_success_build(
+                tmp_path, [{**entry, "serial": "different-serial"}],
+                build_name="other.json")
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    initial = [old] if lookup == "initial" else []
+    fake = registration.FakeTransport().add(
+        registration.ok([]), registration.ok(initial),
+        registration.ok([old]), registration.ok([old]))
+    result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert all(text in result.summary.lower() for text in (
+        "pre-assignment row", "ownership could not be verified",
+        "left untouched", "operator recovery", "before rerunning"))
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    record = json.loads(path.read_text())
+    assert "mac_assignment_recovery" not in record
+    assert record["mac_assignment_unverified"] == {"SPR1-EC01": "confirmed"}
+    assert record["unrelated"] == {"keep": True}
+    assert record.get("instance_devices") == extra.get("instance_devices")
+    original_sidecar = path.read_text()
+    original_row = json.loads(json.dumps(old))
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old]), registration.ok([]))
+    ssh, register_console = registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert all(text in result.summary.lower() for text in (
+        "late pre-assignment row", "ownership could not be verified",
+        "left untouched", "operator recovery", "before rerunning"))
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert not ssh.calls and not register_console.opens
+    assert old == original_row and path.read_text() == original_sidecar
+
+
+@pytest.mark.parametrize("source", ["instance_devices", "deployed_devices"])
+def test_preassignment_corroboration_accepts_durable_serial_pin(
+        tmp_path: Path, source: str) -> None:
+    import test_ecv_register_execute as registration
+
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    row["nePk"] = "19.NE"
+    serial = row["applianceInfo"]["serial"]
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    record = json.loads(path.read_text())
+    if source == "instance_devices":
+        record[source] = {"ec01": {"serial": serial, "nePk": "19.NE"}}
+    else:
+        record[source] = [["19.NE", serial, ctx.hostnames["ec01"]]]
+    path.write_text(json.dumps(record))
+    boundary = ecv_register._saved_recovery_boundary(ctx)
+    assert ecv_register._corroborates_pre_assignment_row(ctx, "ec01", row, boundary)
+    row.pop("nePk")
+    assert not ecv_register._corroborates_pre_assignment_row(ctx, "ec01", row, boundary)
+
+
+def test_initial_ownership_is_rechecked_before_mac_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"instance_devices": {
+            "ec01": {"serial": row["applianceInfo"]["serial"]}}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    send = FakeSession.send_line
+
+    def replace_pin(session: FakeSession, text: str) -> None:
+        if text == "configure terminal":
+            record = json.loads(path.read_text())
+            record["instance_devices"]["ec01"]["serial"] = "different"
+            path.write_text(json.dumps(record))
+        send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", replace_pin)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[row]))
+
+    assert result.ok, result.summary
+    assert "ownership could not be verified" in result.summary
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    record = json.loads(path.read_text())
+    assert record["instance_devices"]["ec01"]["serial"] == "different"
+    assert "mac_assignment_recovery" not in record
+    assert record["mac_assignment_unverified"] == {"SPR1-EC01": "confirmed"}
 
 
 def test_prewrite_refresh_ambiguity_refuses_before_mac_write(
@@ -1863,6 +2033,9 @@ def test_partial_assignment_journal_survives_fresh_context(
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
     old = registration._owned_row(91, "SPR1-EC01", 1797552663)
     old["portalObjectId"] = "old-portal"
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"],
+        "portalObjectId": "old-portal"}])
     expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "portalObjectId": "old-portal"}
     confirmed = {**expected, "mac_change_confirmed": True}
@@ -2088,12 +2261,10 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     ]
     result = mac_assign.run(ctx, make_io(tmp_path, tree=tree, discovered=rows))
     assert result.ok, result.summary
-    assert ctx.mac_assigned_tags == {"SPR1-EC01"}
-    assert ctx.mac_assignment_unverified_tags == {"SPR1-EC02": "confirmed"}
-    assert ctx.mac_assigned_identities == {
-        "SPR1-EC01": [{"id": "91", "serial": "old-serial",
-                      "portalObjectId": "old-portal"}],
-    }
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert ctx.mac_assignment_unverified_tags == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    assert "ownership could not be verified" in result.summary
     assert console.consumed()
     assert [port for _, port in console.opens] == [51701] * 5 + [51702] * 5
     assert sleeps == ([0.0] * 7 + [mac_assign.REBOOT_WAIT_INTERVAL_S]) * 2
@@ -2651,6 +2822,9 @@ def test_reboot_timeout_persists_saved_pre_assignment_evidence(
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
     old = registration._owned_row(91, "SPR1-EC01", 1797552663)
     old["portalObjectId"] = "old-portal"
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"],
+        "portalObjectId": "old-portal"}])
     expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "portalObjectId": "old-portal"}
     other = registration._owned_row(93, "OTHER-EC01", 1797552663)

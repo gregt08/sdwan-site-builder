@@ -2485,6 +2485,9 @@ def test_unconfirmed_assignment_requires_console_readback(
     old["portalObjectId"] = "old-portal"
     captured = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "portalObjectId": "old-portal"}
+    artifact = _write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": captured["serial"],
+        "portalObjectId": "old-portal"}])
     node = "Spring-Taylor-ec01"
     script = assignment.set_sessions(
         node, before="unassigned", after="assigned")[0]
@@ -2525,6 +2528,7 @@ def test_unconfirmed_assignment_requires_console_readback(
         assert not fresh.mac_assigned_tags and not fresh.mac_assigned_identities
         assert json.loads(path.read_text())["mac_assignment_recovery"] == {
             "SPR1-EC01": [captured]}
+        artifact.write_text("invalid", encoding="utf-8")
         fake = FakeTransport().add(ok(portal_config()), ok([old]), ok([]))
         ssh, register_console = install_seams(monkeypatch)
         result = ecv_register.run(fresh, make_io(tmp_path, fake))
@@ -2618,6 +2622,9 @@ def test_reboot_timeout_recovers_through_fresh_context_mac_fast_path(
     old["portalObjectId"] = "old-portal"
     captured = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "portalObjectId": "old-portal"}
+    _write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": captured["serial"],
+        "portalObjectId": "old-portal"}])
     node = "Spring-Taylor-ec01"
     script = assignment.set_sessions(
         node, before="unassigned", after="assigned")[0]

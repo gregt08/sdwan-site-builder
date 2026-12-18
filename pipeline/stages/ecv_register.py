@@ -813,7 +813,8 @@ def _ecv_execute_artifact_paths(record: dict[str, Any],
 
 
 def _legacy_build_identity(ctx: BuildContext, instance_id: str,
-                           appliance: Appliance
+                           appliance: Appliance, *,
+                           require_artifact_identity: bool = False
                            ) -> tuple[dict[str, Any] | None, str]:
     """Recover an appliance identity only from successful builds of this instance."""
     manifest_path = getattr(ctx, "manifest_path", None)
@@ -842,6 +843,7 @@ def _legacy_build_identity(ctx: BuildContext, instance_id: str,
         if not artifact_paths:
             return None, "successful build record has no recorded EC-V execute artifact"
         record_identities: list[dict[str, Any]] = []
+        artifact_identities: list[dict[str, Any]] = []
         for artifact_path in artifact_paths:
             try:
                 artifact = json.loads(
@@ -850,17 +852,22 @@ def _legacy_build_identity(ctx: BuildContext, instance_id: str,
                 return None, "recorded EC-V execute artifact is unreadable"
             if not isinstance(artifact, dict):
                 return None, "recorded EC-V execute artifact is invalid"
-            record_identities.extend(
+            artifact_identities.extend(
                 _recorded_appliance_identities(artifact, appliance))
             record_identities.extend(
                 _recorded_appliance_identities(record, appliance))
+        if require_artifact_identity and not any(
+                _valid_serial(identity.get("serial"))
+                for identity in artifact_identities):
+            return None, f"build artifact has no valid identity for {appliance}"
+        record_identities.extend(artifact_identities)
         if not record_identities:
             return None, f"build artifact has no identity for {appliance}"
         valid = [identity for identity in record_identities
                  if _valid_serial(identity.get("serial"))]
         if not valid:
             return None, f"build artifact has no valid non-zero serial for {appliance}"
-        identities.extend(valid)
+        identities.extend(record_identities if require_artifact_identity else valid)
 
     if not found_record:
         return None, "no successful build record exists for this site instance"
@@ -893,6 +900,27 @@ def _matches_legacy_build_identity(row: dict[str, Any],
         or _normalized_identity(row.get(key))
         == _normalized_identity(identity[key])
         for key in ("nePk", "portalObjectId"))
+
+
+def _corroborates_pre_assignment_row(
+        ctx: BuildContext, appliance: Appliance, row: dict[str, Any],
+        boundary: InstanceBoundary | None) -> bool:
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is None:
+        return False
+    try:
+        pins = _pinned_devices(ctx, current[3]).get(appliance, [])
+    except ValueError:
+        return False
+    if any(not _valid_serial(pin.get("serial"))
+           or not _matches_legacy_build_identity(row, pin) for pin in pins):
+        return False
+    identity, error = _legacy_build_identity(
+        ctx, current[3]["instance_id"], appliance,
+        require_artifact_identity=True)
+    if identity is not None:
+        return _matches_legacy_build_identity(row, identity)
+    return bool(pins) and error == "no successful build record exists for this site instance"
 
 
 def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
@@ -2244,9 +2272,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                              "MAC mutation attempt")
                     raise ValueError(
                         f"Ownership refusal for appliance {appliance_by_tag_norm[row_tag]} "
-                        f"tag {row_tag}: {event}; its identity could not be verified. The row "
+                        f"tag {row_tag}: {event}; its ownership could not be verified. The row "
                         "was left untouched. Operator recovery is needed: verify "
-                        "and remove or recover the stale row and resolve the "
+                        "ownership before removing or recovering the row, and resolve the "
                         "mac_assignment_unverified sidecar marker before rerunning.")
 
     def _check_replacement_ambiguity(*groups: list[dict[str, Any]]) -> None:

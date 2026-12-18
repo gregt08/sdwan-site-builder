@@ -1194,12 +1194,15 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
     def tagged_identities(rows: list[dict[str, Any]], appliance: Appliance,
-                          tag: str) -> list[dict[str, Any]]:
-        identities: list[dict[str, Any]] = []
-        seen: set[tuple[str, str, str]] = set()
+                          tag: str) -> tuple[list[dict[str, Any]], bool]:
+        candidates: dict[tuple[str, str, str],
+                         list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        saw_tag = False
         for row in rows:
-            if (orch_group._tag_of(row) != ecv_register._normalized_tag(tag)
-                    or row.get("id") is None or not str(row["id"]).strip()
+            if orch_group._tag_of(row) != ecv_register._normalized_tag(tag):
+                continue
+            saw_tag = True
+            if (row.get("id") is None or not str(row["id"]).strip()
                     or not ecv_register._valid_serial(ecv_register._row_serial(row))):
                 continue
             identity = {
@@ -1209,23 +1212,28 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                    if row.get("portalObjectId") is not None else {}),
             }
             key = ecv_register._row_identity(row)
-            if key not in seen:
-                seen.add(key)
-                identities.append(identity)
-        if len(identities) > 1:
+            candidates.setdefault(key, []).append((row, identity))
+        if len(candidates) > 1:
             raise ValueError(
                 f"mac_assign ownership refusal for {appliance} tag {tag}: "
-                f"ambiguous same-tag discovered rows ({len(identities)} distinct "
+                f"ambiguous same-tag discovered rows ({len(candidates)} distinct "
                 "identities; IDs and serials redacted); refusing console mutation")
-        return identities
+        if candidates:
+            group = next(iter(candidates.values()))
+            if all(ecv_register._corroborates_pre_assignment_row(
+                    ctx, appliance, row, recovery_boundary) for row, _ in group):
+                return [group[0][1]], False
+        return [], saw_tag
 
     identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
+    unverified_rows: dict[Appliance, bool] = {}
     for appliance in ctx.appliances:
         if appliance not in cold and appliance not in enrolled:
             continue
         tag = ctx.expected_tags[appliance]
-        identities = tagged_identities(discovered_rows, appliance, tag)
+        identities, unverified = tagged_identities(discovered_rows, appliance, tag)
         identities_by_appliance[appliance] = identities
+        unverified_rows[appliance] = unverified
     host = ""
     port_fallback = ""
     ports: dict[Appliance, int] = {}
@@ -1250,13 +1258,20 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
         def before_mac_mutation() -> None:
             nonlocal mutation_started
+            if identities:
+                refreshed, unverified = tagged_identities(
+                    discovered_rows, appliance, tag)
+                identities[:] = refreshed
+                unverified_rows[appliance] |= unverified
             if not identities:
                 for attempt in range(PRE_WRITE_DISCOVERY_ATTEMPTS):
                     if attempt:
                         time.sleep(PRE_WRITE_DISCOVERY_INTERVAL_S)
                     rows = orch_group._discovered_rows(
                         io.call(STAGE, "orch", "GET", "/appliance/discovered"))
-                    identities.extend(tagged_identities(rows, appliance, tag))
+                    found, unverified = tagged_identities(rows, appliance, tag)
+                    identities.extend(found)
+                    unverified_rows[appliance] |= unverified
                     if identities:
                         break
             ecv_register.persist_mac_assignment_evidence(
@@ -1362,6 +1377,11 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             on_mac_change_confirmed()
             detail["pre_assignment_identities"] = \
                 ctx.mac_assigned_identities.get(tag, [])
+        if mutation_started and not identities and unverified_rows[appliance]:
+            detail["ownership_warning"] = (
+                "A pre-assignment row's ownership could not be verified; "
+                "the row was left untouched. Operator recovery is needed: "
+                "verify ownership and resolve the unverified state before rerunning.")
         details.append(detail)
     return {
         "stage": STAGE,
@@ -1463,6 +1483,8 @@ def _execute_summary(detail: dict[str, Any]) -> str:
         else:
             parts.append(f"{appliance}: {len(entry['writes'])} set + "
                          "reboot + verified")
+        if entry.get("ownership_warning"):
+            parts.append(f"{appliance}: {entry['ownership_warning']}")
     return "console mac_assign: " + "; ".join(parts)
 
 
