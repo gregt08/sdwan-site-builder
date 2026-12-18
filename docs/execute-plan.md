@@ -10,9 +10,10 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
 ### R9a failed-deny retry safety
 
 Before the first R9a deny, execute durably records all affected row IDs,
-tags and device identities in the current API build record, bound to the saved
-site instance. Cleanup is refused if that record cannot be persisted.
-Standalone executions without a matching API build record cannot issue these
+tags and device identities in the explicitly bound current API build record.
+Under the registry lock the writer rechecks its exact build ID, running execute
+status, saved site instance and output directory. Cleanup is refused if that
+record cannot be persisted. Standalone executions without that API binding cannot issue these
 denies. Clean first builds and unchanged reruns do not require a marker.
 When ownership cannot be proven, execute instead records a refusal for every
 candidate in the current API build record and issues no denies. Refusal
@@ -21,6 +22,10 @@ adopt a row. If it cannot be persisted, execution fails with an explicit
 manual-reconciliation warning. Before any deny, candidate IDs must also be
 unique across the entire discovery response, including newer and unrelated rows;
 ambiguous keyed identities are refused.
+If discovery or the cleanup-decision readback is ambiguous or fails, no deny
+is issued and a non-authorizing, tag-only refusal is recorded for the affected
+configured tags. Conflicting keys are not used to guess an ID. A failure during
+post-deny readback instead leaves the original pending evidence intact.
 
 Before dispatch and registration, a **local-only** guard checks retained
 same-instance pending and verified markers, including when `report.json` is
@@ -54,7 +59,8 @@ Repeat `--id` and `--tag` as needed. The command takes the site lifecycle
 lock, rejects running builds, never contacts Orchestrator, and records the
 operator, time and a digest of the exact evidence without deleting it. A
 changed marker or additional failed ID requires a new attestation; previously
-acknowledged IDs remain retained. Malformed evidence
+acknowledged exact IDs from markers and failed-deny reports remain retained,
+even if the original marker changes or is removed before re-attestation. Malformed evidence
 requires administrator repair of the retained record; do not simply remove it.
 Reconciled legacy failed IDs are retained with their evidence in the same build
 record even if its report later disappears or becomes unreadable; they are

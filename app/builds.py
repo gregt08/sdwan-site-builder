@@ -176,13 +176,14 @@ def _persist_cleanup_record(path: Path, record: dict[str, Any]) -> None:
                 pass
 
 
-def update_cleanup_marker(path: Path, *, code: str, instance_id: str,
+def update_cleanup_marker(path: Path, *, build_id: str, code: str, instance_id: str,
                           out_dir: Path, expected: Any,
                           marker: dict[str, Any] | None) -> None:
     """Compare and update only cleanup evidence in a durable build record."""
     with _lock:
         root = builds_dir().resolve()
-        if (path.is_symlink() or path.parent.is_symlink()
+        if (not BUILD_ID_RE.fullmatch(build_id or "") or path.stem != build_id
+                or path.is_symlink() or path.parent.is_symlink()
                 or path.parent.resolve() != root):
             raise ValueError("cleanup build record is not a regular record")
         try:
@@ -193,10 +194,11 @@ def update_cleanup_marker(path: Path, *, code: str, instance_id: str,
         directory = (resolve_recorded_output_dir(raw_dir, data_dir())
                      if isinstance(raw_dir, str) else None)
         if (not isinstance(record, dict)
-                or record.get("build_id") != path.stem
+                or record.get("build_id") != build_id
                 or record.get("code") != code
                 or record.get("site_instance_id") != instance_id
                 or record.get("dry_run") is not False
+                or record.get("status") != "running"
                 or directory is None or directory.is_symlink()
                 or out_dir.is_symlink()
                 or directory.resolve().parent != root
@@ -669,6 +671,7 @@ def _run_build(build_id: str, expected: storage.Snapshot,
             admitted_mist_site_id=admitted_mist_site_id,
             owned_mist_site_ids=owned_mist_site_ids,
             before_dispatch=before_dispatch if not dry_run else None,
+            api_build_id=build_id,
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:

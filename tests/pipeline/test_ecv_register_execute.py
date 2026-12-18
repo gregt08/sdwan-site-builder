@@ -519,6 +519,7 @@ def cleanup_build(ctx: BuildContext, tmp_path: Path, *,
     manifest_path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
     ctx.manifest_path = manifest_path
     ctx.site_instance_id = "site-instance"
+    ctx.api_build_id = "active"
     builds = tmp_path / "builds"
     builds.mkdir(exist_ok=True)
     out_dir = builds / "SPR1-20260101T000000Z-build-1"
@@ -1430,7 +1431,7 @@ def test_tag_only_refusal_recovers_after_complete_readback(
     monkeypatch.setattr(http_module, "urllib_transport", fake)
     exit_code, report = build_site.run_build(
         ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
-        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register")
+        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
     assert exit_code == 1 and "ownership" in report["stages"][-1]["summary"]
     marker = json.loads(record_path.read_text())["pending_cleanup"]
     assert marker["kind"] == "refusal" and marker["rows"][0]["id"] is None
@@ -1543,12 +1544,15 @@ def test_relative_data_dir_writer_history_and_failed_deny(
     record_path.write_text(json.dumps(record))
     identity, error = ecv_register._cleanup_build_identity(ctx, "site-instance", "ec01")
     assert not error and identity["serial"] == "1111222233334444"
+    ctx.api_build_id = registered["build_id"]
     assert ecv_register._current_cleanup_record(ctx, out) == record_path.resolve()
 
+    record["status"] = "running"
+    record_path.write_text(json.dumps(record))
     marker = {"schema_version": 1, "site_instance_id": "site-instance",
               "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
                         "serial": "1111222233334444"}]}
-    builds.update_cleanup_marker(record_path.resolve(), code="SPR1",
+    builds.update_cleanup_marker(record_path.resolve(), build_id=ctx.api_build_id, code="SPR1",
                                  instance_id="site-instance", out_dir=out,
                                  expected=None, marker=marker)
     io = make_io(data, FakeTransport().add(ok([cleanup_row("SPR1-EC01", row_id=701)]),
@@ -1671,7 +1675,7 @@ def test_failed_cleanup_retry_requires_manual_reconciliation(
         out = builds / f"SPR1-{build_id}"
         (builds / f"{build_id}.json").write_text(json.dumps({
             "build_id": build_id, "code": code, "site_instance_id": instance,
-            "dry_run": dry_run, "out_dir": str(out), "status": "failed",
+            "dry_run": dry_run, "out_dir": str(out), "status": "running",
         }), encoding="utf-8")
         return out
 
@@ -1694,7 +1698,7 @@ def test_failed_cleanup_retry_requires_manual_reconciliation(
     first_out = record("first")
     exit_code, first_report = build_site.run_build(
         manifest_path, first_out, dry_run=False, seed_path="none", echo=False,
-        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register")
+        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="first")
     assert exit_code == 1
     denies = [call for call in first_report["calls"]
               if call["path"] == "/appliance/discovered/deny"]
@@ -2031,7 +2035,7 @@ def test_candidate_id_must_be_unique_across_discovery(
     ctx = make_ctx()
     cleanup_build(ctx, tmp_path)
     ctx.mac_assigned_tags.add("SPR1-EC01")
-    _, out = active_cleanup_record(tmp_path)
+    record_path, out = active_cleanup_record(tmp_path)
     candidate = cleanup_row("SPR1-EC01", row_id=701)
     if duplicate == "newer-same-tag":
         rows = [candidate, cleanup_row("SPR1-EC01", row_id="701", discovered_time=2000)]
@@ -2048,6 +2052,7 @@ def test_candidate_id_must_be_unique_across_discovery(
     assert not result.ok and ("share an id" in result.summary or "Ambiguous" in result.summary)
     assert not any(call["method"] == "POST" for call in io.calls)
     assert not ssh.calls and not console.opens
+    assert json.loads(record_path.read_text())["pending_cleanup"]["rows"][0]["id"] is None
 
 
 def test_keyed_candidate_preserves_explicit_id(
@@ -2144,7 +2149,7 @@ def test_interrupted_cleanup_blocks_before_dispatch_without_report(
     with pytest.raises(KeyboardInterrupt):
         build_site.run_build(
             ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
-            source_lab=SOURCE_LAB, stages="mac_assign,ecv_register")
+            source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
     marker = json.loads(record_path.read_text())["pending_cleanup"]
     assert marker == {"schema_version": 1, "site_instance_id": "site-instance",
                       "rows": [
@@ -2187,6 +2192,7 @@ def test_pending_cleanup_marker_blocks_registration_with_symlinked_builds_root(
     ctx = make_ctx()
     cleanup_build(ctx, tmp_path)
     record_path, out = active_cleanup_record(tmp_path, "symlink-pending")
+    ctx.api_build_id = "symlink-pending"
     record = json.loads(record_path.read_text())
     record["out_dir"] = str(out.relative_to(tmp_path))
     record_path.write_text(json.dumps(record))
@@ -2206,7 +2212,7 @@ def test_pending_cleanup_marker_blocks_registration_with_symlinked_builds_root(
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     assert ecv_register._current_cleanup_record(ctx, out) == target / record_path.name
     builds.update_cleanup_marker(
-        target / record_path.name, code="SPR1", instance_id="site-instance",
+        target / record_path.name, build_id=ctx.api_build_id, code="SPR1", instance_id="site-instance",
         out_dir=out, expected=None, marker=marker)
 
     io = make_io(tmp_path, FakeTransport().add(
@@ -2761,6 +2767,7 @@ def test_acknowledged_retry_reuses_reads_then_preserves_post_deny_readback(
     history.write_text(json.dumps(record))
     ecv_register.reconcile_cleanup(ctx, "history", ids=["701"], tags=[], operator="test")
     current, out = active_cleanup_record(tmp_path, "current")
+    ctx.api_build_id = "current"
     fake = FakeTransport().add(
         ok(portal_config()), ok([cleanup_row("SPR1-EC01", row_id=801)]), ok([]),
         ok(None), ok([]), ok([]), ok([]), ok([]),
@@ -2776,6 +2783,186 @@ def test_acknowledged_retry_reuses_reads_then_preserves_post_deny_readback(
         "/appliance/discovered/deny", "/appliance/discovered", "/appliance/approved"]
     assert json.loads(current.read_text())["verified_cleanup"]["rows"][0]["id"] == "801"
     assert not fake.outcomes
+
+
+@pytest.mark.parametrize("binding", [
+    "completed", "other-running", "unbound", "wrong-id", "wrong-instance",
+    "dry-run", "running",
+])
+@pytest.mark.parametrize("ownership", ["proven", "refused"])
+def test_cleanup_evidence_requires_explicit_running_build(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        binding: str, ownership: str) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    path, out = active_cleanup_record(tmp_path)
+    if binding == "completed":
+        record = json.loads(path.read_text())
+        record["status"] = "ok"
+        path.write_text(json.dumps(record))
+        other, _ = active_cleanup_record(tmp_path, "other")
+        other_record = json.loads(other.read_text())
+        other_record["out_dir"] = str(out)
+        other.write_text(json.dumps(other_record))
+    elif binding in ("wrong-id", "wrong-instance", "dry-run"):
+        record = json.loads(path.read_text())
+        key, value = {
+            "wrong-id": ("build_id", "other"),
+            "wrong-instance": ("site_instance_id", "other"),
+            "dry-run": ("dry_run", True),
+        }[binding]
+        record[key] = value
+        path.write_text(json.dumps(record))
+    elif binding == "other-running":
+        _, out = active_cleanup_record(tmp_path, "other")
+    elif binding == "unbound":
+        ctx.api_build_id = None
+    before = {p.name: p.read_bytes() for p in (tmp_path / "builds").glob("*.json")}
+    row = cleanup_row("SPR1-EC01", row_id=701,
+                      serial="wrong" if ownership == "refused" else None)
+    fake = FakeTransport().add(*cleanup_success_outcomes([row], include_deny=True))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake, out_dir=out)
+
+    result = ecv_register.run(ctx, io)
+
+    denies = [call for call in io.calls if call["path"] == "/appliance/discovered/deny"]
+    if binding == "running":
+        assert result.ok == (ownership == "proven"), result.summary
+        assert bool(denies) == (ownership == "proven")
+        record = json.loads(path.read_text())
+        assert ("verified_cleanup" if ownership == "proven" else "pending_cleanup") in record
+    else:
+        assert not result.ok and not denies
+        assert {p.name: p.read_bytes() for p in (tmp_path / "builds").glob("*.json")} == before
+
+
+@pytest.mark.parametrize("kind", ["pending_cleanup", "verified_cleanup"])
+@pytest.mark.parametrize("mutation", ["changed", "removed"])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_rereconciliation_retains_old_marker_ids(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        kind: str, mutation: str, replacement: bool) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, _ = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record.update(status="failed", **{kind: {
+        "schema_version": 1, "kind": "refusal", "site_instance_id": "site-instance",
+        "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701"}]}})
+    path.write_text(json.dumps(record))
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=[], operator="test")
+    record = json.loads(path.read_text())
+    if mutation == "changed":
+        record[kind]["rows"][0]["id"] = "702"
+    else:
+        del record[kind]
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    ids = ["701", "702"] if mutation == "changed" else ["701"]
+    ecv_register.reconcile_cleanup(ctx, "active", ids=ids, tags=[], operator="test")
+    ecv_register.reconcile_cleanup(ctx, "active", ids=ids, tags=[], operator="test")
+    assert ecv_register._retained_cleanup_ids(ctx) == set(ids)
+
+    rows = DISCOVERED_ROWS if replacement else [cleanup_row("OTHER-EC01", row_id=701)]
+    fake = FakeTransport().add(ok(portal_config()), ok(rows), ok([]), *gate_outcomes())
+    ssh, console = install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(ctx, io)
+    if replacement:
+        assert result.ok, result.summary
+    else:
+        assert not result.ok and "701" in result.summary
+    assert not any(call["method"] == "POST" for call in io.calls)
+    assert not ssh.calls and not console.opens
+
+
+@pytest.mark.parametrize("failure", ["key-conflict", "missing-id", "http", "approved", "post-deny"])
+def test_ambiguous_cleanup_read_blocks_fresh_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from types import SimpleNamespace
+    from pipeline import http as http_module
+    from pipeline.stages import StageResult
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in {**PROVIDER_ENV, **EVE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(json.dumps({"instance_id": "site-instance"}))
+    if failure == "approved":
+        history, _ = active_cleanup_record(tmp_path, "history")
+        record = json.loads(history.read_text())
+        record.update(status="failed", verified_cleanup={
+            "schema_version": 1, "kind": "refusal", "site_instance_id": "site-instance",
+            "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "700"}]})
+        history.write_text(json.dumps(record))
+        ecv_register.reconcile_cleanup(ctx, "history", ids=["700"], tags=[], operator="test")
+    path, out = active_cleanup_record(tmp_path)
+    original_load = build_site.load_stage
+
+    def load_with_assignment(name: str) -> Any:
+        if name == "mac_assign":
+            def assign(context: BuildContext, _io: StageIO) -> StageResult:
+                assert context.api_build_id == "active"
+                context.mac_assigned_tags.add("SPR1-EC01")
+                if failure == "key-conflict":
+                    context.mac_assigned_tags.add("SPR1-EC02")
+                return StageResult(name, True, [], "assigned")
+            return SimpleNamespace(run=assign)
+        return original_load(name)
+
+    row = cleanup_row("SPR1-EC01", row_id=701)
+    responses = {
+        "key-conflict": [ok({"702": row})],
+        "missing-id": [ok([{"applianceInfo": {"site": "OTHER"}}])],
+        "http": [http_error(500)],
+        "approved": [ok([row]), ok({"rows": None})],
+        "post-deny": [ok([row]), ok(None), ok({"rows": None})],
+    }
+    fake = FakeTransport().add(ok(portal_config()), *responses[failure])
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    monkeypatch.setattr(build_site, "load_stage", load_with_assignment)
+    code, report = build_site.run_build(
+        ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
+        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
+    assert code == 1
+    marker = json.loads(path.read_text())["pending_cleanup"]
+    denies = [call for call in report["calls"] if call["path"] == "/appliance/discovered/deny"]
+    if failure == "post-deny":
+        assert len(denies) == 1 and marker["rows"][0]["id"] == "701"
+        assert "kind" not in marker
+    else:
+        assert not denies
+        assert marker["kind"] == "refusal"
+        expected = [{"appliance": "ec01", "tag": "SPR1-EC01", "id": None}]
+        if failure == "key-conflict":
+            expected.append({"appliance": "ec02", "tag": "SPR1-EC02", "id": None})
+        assert marker["rows"] == expected
+
+    retry_fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", retry_fake)
+    monkeypatch.setattr(build_site, "load_stage",
+                        lambda name: pytest.fail(f"dispatched {name}"))
+    _, retry_out = active_cleanup_record(tmp_path, "retry")
+    code, retry = build_site.run_build(
+        ctx.manifest_path, retry_out, dry_run=False, seed_path="none", echo=False,
+        source_lab=SOURCE_LAB, stages="ecv_register", api_build_id="retry",
+        before_dispatch=lambda: pytest.fail("dispatch was invoked"))
+    assert code == 1 and "manual reconciliation" in retry["stages"][0]["summary"]
+    assert not retry["calls"] and not retry_fake.seen
+    assert json.loads(path.read_text())["pending_cleanup"] == marker
 
 
 @pytest.mark.parametrize("phase", ["poll", "gate"])

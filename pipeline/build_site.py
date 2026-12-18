@@ -184,6 +184,7 @@ def run_build(
     owned_mist_site_ids: list[str] | None = None,
     before_dispatch: Callable[[], None] | None = None,
     standalone_entry: bool = False,
+    api_build_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -254,6 +255,7 @@ def run_build(
                                      admitted_mist_site_id=admitted_mist_site_id,
                                      owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
+    ctx.api_build_id = api_build_id
     from app.instances import legacy_instance_id
     if snapshot.instance is not None:
         try:

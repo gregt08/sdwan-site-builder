@@ -1060,9 +1060,11 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
 
     monkeypatch.setattr(ExecuteHttp, "call", no_live_calls)
     run_build = build_site.run_build
+    worker_build_ids = []
 
     def mutate_before_worker_dispatch(*args, **kwargs):
         nonlocal changed
+        worker_build_ids.append(kwargs.get("api_build_id"))
         changed = True
         if change == "foreign_added":
             tree.append({"nePk": "3.NE", "site": "SPR1",
@@ -1102,6 +1104,7 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
     assert response.status_code == 200, response.text
     build_id = response.json()["build_id"]
     final = wait_build(client, build_id)
+    assert worker_build_ids == [build_id]
     assert reads == {"mist": 2, "lans": 2}
     assert not live_calls
     if change in ("unchanged", "reordered"):
