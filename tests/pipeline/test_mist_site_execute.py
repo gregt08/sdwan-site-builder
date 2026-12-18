@@ -481,10 +481,11 @@ def test_admitted_site_id_matching_body_is_zero_write(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("reply", ["timeout", "missing_id"])
-def test_ambiguous_post_recovers_via_admission_without_duplicate_post(
+def test_ambiguous_post_without_identity_cannot_be_admitted(
         tmp_path, monkeypatch, reply):
     from app import builds, instances, main
     from app.options import OptionsService
+    from fastapi import HTTPException
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     ctx = make_ctx()
@@ -513,16 +514,10 @@ def test_ambiguous_post_recovers_via_admission_without_duplicate_post(
         "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
     }))
     assert builds.instance_mist_site_ids("SPR1") == set()
-    ctx.admitted_mist_site_id = main._execute_code_inventory_check("SPR1")
-    assert ctx.admitted_mist_site_id == SITE_ID
-    assert instances.read_instance(tmp_path, "SPR1")["provisional_mist_site_ids"] == [SITE_ID]
-    main._execute_code_revalidation("SPR1", SITE_ID, [])
-    retry = FakeTransport().add(*rerun_outcomes(ctx))
-    result = mist_site.run(ctx, make_io(tmp_path / "retry", retry))
-    assert result.ok, result.summary
-    assert not retry.outcomes
-    assert all(call["method"] == "GET" for call in retry.seen)
-    assert mist_detail(tmp_path / "retry")["site"]["site_id"] == SITE_ID
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_inventory_check("SPR1")
+    assert exc.value.status_code == 409
+    assert instances.read_instance(tmp_path, "SPR1") == instance
 
 
 @pytest.mark.parametrize("replacement", ["none", "same_name", "same_code"])

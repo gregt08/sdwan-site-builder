@@ -94,24 +94,6 @@ def remove_instance(data_root: Path | str, code: str) -> None:
         pass
 
 
-def remember_provisional_mist_site(data_root: Path | str, code: str,
-                                   site_id: str) -> None:
-    """Bind recovery evidence to the current instance under the caller's guard."""
-    if not isinstance(site_id, str) or not site_id.strip():
-        raise ValueError("provisional Mist site ID must be a nonempty string")
-    current = read_instance(data_root, code)
-    if current is None:
-        raise ValueError("current site instance is unavailable")
-    ids = current.get("provisional_mist_site_ids", [])
-    if (not isinstance(ids, list)
-            or any(not isinstance(value, str) or not value.strip() for value in ids)):
-        raise ValueError("invalid provisional Mist site IDs")
-    _write_instance(data_root, code, {
-        **current, "provisional_mist_site_ids": sorted({value.strip() for value in ids}
-                                                    | {site_id.strip()}),
-    })
-
-
 def remember_devices(data_root: Path | str, code: str, instance_id: str,
                      devices: list[list[str]]) -> None:
     """Pin registrations from the edit's validation snapshot to that instance."""

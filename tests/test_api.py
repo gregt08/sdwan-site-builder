@@ -874,7 +874,7 @@ def test_delete_and_404(client: TestClient):
 
 
 @pytest.mark.parametrize("evidence", [
-    "execute", "artifact", "provisional_mist_site_ids", "deployed_devices",
+    "execute", "artifact", "deployed_devices",
     "mac_assignment_complete", "mac_assignment_pending",
 ])
 def test_delete_owned_record_requires_completed_decommission(client, tmp_path, evidence):
@@ -895,8 +895,6 @@ def test_delete_owned_record_requires_completed_decommission(client, tmp_path, e
             "site_instance_id": instance["instance_id"], "dry_run": False,
             "status": "failed", "out_dir": str(directory),
         }))
-    elif evidence == "provisional_mist_site_ids":
-        instances.remember_provisional_mist_site(tmp_path, "RVB1", "owned-site")
     elif evidence == "deployed_devices":
         instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
                                    [["19.NE", "serial", "Riverbend-EC01"]])
@@ -931,7 +929,7 @@ def test_delete_owned_record_requires_completed_decommission(client, tmp_path, e
 
 
 @pytest.mark.parametrize("evidence", [
-    "execute", "provisional_mist_site_ids", "deployed_devices",
+    "execute", "deployed_devices",
 ])
 def test_delete_owned_recreated_site_requires_current_decommission_digest(
         client, tmp_path, evidence):
@@ -958,8 +956,6 @@ def test_delete_owned_recreated_site_requires_current_decommission_digest(
             "site_instance_id": instance["instance_id"], "dry_run": False,
             "status": "failed",
         }))
-    elif evidence == "provisional_mist_site_ids":
-        instances.remember_provisional_mist_site(tmp_path, "RVB1", "owned-site")
     else:
         instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
                                    [["19.NE", "serial", "Riverbend-EC01"]])

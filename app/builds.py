@@ -321,17 +321,12 @@ def _site_instance_id(code: str) -> str | None:
 
 
 def instance_mist_site_ids(code: str) -> set[str]:
-    """Mist IDs bound to this instance by recovery or execute-build artifacts."""
+    """Mist IDs bound to this instance by execute-build artifacts."""
     instance_id = _site_instance_id(code)
     if not instance_id:
         return set()
     root = data_dir() / "builds"
     ids: set[str] = set()
-    instance = site_instances.read_instance(data_dir(), code)
-    provisional = (instance or {}).get("provisional_mist_site_ids", [])
-    if isinstance(provisional, list):
-        ids.update(value.strip() for value in provisional
-                   if isinstance(value, str) and value.strip())
     for path in root.glob("*.json"):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -377,7 +372,7 @@ def direct_delete_ownership_reasons(code: str) -> list[str]:
     if instance_mist_site_ids(code):
         reasons.append("recorded Mist site ownership")
     instance = site_instances.read_instance(data_dir(), code) or {}
-    if any(key in ("deployed_devices", "provisional_mist_site_ids")
+    if any(key == "deployed_devices"
            or key.startswith("mac_assignment_") for key in instance):
         reasons.append("instance deployment evidence")
     instance_id = _site_instance_id(code)

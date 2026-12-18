@@ -684,67 +684,7 @@ def _execute_env_check() -> None:
         ) from None
 
 
-def _mist_recovery_matches(code: str, row: dict[str, Any],
-                           sites: list[dict[str, Any]]) -> bool:
-    if not isinstance(row.get("name"), str) or not row["name"].strip():
-        return False
-    try:
-        path = _manifest_path(code)
-    except OSError:
-        return False
-    manifest = _read_manifest(path) if path is not None else None
-    if manifest is None:
-        return False
-    site = manifest.get("site")
-    if (not isinstance(site, dict) or site.get("code") != code
-            or not isinstance(site.get("name"), str) or not site["name"].strip()
-            or row["name"].strip().casefold() != site["name"].strip().casefold()):
-        return False
-    name = site["name"].strip().casefold()
-    if any(other is not row and (
-            not isinstance(other, dict)
-            or (isinstance(other.get("name"), str)
-                and other["name"].strip().casefold() == name)
-            or other.get("id") == row["id"]) for other in sites):
-        return False
-    for key in ("address", "country_code", "timezone", "notes"):
-        have = row.get(key, "")
-        if have == "":
-            continue
-        want = site.get(key, "")
-        if not isinstance(have, str) or not isinstance(want, str):
-            return False
-        have, want = have.strip(), want.strip()
-        if key in ("country_code", "timezone"):
-            have, want = have.casefold(), want.casefold()
-        if key == "notes":
-            # POST renders code/LAN notes rather than the saved freeform notes.
-            from pipeline.ctx import BuildContext
-
-            if have == want:
-                continue
-            try:
-                rendered_notes = BuildContext.from_manifest(manifest).site_notes
-            except (ValueError, KeyError, TypeError):
-                return False
-            if have == rendered_notes:
-                continue
-        if have != want:
-            return False
-    latlng = row.get("latlng", {})
-    if not isinstance(latlng, dict) or latlng.keys() - {"lat", "lng"}:
-        return False
-    for key, have in latlng.items():
-        want = site.get(key)
-        if (type(have) not in (int, float) or type(want) not in (int, float)
-                or have != want):
-            return False
-    return True
-
-
-def _execute_code_admission(
-        code: str, *, allow_recovery: bool = True
-) -> tuple[str | None, list[dict[str, Any]]]:
+def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
         evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
@@ -766,7 +706,6 @@ def _execute_code_admission(
         return isinstance(value, str) and value.strip().upper() == code
 
     admitted_mist_site_id = None
-    recovery_id = None
     mist_collision = any(matches(value) for value in options["mist_codes"])
     if mist_collision:
         sites = options.get("mist_sites")
@@ -778,9 +717,7 @@ def _execute_code_admission(
                 or not matching[0]["id"].strip()):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
         if matching[0]["id"] not in owned_ids:
-            if not allow_recovery or not _mist_recovery_matches(code, matching[0], sites):
-                raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
-            recovery_id = matching[0]["id"]
+            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
         admitted_mist_site_id = matching[0]["id"]
     code_count = sum(matches(value) for value in options["orchestrator_codes"])
     code_claims = evidence.get("code_claims")
@@ -809,11 +746,6 @@ def _execute_code_admission(
     normalized.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
     if len({json.dumps(claim, sort_keys=True) for claim in normalized}) != len(normalized):
         raise HTTPException(status_code=409, detail=f"Site code {code} has duplicate Orchestrator claims")
-    if recovery_id is not None:
-        try:
-            site_instances.remember_provisional_mist_site(data_dir(), code, recovery_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from None
     return admitted_mist_site_id, normalized
 
 
@@ -825,7 +757,7 @@ def _execute_code_revalidation(
         code: str, expected_mist_site_id: str | None,
         expected_orchestrator_claims: list[dict[str, Any]]) -> None:
     try:
-        admitted_id, claims = _execute_code_admission(code, allow_recovery=False)
+        admitted_id, claims = _execute_code_admission(code)
     except HTTPException as exc:
         raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
     if admitted_id != expected_mist_site_id:
