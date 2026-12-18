@@ -1474,6 +1474,28 @@ def test_first_build_mac_assignment_retires_post_creation_stale_rows(
                for entry in detail["appliances"])
 
 
+def test_stale_cleanup_rejects_row_with_mismatched_pinned_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2021-01-01T00:00:00Z",
+        sidecar_extra={"instance_devices": {"ec01": {"serial": "new-serial"}}})
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    row = _owned_row(91, "SPR1-EC01", 1609459201)
+    row["applianceInfo"]["serial"] = "old-serial"
+    fake = FakeTransport().add(ok(portal_config()), ok([row]), http_error(400))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "pinned device identity" in result.summary.lower()
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
 def test_denied_old_row_refuses_before_rediscover_post(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

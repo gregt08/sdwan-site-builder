@@ -590,7 +590,7 @@ def _check_row_instance_ownership(
         current_build_stale_cleanup and tag in ctx.mac_assigned_tags)
     pins = _pinned_devices(ctx, record)
     appliance_pins = pins.get(appliance, [])
-    if appliance_pins and not current_build_evidence:
+    if appliance_pins:
         serial = _normalized_identity(_row_serial(row))
         if (not _valid_serial(serial)
                 or not any(
