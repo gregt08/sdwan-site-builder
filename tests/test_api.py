@@ -872,6 +872,70 @@ def test_delete_and_404(client: TestClient):
     assert client.delete("/api/sites/badcode").status_code == 404
 
 
+@pytest.mark.parametrize("evidence", [
+    "execute", "artifact", "provisional_mist_site_ids", "deployed_devices",
+    "mac_assignment_complete", "mac_assignment_pending",
+])
+def test_delete_owned_record_requires_completed_decommission(client, tmp_path, evidence):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    manifest = tmp_path / "sites/RVB1.json"
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    instance = instances.read_instance(tmp_path, "RVB1")
+    if evidence in ("execute", "artifact"):
+        directory = tmp_path / "builds/RVB1-20261218T000000Z"
+        directory.mkdir(parents=True)
+        if evidence == "artifact":
+            (directory / "mist-site-execute.json").write_text(json.dumps({
+                "site": {"site_id": "owned-site"}}))
+        (tmp_path / "builds/failed-build.json").write_text(json.dumps({
+            "build_id": "failed-build", "code": "RVB1",
+            "site_instance_id": instance["instance_id"], "dry_run": False,
+            "status": "failed", "out_dir": str(directory),
+        }))
+    elif evidence == "provisional_mist_site_ids":
+        instances.remember_provisional_mist_site(tmp_path, "RVB1", "owned-site")
+    elif evidence == "deployed_devices":
+        instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                                   [["19.NE", "serial", "Riverbend-EC01"]])
+    else:
+        instance[evidence] = False
+        instance_path.write_text(json.dumps(instance))
+    before = manifest.read_bytes(), instance_path.read_bytes()
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 409, response.text
+    assert "decommission" in response.json()["detail"]
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+
+    job = tmp_path / "decommissions/RVB1-done/teardown.json"
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps({"code": "OTHER", "status": "done"}))
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True}))
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200, response.text
+    assert not manifest.exists() and not instance_path.exists()
+
+
+@pytest.mark.parametrize("record_type", ["dry_run", "previous_instance"])
+def test_delete_ignores_builds_without_current_execute_ownership(client, tmp_path, record_type):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    directory = tmp_path / "builds"
+    directory.mkdir(exist_ok=True)
+    (directory / "old.json").write_text(json.dumps({
+        "build_id": "old", "code": "RVB1",
+        "site_instance_id": (instance["instance_id"] if record_type == "dry_run"
+                             else "previous-instance"),
+        "dry_run": record_type == "dry_run",
+    }))
+    assert client.delete("/api/sites/RVB1").status_code == 200
+
+
 # ------------------------------------------------- review-gate regressions
 def test_submission_over_ten_sites_rejected(client: TestClient):
     """Server-side cap on the batch: 11 sites -> 422, nothing written."""

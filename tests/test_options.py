@@ -593,6 +593,20 @@ MIST = {
 }
 
 
+def test_mist_inventory_preserves_recovery_identity_fields():
+    from app.inventory import mist_sites
+
+    parsed = mist_sites([MIST])[0]
+    assert parsed == {key: value for key, value in MIST.items() if key != "org_id"} | {
+        "code": "SPR1"}
+    assert mist_sites([{"name": "Minimal", "code": "SPR1", "latlng": {}}]) == [
+        {"name": "Minimal", "code": "SPR1", "id": "", "latlng": {}}]
+    with pytest.raises(ValueError):
+        mist_sites([{**MIST, "latlng": {"lat": 38.5, "lng": -97.9, "code": "OTHER"}}])
+    with pytest.raises(ValueError):
+        mist_sites([{**MIST, "code": "OTHER"}])
+
+
 def inventory_service(monkeypatch, **changes):
     responses = {
         "unifi": {"data": [NETWORK], "meta": {"rc": "ok", "count": 1}},

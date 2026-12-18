@@ -117,8 +117,14 @@ def mist_sites(payload: Any) -> list[dict]:
             codes.add(token[1].upper())
         require(len(codes) <= 1 and all(CODE_RE.fullmatch(c) for c in codes))
         require(name or codes)
-        result.append({"name": name, "code": next(iter(codes), ""),
-                       "id": text(row.get("id", ""))})
+        site: dict[str, Any] = {"name": name, "code": next(iter(codes), ""),
+                                "id": text(row.get("id", ""))}
+        for key in ("address", "country_code", "timezone", "notes"):
+            if key in row:
+                site[key] = text(row[key])
+        if "latlng" in row:
+            site["latlng"] = dict(row["latlng"])
+        result.append(site)
     return result
 
 

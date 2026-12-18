@@ -480,6 +480,51 @@ def test_admitted_site_id_matching_body_is_zero_write(tmp_path: Path) -> None:
     assert identity["site_id"] == SITE_ID
 
 
+@pytest.mark.parametrize("reply", ["timeout", "missing_id"])
+def test_ambiguous_post_recovers_via_admission_without_duplicate_post(
+        tmp_path, monkeypatch, reply):
+    from app import builds, instances, main
+    from app.options import OptionsService
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    sites = tmp_path / "sites"
+    sites.mkdir()
+    (sites / "SPR1.json").write_text(json.dumps(ctx.manifest))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:5],
+        TransportError("POST", SITES_URL, "timed out") if reply == "timeout" else ok({}),
+    )
+    first = mist_site.run(ctx, make_io(tmp_path / "failed", fake))
+    assert not first.ok
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in fake.seen) == 1
+    assert not (tmp_path / "failed/out/mist-site-identity.json").exists()
+    directory = tmp_path / "builds/SPR1-failed"
+    directory.mkdir(parents=True)
+    (directory.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "status": "failed",
+        "dry_run": False, "site_instance_id": instance["instance_id"],
+        "out_dir": str(directory),
+    }))
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: [YODER_ROW, site_row(ctx)],
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
+    }))
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    ctx.admitted_mist_site_id = main._execute_code_inventory_check("SPR1")
+    assert ctx.admitted_mist_site_id == SITE_ID
+    assert instances.read_instance(tmp_path, "SPR1")["provisional_mist_site_ids"] == [SITE_ID]
+    main._execute_code_revalidation("SPR1", SITE_ID, [])
+    retry = FakeTransport().add(*rerun_outcomes(ctx))
+    result = mist_site.run(ctx, make_io(tmp_path / "retry", retry))
+    assert result.ok, result.summary
+    assert not retry.outcomes
+    assert all(call["method"] == "GET" for call in retry.seen)
+    assert mist_detail(tmp_path / "retry")["site"]["site_id"] == SITE_ID
+
+
 @pytest.mark.parametrize("replacement", ["none", "same_name", "same_code"])
 def test_absent_admitted_site_id_fails_closed(
         tmp_path: Path, replacement: str) -> None:

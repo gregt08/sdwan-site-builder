@@ -1329,10 +1329,13 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
 
     tree.pop()
     mist[0]["id"] = "foreign-site"
+    mist[0]["name"] = "Foreign site"
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
     assert response.status_code == 409 and "Mist" in response.json()["detail"]
 
     mist[0]["id"] = "own-site"
+    mist[0]["name"] = "Riverbend"
+    mist[0]["address"] = "Unrelated address"
     record_path = tmp_path / "builds" / "old.json"
     record = json.loads(record_path.read_text())
     record["site_instance_id"] = "previous-instance"
@@ -1382,7 +1385,9 @@ def test_stale_code_retry_accepts_durable_mist_identity(
 
     def mist():
         calls["mist"] += 1
-        return [{"id": site_id, "name": "Riverbend", "code": "SPR1"}
+        return [{"id": site_id,
+                 "name": "Foreign site" if site_id == "foreign-site" else "Riverbend",
+                 "code": "SPR1"}
                 for site_id in live]
 
     def read(path):
@@ -1438,6 +1443,120 @@ def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
         main._execute_code_inventory_check("SPR1")
     assert exc.value.status_code == 409
     assert "Mist" in exc.value.detail
+
+
+@pytest.mark.parametrize("initial_admission", ["helper", "execute"])
+@pytest.mark.parametrize("minimal", [False, True])
+def test_ambiguous_post_recovery_binds_current_instance(
+        client, tmp_path, monkeypatch, minimal, initial_admission):
+    from app import instances, main
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1", notes="Saved notes"))
+    manifest = json.loads((tmp_path / "sites/SPR1.json").read_text())
+    saved = manifest["site"]
+    row = {"id": "recovered-site", "code": "spr1", "name": " riverbend "}
+    if not minimal:
+        row.update({key: saved[key] for key in ("address", "notes")})
+        row.update(country_code=" us ", timezone=" america/new_york ",
+                   latlng={key: saved[key] for key in ("lat", "lng")})
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: [row],
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
+    }))
+    before = instances.read_instance(tmp_path, "SPR1")
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    if initial_admission == "helper":
+        assert main._execute_code_inventory_check("SPR1") == "recovered-site"
+    else:
+        _fake_execute_env(monkeypatch)
+        loaded = install_stages(monkeypatch)
+        response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+        assert response.status_code == 200, response.text
+        final = wait_build(client, response.json()["build_id"])
+        assert final["status"] == "ok", final
+        assert loaded == ZTP_STAGES
+        assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == "recovered-site"
+    after = instances.read_instance(tmp_path, "SPR1")
+    assert after == {**before, "provisional_mist_site_ids": ["recovered-site"]}
+    assert builds.instance_mist_site_ids("SPR1") == {"recovered-site"}
+    assert main._execute_code_inventory_check("SPR1") == "recovered-site"
+    assert instances.read_instance(tmp_path, "SPR1") == after
+    main._execute_code_revalidation("SPR1", "recovered-site", [])
+
+
+@pytest.mark.parametrize("conflict", [
+    "name", "address", "country_code", "timezone", "notes", "latlng",
+    "invalid_latlng", "duplicate", "same_name", "conflicting_code",
+    "missing_id", "no_manifest", "unreadable_storage", "orchestrator", "worker",
+])
+def test_ambiguous_post_recovery_fails_closed(
+        client, tmp_path, monkeypatch, conflict):
+    from app import main
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1"))
+    manifest_path = tmp_path / "sites/SPR1.json"
+    saved = json.loads(manifest_path.read_text())["site"]
+    row = {"id": "recovered-site", "code": "SPR1", "name": saved["name"],
+           **{key: saved[key] for key in ("address", "country_code", "timezone", "notes")},
+           "latlng": {key: saved[key] for key in ("lat", "lng")}}
+    rows = [row]
+    if conflict in ("name", "address", "country_code", "timezone", "notes"):
+        row[conflict] = "Different"
+    elif conflict == "latlng":
+        row["latlng"]["lat"] += 1
+    elif conflict == "invalid_latlng":
+        row["latlng"]["lat"] = str(row["latlng"]["lat"])
+    elif conflict == "duplicate":
+        rows.append(dict(row, id="duplicate-site"))
+    elif conflict == "same_name":
+        rows.append({"id": "other-site", "name": saved["name"], "code": "OTHER"})
+    elif conflict == "conflicting_code":
+        row["notes"] = "Site code: OTHER"
+    elif conflict == "missing_id":
+        row.pop("id")
+    elif conflict == "no_manifest":
+        manifest_path.unlink()
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: rows,
+        "lans": lambda: lambda path: [
+            {"nePk": "1.NE", "site": "SPR1" if conflict == "orchestrator" else "OTHER"}],
+    }))
+    if conflict == "unreadable_storage":
+        def unavailable(code):
+            raise OSError("storage unavailable")
+
+        monkeypatch.setattr(main, "_manifest_path", unavailable)
+    instance = tmp_path / "sites/.instances/SPR1.json"
+    before = instance.read_bytes()
+    if conflict == "worker":
+        with pytest.raises(ValueError, match="revalidation failed"):
+            main._execute_code_revalidation("SPR1", None, [])
+    else:
+        with pytest.raises(HTTPException) as exc:
+            main._execute_code_inventory_check("SPR1")
+        assert exc.value.status_code == 409
+    assert instance.read_bytes() == before
+
+
+def test_provisional_mist_ids_preserve_instance_and_validate(monkeypatch, tmp_path):
+    from app import instances
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    before = instances.create_instance(tmp_path, "SPR1")
+    instances.remember_devices(tmp_path, "SPR1", before["instance_id"], [["ne", "serial", "host"]])
+    for site_id in (" site-2 ", "site-1", "site-2"):
+        instances.remember_provisional_mist_site(tmp_path, "SPR1", site_id)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance == {**before, "deployed_devices": [["ne", "serial", "host"]],
+                        "provisional_mist_site_ids": ["site-1", "site-2"]}
+    assert builds.instance_mist_site_ids("SPR1") == {"site-1", "site-2"}
+    with pytest.raises(ValueError, match="nonempty string"):
+        instances.remember_provisional_mist_site(tmp_path, "SPR1", " ")
+    assert instances.read_instance(tmp_path, "SPR1") == instance
+    instances.create_instance(tmp_path, "SPR1")
+    assert builds.instance_mist_site_ids("SPR1") == set()
 
 
 @pytest.mark.parametrize("provisional", [False, True])

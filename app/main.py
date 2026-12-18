@@ -512,6 +512,20 @@ def api_delete_site(code: str) -> dict[str, Any]:
     with storage.guard(root, code), storage.guard(root, code, lifecycle=True):
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+        manifest = _read_manifest(path)
+        if manifest is None:
+            raise HTTPException(status_code=500, detail="stored manifest is unreadable")
+        service = _decommission_service()
+        if service.protection_rules(code, manifest):
+            raise HTTPException(
+                status_code=409,
+                detail="Protected site cannot be deleted directly; use the decommission workflow")
+        if (builds.direct_delete_ownership_reasons(code)
+                and not any(job.get("code") == code and job.get("status") == "done"
+                            for job in service.list())):
+            raise HTTPException(
+                status_code=409,
+                detail="Site has deployment ownership evidence; use the resumable decommission workflow")
         path.unlink()
         site_instances.remove_instance(root, code)
     return {"deleted": code, "status": "removed"}
@@ -663,7 +677,67 @@ def _execute_env_check() -> None:
         ) from None
 
 
-def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]]:
+def _mist_recovery_matches(code: str, row: dict[str, Any],
+                           sites: list[dict[str, Any]]) -> bool:
+    if not isinstance(row.get("name"), str) or not row["name"].strip():
+        return False
+    try:
+        path = _manifest_path(code)
+    except OSError:
+        return False
+    manifest = _read_manifest(path) if path is not None else None
+    if manifest is None:
+        return False
+    site = manifest.get("site")
+    if (not isinstance(site, dict) or site.get("code") != code
+            or not isinstance(site.get("name"), str) or not site["name"].strip()
+            or row["name"].strip().casefold() != site["name"].strip().casefold()):
+        return False
+    name = site["name"].strip().casefold()
+    if any(other is not row and (
+            not isinstance(other, dict)
+            or (isinstance(other.get("name"), str)
+                and other["name"].strip().casefold() == name)
+            or other.get("id") == row["id"]) for other in sites):
+        return False
+    for key in ("address", "country_code", "timezone", "notes"):
+        have = row.get(key, "")
+        if have == "":
+            continue
+        want = site.get(key, "")
+        if not isinstance(have, str) or not isinstance(want, str):
+            return False
+        have, want = have.strip(), want.strip()
+        if key in ("country_code", "timezone"):
+            have, want = have.casefold(), want.casefold()
+        if key == "notes":
+            # POST renders code/LAN notes rather than the saved freeform notes.
+            from pipeline.ctx import BuildContext
+
+            if have == want:
+                continue
+            try:
+                rendered_notes = BuildContext.from_manifest(manifest).site_notes
+            except (ValueError, KeyError, TypeError):
+                return False
+            if have == rendered_notes:
+                continue
+        if have != want:
+            return False
+    latlng = row.get("latlng", {})
+    if not isinstance(latlng, dict) or latlng.keys() - {"lat", "lng"}:
+        return False
+    for key, have in latlng.items():
+        want = site.get(key)
+        if (type(have) not in (int, float) or type(want) not in (int, float)
+                or have != want):
+            return False
+    return True
+
+
+def _execute_code_admission(
+        code: str, *, allow_recovery: bool = True
+) -> tuple[str | None, list[dict[str, Any]]]:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
         evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
@@ -685,6 +759,7 @@ def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]
         return isinstance(value, str) and value.strip().upper() == code
 
     admitted_mist_site_id = None
+    recovery_id = None
     mist_collision = any(matches(value) for value in options["mist_codes"])
     if mist_collision:
         sites = options.get("mist_sites")
@@ -692,8 +767,13 @@ def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]
         owned_ids = builds.instance_mist_site_ids(code)
         if (len(matching) != 1
                 or len(matching) != sum(matches(value) for value in options["mist_codes"])
-                or any(not site.get("id") or site["id"] not in owned_ids for site in matching)):
+                or not isinstance(matching[0].get("id"), str)
+                or not matching[0]["id"].strip()):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
+        if matching[0]["id"] not in owned_ids:
+            if not allow_recovery or not _mist_recovery_matches(code, matching[0], sites):
+                raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
+            recovery_id = matching[0]["id"]
         admitted_mist_site_id = matching[0]["id"]
     code_count = sum(matches(value) for value in options["orchestrator_codes"])
     code_claims = evidence.get("code_claims")
@@ -722,6 +802,11 @@ def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]
     normalized.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
     if len({json.dumps(claim, sort_keys=True) for claim in normalized}) != len(normalized):
         raise HTTPException(status_code=409, detail=f"Site code {code} has duplicate Orchestrator claims")
+    if recovery_id is not None:
+        try:
+            site_instances.remember_provisional_mist_site(data_dir(), code, recovery_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
     return admitted_mist_site_id, normalized
 
 
@@ -733,7 +818,7 @@ def _execute_code_revalidation(
         code: str, expected_mist_site_id: str | None,
         expected_orchestrator_claims: list[dict[str, Any]]) -> None:
     try:
-        admitted_id, claims = _execute_code_admission(code)
+        admitted_id, claims = _execute_code_admission(code, allow_recovery=False)
     except HTTPException as exc:
         raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
     if admitted_id != expected_mist_site_id:
@@ -867,8 +952,11 @@ def api_start_build(payload: BuildRequest) -> Any:
         manifest_code = str((manifest.get("site") or {}).get("code") or "").strip().upper()
         if manifest_code != code:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
-        admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
-        owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
+        with storage.guard(data_dir(), code):
+            expected.validate()
+            admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
+            owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
+            expected = storage.Snapshot.read(path, code)
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute, expected=expected,
