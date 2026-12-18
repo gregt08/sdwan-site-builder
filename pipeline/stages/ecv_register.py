@@ -485,15 +485,15 @@ def _cleanup_build_identity(ctx: BuildContext, instance_id: str,
             continue
         if (not isinstance(record, dict) or record.get("code") != ctx.code
                 or record.get("site_instance_id") != instance_id
-                or record.get("status") != "ok"):
+                or record.get("status") != "ok"
+                or record.get("dry_run") is True):
             continue
         found_record = True
         raw_out_dir = record.get("out_dir")
         if not isinstance(raw_out_dir, str) or not raw_out_dir.strip():
             return None, "successful build record has no recorded output directory"
-        out_dir = Path(raw_out_dir)
-        if not out_dir.is_absolute():
-            out_dir = builds.parent / out_dir
+        from app.builds import resolve_recorded_output_dir
+        out_dir = resolve_recorded_output_dir(raw_out_dir, builds.parent)
         artifact_paths = _ecv_execute_artifact_paths(record, out_dir)
         if not artifact_paths:
             return None, "successful build record has no recorded EC-V execute artifact"
@@ -572,13 +572,17 @@ def _pending_cleanup_records(ctx: BuildContext
                 continue
             marker = record[key]
             directory = _validate_cleanup_marker(
-                ctx, record, marker, builds, manifest.parent.parent)
+                ctx, record, marker, builds, manifest.parent.parent,
+                historical=key == "verified_cleanup")
             pending.append((path, marker, directory, key == "pending_cleanup"))
     return pending
 
 
 def _validate_cleanup_marker(ctx: BuildContext, record: dict[str, Any],
-                             marker: Any, builds: Path, data_root: Path) -> Path:
+                             marker: Any, builds: Path, data_root: Path, *,
+                             historical: bool = False) -> Path:
+    from app.builds import resolve_recorded_output_dir
+
     raw_dir = record.get("out_dir")
     valid = (isinstance(marker, dict)
              and type(marker.get("schema_version")) is int
@@ -589,27 +593,40 @@ def _validate_cleanup_marker(ctx: BuildContext, record: dict[str, Any],
              and isinstance(raw_dir, str) and bool(raw_dir))
     if valid:
         ids: set[str] = set()
+        refusal = marker.get("kind") == "refusal"
+        if marker.get("kind") not in (None, "refusal"):
+            valid = False
         for row in marker["rows"]:
             if (not isinstance(row, dict)
                     or not isinstance(row.get("appliance"), str)
-                    or row.get("appliance") not in ctx.expected_tags
-                    or row.get("tag") != ctx.expected_tags[row["appliance"]]
-                    or not isinstance(row.get("id"), str)
-                    or not row["id"].strip()
-                    or row["id"] != row["id"].strip()
-                    or row["id"] in ids
-                    or not isinstance(row.get("serial"), str)
-                    or not _valid_serial(row.get("serial"))
+                    or not row["appliance"].strip()
+                    or not isinstance(row.get("tag"), str)
+                    or not row["tag"].strip()
+                    or (not historical and
+                        (row["appliance"] not in ctx.expected_tags
+                         or row["tag"] != ctx.expected_tags[row["appliance"]]))
+                    or (not refusal and
+                        (not isinstance(row.get("id"), str)
+                         or not row["id"].strip()
+                         or row["id"] != row["id"].strip()
+                         or row["id"] in ids
+                         or not isinstance(row.get("serial"), str)
+                         or not _valid_serial(row.get("serial"))))
+                    or (refusal and
+                        ("id" not in row or
+                         (row["id"] is not None and
+                          (not isinstance(row["id"], str)
+                           or not row["id"].strip()
+                           or row["id"] != row["id"].strip()))))
                     or any(key in row and
                            (not isinstance(row[key], str) or not row[key].strip())
                            for key in ("nePk", "portalObjectId"))):
                 valid = False
                 break
-            ids.add(row["id"])
+            if row.get("id") is not None:
+                ids.add(row["id"])
     if valid:
-        directory = Path(raw_dir)
-        if not directory.is_absolute():
-            directory = data_root / directory
+        directory = resolve_recorded_output_dir(raw_dir, data_root)
         valid = (not directory.is_symlink()
                  and directory.resolve().parent == builds
                  and directory.name.startswith(f"{ctx.code}-"))
@@ -637,6 +654,8 @@ def _update_pending_cleanup(ctx: BuildContext, path: Path, out_dir: Path,
 
 def _current_cleanup_record(ctx: BuildContext, out_dir: Path) -> Path:
     """Find the unique API record for this execution before any deny."""
+    from app.builds import resolve_recorded_output_dir
+
     manifest = ctx.manifest_path
     if (not manifest or not ctx.site_instance_id
             or manifest.parent.name != "sites" or manifest.stem != ctx.code):
@@ -659,9 +678,8 @@ def _current_cleanup_record(ctx: BuildContext, out_dir: Path) -> Path:
                 and record.get("site_instance_id") == ctx.site_instance_id
                 and record.get("dry_run") is False
                 and isinstance(record.get("out_dir"), str)):
-            directory = Path(record["out_dir"])
-            if not directory.is_absolute():
-                directory = manifest.parent.parent / directory
+            directory = resolve_recorded_output_dir(
+                record["out_dir"], manifest.parent.parent)
             if (not directory.is_symlink()
                     and directory.resolve().parent == builds
                     and directory.name.startswith(f"{ctx.code}-")
@@ -679,10 +697,14 @@ def _resolve_pending_cleanup(ctx: BuildContext,
                 if row.get("id") is not None}
     for _path, marker, _directory, _needs_clear in pending:
         for row in marker["rows"]:
-            if row["id"] in live_ids:
+            row_id = row.get("id")
+            if (row_id in live_ids or
+                    (row_id is None and any(
+                        _row_site(live).casefold() == row["tag"].casefold()
+                        for live in rows))):
                 raise ValueError(
                     f"R9a pending cleanup remains unresolved for {row['appliance']} "
-                    f"(tag {row['tag']}), row {row['id']}; manual reconciliation "
+                    f"(tag {row['tag']}), row {row_id or 'unknown'}; manual reconciliation "
                     "in Orchestrator is required before retrying. No further cleanup "
                     "or registration was attempted.")
     for path, marker, directory, needs_clear in pending:
@@ -722,6 +744,8 @@ def _cleanup_read_rows(io: StageIO, path: str) -> list[dict[str, Any]]:
 
 def _failed_cleanup_row_ids(ctx: BuildContext) -> set[str]:
     """Find persisted failed R9a denies in API builds of this saved instance."""
+    from app.builds import resolve_recorded_output_dir
+
     manifest_path = ctx.manifest_path
     if (not manifest_path or not ctx.site_instance_id
             or manifest_path.parent.name != "sites"
@@ -743,7 +767,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> set[str]:
             raw_dir = record.get("out_dir")
             if not isinstance(raw_dir, str) or not raw_dir:
                 continue
-            directory = Path(raw_dir)
+            directory = resolve_recorded_output_dir(raw_dir, manifest_path.parent.parent)
             if directory.is_symlink():
                 continue
             directory = directory.resolve()
@@ -781,7 +805,9 @@ def refuse_unresolved_cleanup(ctx: BuildContext, io: StageIO) -> None:
     failed = _failed_cleanup_row_ids(ctx)
     if not failed and not pending:
         return
-    from . import orch_group
+    from . import eve_lab, orch_group
+
+    eve_lab._ssh_env()
 
     rows = []
     for path in ("/appliance/discovered", "/appliance/approved"):
@@ -1865,10 +1891,10 @@ def _execute(ctx: BuildContext, io: StageIO,
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
-    refuse_unresolved_cleanup(ctx, io)
-
     # ---- env gate: EVE ssh transport before ANY connection (E1 style)
     host, _user, _key_path = eve_lab._ssh_env()
+
+    refuse_unresolved_cleanup(ctx, io)
 
     ledger = CallLedger()
 
@@ -1965,13 +1991,32 @@ def _execute(ctx: BuildContext, io: StageIO,
                         f"{appliance} (tag {tag}): {reason}")
 
             if refusals:
+                marker = {
+                    "schema_version": 1,
+                    "kind": "refusal",
+                    "site_instance_id": ctx.site_instance_id,
+                    "rows": [
+                        {"appliance": appliance, "tag": tag,
+                         "id": (str(row["id"]).strip()
+                                if isinstance(row.get("id"), (str, int))
+                                and not isinstance(row["id"], bool)
+                                and str(row["id"]).strip() else None)}
+                        for tag, appliance, row in candidates
+                    ],
+                }
+                persistence_error = ""
+                try:
+                    record_path = _current_cleanup_record(ctx, io.out_dir)
+                    _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
+                except ValueError as exc:
+                    persistence_error = f" Refusal evidence could not be persisted: {exc}."
                 raise ValueError(
                     "R9a cleanup ownership could not be proven for "
                     + "; ".join(refusals)
                     + "; candidate rows were left untouched and no deny "
                     "was issued. Verify the row in the Orchestrator UI and "
                     "deny it manually if it belongs to this box's "
-                    "pre-MAC-change registration.")
+                    "pre-MAC-change registration." + persistence_error)
 
             record_path = _current_cleanup_record(ctx, io.out_dir)
             marker: dict[str, Any] = {

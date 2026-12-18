@@ -90,6 +90,16 @@ def builds_dir() -> Path:
     return path
 
 
+def resolve_recorded_output_dir(raw_dir: str, data_root: Path) -> Path:
+    """Resolve writer paths relative to cwd, or legacy paths relative to data."""
+    directory = Path(raw_dir)
+    if directory.is_absolute():
+        return directory
+    if directory.parent.resolve() == (data_root / "builds").resolve():
+        return directory
+    return data_root / directory
+
+
 def sites_dir() -> Path:
     path = data_dir() / "sites"
     path.mkdir(parents=True, exist_ok=True)
@@ -179,9 +189,8 @@ def update_cleanup_marker(path: Path, *, code: str, instance_id: str,
         except (OSError, ValueError, UnicodeError) as exc:
             raise ValueError("cleanup build record is unreadable") from exc
         raw_dir = record.get("out_dir") if isinstance(record, dict) else None
-        directory = Path(raw_dir) if isinstance(raw_dir, str) else None
-        if directory is not None and not directory.is_absolute():
-            directory = data_dir() / directory
+        directory = (resolve_recorded_output_dir(raw_dir, data_dir())
+                     if isinstance(raw_dir, str) else None)
         if (not isinstance(record, dict)
                 or record.get("build_id") != path.stem
                 or record.get("code") != code

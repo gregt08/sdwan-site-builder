@@ -14,22 +14,36 @@ tags and device identities in the current API build record, bound to the saved
 site instance. Cleanup is refused if that record cannot be persisted.
 Standalone executions without a matching API build record cannot issue these
 denies. Clean first builds and unchanged reruns do not require a marker.
+When ownership cannot be proven, execute instead records a refusal for every
+candidate in the current API build record and issues no denies. Refusal
+evidence is only a retry barrier, never proof of ownership or permission to
+adopt a row. If it cannot be persisted, execution fails with an explicit
+manual-reconciliation warning.
 
 Before dispatch and registration, retained same-instance build records are
 checked even when `report.json` is missing or unreadable. Invalid pending
 evidence blocks the retry. A pending ID still present in either discovered or
 approved rows blocks regardless of its current tag; the operator must
-manually reconcile it. The guard does not deny or replay rows. Only a
+manually reconcile it. A refusal without a usable ID blocks while its recorded
+tag is present, and incomplete readback also blocks. The guard does not deny or replay rows. Only a
 complete readback proving all marked IDs absent clears a marker; failed
 readback, failed persistence, interruptions, retries and dry runs do not
 silently erase it. Cleared row identities remain in the build record and
 are checked on later retries, including after an uncertain directory fsync
-or restart; a reappearing ID requires manual reconciliation.
+or restart; a reappearing ID requires manual reconciliation even after an
+appliance is removed or its tag is changed in the manifest. Pending evidence
+whose appliance or tag no longer matches the manifest remains fail closed.
+When retained evidence requires a retry check, EVE SSH configuration is
+validated before any guard transport or cleanup-evidence mutation, including
+the pre-dispatch check.
 
 For compatibility, readable prior execute reports are also checked for failed
 `ecv_register` Orchestrator `POST /appliance/discovered/deny` calls. Their
 recorded IDs block while present with an expected tag. Legacy failures that
 were never recorded in a readable retained report cannot be reconstructed.
+Relative registry output paths follow the writer's working-directory convention;
+the existing data-root-relative record and output-relative artifact conventions
+are also supported.
 
 ---
 
