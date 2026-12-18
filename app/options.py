@@ -615,7 +615,6 @@ class OptionsService:
             evidence["code_inventory_complete"] = (
                 evidence["identity_complete"]
                 and states["lans"]["status"] == "live"
-                and states["lans"]["data"]["complete"] is True
                 and states["lans"]["data"].get("identity_complete") is True
             )
             return {**evidence, "options": self.live_lists(states)}

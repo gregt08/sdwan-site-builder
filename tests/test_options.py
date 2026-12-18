@@ -831,6 +831,7 @@ def test_fetch_lans_registration_tree():
     [],
     [{"ifName": "wan0", "applianceIPs": [
         {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}],
+    None,
 ])
 def test_fetch_lans_records_code_without_lan_claim(client, monkeypatch, tmp_path, mode_ifs):
     from app.options import fetch_lans
@@ -840,30 +841,44 @@ def test_fetch_lans_records_code_without_lan_claim(client, monkeypatch, tmp_path
                         "site": "spr1"}],
         "/deployment?nePk=1.NE": {"modeIfs": mode_ifs},
     }
-    result = fetch_lans(responses.__getitem__)
+    def read(path):
+        if path != "/appliance" and mode_ifs is None:
+            raise RuntimeError("deployment unavailable")
+        return responses[path]
+
+    result = fetch_lans(read)
     assert result == {
         "claims": [], "complete": False, "identity_complete": True,
         "codes": [{"source": "orchestrator", "site_code": "SPR1", "label": "Edge",
                    "registration": ["1.NE", "123", "edge"]}],
     }
-    service = stub_service(monkeypatch, {"lans": lambda: responses.__getitem__})
+    service = stub_service(monkeypatch, {"lans": lambda: read})
     evidence = service.snapshot(tmp_path, validation=True)
     assert evidence["options"]["mist_codes"] == []
     assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
     assert evidence["code_claims"] == [
         {"source": "orchestrator", "site_code": "SPR1", "label": "Edge"}]
-    assert not evidence["code_inventory_complete"]
+    assert evidence["code_inventory_complete"]
+    assert not evidence["lan_complete"]
     assert not any(entry.get("source") == "orchestrator" for entry in evidence["occupied"])
-    payload = {"sites": [site(code="SPR1")]}
-    for response in (client.post("/api/validate", json=payload),
-                     client.post("/api/sites", json=payload)):
-        body = response.json()
-        assert not body["valid"]
-        assert any("already exists on an Orchestrator appliance" in message
-                   for message in body["errors"]["0"]["code"])
-        assert any("Orchestrator inventory is incomplete" in message
-                   for message in body["errors"]["0"]["code"])
-    assert response.status_code == 400
+    for code in ("SPR1", "NEW1"):
+        payload = {"sites": [site(code=code)]}
+        for endpoint in ("/api/validate", "/api/sites"):
+            response = client.post(endpoint, json=payload)
+            body = response.json()
+            assert not body["valid"]
+            errors = body["errors"]["0"]
+            assert "UNKNOWN" in " ".join(errors["lan_cidr"])
+            code_errors = errors.get("code", [])
+            assert not any("Orchestrator inventory is incomplete" in message
+                           for message in code_errors)
+            if code == "SPR1":
+                assert any("already exists on an Orchestrator appliance" in message
+                           for message in code_errors)
+            else:
+                assert not code_errors
+            if endpoint == "/api/sites":
+                assert response.status_code == 400
     assert not list((tmp_path / "sites").glob("*.json"))
 
 
@@ -952,7 +967,9 @@ def test_code_inventory_snapshot_requires_live_complete_sources(tmp_path):
 
     service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
                                      "lans": lambda: incomplete_read})
-    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"]
+    assert not evidence["lan_complete"]
 
 
 @pytest.mark.parametrize("override", [

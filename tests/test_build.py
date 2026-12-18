@@ -678,6 +678,49 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.mark.parametrize("deployment", ["failure", "wan_only"])
+def test_stale_code_live_launch_with_incomplete_lan_inventory(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        code: str, deployment: str) -> None:
+    from app import main
+    from app.options import OptionsService
+
+    save(client, site(code=code))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE", "site": "OTH1"}]
+        assert path == "/deployment?nePk=1.NE"
+        if deployment == "failure":
+            raise RuntimeError("deployment unavailable")
+        return {"modeIfs": [{"ifName": "wan0", "applianceIPs": [
+            {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}]}
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                      "lans": lambda: read,
+                                      "unifi": lambda: [{"ip_subnet": "10.1.0.1/24"}]})
+    monkeypatch.setattr(main, "OPTIONS", service)
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"] and not evidence["lan_complete"]
+    assert evidence["options"]["orchestrator_codes"] == ["OTH1"]
+    start_build = builds.start_build
+    calls = []
+
+    def record_start(*args, **kwargs):
+        calls.append((args, kwargs))
+        return start_build(*args, **kwargs)
+
+    monkeypatch.setattr(builds, "start_build", record_start)
+    response = client.post("/api/build", json={"code": code, "execute": True})
+    assert response.status_code == 200, response.text
+    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert len(calls) == 1
+    assert loaded == ZTP_STAGES
+
+
+@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
 @pytest.mark.parametrize("failure", ["mist", "orchestrator", "identity",
                                      "incomplete", "missing", "unreadable",
                                      "unavailable", "empty"])
@@ -752,11 +795,13 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
                                       "lans": lambda: read})
     monkeypatch.setattr(main, "OPTIONS", service)
     evidence = service.snapshot(tmp_path, validation=True)
-    assert not evidence["code_inventory_complete"]
     if identity.get("site") == "SPR1":
+        assert evidence["code_inventory_complete"]
         assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
         assert evidence["code_claims"][0]["site_code"] == "SPR1"
         assert not any(e.get("source") == "orchestrator" for e in evidence["occupied"])
+    else:
+        assert not evidence["code_inventory_complete"]
 
     def no_start(*args, **kwargs):
         pytest.fail("build started before inventory verification")
