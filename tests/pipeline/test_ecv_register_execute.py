@@ -44,6 +44,7 @@ from __future__ import annotations
 import io as io_module
 import json
 import os
+import time
 import urllib.error
 from email import message as email_message
 from pathlib import Path
@@ -1433,11 +1434,19 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
     assert json.loads(path.read_text()) == sidecar
 
 
+@pytest.mark.parametrize("prior_success", [False, True])
 def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        prior_success: bool) -> None:
     set_eve_env(monkeypatch)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    if prior_success:
+        builds = tmp_path / "builds"
+        builds.mkdir()
+        (builds / "build.json").write_text(json.dumps({
+            "code": "SPR1", "site_instance_id": "instance-uuid-for-test",
+            "status": "ok"}))
     ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
     stale_rows = [
         _owned_row(91, "SPR1-EC01", 1797552663),
@@ -1452,12 +1461,139 @@ def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
     result = ecv_register.run(ctx, make_io(tmp_path, fake))
 
     _assert_ownership_refusal(result, "SPR1-EC01")
-    assert "no durable device identity" in result.summary.lower()
+    assert "mac_assign pre-assignment identity evidence" in result.summary.lower()
     assert not any(call["method"] == "POST"
                    and "/appliance/discovered/deny" in call["url"]
                    for call in fake.seen)
     assert stale_rows == original_rows
     assert sidecar_path.read_text() == original_sidecar
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def test_unsaved_stale_cleanup_also_requires_current_build_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_ctx(deployment_lane="wizard")
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "mac_assign pre-assignment identity evidence" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+@pytest.mark.parametrize("saved_instance", [False, True])
+def test_stale_cleanup_accepts_exact_current_build_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        saved_instance: bool) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = (make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+        if saved_instance else make_ctx(deployment_lane="wizard"))
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows[0]["portalObjectId"] = 123
+    for row in rows:
+        tag = row["applianceInfo"]["site"]
+        ctx.mac_assigned_tags.add(tag)
+        row["applianceInfo"]["serial"] = f" OLD-{row['id']} "
+        ctx.mac_assigned_identities[tag] = [{
+            "id": str(row["id"]), "serial": f"old-{row['id']}",
+            **({"portalObjectId": "123"} if row["id"] == 91 else {}),
+        }]
+    fresh_rows = [_owned_row(101, "SPR1-EC01", 1797552664),
+                  _owned_row(102, "SPR1-EC02", 1797552664)]
+    live_row = _owned_row(103, "SPR1-EC01", int(time.time()) + 60)
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([*rows, live_row]), ok(None), ok(None),
+        ok([]), ok([]), ok([]), ok([]), ok(fresh_rows), ok([]))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91", "92"]
+    assert execute_detail(tmp_path)["stale_rows_retired"] == {
+        "SPR1-EC01": {"id": 91, "serial": "OLD-91"},
+        "SPR1-EC02": {"id": 92, "serial": "OLD-92"},
+    }
+    assert ssh.calls and len(console.sessions) == 2
+    assert all(not entry["already_registered"]
+               for entry in execute_detail(tmp_path)["appliances"])
+
+
+@pytest.mark.parametrize("mismatch", [
+    "id", "serial", "portalObjectId", "missing-captured-portal",
+    "missing-row-portal", "predates",
+])
+def test_stale_cleanup_rejects_mismatched_current_build_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    row["portalObjectId"] = "old-portal"
+    captured = {"id": "91", "serial": row["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    if mismatch == "missing-captured-portal":
+        captured.pop("portalObjectId")
+    elif mismatch == "missing-row-portal":
+        row.pop("portalObjectId")
+    elif mismatch == "predates":
+        row["discoveredTime"] = 1000
+    else:
+        captured[mismatch] = "different"
+    ctx.mac_assigned_identities["SPR1-EC01"] = [captured]
+    original_rows = json.loads(json.dumps([row]))
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = sidecar_path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert ("predates" if mismatch == "predates"
+            else "mac_assign pre-assignment identity evidence") in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert [row] == original_rows
+    assert sidecar_path.read_text() == original_sidecar
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+@pytest.mark.parametrize("source", ["discovered", "approved", "denied"])
+def test_current_build_identity_is_not_general_adoption_proof(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    ctx.mac_assigned_identities["SPR1-EC01"] = [
+        {"id": "91", "serial": row["applianceInfo"]["serial"]}]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([row] if source == "discovered" else []),
+        ok([row] if source == "approved" else []),
+        ok([]),  # appliance tree: cold
+        ok([row] if source == "denied" else []),
+    )
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "no durable device identity" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
     assert ssh.calls == [] and console.opens == [] and console.sessions == []
 
 
@@ -1479,6 +1615,12 @@ def test_stale_cleanup_accepts_durable_identity_proof(
     ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
     rows = [_owned_row(91, "SPR1-EC01", 1797552663),
             _owned_row(92, "SPR1-EC02", 1797552663)]
+    if proof == "prior-success":
+        ctx.mac_assigned_identities = {
+            row["applianceInfo"]["site"]: [{
+                "id": str(row["id"]), "serial": row["applianceInfo"]["serial"]}]
+            for row in rows
+        }
     fake = FakeTransport().add(ok(portal_config()), ok(rows), ok(None),
                                ok(None), ok(rows), ok([]))
     ssh, console = install_seams(monkeypatch)
@@ -1504,6 +1646,8 @@ def test_stale_cleanup_rejects_row_with_mismatched_pinned_identity(
     ctx.mac_assigned_tags.add("SPR1-EC01")
     row = _owned_row(91, "SPR1-EC01", 1609459201)
     row["applianceInfo"]["serial"] = "old-serial"
+    ctx.mac_assigned_identities["SPR1-EC01"] = [
+        {"id": "91", "serial": "old-serial"}]
     fake = FakeTransport().add(ok(portal_config()), ok([row]), http_error(400))
     ssh, console = install_seams(monkeypatch)
 

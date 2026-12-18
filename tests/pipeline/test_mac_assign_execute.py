@@ -5,9 +5,9 @@ Mocked seams ONLY: the console machinery is ecv_register's own (the
 stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
 regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
 so the seams are patched ONCE on ``ecv_register`` — one login ladder,
-one set of fakes, no duplicated ladder.  The only Orchestrator call is
-the appliance-tree credential read; its fake returns no credential by
-default so the cold-box factory path remains the baseline.
+one set of fakes, no duplicated ladder.  Orchestrator reads include the
+appliance tree and pre-assignment discovery rows; the fake defaults to
+empty rows so the cold-box factory path remains the baseline.
 
 The ``show interfaces`` fixture text is the LIVE captured format (a
 fresh ec02, ``Interface <name> state`` headers with indented fields) —
@@ -191,7 +191,7 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 class FakeTransport:
-    """One appliance-tree read; credential values never enter call logs."""
+    """Enrollment and registration reads; credentials never enter call logs."""
 
     def __init__(self, tree: list[dict[str, Any]] | None = None, *,
                  discovered: list[dict[str, Any]] | None = None,
@@ -1282,10 +1282,12 @@ def test_execute_full_set_save_reboot_verify(
     })
     ssh, console = install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
+    assert ctx.mac_assigned_identities == {"SPR1-EC01": [], "SPR1-EC02": []}
 
     assert not ssh.calls
     assert len(ssh.listener_calls) == 4
@@ -1330,18 +1332,19 @@ def test_execute_full_set_save_reboot_verify(
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
-    # ---- ledger: enrollment read, listener check and telnet per box
+    # ---- ledger: enrollment + discovery reads, listener checks and telnet
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC",
+        ["GET", "GET", "TELNET", "SSH-EXEC", "SSH-EXEC",
          "TELNET", "SSH-EXEC", "SSH-EXEC"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
-    assert calls[0]["provider"] == "orch"
-    assert all(call["provider"] == "eve" for call in calls[1:])
-    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[1]["status"] == "macs-set"
-    assert calls[4]["path"] == "<EVE_HOST>:51702"
+    assert all(call["provider"] == "orch" for call in calls[:2])
+    assert calls[1]["path"] == "/appliance/discovered"
+    assert all(call["provider"] == "eve" for call in calls[2:])
+    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[2]["status"] == "macs-set"
+    assert calls[5]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -1366,6 +1369,117 @@ def test_execute_full_set_save_reboot_verify(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
+
+
+def test_verified_cold_assignment_captures_pre_assignment_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_sleep(monkeypatch)
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    rows = [
+        {"id": 91, "portalObjectId": 123,
+         "applianceInfo": {"site": "spr1-ec01", "serial": " OLD-91 "}},
+        {"id": "92", "applianceInfo": {"site": "SPR1-EC01", "serial": 1234}},
+        {"applianceInfo": {"site": "SPR1-EC01", "serial": "missing-id"}},
+        {"id": 93, "applianceInfo": {"site": "SPR1-EC01", "serial": " "}},
+        {"id": 94, "applianceInfo": {"site": "OTHER-EC02", "serial": "other"}},
+    ]
+    ctx = make_ctx()
+    io = make_io(tmp_path, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert ctx.mac_assigned_identities == {
+        "SPR1-EC01": [
+            {"id": "91", "serial": "OLD-91", "portalObjectId": "123"},
+            {"id": "92", "serial": "1234"},
+        ],
+        "SPR1-EC02": [],
+    }
+    assert [entry["pre_assignment_identities"]
+            for entry in mac_detail(tmp_path)["interface_macs"]] == [
+                ctx.mac_assigned_identities[tag]
+                for tag in ("SPR1-EC01", "SPR1-EC02")]
+    assert [call["path"] for call in io.calls if call["provider"] == "orch"] == [
+        "/appliance", "/appliance/discovered"]
+
+
+def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    assert "instance_devices" not in json.loads(sidecar_path.read_text())
+    assert not (tmp_path / "builds").exists()
+    stale_rows = [
+        registration._owned_row(91, "SPR1-EC01", 1797552663),
+        registration._owned_row(92, "SPR1-EC02", 1797552663),
+    ]
+    for row in stale_rows:
+        row["portalObjectId"] = f"old-portal-{row['id']}"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+
+    mac_result = mac_assign.run(ctx, make_io(tmp_path, discovered=stale_rows))
+
+    assert mac_result.ok, mac_result.summary
+    assert console.consumed()
+    assert ctx.mac_assigned_identities == {
+        f"SPR1-EC0{i}": [
+            {"id": str(row["id"]), "serial": row["applianceInfo"]["serial"],
+             "portalObjectId": row["portalObjectId"]}]
+        for i, row in enumerate(stale_rows, 1)
+    }
+    fresh_rows = [
+        registration._owned_row(101, "SPR1-EC01", 1797552664),
+        registration._owned_row(102, "SPR1-EC02", 1797552664),
+    ]
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok(stale_rows),
+        registration.ok(None), registration.ok(None),  # deny both old rows
+        registration.ok([]), registration.ok([]),  # registration prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok(fresh_rows), registration.ok([]),  # fresh poll
+    )
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91", "92"]
+    detail = registration.execute_detail(tmp_path)
+    assert detail["stale_rows_retired"] == {
+        f"SPR1-EC0{i}": {"id": row["id"], "serial": row["applianceInfo"]["serial"]}
+        for i, row in enumerate(stale_rows, 1)
+    }
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert all(entry["registered"] and not entry["already_registered"]
+               for entry in detail["appliances"])
+    assert all(any(line.startswith("system registration ")
+                   for line in session.sent)
+               for session in register_console.sessions)
+    assert json.loads(sidecar_path.read_text())["instance_devices"] == {
+        "ec01": {"serial": fresh_rows[0]["applianceInfo"]["serial"]},
+        "ec02": {"serial": fresh_rows[1]["applianceInfo"]["serial"]},
+    }
 
 
 # ------------------------------------------------------- partial state
@@ -1452,9 +1566,9 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "TELNET", "SSH-EXEC"]
+        ["GET", "GET", "TELNET", "SSH-EXEC", "TELNET", "SSH-EXEC"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
+        ["200", "200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1520,9 +1634,18 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     tree = [{"hostName": "Spring-Taylor-EC01"},
             {"hostName": "Spring-Taylor-EC02"}]
     ctx = make_ctx()
-    result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
+    rows = [
+        {"id": 91, "portalObjectId": "old-portal",
+         "applianceInfo": {"site": "SPR1-EC01", "serial": "old-serial"}},
+    ]
+    result = mac_assign.run(ctx, make_io(tmp_path, tree=tree, discovered=rows))
     assert result.ok, result.summary
     assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert ctx.mac_assigned_identities == {
+        "SPR1-EC01": [{"id": "91", "serial": "old-serial",
+                      "portalObjectId": "old-portal"}],
+        "SPR1-EC02": [],
+    }
     assert console.consumed()
     assert [port for _, port in console.opens] == [51701] * 5 + [51702] * 5
     assert sleeps == ([0.0] * 7 + [mac_assign.REBOOT_WAIT_INTERVAL_S]) * 2
@@ -1846,7 +1969,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
+        ["200", "200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -2030,10 +2153,10 @@ def test_pool_short_refuses_before_configure(
     assert sleeps == []
     # the failed telnet is recorded and redacted
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
-    assert "set phase" in (io.calls[1]["error"] or "")
+        ["GET", "GET", "TELNET", "SSH-EXEC"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
+    assert "set phase" in (io.calls[2]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -2062,9 +2185,9 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
+        ["GET", "GET", "TELNET", "SSH-EXEC"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -2097,9 +2220,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
-    assert io.calls[1]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[1]["error"] or "")
+        ["GET", "GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
+    assert io.calls[2]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[2]["error"] or "")
 
 
 def test_verify_missing_target_block_fails_as_absent(
@@ -3126,7 +3249,7 @@ def test_mixed_non_edge_ha_only_processes_cold_appliance(
     assert [port for _, port in console.opens] == [51702]
     assert console.consumed()
     assert [entry["appliance"] for entry in mac_detail(tmp_path)["interface_macs"]] == ["ec02"]
-    assert [call["method"] for call in io.calls] == ["GET", "TELNET", "SSH-EXEC"]
+    assert [call["method"] for call in io.calls] == ["GET", "GET", "TELNET", "SSH-EXEC"]
 
 
 class SlowLoginSession(FakeSession):

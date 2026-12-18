@@ -1127,8 +1127,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     Raises :class:`~pipeline.http.HttpCallError` (typed; the env gate)
     or :class:`ValueError` (legible, phase-named refusal).  Every
     interaction is recorded through the ledger into ``io.calls``: the tree
-    read, two registration reads when any edge HA box is enrolled, one EVE ps
-    read for enrolled edge HA, and each bounded identity probe / assignment session.
+    read, a pre-assignment discovery read for cold or enrolled edge HA boxes,
+    an approved read for enrolled edge HA, one EVE ps read for enrolled edge HA,
+    and each bounded identity probe / assignment session.
     """
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
@@ -1151,9 +1152,10 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     for appliance in cold}
     discovered_rows: list[dict[str, Any]] = []
     approved_rows: list[dict[str, Any]] = []
-    if enrolled:
+    if cold or enrolled:
         discovered_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+    if enrolled:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
     host = ""
@@ -1234,9 +1236,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                         "credentials are never guessed)") from exc
                 raise
             detail["identity_evidence"] = evidence
-            if detail.get("rebooted") and detail.get("verified"):
-                ctx.mac_assigned_tags.add(tag)
-            details.append(detail)
         else:
             cold_host, cold_port, cold_name, cold_uuid = _cold_console_endpoint(
                 ctx, appliance)
@@ -1248,13 +1247,23 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
                 listener_check=listener_check)
-            if detail.get("rebooted") and detail.get("verified"):
-                # The box is now booting with its FINAL MACs and will register
-                # under a new serial: remember it so ecv_register retires the
-                # pre-assignment discovery row instead of approving a serial
-                # the box no longer has (Greg 2026-12-12).
-                ctx.mac_assigned_tags.add(ctx.expected_tags[appliance])
-            details.append(detail)
+        if detail.get("rebooted") and detail.get("verified"):
+            tag = ctx.expected_tags[appliance]
+            ctx.mac_assigned_tags.add(tag)
+            # ecv_register may retire only these exact pre-assignment rows
+            # without durable pins, never another row sharing the tag.
+            ctx.mac_assigned_identities[tag] = [
+                {"id": str(row["id"]).strip(),
+                 "serial": ecv_register._row_serial(row),
+                 **({"portalObjectId": str(row["portalObjectId"]).strip()}
+                    if row.get("portalObjectId") is not None else {})}
+                for row in discovered_rows
+                if orch_group._tag_of(row) == tag.upper()
+                and row.get("id") is not None
+                and ecv_register._row_serial(row)
+            ]
+            detail["pre_assignment_identities"] = ctx.mac_assigned_identities[tag]
+        details.append(detail)
     return {
         "stage": STAGE,
         "site": ctx.code,

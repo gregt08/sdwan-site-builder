@@ -285,6 +285,11 @@ class BuildContext:
     #: it must establish ownership separately before retiring them.
     mac_assigned_tags: set[str] = field(default_factory=set)
 
+    #: Current-build pre-assignment row evidence captured by mac_assign and
+    #: consumed only by ecv_register stale cleanup, not general ownership proof.
+    mac_assigned_identities: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict)
+
     #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this
     #: run was loaded from (None for CLI/fixture runs).  A stage that
     #: reconciles an operator-entered value against live truth (mist_site's

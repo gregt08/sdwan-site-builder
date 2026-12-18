@@ -537,11 +537,15 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
 def _check_row_instance_ownership(
         ctx: BuildContext, appliance: Appliance, tag: str,
         row: dict[str, Any],
-        boundary: InstanceBoundary | None, *, freshly_registered: bool = False) -> None:
+        boundary: InstanceBoundary | None, *, freshly_registered: bool = False,
+        current_build_stale_cleanup: bool = False) -> None:
     """Refuse adopting a tag-matched row not proven to belong to this site."""
     if boundary is None:
-        return
-    _sidecar, created_utc, created_epoch, record = boundary
+        if not current_build_stale_cleanup:
+            return
+        created_utc, created_epoch, record = "unknown (unsaved site)", None, {}
+    else:
+        _sidecar, created_utc, created_epoch, record = boundary
     row_epoch: float | None = None
     raw_timestamp: Any = None
     for candidate in (row.get("discoveredTime"), row.get("approvedTime")):
@@ -582,7 +586,8 @@ def _check_row_instance_ownership(
     prefix = (f"Ownership refusal for appliance {appliance_name} expected tag "
         f"{tag}{identity}: row timestamp {row_timestamp}; site instance "
         f"created_utc {created_utc}. This pre-existing appliance row ")
-    if row_epoch is None or row_epoch < int(created_epoch):
+    if created_epoch is not None and (
+            row_epoch is None or row_epoch < int(created_epoch)):
         raise ValueError(prefix + "predates or lacks ownership for the current site instance; refusing adoption.")
 
     pins = _pinned_devices(ctx, record)
@@ -597,6 +602,19 @@ def _check_row_instance_ownership(
                             for key in ("nePk", "portalObjectId"))
                     for pin in appliance_pins)):
             raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
+    elif current_build_stale_cleanup:
+        if (row.get("id") is None or not serial
+                or not any(
+                    str(row["id"]).strip() == captured.get("id")
+                    and _normalized_identity(serial)
+                    == _normalized_identity(captured.get("serial"))
+                    and (str(row["portalObjectId"]).strip()
+                         if row.get("portalObjectId") is not None else None)
+                    == captured.get("portalObjectId")
+                    for captured in ctx.mac_assigned_identities.get(tag, []))):
+            raise ValueError(
+                prefix + "has missing or mismatched mac_assign pre-assignment "
+                "identity evidence; refusing stale cleanup.")
     elif (not freshly_registered
           and not _has_prior_success(ctx, record["instance_id"])):
         raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
@@ -1722,7 +1740,6 @@ def _execute(ctx: BuildContext, io: StageIO,
             if tag not in stale_tags:
                 continue
             appliance = next(app for app in ctx.appliances if tags[app] == tag)
-            _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
             discovered_at = row.get("discoveredTime") or 0
             try:
                 discovered_at = float(discovered_at)
@@ -1730,6 +1747,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = 0.0
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
+            _check_row_instance_ownership(
+                ctx, appliance, tag, row, boundary,
+                current_build_stale_cleanup=True)
             row_id = row.get("id")
             if row_id is None:
                 continue
