@@ -444,6 +444,20 @@ def _find_site(rows: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return None
 
 
+def _find_site_by_id(rows: list[dict[str, Any]],
+                     site_id: str) -> dict[str, Any] | None:
+    return next((row for row in rows if row.get("id") == site_id), None)
+
+
+def _site_code(row: dict[str, Any]) -> str:
+    from app.inventory import mist_sites
+
+    # Reuse admission's code/notes agreement checks, not its inventory metadata gates.
+    return mist_sites([
+        {key: row.get(key, "") for key in ("name", "code", "notes")}
+    ])[0]["code"]
+
+
 def _site_readback_mismatches(row: dict[str, Any],
                               body: dict[str, Any]) -> list[str]:
     """Requested fields the readback row disagrees with (never values).
@@ -874,7 +888,27 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # ---- guarded site create + field-by-field readback ----------------
     body = build_site_create(ctx)["body"]
     rows = _site_rows(io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-    existing = _find_site(rows, ctx.name)
+    existing = None
+    if ctx.admitted_mist_site_id:
+        existing = _find_site_by_id(rows, ctx.admitted_mist_site_id)
+        if existing is not None:
+            try:
+                observed_code = _site_code(existing)
+            except ValueError:
+                raise ValueError(
+                    f"admitted Mist site {ctx.admitted_mist_site_id!r} has "
+                    "an invalid or conflicting site code — refusing to write"
+                ) from None
+            if observed_code != ctx.code.upper():
+                raise ValueError(
+                    f"admitted Mist site {ctx.admitted_mist_site_id!r} "
+                    f"has missing or mismatched site code: expected "
+                    f"{ctx.code.upper()!r}, observed {observed_code!r} "
+                    "— refusing to write"
+                )
+    matched_by_id = existing is not None
+    if existing is None:
+        existing = _find_site(rows, ctx.name)
     if existing is not None:
         site_id = existing.get("id")
         if not site_id:
@@ -899,7 +933,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                         "notes", "latlng") if body.get(key) is not None})
             rows = _site_rows(
                 io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-            row = _find_site(rows, ctx.name)
+            row = (_find_site_by_id(rows, site_id) if matched_by_id
+                   else _find_site(rows, ctx.name))
             if row is None:
                 raise ValueError(
                     f"site {ctx.name!r} vanished between the update PUT "
@@ -909,13 +944,16 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "name": ctx.name, "site_id": site_id, "created": False,
                 "updated": True,
                 "skip_reason": (
-                    "same-name site existed and DRIFTED from the manifest "
+                    f"{'admitted-ID' if matched_by_id else 'same-name'} "
+                    "site existed and DRIFTED from the manifest "
                     f"— converged with PUT ({', '.join(drift)})"),
             }
         else:
             site_detail: dict[str, Any] = {
                 "name": ctx.name, "site_id": site_id, "created": False,
-                "skip_reason": "same-name site exists (guarded create)",
+                "skip_reason": (
+                    f"{'admitted-ID' if matched_by_id else 'same-name'} "
+                    "site exists (guarded create)"),
             }
     else:
         io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),

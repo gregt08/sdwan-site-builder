@@ -179,6 +179,7 @@ def run_build(
     stop_on_failure: bool = False,
     echo: bool = True,
     expected: storage.Snapshot | None = None,
+    admitted_mist_site_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -243,7 +244,8 @@ def run_build(
     manifest["deployment_lane"] = effective_lane
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
-                                     manifest_path=path)
+                                     manifest_path=path,
+                                     admitted_mist_site_id=admitted_mist_site_id)
     ctx.writeback_snapshot = snapshot
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,

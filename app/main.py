@@ -663,7 +663,7 @@ def _execute_env_check() -> None:
         ) from None
 
 
-def _execute_code_inventory_check(code: str) -> None:
+def _execute_code_inventory_check(code: str) -> str | None:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
         evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
@@ -684,6 +684,7 @@ def _execute_code_inventory_check(code: str) -> None:
     def matches(value: Any) -> bool:
         return isinstance(value, str) and value.strip().upper() == code
 
+    admitted_mist_site_id = None
     mist_collision = any(matches(value) for value in options["mist_codes"])
     if mist_collision:
         sites = options.get("mist_sites")
@@ -693,6 +694,7 @@ def _execute_code_inventory_check(code: str) -> None:
                 or len(matching) != sum(matches(value) for value in options["mist_codes"])
                 or any(not site.get("id") or site["id"] not in owned_ids for site in matching)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
+        admitted_mist_site_id = matching[0]["id"]
     code_count = sum(matches(value) for value in options["orchestrator_codes"])
     code_claims = evidence.get("code_claims")
     claims = [entry for entry in code_claims if isinstance(entry, dict)
@@ -701,6 +703,7 @@ def _execute_code_inventory_check(code: str) -> None:
         if (len(claims) != code_count
                 or any(entry.get("owner_code") != code for entry in claims)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
+    return admitted_mist_site_id
 
 
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
@@ -819,6 +822,7 @@ def api_start_build(payload: BuildRequest) -> Any:
     # credential or a missing appliance tag never reaches run_build (env
     # first, then the chunk-3 tag contract — site data, read from the
     # saved manifest with zero pipeline imports or live calls).
+    admitted_mist_site_id = None
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
@@ -826,10 +830,11 @@ def api_start_build(payload: BuildRequest) -> Any:
         if manifest_code in {"SPR1", "SUN1"}:
             if manifest_code != code:
                 raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
-            _execute_code_inventory_check(manifest_code)
+            admitted_mist_site_id = _execute_code_inventory_check(manifest_code)
     try:
         return builds.start_build(code=code, lane=lane,
-                                  execute=payload.execute, expected=expected)
+                                  execute=payload.execute, expected=expected,
+                                  admitted_mist_site_id=admitted_mist_site_id)
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

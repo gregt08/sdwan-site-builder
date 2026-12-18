@@ -669,12 +669,110 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
                 "options": {"mist_codes": [], "orchestrator_codes": []}}
 
     monkeypatch.setattr(main.OPTIONS, "snapshot", snapshot)
+    start_build = builds.start_build
+    launches = []
+
+    def record_start(*args, **kwargs):
+        launches.append(kwargs)
+        return start_build(*args, **kwargs)
+
+    monkeypatch.setattr(builds, "start_build", record_start)
     request = {"index": 0} if by_index else {"code": code}
     response = client.post("/api/build", json={**request, "execute": True})
     assert response.status_code == 200, response.text
     assert wait_build(client, response.json()["build_id"])["status"] == "ok"
     assert loaded == ZTP_STAGES
     assert calls == [(tmp_path, True, True)]
+    assert launches[0]["admitted_mist_site_id"] is None
+    assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
+
+
+@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+def test_owned_mist_admission_reaches_build_context(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        code: str) -> None:
+    from app import main
+    from pipeline.stages import StageResult
+
+    save(client, site(code=code))
+    _fake_execute_env(monkeypatch)
+    monkeypatch.setattr(builds, "instance_mist_site_ids", lambda value: {"site-1"})
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {
+            "mist_codes": [code.lower()],
+            "mist_sites": [{"id": "site-1", "code": code.lower()}],
+            "orchestrator_codes": [],
+        },
+        "code_claims": [],
+    })
+    assert main._execute_code_inventory_check(code) == "site-1"
+    contexts = []
+
+    def capture_context(ctx, io):
+        contexts.append(ctx.admitted_mist_site_id)
+        return StageResult("preconfig_ztp", True, [], "captured")
+
+    install_stages(monkeypatch, {"preconfig_ztp": capture_context})
+    start_build = builds.start_build
+    launches = []
+
+    def record_start(*args, **kwargs):
+        launches.append(kwargs)
+        return start_build(*args, **kwargs)
+
+    monkeypatch.setattr(builds, "start_build", record_start)
+    response = client.post("/api/build", json={"code": code, "execute": True})
+
+    assert response.status_code == 200, response.text
+    started = response.json()
+    final = wait_build(client, started["build_id"])
+    assert final["status"] == "ok", final
+    assert launches[0]["admitted_mist_site_id"] == "site-1"
+    assert contexts == ["site-1"]
+    record_path = tmp_path / "builds" / f"{started['build_id']}.json"
+    assert json.loads(record_path.read_text())["admitted_mist_site_id"] == "site-1"
+    assert set(started) == set(final) == STATUS_KEYS
+    builds._BUILDS.clear()
+    persisted_view = client.get(f"/api/build/{started['build_id']}").json()
+    assert set(persisted_view) == STATUS_KEYS
+
+
+@pytest.mark.parametrize("collision", [
+    "none", "owned", "unowned", "multiple", "missing_id", "foreign_orchestrator",
+])
+def test_mist_inventory_admission_returns_only_verified_id(
+        monkeypatch: pytest.MonkeyPatch, collision: str) -> None:
+    from app import main
+
+    sites = [{"id": "site-1", "code": "SPR1"}]
+    if collision == "none":
+        sites = []
+    elif collision == "multiple":
+        sites.append({"id": "site-2", "code": "SPR1"})
+    elif collision == "missing_id":
+        sites[0].pop("id")
+    monkeypatch.setattr(builds, "instance_mist_site_ids",
+                        lambda code: set() if collision == "unowned"
+                        else {"site-1", "site-2"})
+    foreign_orchestrator = collision == "foreign_orchestrator"
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {
+            "mist_codes": [row["code"] for row in sites], "mist_sites": sites,
+            "orchestrator_codes": ["SPR1"] if foreign_orchestrator else [],
+        },
+        "code_claims": [{"source": "orchestrator", "site_code": "SPR1",
+                         "owner_code": "OTHER"}] if foreign_orchestrator else [],
+    })
+
+    if collision in ("none", "owned"):
+        assert main._execute_code_inventory_check("SPR1") == (
+            "site-1" if collision == "owned" else None)
+    else:
+        with pytest.raises(HTTPException) as exc:
+            main._execute_code_inventory_check("SPR1")
+        assert exc.value.status_code == 409
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1"])
@@ -921,7 +1019,9 @@ def test_stale_code_execute_refreshes_cached_inventory_before_start(
     assert not loaded
 
 
-@pytest.mark.parametrize(("code", "execute"), [("SPR1", False), ("RVB1", True)])
+@pytest.mark.parametrize(("code", "execute"), [
+    ("SPR1", False), ("SUN1", False), ("RVB1", True),
+])
 def test_other_launches_do_not_check_stale_code_inventory(
         client: TestClient, monkeypatch: pytest.MonkeyPatch, code: str,
         execute: bool) -> None:
@@ -935,11 +1035,21 @@ def test_other_launches_do_not_check_stale_code_inventory(
         pytest.fail("unrelated launch requested inventory")
 
     monkeypatch.setattr(main.OPTIONS, "snapshot", unexpected_snapshot)
+    start_build = builds.start_build
+    launches = []
+
+    def record_start(*args, **kwargs):
+        launches.append(kwargs)
+        return start_build(*args, **kwargs)
+
+    monkeypatch.setattr(builds, "start_build", record_start)
     for _ in range(2):
         response = client.post("/api/build", json={"code": code, "execute": execute})
         assert response.status_code == 200, response.text
         assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+        assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
     assert loaded == ZTP_STAGES * 2
+    assert [launch["admitted_mist_site_id"] for launch in launches] == [None, None]
 
 
 def test_stale_code_rerun_excludes_only_verified_instance_owners(
