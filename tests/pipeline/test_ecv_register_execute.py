@@ -1137,6 +1137,58 @@ def test_preassignment_cleanup_requires_recorded_identity_and_denies_once(
     assert record["unrelated"] == {"preserve": [1, 2]}
 
 
+def test_cleanup_then_console_registration_preserves_portal_key(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    cleanup_build(ctx, tmp_path)
+    _, out = active_cleanup_record(tmp_path)
+    fake = FakeTransport().add(*cleanup_success_outcomes(
+        [cleanup_row("SPR1-EC01", row_id=701)], include_deny=True))
+    _, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake, out_dir=out)
+
+    result = ecv_register.run(ctx, io)
+    captured = capsys.readouterr()
+    key_not_exposed = all(
+        PORTAL_KEY not in text
+        for text in (result.summary, json.dumps(io.calls), caplog.text,
+                     captured.out, captured.err))
+    caplog.clear()
+    key_not_in_files = all(
+        PORTAL_KEY.encode() not in path.read_bytes()
+        for path in tmp_path.rglob("*") if path.is_file())
+
+    succeeded = result.ok
+    assert succeeded, "registration execution failed"
+    deny_index = next(i for i, call in enumerate(io.calls)
+                      if call["path"] == "/appliance/discovered/deny")
+    assert io.calls[deny_index]["ok"] is True
+    console_calls = [(i, call) for i, call in enumerate(io.calls)
+                     if call["method"] == "TELNET"]
+    assert len(console_calls) == 2
+    assert all(i > deny_index and call["status"] == "registered"
+               for i, call in console_calls)
+    registration_count = sum(
+        line.startswith("system registration ")
+        for session in console.sessions for line in session.sent)
+    assert registration_count == 2
+    keys_match = all(
+        line.split(maxsplit=3)[2] == PORTAL_KEY
+        for session in console.sessions for line in session.sent
+        if line.startswith("system registration "))
+    assert keys_match, "console registration did not receive the portal key"
+    assert not fake.outcomes
+    assert key_not_exposed, "portal key appeared in output or artifacts"
+    assert key_not_in_files, "portal key appeared in output or artifacts"
+
+
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_mixed_case_preassignment_refusal_persists_canonical_tag(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ambiguous: bool) -> None:

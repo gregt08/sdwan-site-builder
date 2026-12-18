@@ -2345,10 +2345,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                 evidence = {"appliance": appliance, "tag": tag,
                             "id": str(row["id"]).strip(),
                             "serial": _row_serial(row)}
-                for key in ("nePk", "portalObjectId"):
-                    value = str(row.get(key) or "").strip()
+                for field in ("nePk", "portalObjectId"):
+                    value = str(row.get(field) or "").strip()
                     if value:
-                        evidence[key] = value
+                        evidence[field] = value
                 marker["rows"].append(evidence)
             _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
             cleanup_pending = [(record_path, marker, io.out_dir, True)]
