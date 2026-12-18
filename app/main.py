@@ -693,8 +693,7 @@ def _execute_code_inventory_check(code: str) -> None:
     claims = [entry for entry in code_claims if isinstance(entry, dict)
               and entry.get("source") == "orchestrator" and matches(entry.get("site_code"))] if isinstance(code_claims, list) else []
     if code_count or claims:
-        if (len(claims) != 1
-                or len(claims) != code_count
+        if (len(claims) != code_count
                 or any(entry.get("owner_code") != code for entry in claims)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
 

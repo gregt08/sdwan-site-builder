@@ -770,12 +770,21 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
 @pytest.mark.parametrize(("codes", "claims", "allowed"), [
     (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], True),
     (["SPR1"], [], False),
+    (["SPR1"], None, False),
     ([], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
     (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1"}], False),
     (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
-    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2, False),
+    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2, True),
+    (["SPR1", "SPR1"], [
+        {"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"},
+        {"source": "orchestrator", "site_code": "SPR1"},
+    ], False),
+    (["SPR1", "SPR1"], [
+        {"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"},
+    ] * 3, False),
+    (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "OTHER"}], False),
 ])
-def test_stale_code_requires_one_owned_appliance_evidence(
+def test_stale_code_requires_matching_owned_appliance_evidence(
         monkeypatch: pytest.MonkeyPatch, codes, claims, allowed) -> None:
     from app import main
 
@@ -790,6 +799,18 @@ def test_stale_code_requires_one_owned_appliance_evidence(
         with pytest.raises(HTTPException) as exc:
             main._execute_code_inventory_check("SPR1")
         assert exc.value.status_code == 409
+
+
+def test_stale_code_rejects_missing_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": [], "orchestrator_codes": ["SPR1"]},
+    })
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_inventory_check("SPR1")
+    assert exc.value.status_code == 409
 
 
 @pytest.mark.parametrize("change", ["mist", "lans", "mist_failure", "lans_failure"])
