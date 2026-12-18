@@ -1398,8 +1398,6 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     """Chunk-11 verify: the post-build read-only world (every check
     passes; the mist_stage outcomes above are the state verify re-reads
     — site assigned MACs, staged license rows, merged ids/overlays)."""
-    payloads = {app: orch_deploy.build_deployment(ctx, app)
-                for app in ctx.appliances}
     return [
         ok(approved_rows()),                                # approved
         ok(approved_rows()),   # GET /appliance tree join (verify join)
@@ -1447,7 +1445,6 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
                  "mode": "trunk",
                  "networks": ["LAB-CORE", ctx.code],
                  "stp_edge": False}}}]),                     # switch trunk
-        *[ok(payloads[app]) for app in ctx.appliances],
     ]
 
 
@@ -1486,7 +1483,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     # -2: single license POST x2 (2026-12-08) +1: verify tree join
     # +2: mist_site live deviceId reads x2 (2026-12-10)
     # -2: verify's VRRP reads (removed with the VRRP check)
-    assert report["landed_calls"] == 81
+    assert report["landed_calls"] == 79
     assert report["failed_calls"] == 0
     by_name = {stage["name"]: stage for stage in report["stages"]}
     mist = by_name["mist_site"]
@@ -1495,11 +1492,11 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "16 check(s): 15 pass, 0 fail, 1 skipped" \
+    assert "16 check(s): 14 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []
-    assert len(fake.seen) == 81
+    assert len(fake.seen) == 79
                                    # +1: orch_deploy activation gate read
 
     # AC2, report scope: grep every output JSON for the JWT VALUES

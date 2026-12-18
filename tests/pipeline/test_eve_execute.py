@@ -1476,6 +1476,12 @@ def test_execute_build_happy_path_report(
     }
     payloads = {app: orch_deploy.build_deployment(ctx, app)
                 for app in ctx.appliances}
+    for payload in payloads.values():
+        assert payload is not None
+        for modeif in payload["modeIfs"]:
+            for row in modeif["applianceIPs"]:
+                if row.get("wanSide") is True and str(row.get("vlan")) == "92":
+                    row.update(dhcp=True, intf_mode="dhcpv4")
 
     def ok(payload: Any) -> Any:
         return ("return", 200, json.dumps(payload).encode("utf-8"))

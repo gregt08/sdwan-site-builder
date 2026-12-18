@@ -1142,19 +1142,38 @@ def _execute(ctx: BuildContext, io: StageIO,
             record("mist-switch-trunk", "fail",
                    f"readback failed: {type(exc).__name__}")
 
-    # ---- WAN DHCP leases (expectations come from the preconfig renderer) --
-    from . import preconfig_ztp
+    # ---- WAN DHCP leases (expectations come from the selected renderer) --
+    if ctx.lane == "preconfig_ztp":
+        from . import preconfig_ztp
 
-    expected_wans = {
-        app: [row for row in preconfig_ztp.interface_plan(ctx, app)
-              if row.get("type") == "wan"
-              and row.get("addressing_mode") == "dhcpv4"
-              and row.get("dhcp") is True]
-        for app in ctx.appliances
-    }
+        expected_wans = {
+            app: [row for row in preconfig_ztp.interface_plan(ctx, app)
+                  if row.get("type") == "wan"
+                  and row.get("addressing_mode") == "dhcpv4"
+                  and row.get("dhcp") is True]
+            for app in ctx.appliances
+        }
+    else:
+        from . import orch_deploy
+
+        label_names = {str(label_id): name
+                       for name, label_id in ctx.label_ids.items()}
+        expected_wans = {}
+        for app in ctx.appliances:
+            deployment = orch_deploy.build_deployment(ctx, app)
+            if deployment is None:
+                raise ValueError(f"no deployment rendered for {app}")
+            expected_wans[app] = [
+                {"name": f"wan0.{row['vlan']}",
+                 "label": label_names.get(str(row.get("label")), row.get("label"))}
+                for modeif in deployment["modeIfs"]
+                for row in modeif["applianceIPs"]
+                if row.get("dhcp") is True
+                and row.get("intf_mode") == "dhcpv4"
+            ]
     if not any(expected_wans.values()):
         record("orch-wan-leases", "skipped", None,
-               reason="renderer has no DHCP-expected WAN subinterfaces")
+               reason=f"{ctx.lane} renderer has no DHCP-expected WAN subinterfaces")
     else:
         observed_wans = []
         leases_ok = True
@@ -1181,7 +1200,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                 vlan = expected["name"].rsplit(".", 1)[-1]
                 matches = [row for row in rows
                            if row.get("wanSide") is True
-                           and str(row.get("vlan")) == vlan]
+                           and str(row.get("vlan")) == vlan
+                           and row.get("dhcp") is True
+                           and row.get("intf_mode") == "dhcpv4"]
                 ips = [row.get("ip") for row in matches]
                 valid = readable and bool(ips)
                 for ip in ips:

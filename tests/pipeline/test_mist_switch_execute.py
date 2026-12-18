@@ -299,6 +299,12 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     ``appliance_macs``, the builder never guesses a MAC)."""
     payloads = {app: orch_deploy.build_deployment(ctx, app)
                 for app in ctx.appliances}
+    for payload in payloads.values():
+        assert payload is not None
+        for modeif in payload["modeIfs"]:
+            for row in modeif["applianceIPs"]:
+                if row.get("wanSide") is True and str(row.get("vlan")) == "92":
+                    row.update(dhcp=True, intf_mode="dhcpv4")
     return [
         ok([{"nePk": ctx.ne_pk(app), "uuid": f"uuid-{app}",
              "applianceInfo": {"hostname": ctx.hostnames[app]}}
