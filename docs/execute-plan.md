@@ -9,20 +9,27 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
 
 ### R9a failed-deny retry safety
 
-For saved sites, execute checks all retained API build records for the same
-site code and instance and their execute `report.json` call ledgers. A failed
-`ecv_register` Orchestrator `POST /appliance/discovered/deny` with a recorded
-row ID blocks the retry while that ID still appears with an expected tag in
-discovered or approved rows. The operator must manually reconcile the named
-row; the guard does not deny or replay it. Later failed retries and dry runs
-do not erase the evidence. A row no longer present does not block the retry.
+Before the first R9a deny, execute durably records all affected row IDs,
+tags and device identities in the current API build record, bound to the saved
+site instance. Cleanup is refused if that record cannot be persisted.
+Standalone executions without a matching API build record cannot issue these
+denies. Clean first builds and unchanged reruns do not require a marker.
 
-This detects only failures recorded in readable, retained API build records
-and completed-stage reports with the structured call and ID. Reports are
-written after stages, not after each call: a process crash before the R9a
-stage report is persisted can lose the deny evidence. Standalone outputs
-without an associated API build record, missing or unreadable reports, and
-failures without a recorded row ID are not covered.
+Before dispatch and registration, retained same-instance build records are
+checked even when `report.json` is missing or unreadable. Invalid pending
+evidence blocks the retry. A pending ID still present in either discovered or
+approved rows blocks regardless of its current tag; the operator must
+manually reconcile it. The guard does not deny or replay rows. Only a
+complete readback proving all marked IDs absent clears a marker; failed
+readback, failed persistence, interruptions, retries and dry runs do not
+silently erase it. Cleared row identities remain in the build record and
+are checked on later retries, including after an uncertain directory fsync
+or restart; a reappearing ID requires manual reconciliation.
+
+For compatibility, readable prior execute reports are also checked for failed
+`ecv_register` Orchestrator `POST /appliance/discovered/deny` calls. Their
+recorded IDs block while present with an expected tag. Legacy failures that
+were never recorded in a readable retained report cannot be reconstructed.
 
 ---
 

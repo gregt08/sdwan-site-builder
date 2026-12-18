@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import threading
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -130,9 +132,79 @@ def _now() -> str:
 def _persist(record: dict[str, Any]) -> None:
     """Write-through the registry file (atomic-ish, same pattern as sites)."""
     path = builds_dir() / f"{record['build_id']}.json"
+    if "pending_cleanup" in record or "verified_cleanup" in record:
+        _persist_cleanup_record(path, record)
+        return
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _persist_cleanup_record(path: Path, record: dict[str, Any]) -> None:
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}-",
+                                         suffix=".tmp", dir=path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def update_cleanup_marker(path: Path, *, code: str, instance_id: str,
+                          out_dir: Path, expected: Any,
+                          marker: dict[str, Any] | None) -> None:
+    """Compare and update only cleanup evidence in a durable build record."""
+    with _lock:
+        root = builds_dir().resolve()
+        if (path.is_symlink() or path.parent.is_symlink()
+                or path.parent.resolve() != root):
+            raise ValueError("cleanup build record is not a regular record")
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("cleanup build record is unreadable") from exc
+        raw_dir = record.get("out_dir") if isinstance(record, dict) else None
+        directory = Path(raw_dir) if isinstance(raw_dir, str) else None
+        if directory is not None and not directory.is_absolute():
+            directory = data_dir() / directory
+        if (not isinstance(record, dict)
+                or record.get("build_id") != path.stem
+                or record.get("code") != code
+                or record.get("site_instance_id") != instance_id
+                or record.get("dry_run") is not False
+                or directory is None or directory.is_symlink()
+                or out_dir.is_symlink()
+                or directory.resolve().parent != root
+                or out_dir.resolve().parent != root
+                or directory.resolve() != out_dir.resolve()
+                or (("pending_cleanup" in record or "verified_cleanup" in record)
+                    if expected is None
+                    else record.get("pending_cleanup") != expected)):
+            raise ValueError("cleanup build record changed or is invalid")
+        if marker is None:
+            record.pop("pending_cleanup", None)
+            # Retain row identities even if the directory fsync below fails.
+            record["verified_cleanup"] = expected
+        else:
+            record["pending_cleanup"] = marker
+        _persist_cleanup_record(path, record)
+        if path.stem in _BUILDS:
+            _BUILDS[path.stem] = record
 
 
 def _stage_view(stage: dict[str, Any]) -> dict[str, Any]:
@@ -171,11 +243,23 @@ def public_view(record: dict[str, Any]) -> dict[str, Any]:
 
 def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
     with _lock:
-        record = _BUILDS.get(build_id)
-        if record is None:
+        current = _BUILDS.get(build_id)
+        if current is None:
             return
+        record = deepcopy(current)
+        path = builds_dir() / f"{build_id}.json"
+        try:
+            disk = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("build record is unreadable during status update") from exc
+        if not isinstance(disk, dict):
+            raise ValueError("build record is invalid during status update")
+        for key in ("pending_cleanup", "verified_cleanup"):
+            if key in disk:
+                record[key] = disk[key]
         mutate(record)
         _persist(record)
+        _BUILDS[build_id] = record
 
 
 def build_status(build_id: str) -> dict[str, Any] | None:
@@ -296,10 +380,13 @@ def fail_interrupted_runs() -> int:
                 if isinstance(stage, dict) and stage.get("status") in (
                         "pending", "running"):
                     stage["status"] = "skipped"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(record, indent=2) + "\n",
-                           encoding="utf-8")
-            tmp.replace(path)
+            if "pending_cleanup" in record or "verified_cleanup" in record:
+                _persist_cleanup_record(path, record)
+            else:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(record, indent=2) + "\n",
+                               encoding="utf-8")
+                tmp.replace(path)
             fixed += 1
     return fixed
 
@@ -334,9 +421,7 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
     instance_id = _site_instance_id(code)
     if not instance_id:
         return set()
-    root = data_dir() / "builds"
-    if root.is_symlink():
-        return set()
+    root = builds_dir()
     ids: set[str] = set()
     for path in root.glob("*.json"):
         try:
@@ -352,7 +437,7 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
             if directory.is_symlink():
                 continue
             directory = directory.resolve()
-            if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
+            if directory.parent != root or not directory.name.startswith(f"{code}-"):
                 continue
             identity_path = directory / "mist-site-identity.json"
             if (not identity_path.is_symlink() and identity_path.is_file()
@@ -398,8 +483,10 @@ def direct_delete_ownership_reasons(code: str) -> list[str]:
         reasons.append("instance deployment evidence")
     instance_id = _site_instance_id(code)
     if instance_id:
-        for path in (data_dir() / "builds").glob("*.json"):
+        for path in builds_dir().glob("*.json"):
             try:
+                if path.is_symlink():
+                    continue
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
