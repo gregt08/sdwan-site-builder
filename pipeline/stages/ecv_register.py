@@ -638,9 +638,6 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
         raise ValueError(f"site instance sidecar {path} has invalid instance_devices")
     devices = dict(existing)
     for appliance, row in rows.items():
-        _check_row_instance_ownership(
-            ctx, appliance, ctx.expected_tags[appliance], row,
-            current_boundary, freshly_registered=True)
         serial = _row_serial(row)
         if not _valid_serial(serial):
             raise ValueError(f"cannot pin missing or zero serial for {appliance} in {path}")
@@ -679,6 +676,7 @@ def _check_row_instance_ownership(
         ctx: BuildContext, appliance: Appliance, tag: str,
         row: dict[str, Any],
         boundary: InstanceBoundary | None, *, freshly_registered: bool = False,
+        fresh_registration_started: float | None = None,
         current_build_stale_cleanup: bool = False) -> None:
     """Refuse adopting a tag-matched row not proven to belong to this site."""
     if boundary is None:
@@ -729,7 +727,10 @@ def _check_row_instance_ownership(
         f"created_utc {created_utc}. This pre-existing appliance row ")
     if created_epoch is not None and (
             row_epoch is None or row_epoch < int(created_epoch)):
-        raise ValueError(prefix + "predates or lacks ownership for the current site instance; refusing adoption.")
+        reason = "predates or lacks ownership for the current site instance"
+        if freshly_registered and row_epoch is None:
+            reason += " and lacks a valid timestamp for the current registration attempt"
+        raise ValueError(prefix + reason + "; refusing adoption.")
 
     pins = _pinned_devices(ctx, record)
     appliance_pins = pins.get(appliance, [])
@@ -750,8 +751,14 @@ def _check_row_instance_ownership(
             raise ValueError(
                 prefix + "has missing or mismatched mac_assign pre-assignment "
                 "identity evidence; refusing stale cleanup.")
-    elif (not freshly_registered
-          and not _has_prior_success(ctx, record["instance_id"])):
+    elif freshly_registered:
+        if (fresh_registration_started is None
+                or not math.isfinite(fresh_registration_started)
+                or fresh_registration_started <= 0):
+            raise ValueError(prefix + "has no valid current registration attempt boundary; refusing adoption.")
+        if row_epoch is None or row_epoch < int(fresh_registration_started):
+            raise ValueError(prefix + "predates or lacks a valid timestamp for the current registration attempt; refusing adoption.")
+    elif not _has_prior_success(ctx, record["instance_id"]):
         raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
 
 
@@ -823,7 +830,8 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
                              tag: str, rows: list[dict[str, Any]],
                              cache: dict[str, Any],
                              boundary: InstanceBoundary | None, *,
-                             freshly_registered: bool = False
+                             freshly_registered: bool = False,
+                             fresh_registration_started: float | None = None
                              ) -> tuple[dict[str, Any] | None, str]:
     """Accept a zero-serial row carrying OUR tag ONLY on tree corroboration.
 
@@ -854,7 +862,8 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     info["serial"] = serial
     corroborated["applianceInfo"] = info
     _check_row_instance_ownership(ctx, appliance, tag, corroborated, boundary,
-                                  freshly_registered=freshly_registered)
+                                  freshly_registered=freshly_registered,
+                                  fresh_registration_started=fresh_registration_started)
     return corroborated, "zero-serial-row+tree"
 
 
@@ -2093,7 +2102,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                 )
 
     # ---- R4-R8: console registration per pending appliance -----------
+    registration_attempt_at: dict[str, float] = {}
     for appliance in pending:
+        registration_attempt_at[appliance] = time.time()
         entries[appliance] = _register_on_console(
             ctx, io, ledger, _adopt, host, console_ports[appliance],
             appliance, tags[appliance], key, account, group)
@@ -2132,7 +2143,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             if row is not None:
                 _check_row_instance_ownership(
                     ctx, appliance, tag, row, boundary,
-                    freshly_registered=True)
+                    freshly_registered=True,
+                    fresh_registration_started=registration_attempt_at.get(appliance))
             if row is None:
                 # a tag-carrying row whose portal serial never populated:
                 # accept ONLY when the appliance tree independently proves
@@ -2140,7 +2152,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # fresh EVERY iteration — never a stale tree read.
                 row, source = _corroborate_zero_serial(
                     io, ctx, appliance, tag, last_rows + last_approved,
-                    tree_probe, boundary, freshly_registered=True)
+                    tree_probe, boundary, freshly_registered=True,
+                    fresh_registration_started=registration_attempt_at.get(appliance))
             if row is None:
                 continue
             identity_rows[appliance] = row

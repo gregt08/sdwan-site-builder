@@ -1401,6 +1401,7 @@ def test_unpinned_legacy_adoption_requires_successful_instance_build(
 def test_new_registration_pins_devices_for_zero_console_rerun(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552663.5)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={"unrelated": "keep"})
@@ -1444,6 +1445,118 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
     assert "skipped" not in detail
     assert json.loads(ctx.manifest_path.read_text())["appliance_macs"] == updates
     assert json.loads(path.read_text()) == sidecar
+
+
+@pytest.mark.parametrize("source", ["discovered", "approved", "zero-serial"])
+@pytest.mark.parametrize("offset", [-10, 0, 1])
+def test_poll_adoption_requires_current_registration_attempt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        source: str, offset: int) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    attempt = 1797552700
+    monkeypatch.setattr(ecv_register.time, "time", lambda: attempt + 0.75)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    rows = [_owned_row(91, "SPR1-EC01", attempt + offset),
+            _owned_row(92, "SPR1-EC02", attempt + offset)]
+    if source == "zero-serial":
+        for row in rows:
+            row["applianceInfo"]["serial"] = "000000000000"
+    discovered = rows if source == "discovered" else []
+    approved = rows if source != "discovered" else []
+    outcomes = [ok(portal_config()), ok([]), ok([]), ok([]), ok([]),
+                ok(discovered), ok(approved)]
+    if source == "zero-serial":
+        outcomes.append(ok([
+            {"site": "SPR1", "hostName": ctx.hostnames[appliance],
+             "serial": f"tree-serial-{appliance}"}
+            for appliance in ctx.appliances
+        ]))
+    fake = FakeTransport().add(*outcomes)
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert ssh.calls and len(console.sessions) == 2
+    assert not fake.outcomes
+    if offset < 0:
+        _assert_ownership_refusal(result, "SPR1-EC01")
+        assert "predates" in result.summary.lower()
+        assert "registration attempt" in result.summary.lower()
+        assert path.read_text() == original
+        assert "instance_devices" not in json.loads(path.read_text())
+    else:
+        assert result.ok, result.summary
+        pins = json.loads(path.read_text())["instance_devices"]
+        for appliance, row in zip(ctx.appliances, rows):
+            expected = (f"tree-serial-{appliance}" if source == "zero-serial"
+                        else row["applianceInfo"]["serial"])
+            assert pins[appliance]["serial"] == expected
+
+
+@pytest.mark.parametrize("attempt", [None, 0, -1, float("nan")])
+def test_fresh_unpinned_ownership_requires_valid_attempt_boundary(
+        tmp_path: Path, attempt: float | None) -> None:
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    boundary = ecv_register._read_instance_boundary(ctx)
+    row = _owned_row(91, "SPR1-EC01", 1797552700)
+
+    with pytest.raises(ValueError, match="registration attempt boundary"):
+        ecv_register._check_row_instance_ownership(
+            ctx, "ec01", "SPR1-EC01", row, boundary,
+            freshly_registered=True, fresh_registration_started=attempt)
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", 0])
+def test_fresh_unpinned_ownership_requires_valid_timestamp(
+        tmp_path: Path, timestamp: Any) -> None:
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    boundary = ecv_register._read_instance_boundary(ctx)
+    row = _owned_row(91, "SPR1-EC01", None)
+    row["discoveredTime"] = timestamp
+
+    with pytest.raises(ValueError, match="registration attempt"):
+        ecv_register._check_row_instance_ownership(
+            ctx, "ec01", "SPR1-EC01", row, boundary,
+            freshly_registered=True, fresh_registration_started=1797552700)
+
+
+def test_poll_uses_each_appliances_registration_attempt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    clock = [1797552700.5]
+    monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    rows = [_owned_row(91, "SPR1-EC01", 1797552700),
+            _owned_row(92, "SPR1-EC02", 1797552705)]
+    fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
+                               ok([]), ok([]), ok(rows), ok([]))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+    register = ecv_register._register_on_console
+
+    def register_and_advance(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entry = register(*args, **kwargs)
+        clock[0] += 10
+        return entry
+
+    monkeypatch.setattr(ecv_register, "_register_on_console", register_and_advance)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC02")
+    assert "predates" in result.summary.lower()
+    assert "registration attempt" in result.summary.lower()
+    assert ssh.calls and len(console.sessions) == 2
+    sidecar = json.loads(
+        (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
+    assert sidecar["instance_devices"] == {
+        "ec01": {"serial": "1111222233330091"}}
 
 
 @pytest.mark.parametrize("prior_success", [False, True])
@@ -1505,6 +1618,7 @@ def test_stale_cleanup_accepts_exact_current_build_identity(
         saved_instance: bool) -> None:
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     ctx = (make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
         if saved_instance else make_ctx(deployment_lane="wizard"))
@@ -1675,6 +1789,7 @@ def test_reboot_timeout_recovers_through_fresh_context_mac_fast_path(
     import test_mac_assign_execute as assignment
 
     assignment.patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.01)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
@@ -1764,6 +1879,7 @@ def test_recovery_journal_remains_when_replacement_pin_fails(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     captured = {"id": "91", "serial": "1111222233330091"}
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
@@ -1930,6 +2046,7 @@ def test_denied_old_row_refuses_before_rediscover_post(
 def test_pins_persist_before_preconfig_gate_failure_and_enable_zero_console_rerun(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552663.5)
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z",
         deployment_lane="preconfig_ztp")

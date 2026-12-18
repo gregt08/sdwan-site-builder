@@ -1467,6 +1467,7 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     import test_ecv_register_execute as registration
 
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
     sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
@@ -1541,6 +1542,7 @@ def test_partial_assignment_journal_survives_fresh_context(
     import test_ecv_register_execute as registration
 
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     other = {"OTHER-EC01": [{"id": "other", "serial": "other-serial"}]}
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
