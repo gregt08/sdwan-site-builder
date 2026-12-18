@@ -1629,6 +1629,96 @@ def test_recovery_journal_merges_and_preserves_nonempty_entries(tmp_path: Path) 
     assert fresh.mac_assigned_identities["SPR1-EC01"] == [first, second]
 
 
+def test_reboot_timeout_recovers_through_fresh_context_mac_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_mac_assign_execute as assignment
+
+    assignment.patch_sleep(monkeypatch)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.01)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = _owned_row(91, "SPR1-EC01", 1797552663)
+    old["portalObjectId"] = "old-portal"
+    captured = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    node = "Spring-Taylor-ec01"
+    script = assignment.set_sessions(
+        node, before="unassigned", after="assigned")[0]
+    reboot_index = script.index(assignment.reboot_banner(node))
+    console = assignment.FakeConsole({
+        51701: [script[:reboot_index + 1]
+                + [TimeoutError("silent post-reboot session")]]})
+    assignment.install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, assignment.make_io(tmp_path, discovered=[old]))
+
+    assert not result.ok and "reboot phase failed for ec01" in result.summary
+    assert "write memory" in console.sessions[0].sent
+    assert "reboot noconfirm" in console.sessions[0].sent
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        "SPR1-EC01": [captured]}
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    assert not fresh.mac_assigned_tags and not fresh.mac_assigned_identities
+    console = assignment.make_console({
+        node: assignment.fast_sessions(node) for node in assignment.NODE_PORTS})
+    assignment.install_seams(monkeypatch, console=console)
+    before_rerun = path.read_text()
+
+    result = mac_assign.run(fresh, assignment.make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(session.sent == [
+        "", "admin", "admin", "enable", "", "show interfaces"]
+        for session in console.sessions)
+    assert all(entry["writes"] == [] and not entry["rebooted"]
+               and not entry["verified"]
+               for entry in assignment.mac_detail(tmp_path)["interface_macs"])
+    assert path.read_text() == before_rerun
+    assert fresh.mac_assigned_tags == {"SPR1-EC01"}
+    assert fresh.mac_assigned_identities["SPR1-EC01"] == [captured]
+
+    replacements = [_owned_row(101, "SPR1-EC01", 1797552664),
+                    _owned_row(102, "SPR1-EC02", 1797552664)]
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([old]), ok(None), ok([]), ok([]),
+        ok([]), ok([]), ok(replacements), ok([]))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    clear = ecv_register.clear_mac_assignment_evidence
+    cleared: list[str] = []
+
+    def assert_pinned_before_clear(ctx: BuildContext, tag: str,
+                                   boundary: Any = None) -> None:
+        record = json.loads(path.read_text())
+        assert record["mac_assignment_recovery"][tag] == [captured]
+        assert record["instance_devices"]["ec01"]["serial"] == \
+            replacements[0]["applianceInfo"]["serial"]
+        clear(ctx, tag, boundary)
+        cleared.append(tag)
+
+    monkeypatch.setattr(ecv_register, "clear_mac_assignment_evidence",
+                        assert_pinned_before_clear)
+
+    result = ecv_register.run(fresh, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+    assert execute_detail(tmp_path)["stale_rows_retired"] == {
+        "SPR1-EC01": {"id": 91, "serial": old["applianceInfo"]["serial"]}}
+    assert cleared == ["SPR1-EC01"]
+    record = json.loads(path.read_text())
+    assert "mac_assignment_recovery" not in record
+    assert record["instance_devices"] == {
+        f"ec0{i}": {"serial": row["applianceInfo"]["serial"]}
+        for i, row in enumerate(replacements, 1)}
+
+
 def test_recovery_journal_remains_when_replacement_pin_fails(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

@@ -2271,6 +2271,62 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert io.calls[2]["status"] == "console-failed"
 
 
+@pytest.mark.parametrize("enrolled", [False, True])
+def test_reboot_timeout_persists_saved_pre_assignment_evidence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        enrolled: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.01)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old["portalObjectId"] = "old-portal"
+    expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    other = registration._owned_row(93, "OTHER-EC01", 1797552663)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(
+        node, before="unassigned", after="assigned", cold=not enrolled)
+    if enrolled:
+        sessions = [["silverpeak-a1acd3 # "], sessions[0],
+                    [TimeoutError("silent post-reboot session")]]
+    else:
+        reboot_index = sessions[0].index(reboot_banner(node))
+        sessions = [sessions[0][:reboot_index + 1]
+                    + [TimeoutError("silent post-reboot session")]]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+    send_line = FakeSession.send_line
+
+    def assert_durable_before_mutation(session: FakeSession, text: str) -> None:
+        if text.startswith("interface ") or text == "reboot noconfirm":
+            assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+                "SPR1-EC01": [expected]}
+        send_line(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", assert_durable_before_mutation)
+    tree = [{"hostName": "Spring-Taylor-EC01"}] if enrolled else []
+
+    result = mac_assign.run(
+        ctx, make_io(tmp_path, tree=tree, discovered=[old, other]))
+
+    assert not result.ok
+    assert "mac_assign reboot phase failed for ec01" in result.summary
+    assigned = console.sessions[1 if enrolled else 0]
+    assert [line for line in assigned.sent if line.startswith("interface ")] == [
+        f"interface {name} mac address {POOL[i]}"
+        for i, name in enumerate(TARGETS)]
+    assert "write memory" in assigned.sent
+    assert "reboot noconfirm" in assigned.sent
+    assert all(session.closed for session in console.sessions)
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        "SPR1-EC01": [expected]}
+    assert ctx.mac_assigned_identities == {"SPR1-EC01": [expected]}
+
+
 def test_verify_failure_names_the_box_and_phase(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The readback after the reboot still shows an Unassigned target ->

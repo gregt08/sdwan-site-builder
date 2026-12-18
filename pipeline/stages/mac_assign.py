@@ -1178,11 +1178,22 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     for appliance in ctx.appliances:
         if appliance not in cold and appliance not in enrolled:
             continue
+        tag = ctx.expected_tags[appliance]
+        # Recovery may retire only these exact pre-assignment identities.
+        identities = [
+            {"id": str(row["id"]).strip(),
+             "serial": ecv_register._row_serial(row),
+             **({"portalObjectId": str(row["portalObjectId"]).strip()}
+                if row.get("portalObjectId") is not None else {})}
+            for row in discovered_rows
+            if orch_group._tag_of(row) == tag.upper()
+            and row.get("id") is not None
+            and ecv_register._row_serial(row)
+        ]
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
                                         ledger, _adopt)
                         if appliance in ports else "")
-            tag = ctx.expected_tags[appliance]
             tag_rows = [row for row in (*discovered_rows, *approved_rows)
                         if orch_group._tag_of(row) == tag.upper()]
             planned = ctx.hostnames[appliance]
@@ -1223,6 +1234,9 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     f"mac_assign set phase failed for {appliance}: {evidence}; "
                     "console port is unavailable, so the required bounded "
                     "factory console flow cannot run")
+            # The console may mutate MACs and reboot before verification fails.
+            ecv_register.persist_mac_assignment_evidence(
+                ctx, tag, identities, recovery_boundary)
             try:
                 detail = _assign_on_console(
                     ctx, appliance, host, ports[appliance], ledger, _adopt)
@@ -1245,25 +1259,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 _verify_cold_listener(ledger, _adopt, appliance, cold_host,
                                       cold_port, cold_name, cold_uuid)
 
+            ecv_register.persist_mac_assignment_evidence(
+                ctx, tag, identities, recovery_boundary)
             detail = _assign_on_console(
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
                 listener_check=listener_check)
         if detail.get("rebooted") and detail.get("verified"):
-            tag = ctx.expected_tags[appliance]
             ctx.mac_assigned_tags.add(tag)
-            # ecv_register may retire only these exact pre-assignment rows
-            # without durable pins, never another row sharing the tag.
-            identities = [
-                {"id": str(row["id"]).strip(),
-                 "serial": ecv_register._row_serial(row),
-                 **({"portalObjectId": str(row["portalObjectId"]).strip()}
-                    if row.get("portalObjectId") is not None else {})}
-                for row in discovered_rows
-                if orch_group._tag_of(row) == tag.upper()
-                and row.get("id") is not None
-                and ecv_register._row_serial(row)
-            ]
             ecv_register.persist_mac_assignment_evidence(
                 ctx, tag, identities, recovery_boundary)
             detail["pre_assignment_identities"] = ctx.mac_assigned_identities[tag]
