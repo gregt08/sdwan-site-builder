@@ -2137,6 +2137,43 @@ def test_recovery_journal_merges_and_preserves_nonempty_entries(
         "SPR1-EC02": 1797552664.5}
 
 
+def test_unverified_row_blocks_other_tag_cleanup_before_any_deny(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    old = _owned_row(91, "SPR1-EC01", 1797552663)
+    late = _owned_row(92, "SPR1-EC02", 1797552663)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={
+            "mac_assignment_recovery": {"SPR1-EC01": [{
+                "id": "91", "serial": old["applianceInfo"]["serial"],
+                "mac_change_confirmed": True}]},
+            "mac_assignment_unverified": {"SPR1-EC02": "confirmed"},
+            "unrelated": {"keep": True}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([old, late]))
+    install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "late pre-assignment row" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("markers", [
+    None, [], {"spr1-ec01": True}, {"SPR1-EC01": False},
+])
+def test_invalid_unverified_mac_assignment_marker_refuses(
+        tmp_path: Path, markers: Any) -> None:
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"mac_assignment_unverified": markers})
+    with pytest.raises(ValueError, match="invalid mac_assignment_unverified"):
+        ecv_register.load_mac_assignment_evidence(ctx)
+
+
 def test_ambiguous_confirmed_recovery_refuses_all_denies(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

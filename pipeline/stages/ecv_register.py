@@ -493,6 +493,16 @@ def _recovery_confirmed_at(record: dict[str, Any]) -> dict[str, float]:
     return boundaries
 
 
+def _unverified_mac_assignments(record: dict[str, Any]) -> dict[str, str]:
+    markers = record.get("mac_assignment_unverified", {})
+    if not isinstance(markers, dict) or any(
+            not isinstance(tag, str) or not tag or tag != _normalized_tag(tag)
+            or value not in ("pending", "confirmed")
+            for tag, value in markers.items()):
+        raise ValueError("invalid mac_assignment_unverified in site instance sidecar")
+    return markers
+
+
 def _write_instance_record(ctx: BuildContext, path: Path,
                            record: dict[str, Any]) -> None:
     snap = getattr(ctx, "writeback_snapshot", None)
@@ -553,6 +563,7 @@ def load_mac_assignment_evidence(
         return set()
     journal = _recovery_journal(current[3])
     _recovery_confirmed_at(current[3])
+    ctx.mac_assignment_unverified_tags.update(_unverified_mac_assignments(current[3]))
     confirmed_tags: set[str] = set()
     for tag, identities in journal.items():
         for identity in identities:
@@ -565,6 +576,27 @@ def load_mac_assignment_evidence(
                 ctx.mac_assigned_tags.add(tag)
                 confirmed_tags.add(_normalized_tag(tag))
     return confirmed_tags
+
+
+def mark_mac_assignment_unverified(
+        ctx: BuildContext, tag: str,
+        boundary: InstanceBoundary | None = None, *,
+        confirmed: bool = True) -> None:
+    normalized = _normalized_tag(tag)
+    state = "confirmed" if confirmed else "pending"
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is not None:
+        path, _created, _epoch, record = current
+        markers = _unverified_mac_assignments(record)
+        if markers.get(normalized) == "confirmed":
+            state = "confirmed"
+        if markers.get(normalized) != state:
+            markers[normalized] = state
+            record["mac_assignment_unverified"] = markers
+            _write_instance_record(ctx, path, record)
+    elif ctx.mac_assignment_unverified_tags.get(normalized) == "confirmed":
+        state = "confirmed"
+    ctx.mac_assignment_unverified_tags[normalized] = state
 
 
 def persist_mac_assignment_evidence(
@@ -2199,6 +2231,24 @@ def _execute(ctx: BuildContext, io: StageIO,
         for appliance in ctx.appliances
     }
 
+    def _check_unverified_rows(*groups: list[dict[str, Any]]) -> None:
+        for group in groups:
+            for row in group:
+                row_tag = orch_group._tag_of(row)
+                if (row_tag in ctx.mac_assignment_unverified_tags
+                        and row_tag in appliance_by_tag_norm):
+                    confirmed = ctx.mac_assignment_unverified_tags[row_tag] == "confirmed"
+                    event = ("a late pre-assignment row appeared after MAC mutation"
+                             if confirmed else
+                             "a pre-assignment row appeared after an unconfirmed "
+                             "MAC mutation attempt")
+                    raise ValueError(
+                        f"Ownership refusal for appliance {appliance_by_tag_norm[row_tag]} "
+                        f"tag {row_tag}: {event}; its identity could not be verified. The row "
+                        "was left untouched. Operator recovery is needed: verify "
+                        "and remove or recover the stale row and resolve the "
+                        "mac_assignment_unverified sidecar marker before rerunning.")
+
     def _check_replacement_ambiguity(*groups: list[dict[str, Any]]) -> None:
         for row_tag in journal_tags & stale_tags_norm:
             appliance = appliance_by_tag_norm[row_tag]
@@ -2246,6 +2296,7 @@ def _execute(ctx: BuildContext, io: StageIO,
         stale_rows = []
         initial_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        _check_unverified_rows(initial_rows)
         _check_replacement_ambiguity(initial_rows)
         for row_tag in stale_tags_norm:
             appliance = appliance_by_tag_norm[row_tag]
@@ -2327,6 +2378,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    _check_unverified_rows(rows, approved_rows)
     _check_replacement_ambiguity(rows, approved_rows)
 
     def _check_precheck_ownership(appliance: Appliance, tag: str,
@@ -2501,6 +2553,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     if pending:
         denied_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/denied"))
+        _check_unverified_rows(denied_rows)
         denied_matches = _resolve_rows(list(pending), denied_rows)
         for appliance in list(pending):
             row = denied_matches[appliance]
@@ -2576,6 +2629,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        _check_unverified_rows(last_rows, last_approved)
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         poll_matches = _resolve_rows(list(still_pending), last_rows + last_approved)
         for appliance in list(still_pending):

@@ -131,6 +131,8 @@ TARGET_SLOTS = {"mgmt0": 0, "lan0": 1, "wan0": 2, "wan1": 3}
 #: within this budget; expiry fails LOUDLY naming the box and the phase.
 REBOOT_WAIT_BUDGET_S = 300.0
 REBOOT_WAIT_INTERVAL_S = 10.0
+PRE_WRITE_DISCOVERY_ATTEMPTS = 2
+PRE_WRITE_DISCOVERY_INTERVAL_S = 1.0
 
 #: A newly started EC-V can report running in EVE for several minutes
 #: before its console reaches getty.  This boot budget is separate from
@@ -1191,16 +1193,14 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     if enrolled:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
-    identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
-    for appliance in ctx.appliances:
-        if appliance not in cold and appliance not in enrolled:
-            continue
-        tag = ctx.expected_tags[appliance]
+    def tagged_identities(rows: list[dict[str, Any]], appliance: Appliance,
+                          tag: str) -> list[dict[str, Any]]:
         identities: list[dict[str, Any]] = []
-        for row in discovered_rows:
+        seen: set[tuple[str, str, str]] = set()
+        for row in rows:
             if (orch_group._tag_of(row) != ecv_register._normalized_tag(tag)
                     or row.get("id") is None or not str(row["id"]).strip()
-                    or not ecv_register._row_serial(row)):
+                    or not ecv_register._valid_serial(ecv_register._row_serial(row))):
                 continue
             identity = {
                 "id": str(row["id"]).strip(),
@@ -1208,13 +1208,23 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 **({"portalObjectId": str(row["portalObjectId"]).strip()}
                    if row.get("portalObjectId") is not None else {}),
             }
-            if identity not in identities:
+            key = ecv_register._row_identity(row)
+            if key not in seen:
+                seen.add(key)
                 identities.append(identity)
         if len(identities) > 1:
             raise ValueError(
                 f"mac_assign ownership refusal for {appliance} tag {tag}: "
                 f"ambiguous same-tag discovered rows ({len(identities)} distinct "
                 "identities; IDs and serials redacted); refusing console mutation")
+        return identities
+
+    identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
+    for appliance in ctx.appliances:
+        if appliance not in cold and appliance not in enrolled:
+            continue
+        tag = ctx.expected_tags[appliance]
+        identities = tagged_identities(discovered_rows, appliance, tag)
         identities_by_appliance[appliance] = identities
     host = ""
     port_fallback = ""
@@ -1240,14 +1250,34 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
         def before_mac_mutation() -> None:
             nonlocal mutation_started
+            if not identities:
+                for attempt in range(PRE_WRITE_DISCOVERY_ATTEMPTS):
+                    if attempt:
+                        time.sleep(PRE_WRITE_DISCOVERY_INTERVAL_S)
+                    rows = orch_group._discovered_rows(
+                        io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+                    identities.extend(tagged_identities(rows, appliance, tag))
+                    if identities:
+                        break
             ecv_register.persist_mac_assignment_evidence(
                 ctx, tag, identities, recovery_boundary)
+            if not identities:
+                ecv_register.mark_mac_assignment_unverified(
+                    ctx, tag, recovery_boundary, confirmed=False)
             mutation_started = True
 
         def on_mac_change_confirmed() -> None:
+            if not mutation_started:
+                ecv_register.confirm_mac_assignment_evidence(
+                    ctx, tag, recovery_boundary, identities=identities)
+                return
+            if not identities:
+                ecv_register.mark_mac_assignment_unverified(
+                    ctx, tag, recovery_boundary)
+                return
             ecv_register.confirm_mac_assignment_evidence(
                 ctx, tag, recovery_boundary, identities=identities)
-            if mutation_started and (recovery_boundary is None or not identities):
+            if recovery_boundary is None:
                 ctx.mac_assigned_tags.add(tag)
                 existing = ctx.mac_assigned_identities.setdefault(tag, [])
                 for identity in identities:

@@ -160,6 +160,7 @@ def saved_ctx(tmp_path: Path) -> Any:
     ctx.hostnames = {"ec01": "Orono-Taylor-EC01", "ec02": "Orono-Taylor-EC02"}
     ctx.mac_assigned_identities = {}
     ctx.mac_assigned_tags = set()
+    ctx.mac_assignment_unverified_tags = {}
     return ctx
 
 
