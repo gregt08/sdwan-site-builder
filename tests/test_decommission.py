@@ -1592,6 +1592,31 @@ def test_api_confirmation_without_preview_is_refused(monkeypatch, tmp_path):
     assert "preview" in response.json()["detail"]
 
 
+def test_direct_delete_cannot_bypass_protected_decommission(monkeypatch, tmp_path):
+    from app import instances
+
+    service, log, *_ = make(tmp_path, name="Yoder-Taylor", evidence=ownership())
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+    instances.create_instance(tmp_path, "TST1")
+    manifest = tmp_path / "sites/TST1.json"
+    instance = tmp_path / "sites/.instances/TST1.json"
+    before = manifest.read_bytes(), instance.read_bytes()
+    client = TestClient(main.app)
+    response = client.delete("/api/sites/TST1")
+    assert response.status_code == 409
+    assert "Protected" in response.json()["detail"]
+    assert "decommission" in response.json()["detail"]
+    assert (manifest.read_bytes(), instance.read_bytes()) == before
+    preview = client.get("/api/sites/TST1/decommission/preview")
+    assert preview.status_code == 200
+    assert any("protected" in row["reason"] for row in preview.json()["refusals"])
+    response = client.post("/api/sites/TST1/decommission", json={"confirm_code": "TST1"})
+    assert response.status_code == 409
+    assert (manifest.read_bytes(), instance.read_bytes()) == before
+    assert not any("delete" in call for call in log)
+
+
 # --------------------------------------------------------------------------
 # [Card t_61afb1c0] ownership evidence comes from the BUILD RECORD
 # --------------------------------------------------------------------------

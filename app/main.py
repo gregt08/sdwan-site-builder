@@ -5,6 +5,7 @@ manifests under ``$DATA_DIR`` (``/data`` in the container, ``./data`` locally).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -258,6 +259,7 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
     evidence = OPTIONS.snapshot(root, validation=True)
     errors, warnings = validate_submission(
         sites, root, options=evidence["options"], occupied=evidence["occupied"],
+        code_claims=evidence.get("code_claims"),
         exclude_codes=exclude_codes or set(),
     )
     for index, site in enumerate(sites):
@@ -267,6 +269,10 @@ def _validate_sites(sites: list[SiteInput], exclude_codes: set[str] | None = Non
         if not evidence["identity_complete"]:
             errors.setdefault(str(index), {}).setdefault("code", []).append(
                 "Cannot verify site identity because Mist inventory is incomplete"
+            )
+        if evidence.get("code_inventory_complete") is not True:
+            errors.setdefault(str(index), {}).setdefault("code", []).append(
+                "Cannot verify site code availability because Orchestrator inventory is incomplete"
             )
     return errors, warnings, evidence["verified"]
 
@@ -507,6 +513,27 @@ def api_delete_site(code: str) -> dict[str, Any]:
     with storage.guard(root, code), storage.guard(root, code, lifecycle=True):
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+        manifest = _read_manifest(path)
+        if manifest is None:
+            raise HTTPException(status_code=500, detail="stored manifest is unreadable")
+        service = _decommission_service()
+        if service.protection_rules(code, manifest):
+            raise HTTPException(
+                status_code=409,
+                detail="Protected site cannot be deleted directly; use the decommission workflow")
+        snapshot = storage.Snapshot.read(path, code)
+        digest = hashlib.sha256(snapshot.instance or snapshot.manifest).hexdigest()
+        if (builds.direct_delete_ownership_reasons(code)
+                and not any(
+                    job.get("code") == code and job.get("status") == "done"
+                    and job.get("final_verification") is True
+                    and isinstance(job.get("instance_digest"), str)
+                    and job["instance_digest"]
+                    and job["instance_digest"] == digest
+                    for job in service.list())):
+            raise HTTPException(
+                status_code=409,
+                detail="Site has deployment ownership evidence; use the resumable decommission workflow")
         path.unlink()
         site_instances.remove_instance(root, code)
     return {"deleted": code, "status": "removed"}
@@ -658,6 +685,100 @@ def _execute_env_check() -> None:
         ) from None
 
 
+def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """Verify stale-code reuse against both authoritative live inventories."""
+    try:
+        evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory unavailable") from None
+    if not isinstance(evidence, dict):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
+    options = evidence.get("options", {})
+    if (evidence.get("identity_complete") is not True
+            or evidence.get("code_inventory_complete") is not True
+            or not isinstance(options, dict)
+            or not isinstance(options.get("mist_codes"), list)
+            or not isinstance(options.get("orchestrator_codes"), list)
+            or any(not isinstance(value, str) or not CODE_RE.fullmatch(value.strip().upper())
+                   for value in options["mist_codes"] + options["orchestrator_codes"])):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
+
+    def matches(value: Any) -> bool:
+        return isinstance(value, str) and value.strip().upper() == code
+
+    admitted_mist_site_id = None
+    mist_collision = any(matches(value) for value in options["mist_codes"])
+    if not mist_collision and builds.instance_provisional_mist_site_ids(code):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Safe stop: a provisional Mist site exists for this instance ({code}) "
+            "but is absent from fresh Mist inventory. Inspect/reconcile it in Mist "
+            "manually, then rerun admission; do not create a duplicate.",
+        )
+    if mist_collision:
+        sites = options.get("mist_sites")
+        matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []
+        owned_ids = builds.instance_mist_site_ids(code)
+        if (len(matching) != 1
+                or len(matching) != sum(matches(value) for value in options["mist_codes"])
+                or not isinstance(matching[0].get("id"), str)
+                or not matching[0]["id"].strip()):
+            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
+        if matching[0]["id"] not in owned_ids:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Site code {code} is occupied in Mist. Inspect Mist inventory "
+                "for the intended site; an operator must manually remove or "
+                "reconcile it before rerunning admission. No automatic retry adoption.",
+            )
+        admitted_mist_site_id = matching[0]["id"]
+    code_count = sum(matches(value) for value in options["orchestrator_codes"])
+    code_claims = evidence.get("code_claims")
+    claims = [entry for entry in code_claims if isinstance(entry, dict)
+              and entry.get("source") == "orchestrator" and matches(entry.get("site_code"))] if isinstance(code_claims, list) else []
+    if code_count or claims:
+        if (len(claims) != code_count
+                or any(entry.get("owner_code") != code for entry in claims)):
+            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
+    normalized = []
+    for entry in claims:
+        claim: dict[str, Any] = {"site_code": code, "owner_code": code}
+        label = entry.get("label", "")
+        registration = entry.get("registration")
+        if (not isinstance(label, str)
+                or (registration is not None
+                    and (not isinstance(registration, list) or len(registration) != 3
+                         or any(not isinstance(value, str) or not value.strip()
+                                for value in registration)))):
+            raise HTTPException(status_code=409, detail="Cannot verify site identity: malformed Orchestrator claim")
+        claim["label"] = label.strip()
+        if registration is not None:
+            claim["registration"] = [value.strip() for value in registration]
+            claim["registration"][2] = claim["registration"][2].lower()
+        normalized.append(claim)
+    normalized.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
+    if len({json.dumps(claim, sort_keys=True) for claim in normalized}) != len(normalized):
+        raise HTTPException(status_code=409, detail=f"Site code {code} has duplicate Orchestrator claims")
+    return admitted_mist_site_id, normalized
+
+
+def _execute_code_inventory_check(code: str) -> str | None:
+    return _execute_code_admission(code)[0]
+
+
+def _execute_code_revalidation(
+        code: str, expected_mist_site_id: str | None,
+        expected_orchestrator_claims: list[dict[str, Any]]) -> None:
+    try:
+        admitted_id, claims = _execute_code_admission(code)
+    except HTTPException as exc:
+        raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
+    if admitted_id != expected_mist_site_id:
+        raise ValueError("Execution ownership revalidation failed: Mist ownership changed")
+    if claims != expected_orchestrator_claims:
+        raise ValueError("Execution ownership revalidation failed: Orchestrator ownership changed")
+
+
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
     """Pre-flight the chunk-3 tag contract (issue #33 app follow-up).
 
@@ -774,12 +895,27 @@ def api_start_build(payload: BuildRequest) -> Any:
     # credential or a missing appliance tag never reaches run_build (env
     # first, then the chunk-3 tag contract — site data, read from the
     # saved manifest with zero pipeline imports or live calls).
+    admitted_mist_site_id = None
+    owned_mist_site_ids = None
+    expected_orchestrator_claims = None
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
+        manifest_code = str((manifest.get("site") or {}).get("code") or "").strip().upper()
+        if manifest_code != code:
+            raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
+        with storage.guard(data_dir(), code):
+            expected.validate()
+            admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
+            owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
+            expected = storage.Snapshot.read(path, code)
     try:
         return builds.start_build(code=code, lane=lane,
-                                  execute=payload.execute, expected=expected)
+                                  execute=payload.execute, expected=expected,
+                                  admitted_mist_site_id=admitted_mist_site_id,
+                                  owned_mist_site_ids=owned_mist_site_ids,
+                                  expected_orchestrator_claims=expected_orchestrator_claims,
+                                  revalidate_ownership=_execute_code_revalidation if payload.execute else None)
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

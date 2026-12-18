@@ -179,6 +179,10 @@ def run_build(
     stop_on_failure: bool = False,
     echo: bool = True,
     expected: storage.Snapshot | None = None,
+    admitted_mist_site_id: str | None = None,
+    owned_mist_site_ids: list[str] | None = None,
+    before_dispatch: Callable[[], None] | None = None,
+    standalone_entry: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -200,6 +204,8 @@ def run_build(
     ``on_stage(result)`` fires after every executed stage — the app turns
     that into live per-stage status.  ``echo=False`` silences the
     per-stage CLI lines (the server gets the status endpoint instead).
+    ``before_dispatch()`` revalidates execute ownership after HTTP setup
+    and before any stage is loaded; failures propagate as pre-flight errors.
 
     Execute mode (``dry_run=False``, issue #33 chunk 2):
 
@@ -243,8 +249,26 @@ def run_build(
     manifest["deployment_lane"] = effective_lane
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
-                                     manifest_path=path)
+                                     manifest_path=path,
+                                     admitted_mist_site_id=admitted_mist_site_id,
+                                     owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
+    from app.instances import legacy_instance_id
+    if snapshot.instance is not None:
+        try:
+            instance = json.loads(snapshot.instance)
+        except (ValueError, UnicodeDecodeError):
+            instance = None
+        if isinstance(instance, dict) and isinstance(instance.get("instance_id"), str):
+            ctx.site_instance_id = instance["instance_id"] or None
+    else:
+        ctx.site_instance_id = legacy_instance_id(manifest.get("generated_utc"))
+
+    if standalone_entry and not dry_run and ctx.code.upper() in {"SPR1", "SUN1"}:
+        raise ValueError(
+            "Standalone execute cannot verify reclaimed-code ownership; "
+            "use the web execute entry point"
+        )
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,
     # up front, from env — stages never read env themselves.  Missing
@@ -260,6 +284,35 @@ def run_build(
         # live changes must never continue blindly (plan §4 — the app
         # already passes stop_on_failure=True; the CLI gets it here).
         stop_on_failure = True
+
+    if standalone_entry and not dry_run:
+        try:
+            from fastapi import HTTPException
+            from app import builds, main
+        except Exception:
+            raise ValueError("Execution ownership admission unavailable") from None
+        try:
+            admitted, claims = main._execute_code_admission(code)
+            ctx.admitted_mist_site_id = admitted
+            ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
+        except HTTPException as exc:
+            raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
+        except Exception:
+            raise ValueError("Execution ownership admission unavailable") from None
+
+        prior_before_dispatch = before_dispatch
+
+        def revalidate_standalone_ownership() -> None:
+            try:
+                main._execute_code_revalidation(code, admitted, claims)
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("Execution ownership revalidation unavailable") from None
+            if prior_before_dispatch is not None:
+                prior_before_dispatch()
+
+        before_dispatch = revalidate_standalone_ownership
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -309,6 +362,8 @@ def run_build(
         with storage.guard(root, code):
             snapshot.validate()
             lease.enter_context(storage.guard(root, code, lifecycle=True))
+        if not dry_run and before_dispatch is not None:
+            before_dispatch()
         for name in _select_stages(stages, ctx.lane):
             if stopped:
                 # stop_on_failure: remaining stages are reported, never executed
@@ -352,6 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             source_lab=args.source_lab,
             seed_path=args.seed,
+            standalone_entry=True,
         )
     except ManifestError as exc:
         print(f"manifest rejected: {exc}", file=sys.stderr)

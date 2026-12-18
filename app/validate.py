@@ -40,7 +40,7 @@ SEED_SUBNETS: list[dict[str, str]] = [
     {"cidr": "192.168.254.0/24", "label": "lab mgmt"},
     {"cidr": "169.254.0.0/16", "label": "HA links"},
 ]
-SEED_TAKEN_CODES: list[str] = ["SPR1", "SUN1", "YOD1", "PITT1"]
+SEED_TAKEN_CODES: list[str] = ["YOD1", "PITT1"]
 
 #: Built-in reserved ranges (issue #18) — the lab segments no site LAN may
 #: ever overlap.  Defined ONCE here (``$DATA_DIR/seed.json`` extends it at
@@ -545,6 +545,7 @@ def validate_submission(
     *,
     options: dict[str, Any] | None = None,
     occupied: list[dict[str, Any]] | None = None,
+    code_claims: list[dict[str, Any]] | None = None,
     exclude_codes: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
     """Validate a whole batch.
@@ -553,14 +554,16 @@ def validate_submission(
 
     ``options`` carries the live option lists from ``app.options`` (regions,
     license tiers, IDS modes, template groups, WAN labels, Mist codes/names);
-    each key falls back to the static list when the source is not answering,
-    so an offline Orchestrator never blocks a save.  ``occupied`` is the live
+    dropdown keys fall back to static lists when the source is not answering.
+    The caller must enforce code inventory completeness. ``occupied`` is the live
     occupied union (UniFi networks + saved-site LANs + reserved ranges) —
     entries already covered by the reserved/saved loops below are skipped so
     no conflict is ever reported twice.
 
     ``exclude_codes`` (issue #35) removes saved sites from the saved-site
     union, their verified deployments and the Mist code collision check.
+    ``code_claims`` supplies appliance code identities independently of LAN
+    claims; only verified owners in ``exclude_codes`` can reuse their codes.
     The edit endpoint passes the code being edited so its own LAN, VLAN
     and code remain legal. Other saved sites, reserved ranges and live
     networks still count as conflicts.
@@ -603,6 +606,23 @@ def validate_submission(
         if str(code).upper() not in excluded
     }
     mist_names = set(live_list(options, "mist_names", []))
+    represented_codes: Counter[str] = Counter()
+    orchestrator_codes: set[str] = set()
+    for entry in code_claims or []:
+        if entry.get("source") != "orchestrator":
+            continue
+        code = str(entry.get("site_code") or "").strip().upper()
+        if code:
+            represented_codes[code] += 1
+            if entry.get("owner_code") not in excluded:
+                orchestrator_codes.add(code)
+    inventory_codes = Counter(
+        str(code).strip().upper()
+        for code in live_list(options, "orchestrator_codes", [])
+        if str(code).strip()
+    )
+    # Unmatched inventory rows have no verified owner, even during an edit.
+    orchestrator_codes.update(inventory_codes - represented_codes)
 
     errors: dict[str, dict[str, list[str]]] = {}
     warnings: dict[str, dict[str, list[str]]] = {}
@@ -708,6 +728,10 @@ def validate_submission(
             if code in mist_codes:
                 errs.setdefault("code", []).append(
                     f"site code '{code}' already exists in Mist"
+                )
+            if code in orchestrator_codes:
+                errs.setdefault("code", []).append(
+                    f"site code '{code}' already exists on an Orchestrator appliance"
                 )
         if site.name.strip() and site.name.strip() in mist_names:
             warns.setdefault("name", []).append(

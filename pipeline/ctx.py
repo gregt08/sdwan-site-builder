@@ -291,6 +291,9 @@ class BuildContext:
     #: stops lying and the next run needs no rescue.
     manifest_path: Path | None = None
     writeback_snapshot: Snapshot | None = None
+    site_instance_id: str | None = None
+    admitted_mist_site_id: str | None = None
+    owned_mist_site_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.source_lab is None:
@@ -614,6 +617,8 @@ class BuildContext:
         wan_links: tuple[WanLink, ...] | None = None,
         ha_links: tuple[HaLink, ...] | None = None,
         manifest_path: str | Path | None = None,
+        admitted_mist_site_id: str | None = None,
+        owned_mist_site_ids: list[str] | None = None,
     ) -> "BuildContext":
         """Build the context from a validated (or app-exported) manifest."""
         from .manifest import normalize  # local: avoid import cycle at module load
@@ -635,6 +640,8 @@ class BuildContext:
             "ec01_ip": str(lan["ec01_ip"]),
             "ec02_ip": None if lan.get("ec02_ip") in (None, "") else str(lan["ec02_ip"]),
             "deployment_type": str(data["deployment_type"]),
+            "admitted_mist_site_id": admitted_mist_site_id,
+            "owned_mist_site_ids": tuple(owned_mist_site_ids or ()),
         }
         if source_lab is not None:
             kwargs["source_lab"] = Path(source_lab)

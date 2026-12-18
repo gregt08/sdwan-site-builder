@@ -444,6 +444,20 @@ def _find_site(rows: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return None
 
 
+def _find_site_by_id(rows: list[dict[str, Any]],
+                     site_id: str) -> dict[str, Any] | None:
+    return next((row for row in rows if row.get("id") == site_id), None)
+
+
+def _site_code(row: dict[str, Any]) -> str:
+    from app.inventory import mist_sites
+
+    # Reuse admission's code/notes agreement checks, not its inventory metadata gates.
+    return mist_sites([
+        {key: row.get(key, "") for key in ("name", "code", "notes")}
+    ])[0]["code"]
+
+
 def _site_readback_mismatches(row: dict[str, Any],
                               body: dict[str, Any]) -> list[str]:
     """Requested fields the readback row disagrees with (never values).
@@ -797,6 +811,50 @@ def _persist_device_ids(ctx: BuildContext,
     return detail
 
 
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except Exception:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _persist_site_identity(ctx: BuildContext, io: StageIO,
+                           site: dict[str, Any], *,
+                           provisional: bool = False) -> None:
+    """Atomically persist POST ownership or a readback-verified identity."""
+    code = str((ctx.manifest.get("site") or {}).get("code") or "").strip()
+    name = site.get("name")
+    site_id = site.get("site_id")
+    if not code or not isinstance(name, str) or not name.strip():
+        raise ValueError("Mist site identity is missing its code or name")
+    if not isinstance(site_id, str) or not site_id.strip():
+        raise ValueError("Mist site identity is missing its site_id")
+
+    path = io.out_dir / "mist-site-identity.json"
+    payload = {
+        "schema_version": 1,
+        "code": code,
+        "name": name,
+        "site_id": site_id,
+    }
+    if provisional:
+        payload["provisional"] = True
+    _atomic_json(path, payload)
+
+
 def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     """Live calls for this stage (issue #33 chunk 7); every request goes
     through :meth:`StageIO.call` — the stage never reads env and never
@@ -844,7 +902,73 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     # ---- guarded site create + field-by-field readback ----------------
     body = build_site_create(ctx)["body"]
     rows = _site_rows(io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-    existing = _find_site(rows, ctx.name)
+    existing = None
+    if ctx.admitted_mist_site_id:
+        existing = _find_site_by_id(rows, ctx.admitted_mist_site_id)
+        if existing is None:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} is missing "
+                "or ownership changed — rerun admission before writing"
+            )
+        try:
+            observed_code = _site_code(existing)
+        except ValueError:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} has "
+                "an invalid or conflicting site code — refusing to write"
+            ) from None
+        if observed_code != ctx.code.upper():
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} "
+                f"has missing or mismatched site code: expected "
+                f"{ctx.code.upper()!r}, observed {observed_code!r} "
+                "— refusing to write"
+            )
+        try:
+            matching = [row for row in rows if _site_code(row) == ctx.code.upper()]
+        except ValueError:
+            raise ValueError(
+                "Mist site listing has an invalid or conflicting site code "
+                "— rerun admission before writing"
+            ) from None
+        if len(matching) != 1 or matching[0].get("id") != ctx.admitted_mist_site_id:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} is not "
+                "the unique site claiming this code — rerun admission before writing"
+            )
+    else:
+        existing = _find_site(rows, ctx.name)
+        if existing is not None:
+            try:
+                observed_code = _site_code(existing)
+            except ValueError:
+                raise ValueError(
+                    f"same-name Mist site {ctx.name!r} has an invalid or "
+                    "conflicting site code — refusing to write"
+                ) from None
+            if (observed_code != ctx.code.upper()
+                    or not existing.get("id")
+                    or existing["id"] not in set(ctx.owned_mist_site_ids)):
+                raise ValueError(
+                    f"same-name Mist site {ctx.name!r} must have matching "
+                    "site code and a current-instance owned id "
+                    "— rerun admission before writing"
+                )
+        else:
+            try:
+                matching = [row for row in rows if _site_code(row) == ctx.code.upper()]
+            except ValueError:
+                raise ValueError(
+                    "Mist site listing has an invalid or conflicting site code "
+                    "— rerun admission before creating"
+                ) from None
+            if matching:
+                raise ValueError(
+                    f"Mist site code {ctx.code.upper()!r} is already occupied "
+                    "— rerun admission before creating"
+                )
+    matched_by_id = existing is not None
+    match_source = "admitted-ID" if ctx.admitted_mist_site_id else "owned-name"
     if existing is not None:
         site_id = existing.get("id")
         if not site_id:
@@ -869,7 +993,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                         "notes", "latlng") if body.get(key) is not None})
             rows = _site_rows(
                 io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-            row = _find_site(rows, ctx.name)
+            row = (_find_site_by_id(rows, site_id) if matched_by_id
+                   else _find_site(rows, ctx.name))
             if row is None:
                 raise ValueError(
                     f"site {ctx.name!r} vanished between the update PUT "
@@ -879,33 +1004,69 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "name": ctx.name, "site_id": site_id, "created": False,
                 "updated": True,
                 "skip_reason": (
-                    "same-name site existed and DRIFTED from the manifest "
+                    f"{match_source} "
+                    "site existed and DRIFTED from the manifest "
                     f"— converged with PUT ({', '.join(drift)})"),
             }
         else:
             site_detail: dict[str, Any] = {
                 "name": ctx.name, "site_id": site_id, "created": False,
-                "skip_reason": "same-name site exists (guarded create)",
+                "skip_reason": (
+                    f"{match_source} "
+                    "site exists (guarded create)"),
             }
     else:
-        io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
-                json=body, id_field="id")
+        intent = {
+            "schema_version": 1, "code": ctx.code.upper(), "name": ctx.name,
+            "site_instance_id": ctx.site_instance_id, "body": body,
+            "diagnostic_only": True,
+        }
+        _atomic_json(io.out_dir / "mist-site-create-intent.json", intent)
+        from ..http import TransportError
+
+        safe_stop = (
+            "Mist site-create safe stop: POST /sites did not return a usable "
+            "site id. Inspect Mist inventory for the intended site "
+            f"{ctx.name!r} (code {ctx.code.upper()}); if present, an operator "
+            "must manually remove or reconcile it before rerunning admission. "
+            "No automatic retry adoption."
+        )
+        try:
+            created = io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
+                              json=body, id_field="id")
+        except TransportError as exc:
+            raise ValueError(safe_stop) from exc
+        site_id = created.get("id") if isinstance(created, dict) else created
+        if not isinstance(site_id, str) or not site_id.strip():
+            raise ValueError(safe_stop)
+        site_id = site_id.strip()
+        site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
+        _persist_site_identity(ctx, io, site_detail, provisional=True)
         readback = _site_rows(
             io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-        row = _find_site(readback, ctx.name)
-        if row is None:
+        created_rows = [row for row in readback if row.get("id") == site_id]
+        if len(created_rows) != 1:
             raise ValueError(
                 f"the site-create POST landed but the readback GET shows "
-                f"no site named {ctx.name!r} — refusing to continue with "
-                f"an unverified site"
+                f"no unique site with created id {site_id!r} "
+                "— refusing to continue with an unverified site"
             )
-        site_id = row.get("id")
-        if not site_id:
+        row = created_rows[0]
+        named = [entry for entry in readback
+                 if str(entry.get("name") or "").strip().casefold()
+                 == ctx.name.strip().casefold()]
+        if len(named) != 1 or named[0].get("id") != site_id:
             raise ValueError(
-                f"created site {ctx.name!r} carries no id in the readback "
-                f"— cannot record site_id for the downstream stages"
+                f"created Mist site {site_id!r} is not the unique site named "
+                f"{ctx.name!r} in the readback — refusing to continue"
             )
-        site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
+        matching = [entry for entry in readback
+                    if _site_code(entry) == ctx.code.upper()]
+        if len(matching) != 1 or matching[0].get("id") != site_id:
+            raise ValueError(
+                f"created Mist site {site_id!r} is not the unique site "
+                "claiming this code in the readback — refusing to continue"
+            )
     mismatches = _site_readback_mismatches(row, body)
     if mismatches:
         from ..http import scrub  # lazy: dry-run never loads pipeline.http
@@ -928,6 +1089,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         f"compared {len(_SITE_READBACK_KEYS) + 2} requested field(s) — "
         f"all match"
     )
+    _persist_site_identity(ctx, io, site_detail)
 
     # ---- current Mist state: the evidence gate for both writes --------
     ne_pk_list = [ne_pks[app] for app in ctx.appliances]

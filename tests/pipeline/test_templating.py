@@ -744,7 +744,7 @@ def test_duplicate_lan_ips_rejected(field_a: str, field_b: str,
     assert "conflicts with" in str(excinfo.value)
 
 
-def test_seed_guard_blocks_taken_code_and_occupied_subnet(
+def test_seed_guard_blocks_occupied_subnet(
         tmp_path: Path,) -> None:
     """CLI guard mirrors the app's save-time business rules (PR #13 review)."""
     manifest_path = tmp_path / "spr.json"
@@ -760,7 +760,7 @@ def test_seed_guard_blocks_taken_code_and_occupied_subnet(
     with_default_seed = build_site.main([
         "--manifest", str(manifest_path),
         "--out", str(tmp_path / "out2"),
-    ])  # default seed = repo data/seed.json (SPR1 taken, 248 occupied)
+    ])  # default seed = repo data/seed.json (SPR1 available, 248 occupied)
     assert with_default_seed == 2
 
 

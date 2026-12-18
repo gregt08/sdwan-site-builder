@@ -226,7 +226,9 @@ def _orch_reader() -> Callable[[str], Any]:
 def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
     """Independent of dropdown health. One direct deployment per unique nePk."""
     claims = []
+    codes = []
     complete = True
+    identity_complete = True
     seen = set()
     for row in inventory.collection(read("/appliance"), "appliances"):
         inventory.metadata({k: v for k, v in row.items() if k != "nePk"})
@@ -243,19 +245,29 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
         seen.add(pk)
         host = inventory.text(row.get("hostName", ""))
         name = inventory.text(row.get("name", ""))
+        registration = [pk, serial, host.lower()] if host and serial.strip("0:-") else None
+        if CODE_RE.fullmatch(site):
+            entry = {"source": "orchestrator", "site_code": site, "label": host or name or pk}
+            if registration:
+                entry["registration"] = registration
+            codes.append(entry)
+        elif site:
+            identity_complete = False
         try:
             body = read(f"/deployment?nePk={pk}")
             deployed = inventory.deployment(body, host or name or pk)
             # Registration corroborates site + rendered hostname + nonzero serial.
             # Never promote the display-name/nePk fallback to a hostname.
-            if site and host and serial.strip("0:-"):
+            if site:
                 for claim in deployed:
                     claim["site_code"] = site
-                    claim["registration"] = [pk, serial, host.lower()]
+                    if registration:
+                        claim["registration"] = registration
             claims.extend(deployed)
         except Exception:  # A separate, clean deployment still proves occupancy.
             complete = False
-    return {"claims": claims, "complete": complete}
+    return {"claims": claims, "codes": codes, "complete": complete,
+            "identity_complete": identity_complete}
 
 
 def fetch_orchestrator() -> dict[str, Any]:
@@ -433,8 +445,8 @@ class OptionsService:
         )
         return state
 
-    def _state_for(self, source: str) -> dict[str, Any]:
-        """Current state, refreshing first when the TTL has expired."""
+    def _state_for(self, source: str, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Current state, refreshing when forced or the TTL has expired."""
         if source not in self._locks:
             raise KeyError(f"unknown option source: {source!r}")
         with self._locks[source]:
@@ -444,7 +456,7 @@ class OptionsService:
                 or state["fetched_at"] is None
                 or (self._clock() - state["fetched_at"]) >= self.ttl
             )
-            if stale:
+            if force_refresh or stale:
                 state = self._refresh(source)
             else:
                 assert state is not None  # narrowed by `stale` being False
@@ -487,6 +499,15 @@ class OptionsService:
                 out["mist_codes"] = codes
             if names:
                 out["mist_names"] = names
+            out["mist_sites"] = list(mist.get("sites", []))
+            out["mist_codes"] = codes
+        lans = states.get("lans", {}).get("data")
+        if isinstance(lans, dict):
+            out["orchestrator_codes"] = [
+                str(c["site_code"]).strip().upper()
+                for c in lans.get("codes", lans.get("claims", []))
+                if c.get("site_code")
+            ]
         return out
 
     def status(self, source: str) -> dict[str, Any]:
@@ -510,7 +531,8 @@ class OptionsService:
         return payload
 
     # ---------------------------------------------------- occupied union
-    def lan_evidence(self, data_dir: Path | str, states: dict | None = None) -> dict[str, Any]:
+    def lan_evidence(self, data_dir: Path | str, states: dict | None = None, *,
+                     include_code_registration: bool = False) -> dict[str, Any]:
         """Only fresh, successfully parsed sources can establish absence."""
         entries = [dict(e) for e in reserved_entries(Path(data_dir))]
         if states is None:
@@ -527,6 +549,7 @@ class OptionsService:
                 entries.append(entry)
         saved = load_saved_index(Path(data_dir))
         verified = {}
+        code_claims = []
         if lans["status"] == "live":
             claims = lans["data"]["claims"]
             for row in saved:
@@ -542,11 +565,12 @@ class OptionsService:
                 devices = instance.get("deployed_devices")
                 if devices is None:
                     devices = [c["registration"] for c in claims
-                               if c.get("site_code") == code and c["label"].lower() in row["hosts"]
+                               if c.get("registration") and c.get("site_code") == code and c["label"].lower() in row["hosts"]
                                and c["cidr"] == row["cidr"]]
                 if isinstance(devices, list) and devices:
                     verified[code] = (instance_id, devices)
-            for claim in claims:
+
+            def owned_entry(claim, *, include_registration=False):
                 entry = dict(claim)
                 registration = entry.pop("registration", None)
                 code = entry.get("site_code")
@@ -557,7 +581,13 @@ class OptionsService:
                     for device in verified[code][1]
                 ):
                     entry["owner_code"] = code
-                entries.append(entry)
+                if include_registration and registration:
+                    entry["registration"] = list(registration)
+                return entry
+
+            entries.extend(owned_entry(claim) for claim in claims)
+            code_claims = [owned_entry(claim, include_registration=include_code_registration)
+                           for claim in lans["data"].get("codes", [])]
         for row in saved:
             if row.get("cidr"):
                 entries.append({
@@ -567,18 +597,30 @@ class OptionsService:
                 })
         complete = (unifi["status"] == lans["status"] == "live"
                     and lans["data"]["complete"] and not needs_cidr)
-        return {"occupied": entries, "lan_complete": complete, "verified": verified}
+        return {"occupied": entries, "code_claims": code_claims,
+                "lan_complete": complete, "verified": verified}
 
     def occupied(self, data_dir: Path | str) -> list[dict[str, Any]]:
         """Known claims only. Use lan_evidence to establish availability."""
         return self.lan_evidence(data_dir)["occupied"]
 
-    def snapshot(self, data_dir: Path | str, *, validation: bool = False) -> dict[str, Any]:
-        """Capture each cache state once, including across a TTL boundary."""
-        states = {name: self._state_for(name) for name in self._locks}
-        evidence = self.lan_evidence(data_dir, states)
+    def snapshot(self, data_dir: Path | str, *, validation: bool = False,
+                 refresh_code_inventory: bool = False) -> dict[str, Any]:
+        """Capture each cache state once, optionally refreshing code inventories."""
+        states = {
+            name: self._state_for(
+                name, force_refresh=refresh_code_inventory and name in ("mist", "lans")
+            )
+            for name in self._locks
+        }
+        evidence = self.lan_evidence(data_dir, states, include_code_registration=validation)
         evidence["identity_complete"] = states["mist"]["status"] == "live"
         if validation:
+            evidence["code_inventory_complete"] = (
+                evidence["identity_complete"]
+                and states["lans"]["status"] == "live"
+                and states["lans"]["data"].get("identity_complete") is True
+            )
             return {**evidence, "options": self.live_lists(states)}
         evidence.pop("verified")
         return {

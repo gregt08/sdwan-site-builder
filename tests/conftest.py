@@ -89,7 +89,7 @@ def offline_inventory(monkeypatch):
 
     def read(path):
         if path == "/appliance":
-            return [{"nePk": "1.NE"}]
+            return [{"nePk": "1.NE", "site": "FXTR99"}]
         assert path == "/deployment?nePk=1.NE"
         return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
             {"ip": "10.0.0.1", "mask": 24}]}]}
