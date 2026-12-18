@@ -1958,6 +1958,7 @@ def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
     result = ecv_register.run(ctx, make_io(tmp_path, fake))
 
     _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
     assert "mac_assign pre-assignment identity evidence" in result.summary.lower()
     assert not any(call["method"] == "POST"
                    and "/appliance/discovered/deny" in call["url"]
@@ -1965,6 +1966,41 @@ def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
     assert stale_rows == original_rows
     assert sidecar_path.read_text() == original_sidecar
     assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def test_unconfirmed_recovery_identity_never_authorizes_discovered_row_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    row = _owned_row(91, "SPR1-EC01", 1797552663)
+    serial = row["applianceInfo"]["serial"]
+    identity = {"id": "91", "serial": serial,
+                "mac_change_confirmed": False}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={
+            "instance_devices": {"ec01": {"serial": serial}},
+            "mac_assignment_recovery": {"SPR1-EC01": [identity]},
+            "mac_assignment_unverified": {"SPR1-EC01": "confirmed"},
+        })
+    _write_prior_success_build(tmp_path, [{"appliance": "ec01", "serial": serial}])
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    ctx.mac_assigned_identities["SPR1-EC01"] = [{
+        "id": "101", "serial": "replacement-serial"}]
+    original_row = json.loads(json.dumps(row))
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "left untouched" in result.summary.lower()
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert row == original_row
+    assert path.read_text() == original_sidecar
 
 
 def test_unsaved_stale_cleanup_also_requires_current_build_identity(
@@ -2627,9 +2663,14 @@ def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
                for detail in assignment.mac_detail(tmp_path)["interface_macs"])
     assert path.read_text() == original_sidecar
     assert "mac_assignment_recovery" not in json.loads(path.read_text())
+    assert "mac_assignment_pending" not in json.loads(path.read_text())
+    assert "mac_assignment_unverified" not in json.loads(path.read_text())
     assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
     assert row == original_row
     assert not any(call["method"] == "POST" for call in io.calls)
+    assert not any(call["method"] == "POST"
+                   and call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
 
     fake = FakeTransport().add(ok(portal_config()), ok([row]))
     ssh, register_console = install_seams(monkeypatch)

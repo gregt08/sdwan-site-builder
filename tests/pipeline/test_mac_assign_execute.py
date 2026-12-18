@@ -1540,6 +1540,45 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
         "/appliance/discovered", "/appliance/discovered"]
 
 
+def test_saved_first_build_with_no_discovered_rows_completes_cold_assignment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, discovered=[])
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(
+        session.sent.index("write memory") < session.sent.index("reboot noconfirm")
+        and session.sent.count("show interfaces") == 2
+        for session in console.sessions)
+    assert all(entry["rebooted"] and entry["verified"]
+               for entry in mac_detail(tmp_path)["interface_macs"])
+    assert not any(call["method"] == "POST" for call in io.calls)
+    assert not any(call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
+    sidecar = json.loads(path.read_text())
+    assert (
+        "mac_assignment_recovery" not in sidecar
+        and "mac_assignment_pending" not in sidecar
+        and sidecar.get("mac_assignment_unverified") == {
+            "SPR1-EC01": "confirmed",
+            "SPR1-EC02": "confirmed",
+        }
+    )
+
+
 @pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])
 def test_ambiguous_discovery_refuses_before_any_console_or_journal(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str) -> None:
@@ -1557,6 +1596,7 @@ def test_ambiguous_discovery_refuses_before_any_console_or_journal(
     result = mac_assign.run(ctx, io)
 
     assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
+    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
     assert tag in result.summary and tag[-4:].lower() in result.summary.lower()
     assert path.read_text() == original
     assert "mac_assignment_recovery" not in json.loads(path.read_text())
@@ -1612,6 +1652,8 @@ def test_corroborated_mac_assignment_then_registration_retires_exact_old_rows(
     }
     recovery = json.loads(sidecar_path.read_text())["mac_assignment_recovery"]
     assert set(recovery) == set(expected_tags.values())
+    assert all(identity["mac_change_confirmed"] is True
+               for identities in recovery.values() for identity in identities)
     fresh_rows = [
         registration._owned_row(101, "SPR1-EC01", 1797552665),
         registration._owned_row(102, "SPR1-EC02", 1797552665),
@@ -1628,7 +1670,22 @@ def test_corroborated_mac_assignment_then_registration_retires_exact_old_rows(
         monkeypatch, console=registration.FakeConsole(
             registration.happy_console_scripts()))
 
-    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+    class ConfirmedJournalTransport:
+        def __call__(self, request: Any, timeout: float) -> Any:
+            if (request.get_method() == "POST"
+                    and "/appliance/discovered/deny" in request.full_url):
+                current = json.loads(sidecar_path.read_text())
+                for tag, identity in zip(
+                        expected_tags.values(), stale_rows):
+                    denied_id = str(identity["id"])
+                    if request.full_url.endswith(f"id={denied_id}"):
+                        assert all(
+                            entry["mac_change_confirmed"] is True
+                            for entry in current["mac_assignment_recovery"][tag])
+            return fake(request, timeout)
+
+    result = ecv_register.run(
+        ctx, registration.make_io(tmp_path, ConfirmedJournalTransport()))
 
     assert result.ok, result.summary
     assert fake.outcomes == []
@@ -1880,6 +1937,7 @@ def test_uncorroborated_row_is_never_authorized_for_cleanup(
     result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
 
     assert not result.ok and "mac_assign ownership refusal" in result.summary
+    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
     assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
     record = json.loads(path.read_text())
     assert "mac_assignment_recovery" not in record
@@ -1888,6 +1946,9 @@ def test_uncorroborated_row_is_never_authorized_for_cleanup(
     assert record["unrelated"] == {"keep": True}
     assert record.get("instance_devices") == extra.get("instance_devices")
     assert path.read_text() == original_sidecar
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
     assert all(not any(line.startswith("interface ") or line in
                        ("write memory", "reboot noconfirm")
                        for line in session.sent) for session in console.sessions)
@@ -3056,6 +3117,9 @@ def test_interrupted_save_rerun_requires_verified_durable_save(
     result = ecv_register.run(check, registration.make_io(tmp_path, fake))
     assert not result.ok and "unconfirmed mac mutation" in result.summary.lower()
     assert not fake.seen
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
 
     fresh = BuildContext.from_manifest(
         ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)

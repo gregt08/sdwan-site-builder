@@ -124,6 +124,12 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
     from ..http import CallLedger as CallLedgerLike
 
 STAGE = "ecv_register"
+MANUAL_RECOVERY_MESSAGE = (
+    "The row was left untouched. Manual recovery: confirm in the Orchestrator "
+    "whether this discovered row belongs to this site instance (it may belong "
+    "to another site or a previous instance); then deny or remove that "
+    "discovered row in the Orchestrator, and rerun the build."
+)
 
 #: Discovery poll (spec §3): 15 s cadence, 10 min TOTAL budget shared by
 #: every appliance still pending.  Each GET triggers a server-side
@@ -1231,7 +1237,8 @@ def _check_row_instance_ownership(
                            for captured in _captured_identities(ctx, tag))):
             raise ValueError(
                 prefix + "has missing or mismatched mac_assign pre-assignment "
-                "identity evidence; refusing stale cleanup.")
+                "identity evidence; refusing stale cleanup. "
+                + MANUAL_RECOVERY_MESSAGE)
     elif not appliance_pins and freshly_registered:
         if (fresh_registration_started is None
                 or not math.isfinite(fresh_registration_started)
@@ -2499,7 +2506,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                     f"Ownership refusal for appliance {appliance} tag {tag}: "
                     f"ambiguous same-tag confirmed discovery identities "
                     f"({len(distinct)} distinct; IDs and serials redacted); "
-                    "refusing stale cleanup.")
+                    "refusing stale cleanup. " + MANUAL_RECOVERY_MESSAGE)
         stale_rows = []
         initial_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
@@ -2531,7 +2538,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                 raise ValueError(
                     f"Ownership refusal for appliance {appliance} tag {tag}: "
                     "whole-second discovery timestamp is ambiguous relative to "
-                    "the stale cleanup cutoff; refusing stale cleanup.")
+                    "the stale cleanup cutoff; refusing stale cleanup. "
+                    + MANUAL_RECOVERY_MESSAGE)
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
             captured = _captured_identities(ctx, tag)
@@ -2553,7 +2561,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                         f"pre-existing appliance row has unconfirmed mac_assign "
                         f"pre-assignment identity evidence; site instance created_utc "
                         f"{boundary[1] if boundary else 'unknown'}; "
-                        "refusing stale cleanup.")
+                        "refusing stale cleanup. " + MANUAL_RECOVERY_MESSAGE)
                 continue
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary,

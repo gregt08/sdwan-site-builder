@@ -118,6 +118,12 @@ from .eve_start import _NAME_RE
 from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
+MANUAL_RECOVERY_MESSAGE = (
+    "The row was left untouched. Manual recovery: confirm in the Orchestrator "
+    "whether this discovered row belongs to this site instance (it may belong "
+    "to another site or a previous instance); then deny or remove that "
+    "discovered row in the Orchestrator, and rerun the build."
+)
 
 #: The pool source: ``show interfaces``'s ``eth0..eth3`` blocks'
 #: ``HW address:`` lines, read IN ORDER (bare-box ec01 live:
@@ -1267,7 +1273,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             raise ValueError(
                 f"mac_assign ownership refusal for {appliance} tag {tag}: "
                 f"ambiguous same-tag discovered rows ({len(candidates)} distinct "
-                "identities; IDs and serials redacted); refusing console mutation")
+                "identities; IDs and serials redacted); refusing console mutation; "
+                f"{MANUAL_RECOVERY_MESSAGE}")
         if candidates:
             group = next(iter(candidates.values()))
             if all(ecv_register._corroborates_pre_assignment_row(
@@ -1311,7 +1318,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 raise ValueError(
                     f"mac_assign ownership refusal for {appliance} tag {tag}: "
                     "same-tag discovered row ownership could not be corroborated; "
-                    "row left untouched, refusing console mutation")
+                    "row left untouched, refusing console mutation; "
+                    f"{MANUAL_RECOVERY_MESSAGE}")
 
         def before_mac_mutation(intended: dict[str, str]) -> None:
             if not pending_mutation and identities:
