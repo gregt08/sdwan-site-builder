@@ -695,11 +695,11 @@ def _resolve_pending_cleanup(ctx: BuildContext,
                              rows: list[dict[str, Any]]) -> None:
     live_ids = {str(row["id"]).strip() for row in rows
                 if row.get("id") is not None}
-    for _path, marker, _directory, _needs_clear in pending:
+    for _path, marker, _directory, needs_clear in pending:
         for row in marker["rows"]:
             row_id = row.get("id")
             if (row_id in live_ids or
-                    (row_id is None and any(
+                    (needs_clear and row_id is None and any(
                         _row_site(live).casefold() == row["tag"].casefold()
                         for live in rows))):
                 raise ValueError(

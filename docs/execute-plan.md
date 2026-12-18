@@ -24,14 +24,16 @@ Before dispatch and registration, retained same-instance build records are
 checked even when `report.json` is missing or unreadable. Invalid pending
 evidence blocks the retry. A pending ID still present in either discovered or
 approved rows blocks regardless of its current tag; the operator must
-manually reconcile it. A refusal without a usable ID blocks while its recorded
-tag is present, and incomplete readback also blocks. The guard does not deny or replay rows. Only a
-complete readback proving all marked IDs absent clears a marker; failed
+manually reconcile it. A pending refusal without a usable ID blocks while its
+recorded tag is present, and incomplete readback also blocks. The guard does
+not deny or replay rows. Only a complete readback proving all marked IDs and
+pending tag-only refusals absent clears a marker; failed
 readback, failed persistence, interruptions, retries and dry runs do not
 silently erase it. Cleared row identities remain in the build record and
 are checked on later retries, including after an uncertain directory fsync
 or restart; a reappearing ID requires manual reconciliation even after an
-appliance is removed or its tag is changed in the manifest. Pending evidence
+appliance is removed or its tag is changed in the manifest. A cleared tag-only
+refusal does not block a later row with the same tag. Pending evidence
 whose appliance or tag no longer matches the manifest remains fail closed.
 When retained evidence requires a retry check, EVE SSH configuration is
 validated before any guard transport or cleanup-evidence mutation, including
