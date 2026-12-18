@@ -823,6 +823,7 @@ def api_start_build(payload: BuildRequest) -> Any:
     # first, then the chunk-3 tag contract — site data, read from the
     # saved manifest with zero pipeline imports or live calls).
     admitted_mist_site_id = None
+    owned_mist_site_ids = None
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
@@ -830,10 +831,12 @@ def api_start_build(payload: BuildRequest) -> Any:
         if manifest_code != code:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
         admitted_mist_site_id = _execute_code_inventory_check(manifest_code)
+        owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute, expected=expected,
-                                  admitted_mist_site_id=admitted_mist_site_id)
+                                  admitted_mist_site_id=admitted_mist_site_id,
+                                  owned_mist_site_ids=owned_mist_site_ids)
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

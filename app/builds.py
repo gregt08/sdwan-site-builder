@@ -366,7 +366,8 @@ def instance_mist_site_ids(code: str) -> set[str]:
 
 def start_build(code: str, lane: str, *, execute: bool = False,
                 expected: storage.Snapshot | None = None,
-                admitted_mist_site_id: str | None = None) -> dict[str, Any]:
+                admitted_mist_site_id: str | None = None,
+                owned_mist_site_ids: list[str] | None = None) -> dict[str, Any]:
     root = data_dir()
     # The worker takes the mutation lock first too, so cannot race the
     # release of this admission lease. It revalidates before dispatch.
@@ -374,12 +375,14 @@ def start_build(code: str, lane: str, *, execute: bool = False,
         expected = expected or storage.Snapshot.read(sites_dir() / f"{code}.json", code)
         expected.validate()
         return _register(code, lane, execute, expected,
-                         admitted_mist_site_id=admitted_mist_site_id)
+                         admitted_mist_site_id=admitted_mist_site_id,
+                         owned_mist_site_ids=owned_mist_site_ids)
 
 
 def _register(code: str, lane: str, execute: bool,
               expected: storage.Snapshot, *,
-              admitted_mist_site_id: str | None = None) -> dict[str, Any]:
+              admitted_mist_site_id: str | None = None,
+              owned_mist_site_ids: list[str] | None = None) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
 
     ``execute=False`` (the default) is the dry run — artifacts only, no
@@ -423,6 +426,8 @@ def _register(code: str, lane: str, execute: bool,
     }
     if admitted_mist_site_id is not None:
         record["admitted_mist_site_id"] = admitted_mist_site_id
+    if owned_mist_site_ids:
+        record["owned_mist_site_ids"] = list(owned_mist_site_ids)
     with _lock:
         for existing in _BUILDS.values():
             if existing.get("status") == "running" and existing.get("code") == code:
@@ -455,6 +460,7 @@ def _run_build(build_id: str, expected: storage.Snapshot) -> None:
         # carry dry_run=False end to end (chunk 10).
         dry_run = bool(record.get("dry_run", True))
         admitted_mist_site_id = record.get("admitted_mist_site_id")
+        owned_mist_site_ids = record.get("owned_mist_site_ids")
         if record["stages"]:
             record["stages"][0]["status"] = "running"
             _persist(record)
@@ -495,6 +501,7 @@ def _run_build(build_id: str, expected: storage.Snapshot) -> None:
             echo=False,
             expected=expected,
             admitted_mist_site_id=admitted_mist_site_id,
+            owned_mist_site_ids=owned_mist_site_ids,
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:

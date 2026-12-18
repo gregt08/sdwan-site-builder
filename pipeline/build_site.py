@@ -180,6 +180,7 @@ def run_build(
     echo: bool = True,
     expected: storage.Snapshot | None = None,
     admitted_mist_site_id: str | None = None,
+    owned_mist_site_ids: list[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -245,7 +246,8 @@ def run_build(
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
                                      manifest_path=path,
-                                     admitted_mist_site_id=admitted_mist_site_id)
+                                     admitted_mist_site_id=admitted_mist_site_id,
+                                     owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,

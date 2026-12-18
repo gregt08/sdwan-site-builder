@@ -726,33 +726,38 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
     assert loaded == ZTP_STAGES
     assert calls == [(tmp_path, True, True)]
     assert launches[0]["admitted_mist_site_id"] is None
+    assert launches[0]["owned_mist_site_ids"] == []
     assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
+    assert "owned_mist_site_ids" not in builds._BUILDS[response.json()["build_id"]]
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
+@pytest.mark.parametrize("collision", [False, True])
 def test_owned_mist_admission_reaches_build_context(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        code: str) -> None:
+        code: str, collision: bool) -> None:
     from app import main
     from pipeline.stages import StageResult
 
     save(client, site(code=code))
     _fake_execute_env(monkeypatch)
-    monkeypatch.setattr(builds, "instance_mist_site_ids", lambda value: {"site-1"})
+    monkeypatch.setattr(builds, "instance_mist_site_ids",
+                        lambda value: {"site-1", "site-0"})
     monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
         "identity_complete": True, "code_inventory_complete": True,
         "options": {
-            "mist_codes": [code.lower()],
-            "mist_sites": [{"id": "site-1", "code": code.lower()}],
+            "mist_codes": [code.lower()] if collision else [],
+            "mist_sites": [{"id": "site-1", "code": code.lower()}] if collision else [],
             "orchestrator_codes": [],
         },
         "code_claims": [],
     })
-    assert main._execute_code_inventory_check(code) == "site-1"
+    admitted_id = "site-1" if collision else None
+    assert main._execute_code_inventory_check(code) == admitted_id
     contexts = []
 
     def capture_context(ctx, io):
-        contexts.append(ctx.admitted_mist_site_id)
+        contexts.append((ctx.admitted_mist_site_id, ctx.owned_mist_site_ids))
         return StageResult("preconfig_ztp", True, [], "captured")
 
     install_stages(monkeypatch, {"preconfig_ztp": capture_context})
@@ -770,10 +775,13 @@ def test_owned_mist_admission_reaches_build_context(
     started = response.json()
     final = wait_build(client, started["build_id"])
     assert final["status"] == "ok", final
-    assert launches[0]["admitted_mist_site_id"] == "site-1"
-    assert contexts == ["site-1"]
+    assert launches[0]["admitted_mist_site_id"] == admitted_id
+    assert launches[0]["owned_mist_site_ids"] == ["site-0", "site-1"]
+    assert contexts == [(admitted_id, ("site-0", "site-1"))]
     record_path = tmp_path / "builds" / f"{started['build_id']}.json"
-    assert json.loads(record_path.read_text())["admitted_mist_site_id"] == "site-1"
+    record = json.loads(record_path.read_text())
+    assert record.get("admitted_mist_site_id") == admitted_id
+    assert record["owned_mist_site_ids"] == ["site-0", "site-1"]
     assert set(started) == set(final) == STATUS_KEYS
     builds._BUILDS.clear()
     persisted_view = client.get(f"/api/build/{started['build_id']}").json()
@@ -1081,6 +1089,7 @@ def test_dry_runs_do_not_check_code_inventory(
         pytest.fail("unrelated launch requested inventory")
 
     monkeypatch.setattr(main.OPTIONS, "snapshot", unexpected_snapshot)
+    monkeypatch.setattr(builds, "instance_mist_site_ids", unexpected_snapshot)
     start_build = builds.start_build
     launches = []
 
@@ -1094,14 +1103,17 @@ def test_dry_runs_do_not_check_code_inventory(
         assert response.status_code == 200, response.text
         assert wait_build(client, response.json()["build_id"])["status"] == "ok"
         assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
+        assert "owned_mist_site_ids" not in builds._BUILDS[response.json()["build_id"]]
     assert loaded == ZTP_STAGES * 2
     assert [launch["admitted_mist_site_id"] for launch in launches] == [None, None]
+    assert [launch["owned_mist_site_ids"] for launch in launches] == [None, None]
 
 
 def test_stale_code_rerun_excludes_only_verified_instance_owners(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from app import main, instances
     from app.options import OptionsService
+    from pipeline.stages import StageResult
 
     save(client, site(code="SPR1"))
     _fake_execute_env(monkeypatch)
@@ -1128,14 +1140,22 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
         return OptionsService(fetchers={"mist": lambda: mist, "lans": lambda: read})
 
     monkeypatch.setattr(main, "OPTIONS", service())
-    install_stages(monkeypatch)
+    contexts = []
+
+    def capture_context(ctx, io):
+        contexts.append(ctx.owned_mist_site_ids)
+        return StageResult("preconfig_ztp", True, [], "captured")
+
+    install_stages(monkeypatch, {"preconfig_ztp": capture_context})
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
     assert response.status_code == 200, response.text
     assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert builds._BUILDS[response.json()["build_id"]]["owned_mist_site_ids"] == ["own-site"]
 
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
     assert response.status_code == 200, response.text
     assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert contexts == [("own-site",), ("own-site",)]
 
     tree.append({"nePk": "2.NE", "hostName": "Other-EC01", "serial": "654321",
                  "applianceInfo": {"site": "SPR1"}})

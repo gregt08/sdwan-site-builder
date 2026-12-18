@@ -922,9 +922,39 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 f"admitted Mist site {ctx.admitted_mist_site_id!r} is not "
                 "the unique site claiming this code — rerun admission before writing"
             )
-    matched_by_id = existing is not None
-    if existing is None:
+    else:
         existing = _find_site(rows, ctx.name)
+        if existing is not None:
+            try:
+                observed_code = _site_code(existing)
+            except ValueError:
+                raise ValueError(
+                    f"same-name Mist site {ctx.name!r} has an invalid or "
+                    "conflicting site code — refusing to write"
+                ) from None
+            if (observed_code != ctx.code.upper()
+                    or not existing.get("id")
+                    or existing["id"] not in set(ctx.owned_mist_site_ids)):
+                raise ValueError(
+                    f"same-name Mist site {ctx.name!r} must have matching "
+                    "site code and a current-instance owned id "
+                    "— rerun admission before writing"
+                )
+        else:
+            try:
+                matching = [row for row in rows if _site_code(row) == ctx.code.upper()]
+            except ValueError:
+                raise ValueError(
+                    "Mist site listing has an invalid or conflicting site code "
+                    "— rerun admission before creating"
+                ) from None
+            if matching:
+                raise ValueError(
+                    f"Mist site code {ctx.code.upper()!r} is already occupied "
+                    "— rerun admission before creating"
+                )
+    matched_by_id = existing is not None
+    match_source = "admitted-ID" if ctx.admitted_mist_site_id else "owned-name"
     if existing is not None:
         site_id = existing.get("id")
         if not site_id:
@@ -960,7 +990,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 "name": ctx.name, "site_id": site_id, "created": False,
                 "updated": True,
                 "skip_reason": (
-                    f"{'admitted-ID' if matched_by_id else 'same-name'} "
+                    f"{match_source} "
                     "site existed and DRIFTED from the manifest "
                     f"— converged with PUT ({', '.join(drift)})"),
             }
@@ -968,7 +998,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             site_detail: dict[str, Any] = {
                 "name": ctx.name, "site_id": site_id, "created": False,
                 "skip_reason": (
-                    f"{'admitted-ID' if matched_by_id else 'same-name'} "
+                    f"{match_source} "
                     "site exists (guarded create)"),
             }
     else:

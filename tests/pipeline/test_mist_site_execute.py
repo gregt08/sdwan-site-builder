@@ -522,6 +522,59 @@ def test_admitted_site_id_with_duplicate_code_fails_closed(
     assert not (tmp_path / "out" / "mist-site-identity.json").exists()
 
 
+@pytest.mark.parametrize(("identity", "owned_ids"), [
+    ({"notes": ""}, (SITE_ID,)),
+    ({"code": "SUN1", "notes": ""}, (SITE_ID,)),
+    ({"code": "SPR1", "notes": "Site code: SUN1"}, (SITE_ID,)),
+    ({"code": "not a code", "notes": ""}, (SITE_ID,)),
+    ({}, ()),
+    ({}, ("foreign-site",)),
+    ({"id": ""}, (SITE_ID,)),
+    ({"id": None}, (SITE_ID,)),
+])
+def test_unadmitted_same_name_requires_code_and_owned_id(
+        tmp_path: Path, identity: dict[str, Any],
+        owned_ids: tuple[str, ...]) -> None:
+    ctx = make_ctx()
+    ctx.owned_mist_site_ids = owned_ids
+    fake = FakeTransport().add(
+        *rerun_outcomes(ctx)[:4], ok([YODER_ROW, site_row(ctx, **identity)]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "same-name Mist site" in result.summary
+    assert not fake.outcomes
+    assert fake.seen[-1]["url"] == SITES_URL
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("identity", [
+    {"code": "spr1", "notes": ""},
+    {"notes": "Site code: spr1"},
+    {"code": "SPR1", "notes": "Site code: SUN1"},
+    {"code": "not a code", "notes": ""},
+])
+def test_unadmitted_create_requires_unoccupied_code(
+        tmp_path: Path, identity: dict[str, Any]) -> None:
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *rerun_outcomes(ctx)[:4],
+        ok([YODER_ROW, site_row(ctx, name="Other site", **identity)]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "rerun admission" in result.summary
+    assert not fake.outcomes
+    assert fake.seen[-1]["url"] == SITES_URL
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
 def test_verified_site_identity_survives_later_failure_and_rerun(
         tmp_path: Path) -> None:
     """The durable identity survives a later gate failure and skips create
@@ -544,6 +597,7 @@ def test_verified_site_identity_survives_later_failure_and_rerun(
     assert any(call["method"] == "POST" and call["url"] == SITES_URL
                for call in failed.seen)
 
+    ctx.owned_mist_site_ids = (identity["site_id"],)
     rerun = FakeTransport().add(*rerun_outcomes(ctx))
     rerun_result = mist_site.run(ctx, make_io(tmp_path, rerun))
     assert rerun_result.ok is True, rerun_result.summary
@@ -838,6 +892,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     (no PUT), broadcastCli re-dispatched ([U] managed CLI), and the
     registration pair applied with FRESH codes — never run-1's."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     fake = FakeTransport().add(*rerun_outcomes(ctx))
     io = make_io(tmp_path, fake)
     result = mist_site.run(ctx, io)
@@ -871,12 +926,15 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert detail["site"]["created"] is False
     assert detail["site"]["site_id"] == SITE_ID
     assert detail["site"]["skip_reason"] == \
-        "same-name site exists (guarded create)"
+        "owned-name site exists (guarded create)"
     assert all(entry["applied"] is False
                and "no registration POST" in entry["skip_reason"]
                for entry in detail["registration"])
     assert detail["inventory"]["put"] is False
     assert detail["ecv_enable"]["dispatched"] is False
+    assert all(call["method"] == "GET" for call in seen)
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity["site_id"] == SITE_ID
     assert detail["inventory"]["skip_reason"] == \
         "all MACs already assigned to this site (no PUT)"
     assert "exists (create skipped)" in result.summary
@@ -922,6 +980,7 @@ def test_execute_existing_site_drift_is_converged_by_put(
     CONVERGED with a PUT (address split changed the manifest after the
     first create) — the readback gate then verifies the UPDATE."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     stale = site_row(ctx, address="500 Old Address Ln")
     fresh = site_row(ctx)  # the manifest-shape row after the PUT
     fake = FakeTransport().add(
@@ -931,7 +990,7 @@ def test_execute_existing_site_drift_is_converged_by_put(
         ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok([YODER_ROW, stale]),
         ok(True),             # PUT /sites/{id} — the converge
-        ok([YODER_ROW, fresh]),  # re-GET after the PUT
+        ok([YODER_ROW, site_row(ctx, id="decoy", notes=""), fresh]),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
         ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
         ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
@@ -964,6 +1023,7 @@ def test_execute_existing_site_mismatch_fails_naming_field(
     converge PUT too — a site still drifted after the update fails,
     naming the field."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     stale = site_row(ctx, address="500 Old Address Ln")
     fake = FakeTransport().add(
         ok(approved_rows()),
@@ -1189,6 +1249,8 @@ def test_execute_missing_manifest_macs_refuses_without_device_id(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),          # GET /appliance tree join
+        ok(SOFTWARE_VERSIONS),
+        ok(SOFTWARE_VERSIONS),
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
