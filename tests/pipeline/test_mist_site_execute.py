@@ -46,7 +46,7 @@ import pytest
 from pipeline import build_site
 from pipeline import http as http_module
 from pipeline.ctx import Appliance, BuildContext
-from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.http import CallLedger, ExecuteHttp, Provider, TransportError
 from pipeline.stages import StageIO
 from pipeline.stages import mist_site, orch_deploy, orch_extras
 
@@ -606,6 +606,95 @@ def test_verified_site_identity_survives_later_failure_and_rerun(
     assert (tmp_path / "out" / "mist-site-execute.json").is_file()
 
 
+@pytest.mark.parametrize("created", [{"id": f" {SITE_ID} "}, f" {SITE_ID} "])
+def test_provisional_site_identity_survives_readback_failure_and_retry(
+        tmp_path: Path, created: Any) -> None:
+    ctx = make_ctx()
+    failed = FakeTransport().add(
+        *happy_outcomes(ctx)[:5], ok(created),
+        TransportError("GET", SITES_URL, "readback unavailable"),
+    )
+
+    result = mist_site.run(ctx, make_io(tmp_path, failed))
+
+    assert result.ok is False
+    assert result.summary.startswith("TransportError:")
+    assert not failed.outcomes
+    assert len(failed.seen) == 7
+    identity_path = tmp_path / "out" / "mist-site-identity.json"
+    assert json.loads(identity_path.read_text()) == {
+        "schema_version": 1, "code": "SPR1", "name": ctx.name,
+        "site_id": SITE_ID, "provisional": True,
+    }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+    ctx.admitted_mist_site_id = SITE_ID
+    retry = FakeTransport().add(*rerun_outcomes(ctx))
+    retried = mist_site.run(ctx, make_io(tmp_path, retry))
+
+    assert retried.ok, retried.summary
+    assert not retry.outcomes
+    assert all(call["method"] == "GET" for call in retry.seen)
+    assert json.loads(identity_path.read_text()) == {
+        "schema_version": 1, "code": "SPR1", "name": ctx.name,
+        "site_id": SITE_ID,
+    }
+    assert mist_detail(tmp_path)["site"]["created"] is False
+
+
+@pytest.mark.parametrize("created", [
+    {}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123},
+    {"id": True}, None, "", " ", 123, [],
+])
+def test_create_without_string_id_fails_before_readback(
+        tmp_path: Path, created: Any) -> None:
+    ctx = make_ctx()
+    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], ok(created))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "cannot bind ownership" in result.summary
+    assert not fake.outcomes
+    assert len(fake.seen) == 6
+    assert fake.seen[-1]["method"] == "POST"
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("readback_overrides", [
+    [],
+    [{"id": "other-site"}],
+    [{"name": "Other name"}],
+    [{}, {"id": "other-site"}],
+    [{}, {"id": "other-site", "notes": ""}],
+    [{}, {"id": "other-site", "name": "Other name"}],
+    [{"notes": ""}],
+    [{"notes": ""}, {"id": "other-site", "name": "Other name"}],
+    [{"code": "SPR1", "notes": "Site code: SUN1"}],
+])
+def test_create_readback_requires_exact_unique_id_name_and_code(
+        tmp_path: Path, readback_overrides: list[dict[str, Any]]) -> None:
+    ctx = make_ctx()
+    rows = [YODER_ROW, *(site_row(ctx, **entry) for entry in readback_overrides)]
+    fake = FakeTransport().add(*happy_outcomes(ctx)[:6], ok(rows))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert not fake.outcomes
+    assert len(fake.seen) == 7
+    assert [(call["method"], call["url"]) for call in fake.seen
+            if call["method"] != "GET"] == [("POST", SITES_URL)]
+    assert json.loads(
+        (tmp_path / "out" / "mist-site-identity.json").read_text()) == {
+            "schema_version": 1, "code": "SPR1", "name": ctx.name,
+            "site_id": SITE_ID, "provisional": True,
+        }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
 def test_execute_apply_failure_echoing_code_is_redacted(
         tmp_path: Path) -> None:
     """Review regression (PR #44 gate): a FAILED apply whose 4xx body
@@ -971,7 +1060,9 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert len(fake.seen) == 7
     assert fake.outcomes == [ok(True)]
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
-    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity["site_id"] == SITE_ID
+    assert identity["provisional"] is True
 
 
 def test_execute_existing_site_drift_is_converged_by_put(

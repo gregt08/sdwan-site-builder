@@ -1183,11 +1183,12 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
     (["replacement-site", "foreign-site"], False),
     ([""], False),
 ])
+@pytest.mark.parametrize("provisional", [False, True])
 def test_stale_code_retry_accepts_durable_mist_identity(
         client: TestClient, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch, live_ids: list[str],
-        admitted: bool) -> None:
-    """Only a sole live site verified for this instance admits a retry."""
+        admitted: bool, provisional: bool) -> None:
+    """Only a sole live site owned by this instance admits a retry."""
     from app import instances, main
     from app.options import OptionsService
 
@@ -1202,6 +1203,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         (directory / "mist-site-identity.json").write_text(json.dumps({
             "schema_version": 1, "code": "SPR1",
             "name": "Riverbend", "site_id": site_id,
+            **({"provisional": True} if provisional else {}),
         }))
         (tmp_path / "builds" / f"failed-build-{index}.json").write_text(json.dumps({
             "build_id": f"failed-build-{index}", "code": "SPR1",
@@ -1243,6 +1245,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         assert response.status_code == 200, response.text
         final = wait_build(client, response.json()["build_id"])
         assert final["status"] == "ok", final
+        assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == live_ids[0]
         assert loaded == ZTP_STAGES
     else:
         assert response.status_code == 409, response.text
@@ -1272,6 +1275,7 @@ def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
     assert "Mist" in exc.value.detail
 
 
+@pytest.mark.parametrize("provisional", [False, True])
 @pytest.mark.parametrize("identity", [
     {"schema_version": 2, "code": "SPR1", "name": "Riverbend",
      "site_id": "site"},
@@ -1284,7 +1288,7 @@ def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
 ])
 def test_malformed_or_unrelated_mist_identity_is_not_owned(
         client: TestClient, tmp_path: Path,
-        identity: dict[str, Any]) -> None:
+        identity: dict[str, Any], provisional: bool) -> None:
     from app import instances
 
     save(client, site(code="SPR1"))
@@ -1292,7 +1296,9 @@ def test_malformed_or_unrelated_mist_identity_is_not_owned(
     assert instance
     directory = tmp_path / "builds" / "SPR1-20261218T000000Z"
     directory.mkdir(parents=True)
-    (directory / "mist-site-identity.json").write_text(json.dumps(identity))
+    (directory / "mist-site-identity.json").write_text(json.dumps({
+        **identity, **({"provisional": True} if provisional else {}),
+    }))
     (tmp_path / "builds" / "failed-build.json").write_text(json.dumps({
         "build_id": "failed-build", "code": "SPR1",
         "site_instance_id": instance["instance_id"],
@@ -1300,6 +1306,32 @@ def test_malformed_or_unrelated_mist_identity_is_not_owned(
     }))
 
     assert builds.instance_mist_site_ids("SPR1") == set()
+
+
+@pytest.mark.parametrize("foreign_field", ["site_instance_id", "code"])
+def test_provisional_mist_identity_rejects_foreign_build(
+        client: TestClient, tmp_path: Path, foreign_field: str) -> None:
+    from app import instances
+
+    save(client, site(code="SPR1"))
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    directory = tmp_path / "builds" / "SPR1-20261218T000000Z"
+    directory.mkdir(parents=True)
+    (directory / "mist-site-identity.json").write_text(json.dumps({
+        "schema_version": 1, "code": "SPR1", "name": "Riverbend",
+        "site_id": "provisional-site", "provisional": True,
+    }))
+    record = {
+        "build_id": "failed-build", "code": "SPR1",
+        "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory),
+    }
+    record[foreign_field] = "foreign-instance" if foreign_field == "site_instance_id" else "SUN1"
+    (tmp_path / "builds" / "failed-build.json").write_text(json.dumps(record))
+
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    assert builds.instance_mist_site_ids("SUN1") == set()
 
 
 def test_execute_build_runs_pipeline_with_mocked_stages(

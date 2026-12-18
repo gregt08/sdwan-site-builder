@@ -812,15 +812,16 @@ def _persist_device_ids(ctx: BuildContext,
 
 
 def _persist_site_identity(ctx: BuildContext, io: StageIO,
-                           site: dict[str, Any]) -> None:
-    """Atomically persist the site identity once Mist readback is verified."""
+                           site: dict[str, Any], *,
+                           provisional: bool = False) -> None:
+    """Atomically persist POST ownership or a readback-verified identity."""
     code = str((ctx.manifest.get("site") or {}).get("code") or "").strip()
     name = site.get("name")
     site_id = site.get("site_id")
     if not code or not isinstance(name, str) or not name.strip():
-        raise ValueError("verified Mist site identity is missing its code or name")
+        raise ValueError("Mist site identity is missing its code or name")
     if not isinstance(site_id, str) or not site_id.strip():
-        raise ValueError("verified Mist site identity is missing its site_id")
+        raise ValueError("Mist site identity is missing its site_id")
 
     path = io.out_dir / "mist-site-identity.json"
     payload = {
@@ -829,6 +830,8 @@ def _persist_site_identity(ctx: BuildContext, io: StageIO,
         "name": name,
         "site_id": site_id,
     }
+    if provisional:
+        payload["provisional"] = True
     fd, tmp = tempfile.mkstemp(dir=str(io.out_dir),
                                prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -1002,24 +1005,42 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "site exists (guarded create)"),
             }
     else:
-        io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
-                json=body, id_field="id")
+        created = io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
+                          json=body, id_field="id")
+        site_id = created.get("id") if isinstance(created, dict) else created
+        if not isinstance(site_id, str) or not site_id.strip():
+            raise ValueError(
+                "the site-create POST returned no non-empty string id "
+                "— cannot bind ownership or continue with an unverified site"
+            )
+        site_id = site_id.strip()
+        site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
+        _persist_site_identity(ctx, io, site_detail, provisional=True)
         readback = _site_rows(
             io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-        row = _find_site(readback, ctx.name)
-        if row is None:
+        created_rows = [row for row in readback if row.get("id") == site_id]
+        if len(created_rows) != 1:
             raise ValueError(
                 f"the site-create POST landed but the readback GET shows "
-                f"no site named {ctx.name!r} — refusing to continue with "
-                f"an unverified site"
+                f"no unique site with created id {site_id!r} "
+                "— refusing to continue with an unverified site"
             )
-        site_id = row.get("id")
-        if not site_id:
+        row = created_rows[0]
+        named = [entry for entry in readback
+                 if str(entry.get("name") or "").strip().casefold()
+                 == ctx.name.strip().casefold()]
+        if len(named) != 1 or named[0].get("id") != site_id:
             raise ValueError(
-                f"created site {ctx.name!r} carries no id in the readback "
-                f"— cannot record site_id for the downstream stages"
+                f"created Mist site {site_id!r} is not the unique site named "
+                f"{ctx.name!r} in the readback — refusing to continue"
             )
-        site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
+        matching = [entry for entry in readback
+                    if _site_code(entry) == ctx.code.upper()]
+        if len(matching) != 1 or matching[0].get("id") != site_id:
+            raise ValueError(
+                f"created Mist site {site_id!r} is not the unique site "
+                "claiming this code in the readback — refusing to continue"
+            )
     mismatches = _site_readback_mismatches(row, body)
     if mismatches:
         from ..http import scrub  # lazy: dry-run never loads pipeline.http

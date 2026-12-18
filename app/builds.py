@@ -319,7 +319,7 @@ def _site_instance_id(code: str) -> str | None:
 
 
 def instance_mist_site_ids(code: str) -> set[str]:
-    """Mist site IDs recorded by execute builds of the current instance."""
+    """POST-owned or verified Mist IDs from this instance's execute builds."""
     instance_id = _site_instance_id(code)
     if not instance_id:
         return set()
