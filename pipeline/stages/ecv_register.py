@@ -1134,26 +1134,10 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
             if not _normalized_identity(merged.get(key)):
                 merged[key] = value
         devices[appliance] = merged
-    markers = dict(_unverified_mac_assignments(record))
-    cleared_tags = set()
-    for appliance in rows:
-        tag = ctx.expected_tags.get(appliance)
-        if tag is not None:
-            normalized = _normalized_tag(tag)
-            if markers.get(normalized) == "confirmed":
-                del markers[normalized]
-                cleared_tags.add(normalized)
-    if devices == existing and not cleared_tags:
+    if devices == existing:
         return
     record["instance_devices"] = devices
-    if cleared_tags:
-        if markers:
-            record["mac_assignment_unverified"] = markers
-        else:
-            record.pop("mac_assignment_unverified", None)
     _write_instance_record(ctx, path, record)
-    for tag in cleared_tags:
-        ctx.mac_assignment_unverified_tags.pop(tag, None)
 
 
 def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:
@@ -2467,21 +2451,13 @@ def _execute(ctx: BuildContext, io: StageIO,
         for appliance in ctx.appliances
     }
 
-    def _check_unverified_rows(
-            *groups: list[dict[str, Any]],
-            registration_boundaries: dict[str, float] | None = None) -> None:
+    def _check_unverified_rows(*groups: list[dict[str, Any]]) -> None:
         for group in groups:
             for row in group:
                 row_tag = orch_group._tag_of(row)
                 if (row_tag in ctx.mac_assignment_unverified_tags
                         and row_tag in appliance_by_tag_norm):
                     confirmed = ctx.mac_assignment_unverified_tags[row_tag] == "confirmed"
-                    appliance = appliance_by_tag_norm[row_tag]
-                    attempt = (registration_boundaries or {}).get(appliance)
-                    if (confirmed and attempt is not None
-                            and _row_at_or_after_boundary(
-                                _row_discovery_timestamp(row)[0], attempt)):
-                        continue
                     event = ("a late pre-assignment row appeared after MAC mutation"
                              if confirmed else
                              "a pre-assignment row appeared after an unconfirmed "
@@ -2874,8 +2850,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
-        _check_unverified_rows(
-            last_rows, last_approved, registration_boundaries=registration_attempt_at)
+        _check_unverified_rows(last_rows, last_approved)
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         poll_matches = _resolve_rows(list(still_pending), last_rows + last_approved)
         for appliance in list(still_pending):

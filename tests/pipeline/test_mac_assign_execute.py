@@ -1580,7 +1580,7 @@ def test_saved_first_build_with_no_discovered_rows_completes_cold_assignment(
 
 
 @pytest.mark.parametrize("approved", [False, True])
-def test_saved_first_build_without_stale_rows_registers_both_appliances(
+def test_first_build_row_after_registration_starts_stops_unverified_and_unpinned(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
     import test_ecv_register_execute as registration
 
@@ -1600,14 +1600,12 @@ def test_saved_first_build_without_stale_rows_registers_both_appliances(
 
     assert result.ok, result.summary
     assert console.consumed()
-    assert json.loads(path.read_text())["mac_assignment_unverified"] == {
+    original_sidecar = path.read_text()
+    assert json.loads(original_sidecar)["mac_assignment_unverified"] == {
         "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
     rows = [registration._owned_row(101, "SPR1-EC01", 1797552665),
             registration._owned_row(102, "SPR1-EC02", 1797552665)]
-    if approved:
-        for row in rows:
-            row["approvedTime"] = str(row.pop("discoveredTime"))
-            row["discoveredTime"] = "invalid"
+    original_rows = json.loads(json.dumps(rows))
     fake = registration.FakeTransport().add(
         registration.ok(registration.portal_config()),
         registration.ok([]), registration.ok([]),  # prechecks
@@ -1620,41 +1618,73 @@ def test_saved_first_build_without_stale_rows_registers_both_appliances(
 
     result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
 
-    assert result.ok, result.summary
-    assert not fake.outcomes
+    assert not result.ok
+    for phrase in ("late pre-assignment row", "left untouched",
+                   "ownership could not be verified",
+                   "verify ownership before removing or recovering"):
+        assert phrase in result.summary.lower()
     assert ssh.calls and len(register_console.sessions) == 2
-    assert all(entry["registered"] and not entry["already_registered"]
-               for entry in registration.execute_detail(tmp_path)["appliances"])
-    assert not any(call["method"] == "POST"
-                   and "/appliance/discovered/deny" in call["url"]
-                   for call in fake.seen)
-    assert not any(call["method"] == "POST"
-                   and call["path"] == "/appliance/discovered/deny"
-                   for call in mac_io.calls)
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert rows == original_rows
     sidecar = json.loads(path.read_text())
-    assert sidecar["instance_devices"] == {
-        f"ec0{i}": {"serial": row["applianceInfo"]["serial"]}
-        for i, row in enumerate(rows, 1)}
-    assert "mac_assignment_recovery" not in sidecar
-    assert "mac_assignment_pending" not in sidecar
-    assert "mac_assignment_unverified" not in sidecar
-    assert ctx.mac_assignment_unverified_tags == {}
+    assert "instance_devices" not in sidecar
+    assert sidecar["mac_assignment_unverified"] == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    assert not ctx.mac_assigned_identities
+    assert not any(ecv_register._captured_identities(ctx, tag)
+                   for tag in ctx.expected_tags.values())
+    assert path.read_text() == original_sidecar
 
-    fresh = BuildContext.from_manifest(
-        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_foreign_appliance_under_same_tag_after_registration_starts_never_accepted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[]))
+    assert result.ok, result.summary
+    assert console.consumed()
+
+    original = path.read_text()
+    # A tag and timestamp do not establish appliance identity.
+    foreign = registration._owned_row(201, "SPR1-EC01", 1797552665)
+    foreign["applianceInfo"]["serial"] = "9999888877776666"
+    original_row = json.loads(json.dumps(foreign))
     fake = registration.FakeTransport().add(
         registration.ok(registration.portal_config()),
-        registration.ok(rows), registration.ok(rows if approved else []))
-    ssh, register_console = registration.install_seams(monkeypatch)
+        registration.ok([]), registration.ok([]),  # prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok([] if approved else [foreign]),
+        registration.ok([foreign] if approved else []))  # poll
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
 
-    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
 
-    assert result.ok, result.summary
-    assert not fake.outcomes
-    assert not ssh.calls and not register_console.opens and not register_console.sessions
-    assert not any(call["method"] == "POST"
-                   and "/appliance/discovered/deny" in call["url"]
-                   for call in fake.seen)
+    assert not result.ok
+    for phrase in ("late pre-assignment row", "left untouched",
+                   "ownership could not be verified",
+                   "verify ownership before removing or recovering"):
+        assert phrase in result.summary.lower()
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert foreign == original_row
+    assert path.read_text() == original
+    assert "instance_devices" not in json.loads(path.read_text())
+    assert not ctx.mac_assigned_identities
+    assert not any(ecv_register._captured_identities(ctx, tag)
+                   for tag in ctx.expected_tags.values())
 
 
 @pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])
