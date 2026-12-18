@@ -2613,7 +2613,9 @@ def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
         node: assignment.fast_sessions(node) for node in assignment.NODE_PORTS})
     assignment.install_seams(monkeypatch, console=console)
 
-    result = mac_assign.run(ctx, assignment.make_io(tmp_path))
+    original_row = json.loads(json.dumps(row))
+    io = assignment.make_io(tmp_path, discovered=[row])
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -2626,6 +2628,8 @@ def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
     assert path.read_text() == original_sidecar
     assert "mac_assignment_recovery" not in json.loads(path.read_text())
     assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert row == original_row
+    assert not any(call["method"] == "POST" for call in io.calls)
 
     fake = FakeTransport().add(ok(portal_config()), ok([row]))
     ssh, register_console = install_seams(monkeypatch)

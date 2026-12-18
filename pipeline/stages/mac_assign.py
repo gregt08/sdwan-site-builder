@@ -761,6 +761,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        _adopt: Any, *, cold: bool = False,
                        targets: list[str] | None = None,
                        listener_check: Callable[[], None] | None = None,
+                       mutation_guard: Callable[[], None] | None = None,
                        before_mac_mutation: Callable[[dict[str, str]], None] | None = None,
                        on_mac_durable: Callable[[dict[str, str]], None] | None = None,
                        on_mac_change_confirmed: Callable[[], None] | None = None,
@@ -779,6 +780,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
         detail = _console_flow(ctx, appliance, host, port, cold=cold,
                                targets=targets,
                                listener_check=listener_check,
+                               mutation_guard=mutation_guard,
                                before_mac_mutation=before_mac_mutation,
                                on_mac_durable=on_mac_durable,
                                on_mac_change_confirmed=on_mac_change_confirmed,
@@ -800,6 +802,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                   host: str, port: int, *, cold: bool = False,
                   targets: list[str] | None = None,
                   listener_check: Callable[[], None] | None = None,
+                  mutation_guard: Callable[[], None] | None = None,
                   before_mac_mutation: Callable[[dict[str, str]], None] | None = None,
                   on_mac_durable: Callable[[dict[str, str]], None] | None = None,
                   on_mac_change_confirmed: Callable[[], None] | None = None,
@@ -951,6 +954,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         expected = planned
 
         # ---- the writes at (config)# --------------------------------
+        if mutation_guard is not None:
+            mutation_guard()
         if detail["writes"]:
             _pace()
             _send(session, "configure terminal", appliance, port, phase)
@@ -1239,7 +1244,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
     def tagged_identities(rows: list[dict[str, Any]], appliance: Appliance,
-                          tag: str) -> list[dict[str, Any]]:
+                          tag: str) -> tuple[list[dict[str, Any]], bool]:
         candidates: dict[tuple[str, str, str],
                          list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         saw_tag = False
@@ -1267,20 +1272,18 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             group = next(iter(candidates.values()))
             if all(ecv_register._corroborates_pre_assignment_row(
                     ctx, appliance, row, recovery_boundary) for row, _ in group):
-                return [group[0][1]]
-        if saw_tag:
-            raise ValueError(
-                f"mac_assign ownership refusal for {appliance} tag {tag}: "
-                "same-tag discovered row ownership could not be corroborated; "
-                "row left untouched, refusing console mutation")
-        return []
+                return [group[0][1]], False
+        return [], saw_tag
 
     identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
+    unresolved_by_appliance: dict[Appliance, bool] = {}
     for appliance in ctx.appliances:
         if appliance not in cold and appliance not in enrolled:
             continue
         tag = ctx.expected_tags[appliance]
-        identities_by_appliance[appliance] = tagged_identities(discovered_rows, appliance, tag)
+        identities, unresolved = tagged_identities(discovered_rows, appliance, tag)
+        identities_by_appliance[appliance] = identities
+        unresolved_by_appliance[appliance] = unresolved
     host = ""
     port_fallback = ""
     ports: dict[Appliance, int] = {}
@@ -1303,16 +1306,29 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         identities = identities_by_appliance[appliance]
         pending_mutation = appliance in pending_appliances
 
+        def mutation_guard() -> None:
+            if unresolved_by_appliance[appliance]:
+                raise ValueError(
+                    f"mac_assign ownership refusal for {appliance} tag {tag}: "
+                    "same-tag discovered row ownership could not be corroborated; "
+                    "row left untouched, refusing console mutation")
+
         def before_mac_mutation(intended: dict[str, str]) -> None:
             if not pending_mutation and identities:
-                identities[:] = tagged_identities(discovered_rows, appliance, tag)
+                refreshed, unresolved = tagged_identities(discovered_rows, appliance, tag)
+                identities[:] = refreshed
+                unresolved_by_appliance[appliance] = unresolved
+                mutation_guard()
             if not pending_mutation and not identities:
                 for attempt in range(PRE_WRITE_DISCOVERY_ATTEMPTS):
                     if attempt:
                         time.sleep(PRE_WRITE_DISCOVERY_INTERVAL_S)
                     rows = orch_group._discovered_rows(
                         io.call(STAGE, "orch", "GET", "/appliance/discovered"))
-                    identities.extend(tagged_identities(rows, appliance, tag))
+                    refreshed, unresolved = tagged_identities(rows, appliance, tag)
+                    identities.extend(refreshed)
+                    unresolved_by_appliance[appliance] = unresolved
+                    mutation_guard()
                     if identities:
                         break
             try:
@@ -1386,6 +1402,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             try:
                 detail = _assign_on_console(
                     ctx, appliance, host, ports[appliance], ledger, _adopt,
+                    mutation_guard=mutation_guard,
                     before_mac_mutation=before_mac_mutation,
                     on_mac_durable=on_mac_durable,
                     on_mac_change_confirmed=on_mac_change_confirmed,
@@ -1413,6 +1430,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
                 listener_check=listener_check,
+                mutation_guard=mutation_guard,
                 before_mac_mutation=before_mac_mutation,
                 on_mac_durable=on_mac_durable,
                 on_mac_change_confirmed=on_mac_change_confirmed,

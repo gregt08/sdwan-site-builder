@@ -1892,7 +1892,9 @@ def test_uncorroborated_row_is_never_authorized_for_cleanup(
                        ("write memory", "reboot noconfirm")
                        for line in session.sent) for session in console.sessions)
     if lookup == "initial":
-        assert not console.opens
+        assert console.sessions
+        assert all("configure terminal" not in session.sent
+                   for session in console.sessions)
 
     fresh = BuildContext.from_manifest(
         ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
@@ -2377,6 +2379,8 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
 
 def test_enrolled_unobservable_planned_row_uses_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
     set_eve_env(monkeypatch)
     console = make_console({node: [[TimeoutError()]]
                             for node in NODE_PORTS})
@@ -2387,11 +2391,52 @@ def test_enrolled_unobservable_planned_row_uses_fast_path(
         {"applianceInfo": {"site": f"SPR1-EC0{i}"},
          "hostname": f"Spring-Taylor-EC0{i}"}
         for i in (1, 2)]
+    original_rows = json.loads(json.dumps(discovered))
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
     result = mac_assign.run(
-        make_ctx(), make_io(tmp_path, tree=tree, approved=discovered))
+        ctx, io)
     assert result.ok, result.summary
     assert all(session.sent == [""] for session in console.sessions)
     assert "registration row hostname" in result.summary
+    assert discovered == original_rows and path.read_text() == original_sidecar
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+def test_enrolled_unobservable_factory_row_assigned_macs_use_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    rows = [{"applianceInfo": {"site": f"SPR1-EC0{i}"},
+             "hostname": "silverpeak-a1acd3"} for i in (1, 2)]
+    original_rows = json.loads(json.dumps(rows))
+    console = make_console({
+        node: [["silverpeak-a1acd3 login:"]] + fast_sessions(node)
+        for node in NODE_PORTS})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, tree=tree, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(not any(line.startswith("interface ") or line in
+                       ("configure terminal", "write memory", "reboot noconfirm")
+                       for line in session.sent) for session in console.sessions)
+    assert rows == original_rows and path.read_text() == original_sidecar
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert not any(call["method"] == "POST" for call in io.calls)
 
 
 def test_enrolled_planned_login_banner_overrides_factory_registration_row(
@@ -3190,6 +3235,36 @@ def test_partial_pending_recovery_persists_intended_before_remaining_writes(
         "mac_assignment_pending", "mac_assignment_intended", "mac_assignment_durable"))
 
 
+@pytest.mark.parametrize("targets", ["assigned", "partial"])
+def test_pending_recovery_refuses_uncorroborated_row_before_mutation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets: str) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_pending": {"SPR1-EC01": []}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    original_row = json.loads(json.dumps(row))
+    node = "Spring-Taylor-ec01"
+    console = make_console({
+        node: (fast_sessions(node) if targets == "assigned" else
+               set_sessions(node, before="partial", after="assigned"))})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, discovered=[row])
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok and "mac_assign ownership refusal" in result.summary
+    assert not any(line.startswith("interface ") or line in
+                   ("configure terminal", "write memory", "reboot noconfirm")
+                   for session in console.sessions for line in session.sent)
+    assert path.read_text() == original and row == original_row
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
 @pytest.mark.parametrize("failure", ["durable", "confirmation"])
 def test_sidecar_failure_after_readback_recovers_only_with_durable_marker(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
@@ -3234,8 +3309,12 @@ def test_sidecar_failure_after_readback_recovers_only_with_durable_marker(
         "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02")})
     install_seams(monkeypatch, console=console)
     sleeps.clear()
-    result = mac_assign.run(fresh, make_io(tmp_path))
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    original_row = json.loads(json.dumps(row))
+    result = mac_assign.run(
+        fresh, make_io(tmp_path, discovered=[row] if failure == "confirmation" else []))
     assert result.ok, result.summary
+    assert row == original_row
     sent = console.sessions[0].sent
     assert not any(line.startswith("interface ") for line in sent)
     if failure == "confirmation":
