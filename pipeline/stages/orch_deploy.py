@@ -498,17 +498,17 @@ def build_deployment(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] 
 
         # ------------------------------------------------------------- WAN0
         labels = ctx.wan_labels(appliance)
-        # Both peers share the SAME wan0 segment; only the label NAME is swapped
-        # between them (18/19 rule) — never derive the link from the label name.
-        primary_link = ctx.wan_links[0]
+        # Edge HA deliberately shares one segment despite differing labels.
+        primary_link = (ctx.wan_links[0] if ctx.is_edge_ha
+                        else ctx.wan_link_for(labels[0]))
         wan_template = modeifs["rtr2"]["applianceIPs"][0]
         wan_addresses = [
             _wan_address(appliance, primary_link, ctx.label_id(labels[0]), wan_template)
         ]
         if ctx.is_traditional_ha:
             # Each box has its OWN WAN: one address per WAN label (PITT1-style).
-            for position, label in enumerate(labels[1:], start=1):
-                link = ctx.wan_links[min(position, len(ctx.wan_links) - 1)]
+            for label in labels[1:]:
+                link = ctx.wan_link_for(label)
                 wan_addresses.append(
                     _wan_address(appliance, link, ctx.label_id(label), wan_template)
                 )

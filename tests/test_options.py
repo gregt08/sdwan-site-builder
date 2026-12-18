@@ -593,11 +593,25 @@ MIST = {
 }
 
 
+def test_mist_inventory_preserves_recovery_identity_fields():
+    from app.inventory import mist_sites
+
+    parsed = mist_sites([MIST])[0]
+    assert parsed == {key: value for key, value in MIST.items() if key != "org_id"} | {
+        "code": "SPR1"}
+    assert mist_sites([{"name": "Minimal", "code": "SPR1", "latlng": {}}]) == [
+        {"name": "Minimal", "code": "SPR1", "id": "", "latlng": {}}]
+    with pytest.raises(ValueError):
+        mist_sites([{**MIST, "latlng": {"lat": 38.5, "lng": -97.9, "code": "OTHER"}}])
+    with pytest.raises(ValueError):
+        mist_sites([{**MIST, "code": "OTHER"}])
+
+
 def inventory_service(monkeypatch, **changes):
     responses = {
         "unifi": {"data": [NETWORK], "meta": {"rc": "ok", "count": 1}},
         "mist": {"sites": [MIST], "total": 1},
-        "appliance": {"appliances": [{"nePk": "19.NE", "hostName": "edge"}]},
+        "appliance": {"appliances": [{"nePk": "19.NE", "hostName": "edge", "site": "FXTR99"}]},
         "deployment": DEPLOYMENT,
         **changes,
     }
@@ -644,7 +658,9 @@ def test_live_inventory_shapes(client, monkeypatch):
     body = {"modeIfs": [INTERFACE, wan], "mgmtIfData": {
         "mgmt0": {"dhcp": True, "ip": "", "mask": "", "nexthop": ""}}}
     result = fetch_lans({"/appliance": tree, "/deployment?nePk=19.NE": body}.__getitem__)
-    assert result == {"complete": True, "claims": [{
+    assert result == {"complete": True, "identity_complete": True, "codes": [{
+        "source": "orchestrator", "label": "Test-EC01", "site_code": "YOD1",
+        "registration": ["19.NE", "TEST001", "test-ec01"]}], "claims": [{
         "source": "orchestrator", "label": "Test-EC01", "cidr": "192.168.78.0/24",
         "site_code": "YOD1", "registration": ["19.NE", "TEST001", "test-ec01"]}]}
 
@@ -691,7 +707,7 @@ def test_supported_inventory_independent_of_dropdowns(client, monkeypatch):
         assert verdict["next_free"] == picker["next_free"]
         payload = {"sites": [site(lan_cidr=f"192.168.{octet}.0/24")]}
         assert "lan_cidr" in client.post("/api/validate", json=payload).json()["errors"]["0"]
-    assert client.post("/api/sites", json={"sites": [site(code="SPR1")]}).status_code == 400
+    assert client.post("/api/sites", json={"sites": [site(code="YOD1")]}).status_code == 400
     assert client.post("/api/sites", json={"sites": [site(lan_cidr="192.168.255.0/24")]}).status_code == 200
 
 
@@ -823,6 +839,180 @@ def test_fetch_lans_registration_tree():
         (host, "RVB1", cidr) for host in ("Riverbend-EC01", "Riverbend-EC02")
         for cidr in ("192.168.78.0/24", "192.168.79.0/24")
     ]
+
+
+@pytest.mark.parametrize("mode_ifs", [
+    [],
+    [{"ifName": "wan0", "applianceIPs": [
+        {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}],
+    None,
+])
+def test_fetch_lans_records_code_without_lan_claim(client, monkeypatch, tmp_path, mode_ifs):
+    from app.options import fetch_lans
+
+    responses = {
+        "/appliance": [{"nePk": "1.NE", "hostName": "Edge", "serial": "123",
+                        "site": "spr1"}],
+        "/deployment?nePk=1.NE": {"modeIfs": mode_ifs},
+    }
+    def read(path):
+        if path != "/appliance" and mode_ifs is None:
+            raise RuntimeError("deployment unavailable")
+        return responses[path]
+
+    result = fetch_lans(read)
+    assert result == {
+        "claims": [], "complete": False, "identity_complete": True,
+        "codes": [{"source": "orchestrator", "site_code": "SPR1", "label": "Edge",
+                   "registration": ["1.NE", "123", "edge"]}],
+    }
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["options"]["mist_codes"] == []
+    assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
+    assert evidence["code_claims"] == [
+        {"source": "orchestrator", "site_code": "SPR1", "label": "Edge",
+         "registration": ["1.NE", "123", "edge"]}]
+    assert evidence["code_inventory_complete"]
+    assert not evidence["lan_complete"]
+    assert not any(entry.get("source") == "orchestrator" for entry in evidence["occupied"])
+    for code in ("SPR1", "NEW1"):
+        payload = {"sites": [site(code=code)]}
+        for endpoint in ("/api/validate", "/api/sites"):
+            response = client.post(endpoint, json=payload)
+            body = response.json()
+            assert not body["valid"]
+            errors = body["errors"]["0"]
+            assert "UNKNOWN" in " ".join(errors["lan_cidr"])
+            code_errors = errors.get("code", [])
+            assert not any("Orchestrator inventory is incomplete" in message
+                           for message in code_errors)
+            if code == "SPR1":
+                assert any("already exists on an Orchestrator appliance" in message
+                           for message in code_errors)
+            else:
+                assert not code_errors
+            if endpoint == "/api/sites":
+                assert response.status_code == 400
+    assert not list((tmp_path / "sites").glob("*.json"))
+
+
+@pytest.mark.parametrize("identity", [
+    {"site": "bad-code"}, {"site": None}, {"site": 123},
+    {"site": "SPR1", "applianceInfo": {"site": "OTH1"}},
+    {"site": "", "applianceInfo": {"site": "SPR1"}},
+])
+def test_unreadable_appliance_identity_makes_code_inventory_incomplete(
+        client, monkeypatch, tmp_path, identity):
+    def read(path):
+        return [{"nePk": "1.NE", **identity}] if path == "/appliance" else DEPLOYMENT
+
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+    payload = {"sites": [site(code="SPR1")]}
+    for response in (client.post("/api/validate", json=payload),
+                     client.post("/api/sites", json=payload)):
+        body = response.json()
+        assert not body["valid"]
+        assert any("Orchestrator inventory is incomplete" in message
+                   for message in body["errors"]["0"]["code"])
+        if identity != {"site": "bad-code"}:
+            assert set(body["errors"]["0"]) == {"code", "lan_cidr"}
+            assert "UNKNOWN" in " ".join(body["errors"]["0"]["lan_cidr"])
+        else:
+            assert set(body["errors"]["0"]) == {"code"}
+    assert response.status_code == 400
+    assert not list((tmp_path / "sites").glob("*.json"))
+
+
+@pytest.mark.parametrize("identity", [
+    {}, {"site": ""}, {"site": "  "}, {"applianceInfo": {"site": "  "}},
+])
+def test_unassigned_appliance_preserves_code_completeness_and_lan_claims(
+        client, monkeypatch, tmp_path, identity):
+    from app.options import fetch_lans
+
+    def read(path):
+        return [{"nePk": "1.NE", **identity}] if path == "/appliance" else DEPLOYMENT
+
+    result = fetch_lans(read)
+    assert result["identity_complete"] and result["claims"] and not result["codes"]
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"] and evidence["lan_complete"]
+    assert evidence["code_claims"] == evidence["options"]["orchestrator_codes"] == []
+    assert any(entry["source"] == "orchestrator" for entry in evidence["occupied"])
+    payload = {"sites": [site(code="SPR1")]}
+    for endpoint in ("/api/validate", "/api/sites"):
+        response = client.post(endpoint, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()["valid"]
+    assert lan(client, 78)["verdict"] == "OCCUPIED"
+
+
+def test_code_ownership_requires_matching_pinned_registration(client, monkeypatch, tmp_path):
+    from app import instances
+
+    assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                               [["19.NE", "123", "old-host"]])
+    tree = [
+        {"nePk": "19.NE", "hostName": "Renamed", "serial": "123", "site": "RVB1"},
+        {"nePk": "20.NE", "hostName": "Foreign", "serial": "456", "site": "RVB1"},
+        {"nePk": "21.NE", "hostName": "Unknown", "serial": "000", "site": "RVB1"},
+    ]
+
+    def read(path):
+        return tree if path == "/appliance" else {"modeIfs": []}
+
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert [entry.get("owner_code") for entry in evidence["code_claims"]] == [
+        "RVB1", None, None]
+    assert not any(e.get("source") == "orchestrator" for e in evidence["occupied"])
+    assert not evidence["lan_complete"]
+
+
+def test_code_inventory_snapshot_requires_live_complete_sources(tmp_path):
+    from app.options import OptionsService
+
+    clock = FakeClock()
+    tree = [{"nePk": "19.NE", "applianceInfo": {"site": "sun1"}}]
+    fail = False
+
+    def mist():
+        if fail:
+            raise RuntimeError("offline")
+        return [{"id": "m1", "name": "Existing", "code": "SPR1"}]
+
+    def read(path):
+        return tree if path == "/appliance" else DEPLOYMENT
+
+    service = OptionsService(fetchers={"mist": mist, "lans": lambda: read},
+                             ttl=1, clock=clock)
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"]
+    assert evidence["options"]["mist_codes"] == ["SPR1"]
+    assert evidence["options"]["mist_sites"][0]["id"] == "m1"
+    assert evidence["options"]["orchestrator_codes"] == ["SUN1"]
+    assert evidence["code_claims"] == [{"source": "orchestrator", "label": "19.NE",
+                                       "site_code": "SUN1"}]
+    assert all("owner_code" not in entry for entry in evidence["occupied"]
+               if entry.get("source") == "orchestrator")
+
+    fail = True
+    clock.advance(2)
+    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+
+    def incomplete_read(path):
+        return tree if path == "/appliance" else {"modeIfs": []}
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                     "lans": lambda: incomplete_read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"]
+    assert not evidence["lan_complete"]
 
 
 @pytest.mark.parametrize("override", [

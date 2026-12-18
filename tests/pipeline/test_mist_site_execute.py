@@ -46,7 +46,7 @@ import pytest
 from pipeline import build_site
 from pipeline import http as http_module
 from pipeline.ctx import Appliance, BuildContext
-from pipeline.http import CallLedger, ExecuteHttp, Provider
+from pipeline.http import CallLedger, ExecuteHttp, Provider, TransportError
 from pipeline.stages import StageIO
 from pipeline.stages import mist_site, orch_deploy, orch_extras
 
@@ -387,6 +387,499 @@ def assert_no_jwt_leak(*texts: str) -> None:
 
 
 # ------------------------------------------------- review regression (gate)
+@pytest.mark.parametrize(("saved_name", "live_name"), [
+    ("Spring-Taylor-New", "Spring-Taylor"),
+    ("Spring-Taylor", "Externally-Renamed"),
+])
+@pytest.mark.parametrize("code_source", ["code", "notes"])
+def test_admitted_site_id_converges_name_drift(
+        tmp_path: Path, saved_name: str, live_name: str,
+        code_source: str) -> None:
+    manifest = spring_manifest()
+    manifest["site"]["name"] = saved_name
+    ctx = BuildContext.from_manifest(manifest, admitted_mist_site_id="site-1")
+    ctx.mist_org_id = MIST_ORG
+    stale = site_row(ctx, id="site-1", name=live_name)
+    if code_source == "code":
+        stale.update(code=" spr1 ", notes="")
+    else:
+        stale["notes"] = "sItE cOdE: spr1\nLab LAN: 192.168.248.0/24"
+    fresh = site_row(ctx, id="site-1")
+    decoy = site_row(ctx, id="different-site", notes="")
+    outcomes = list(rerun_outcomes(ctx))
+    approved = approved_rows()
+    for row, appliance in zip(approved, ctx.appliances):
+        row["applianceInfo"]["hostname"] = f"{saved_name}-{appliance.upper()}"
+    outcomes[0] = outcomes[1] = ok(approved)
+    outcomes[4] = ok([decoy, stale])
+    inventory = [{**row, "site_id": "site-1"} for row in INVENTORY_ASSIGNED]
+    outcomes[5] = outcomes[10] = ok(inventory)
+    fake = FakeTransport().add(
+        *outcomes[:5], ok(True), ok([decoy, fresh]), *outcomes[5:])
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    writes = [call for call in fake.seen if call["method"] in ("POST", "PUT")]
+    assert [(call["method"], call["url"]) for call in writes] == [
+        ("PUT", MIST_BASE + "/sites/site-1")]
+    assert json.loads(writes[0]["body"]) == mist_site.build_site_create(ctx)["body"]
+    detail = mist_detail(tmp_path)["site"]
+    assert detail["site_id"] == "site-1"
+    assert detail["created"] is False
+    assert detail["updated"] is True
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity == {
+        "schema_version": 1, "code": "SPR1", "name": saved_name,
+        "site_id": "site-1",
+    }
+
+
+@pytest.mark.parametrize("identity", [
+    {"code": "SUN1", "notes": ""},
+    {"notes": ""},
+    {"notes": "Site code: SUN1"},
+    {"code": "SPR1", "notes": "Site code: SUN1"},
+])
+def test_admitted_site_id_requires_matching_observed_code(
+        tmp_path: Path, identity: dict[str, Any]) -> None:
+    ctx = make_ctx()
+    ctx.admitted_mist_site_id = "site-1"
+    admitted_row = site_row(ctx, id="site-1", name="Old-Name", **identity)
+    fake = FakeTransport().add(
+        *rerun_outcomes(ctx)[:4],
+        ok([site_row(ctx), admitted_row]),
+    )
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "admitted Mist site 'site-1'" in result.summary
+    assert "site code" in result.summary
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+def test_admitted_site_id_matching_body_is_zero_write(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    ctx.admitted_mist_site_id = SITE_ID
+    fake = FakeTransport().add(*rerun_outcomes(ctx))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert all(call["method"] == "GET" for call in fake.seen)
+    detail = mist_detail(tmp_path)["site"]
+    assert detail["site_id"] == SITE_ID
+    assert detail["created"] is False
+    assert not detail.get("updated", False)
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity["site_id"] == SITE_ID
+
+
+@pytest.mark.parametrize("reply", ["timeout", "missing_id"])
+def test_ambiguous_post_without_identity_cannot_be_admitted(
+        tmp_path, monkeypatch, reply):
+    from app import builds, instances, main
+    from app.options import OptionsService
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    sites = tmp_path / "sites"
+    sites.mkdir()
+    (sites / "SPR1.json").write_text(json.dumps(ctx.manifest))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    fake = FakeTransport().add(
+        *happy_outcomes(ctx)[:5],
+        TransportError("POST", SITES_URL, "timed out") if reply == "timeout" else ok({}),
+    )
+    first = mist_site.run(ctx, make_io(tmp_path / "failed", fake))
+    assert not first.ok
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in fake.seen) == 1
+    assert not (tmp_path / "failed/out/mist-site-identity.json").exists()
+    directory = tmp_path / "builds/SPR1-failed"
+    directory.mkdir(parents=True)
+    (directory.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "status": "failed",
+        "dry_run": False, "site_instance_id": instance["instance_id"],
+        "out_dir": str(directory),
+    }))
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: [YODER_ROW, site_row(ctx)],
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
+    }))
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_inventory_check("SPR1")
+    assert exc.value.status_code == 409
+    assert instances.read_instance(tmp_path, "SPR1") == instance
+
+
+@pytest.mark.parametrize("replacement", ["none", "same_name", "same_code"])
+def test_absent_admitted_site_id_fails_closed(
+        tmp_path: Path, replacement: str) -> None:
+    ctx = make_ctx()
+    ctx.admitted_mist_site_id = "missing-site"
+    rows = [YODER_ROW]
+    if replacement == "same_name":
+        rows.append(site_row(ctx, notes="Site code: SUN1"))
+    elif replacement == "same_code":
+        rows.append(site_row(ctx, name="New site"))
+    fake = FakeTransport().add(*rerun_outcomes(ctx)[:4], ok(rows))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "missing" in result.summary and "rerun admission" in result.summary
+    assert not fake.outcomes
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("code_source", ["code", "notes"])
+def test_admitted_site_id_with_duplicate_code_fails_closed(
+        tmp_path: Path, code_source: str) -> None:
+    ctx = make_ctx()
+    ctx.admitted_mist_site_id = SITE_ID
+    duplicate = {"id": "foreign", "name": "Other"}
+    duplicate[code_source] = "spr1" if code_source == "code" else "Site code: spr1"
+    fake = FakeTransport().add(*rerun_outcomes(ctx)[:4],
+                               ok([site_row(ctx), duplicate]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "unique" in result.summary and "rerun admission" in result.summary
+    assert not fake.outcomes
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize(("identity", "owned_ids"), [
+    ({"notes": ""}, (SITE_ID,)),
+    ({"code": "SUN1", "notes": ""}, (SITE_ID,)),
+    ({"code": "SPR1", "notes": "Site code: SUN1"}, (SITE_ID,)),
+    ({"code": "not a code", "notes": ""}, (SITE_ID,)),
+    ({}, ()),
+    ({}, ("foreign-site",)),
+    ({"id": ""}, (SITE_ID,)),
+    ({"id": None}, (SITE_ID,)),
+])
+def test_unadmitted_same_name_requires_code_and_owned_id(
+        tmp_path: Path, identity: dict[str, Any],
+        owned_ids: tuple[str, ...]) -> None:
+    ctx = make_ctx()
+    ctx.owned_mist_site_ids = owned_ids
+    fake = FakeTransport().add(
+        *rerun_outcomes(ctx)[:4], ok([YODER_ROW, site_row(ctx, **identity)]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "same-name Mist site" in result.summary
+    assert not fake.outcomes
+    assert fake.seen[-1]["url"] == SITES_URL
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("identity", [
+    {"code": "spr1", "notes": ""},
+    {"notes": "Site code: spr1"},
+    {"code": "SPR1", "notes": "Site code: SUN1"},
+    {"code": "not a code", "notes": ""},
+])
+def test_unadmitted_create_requires_unoccupied_code(
+        tmp_path: Path, identity: dict[str, Any]) -> None:
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        *rerun_outcomes(ctx)[:4],
+        ok([YODER_ROW, site_row(ctx, name="Other site", **identity)]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "rerun admission" in result.summary
+    assert not fake.outcomes
+    assert fake.seen[-1]["url"] == SITES_URL
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+def test_verified_site_identity_survives_later_failure_and_rerun(
+        tmp_path: Path) -> None:
+    """The durable identity survives a later gate failure and skips create
+    on a re-run, while the completed execute artifact remains absent."""
+    ctx = make_ctx()
+    failed = FakeTransport().add(
+        *happy_outcomes(ctx)[:7],  # through successful site readback
+        http_error(500, b"inventory unavailable"),
+    )
+    result = mist_site.run(ctx, make_io(tmp_path, failed))
+
+    identity_path = tmp_path / "out" / "mist-site-identity.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    assert result.ok is False
+    assert identity == {
+        "schema_version": 1, "code": "SPR1",
+        "name": ctx.name, "site_id": SITE_ID,
+    }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    assert any(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in failed.seen)
+
+    ctx.owned_mist_site_ids = (identity["site_id"],)
+    rerun = FakeTransport().add(*rerun_outcomes(ctx))
+    rerun_result = mist_site.run(ctx, make_io(tmp_path, rerun))
+    assert rerun_result.ok is True, rerun_result.summary
+    assert not any(call["method"] == "POST" and call["url"] == SITES_URL
+                   for call in rerun.seen)
+    assert (tmp_path / "out" / "mist-site-execute.json").is_file()
+
+
+@pytest.mark.parametrize("created", [{"id": f" {SITE_ID} "}, f" {SITE_ID} "])
+def test_provisional_site_identity_survives_readback_failure_and_retry(
+        tmp_path: Path, created: Any) -> None:
+    ctx = make_ctx()
+    failed = FakeTransport().add(
+        *happy_outcomes(ctx)[:5], ok(created),
+        TransportError("GET", SITES_URL, "readback unavailable"),
+    )
+
+    result = mist_site.run(ctx, make_io(tmp_path, failed))
+
+    assert result.ok is False
+    assert result.summary.startswith("TransportError:")
+    assert not failed.outcomes
+    assert len(failed.seen) == 7
+    identity_path = tmp_path / "out" / "mist-site-identity.json"
+    assert json.loads(identity_path.read_text()) == {
+        "schema_version": 1, "code": "SPR1", "name": ctx.name,
+        "site_id": SITE_ID, "provisional": True,
+    }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+    ctx.admitted_mist_site_id = SITE_ID
+    retry = FakeTransport().add(*rerun_outcomes(ctx))
+    retried = mist_site.run(ctx, make_io(tmp_path, retry))
+
+    assert retried.ok, retried.summary
+    assert not retry.outcomes
+    assert all(call["method"] == "GET" for call in retry.seen)
+    assert json.loads(identity_path.read_text()) == {
+        "schema_version": 1, "code": "SPR1", "name": ctx.name,
+        "site_id": SITE_ID,
+    }
+    assert mist_detail(tmp_path)["site"]["created"] is False
+
+
+@pytest.mark.parametrize("created", [
+    {}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123},
+    {"id": True}, {"id": []}, {"id": {}}, None, "", " ", 123, [], True,
+    TimeoutError("lost response"), TransportError("POST", SITES_URL, "timed out"),
+])
+@pytest.mark.parametrize("landed", [False, True])
+def test_ambiguous_create_safe_stops_without_readback_or_ownership(
+        tmp_path: Path, created: Any, landed: bool) -> None:
+    ctx = make_ctx()
+    ctx.site_instance_id = "instance-1"
+
+    class IntentCheckingTransport(FakeTransport):
+        def __call__(self, request: Any, timeout: float) -> Any:
+            if request.get_method() == "POST" and request.full_url == SITES_URL:
+                intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
+                assert intent["site_instance_id"] == ctx.site_instance_id
+                assert intent["body"] == mist_site.build_site_create(ctx)["body"]
+                assert intent["diagnostic_only"] is True
+            return super().__call__(request, timeout)
+
+    readback = ok([YODER_ROW, site_row(ctx)] if landed else [YODER_ROW])
+    fake = IntentCheckingTransport().add(
+        *happy_outcomes(ctx)[:5],
+        created if isinstance(created, Exception) else ok(created),
+        readback)
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "safe stop" in result.summary
+    assert "Inspect Mist inventory for the intended site" in result.summary
+    assert ctx.name in result.summary and ctx.code in result.summary
+    assert "manually remove or reconcile it before rerunning admission" in result.summary
+    assert "No automatic retry adoption" in result.summary
+    assert fake.outcomes == [readback]
+    assert len(fake.seen) == 6
+    assert fake.seen[-1]["method"] == "POST"
+    assert [(call["method"], call["url"]) for call in fake.seen
+            if call["method"] != "GET"] == [("POST", SITES_URL)]
+    intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
+    assert intent == {"schema_version": 1, "code": ctx.code, "name": ctx.name,
+                      "site_instance_id": "instance-1",
+                      "body": mist_site.build_site_create(ctx)["body"],
+                      "diagnostic_only": True}
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
+@pytest.mark.parametrize("response", [TimeoutError("POST response lost"), {}])
+def test_ambiguous_create_cannot_recover_through_admission(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: Any) -> None:
+    from app import builds, instances, main
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MIST_ORG_ID", MIST_ORG)
+    manifest_path = tmp_path / "sites/SPR1.json"
+    manifest_path.parent.mkdir()
+    manifest_path.write_text(json.dumps(spring_manifest()))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    ctx = make_ctx()
+    failed_dir = tmp_path / "builds/SPR1-failed"
+    failed = FakeTransport().add(*happy_outcomes(ctx)[:5],
+                                 response if isinstance(response, Exception) else ok(response),
+                                 ok([YODER_ROW, site_row(ctx)]))
+
+    def http_from_env(cls, ledger):
+        return make_io(tmp_path / "http-fixture", failed).http
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(http_from_env))
+    code, report = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
+                                        dry_run=False, seed_path="none", echo=False)
+    assert code == 1
+    assert "safe stop" in report["stages"][0]["summary"]
+    assert "manually remove or reconcile" in report["stages"][0]["summary"]
+    assert len(failed.seen) == 6
+    assert failed.seen[-1]["method"] == "POST"
+    intent = json.loads((failed_dir / "mist-site-create-intent.json").read_text())
+    assert intent["site_instance_id"] == instance["instance_id"]
+    assert intent["diagnostic_only"] is True
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    (failed_dir.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "dry_run": False,
+        "site_instance_id": instance["instance_id"], "out_dir": str(failed_dir),
+    }))
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": ["SPR1"], "mist_sites": [site_row(ctx, code="SPR1")],
+                    "orchestrator_codes": []},
+    })
+    before = instances.read_instance(tmp_path, "SPR1")
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_admission("SPR1")
+    assert exc.value.status_code == 409
+    assert "occupied in Mist" in exc.value.detail
+    assert "manually remove or reconcile" in exc.value.detail
+    with pytest.raises(ValueError, match="revalidation failed"):
+        main._execute_code_revalidation("SPR1", None, [])
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    assert instances.read_instance(tmp_path, "SPR1") == before
+
+
+def test_non_landed_create_intent_allows_admission_and_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, main
+    from app.options import OptionsService
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MIST_ORG_ID", MIST_ORG)
+    manifest_path = tmp_path / "sites/SPR1.json"
+    manifest_path.parent.mkdir()
+    manifest_path.write_text(json.dumps(spring_manifest()))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    ctx = make_ctx()
+    live_sites = [dict(YODER_ROW)]
+
+    class SuccessfulCreateTransport(FakeTransport):
+        def __call__(self, request: Any, timeout: float) -> Any:
+            response = super().__call__(request, timeout)
+            if request.get_method() == "POST" and request.full_url == SITES_URL:
+                live_sites.append(site_row(ctx))
+            return response
+
+    failed = FakeTransport().add(*happy_outcomes(ctx)[:5],
+                                 TimeoutError("POST failed before reaching Mist"),
+                                 ok(live_sites))
+    retry = SuccessfulCreateTransport().add(*happy_outcomes(ctx))
+    transports = iter([failed, retry])
+
+    def http_from_env(cls, ledger):
+        return make_io(tmp_path / "http-fixture", next(transports)).http
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(http_from_env))
+    failed_dir = tmp_path / "builds/SPR1-failed"
+    code, _ = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
+                                   dry_run=False, seed_path="none", echo=False)
+    assert code == 1
+    assert (failed_dir / "mist-site-create-intent.json").is_file()
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    (failed_dir.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "dry_run": False,
+        "site_instance_id": instance["instance_id"], "out_dir": str(failed_dir),
+    }))
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: live_sites,
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+    }))
+    admitted, claims = main._execute_code_admission("SPR1")
+    assert admitted is None and claims == []
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    code, report = build_site.run_build(
+        manifest_path, tmp_path / "builds/SPR1-retry", stages="mist_site",
+        dry_run=False, seed_path="none", echo=False, admitted_mist_site_id=admitted,
+        before_dispatch=lambda: main._execute_code_revalidation("SPR1", admitted, claims))
+    assert code == 0, report
+    assert len([row for row in live_sites if row["name"] == ctx.name]) == 1
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in retry.seen) == 1
+    assert not retry.outcomes
+    assert not (failed_dir / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("readback_overrides", [
+    [],
+    [{"id": "other-site"}],
+    [{"name": "Other name"}],
+    [{}, {"id": "other-site"}],
+    [{}, {"id": "other-site", "notes": ""}],
+    [{}, {"id": "other-site", "name": "Other name"}],
+    [{"notes": ""}],
+    [{"notes": ""}, {"id": "other-site", "name": "Other name"}],
+    [{"code": "SPR1", "notes": "Site code: SUN1"}],
+])
+def test_create_readback_requires_exact_unique_id_name_and_code(
+        tmp_path: Path, readback_overrides: list[dict[str, Any]]) -> None:
+    ctx = make_ctx()
+    rows = [YODER_ROW, *(site_row(ctx, **entry) for entry in readback_overrides)]
+    fake = FakeTransport().add(*happy_outcomes(ctx)[:6], ok(rows))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert not fake.outcomes
+    assert len(fake.seen) == 7
+    assert [(call["method"], call["url"]) for call in fake.seen
+            if call["method"] != "GET"] == [("POST", SITES_URL)]
+    assert json.loads(
+        (tmp_path / "out" / "mist-site-identity.json").read_text()) == {
+            "schema_version": 1, "code": "SPR1", "name": ctx.name,
+            "site_id": SITE_ID, "provisional": True,
+        }
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+
+
 def test_execute_apply_failure_echoing_code_is_redacted(
         tmp_path: Path) -> None:
     """Review regression (PR #44 gate): a FAILED apply whose 4xx body
@@ -673,6 +1166,7 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     (no PUT), broadcastCli re-dispatched ([U] managed CLI), and the
     registration pair applied with FRESH codes — never run-1's."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     fake = FakeTransport().add(*rerun_outcomes(ctx))
     io = make_io(tmp_path, fake)
     result = mist_site.run(ctx, io)
@@ -706,12 +1200,15 @@ def test_execute_idempotent_re_run(tmp_path: Path) -> None:
     assert detail["site"]["created"] is False
     assert detail["site"]["site_id"] == SITE_ID
     assert detail["site"]["skip_reason"] == \
-        "same-name site exists (guarded create)"
+        "owned-name site exists (guarded create)"
     assert all(entry["applied"] is False
                and "no registration POST" in entry["skip_reason"]
                for entry in detail["registration"])
     assert detail["inventory"]["put"] is False
     assert detail["ecv_enable"]["dispatched"] is False
+    assert all(call["method"] == "GET" for call in seen)
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity["site_id"] == SITE_ID
     assert detail["inventory"]["skip_reason"] == \
         "all MACs already assigned to this site (no PUT)"
     assert "exists (create skipped)" in result.summary
@@ -748,6 +1245,9 @@ def test_execute_readback_mismatch_fails_naming_field(tmp_path: Path) -> None:
     assert len(fake.seen) == 7
     assert fake.outcomes == [ok(True)]
     assert not (tmp_path / "out" / "mist-site-execute.json").exists()
+    identity = json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())
+    assert identity["site_id"] == SITE_ID
+    assert identity["provisional"] is True
 
 
 def test_execute_existing_site_drift_is_converged_by_put(
@@ -756,6 +1256,7 @@ def test_execute_existing_site_drift_is_converged_by_put(
     CONVERGED with a PUT (address split changed the manifest after the
     first create) — the readback gate then verifies the UPDATE."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     stale = site_row(ctx, address="500 Old Address Ln")
     fresh = site_row(ctx)  # the manifest-shape row after the PUT
     fake = FakeTransport().add(
@@ -765,7 +1266,7 @@ def test_execute_existing_site_drift_is_converged_by_put(
         ok(SOFTWARE_VERSIONS),          # ECOS gate ec02 (new)
         ok([YODER_ROW, stale]),
         ok(True),             # PUT /sites/{id} — the converge
-        ok([YODER_ROW, fresh]),  # re-GET after the PUT
+        ok([YODER_ROW, site_row(ctx, id="decoy", notes=""), fresh]),
         ok(INVENTORY_PRE_REG),  # adopted-gate read (new)
         ok({"isMistSupported": True, "stages": []}),  # ec01 not enabled
         ok({"isMistSupported": True, "stages": []}),  # ec02 not enabled
@@ -798,6 +1299,7 @@ def test_execute_existing_site_mismatch_fails_naming_field(
     converge PUT too — a site still drifted after the update fails,
     naming the field."""
     ctx = make_ctx()
+    ctx.owned_mist_site_ids = (SITE_ID,)
     stale = site_row(ctx, address="500 Old Address Ln")
     fake = FakeTransport().add(
         ok(approved_rows()),
@@ -1023,6 +1525,8 @@ def test_execute_missing_manifest_macs_refuses_without_device_id(
     fake = FakeTransport().add(
         ok(approved_rows()),
         ok(approved_rows()),          # GET /appliance tree join
+        ok(SOFTWARE_VERSIONS),
+        ok(SOFTWARE_VERSIONS),
         ok(SITES_CURRENT),
         ok({"id": SITE_ID, "name": ctx.name}),
         ok([YODER_ROW, site_row(ctx)]),
@@ -1398,8 +1902,6 @@ def _verify_read_only_outcomes(ctx: BuildContext) -> list[Any]:
     """Chunk-11 verify: the post-build read-only world (every check
     passes; the mist_stage outcomes above are the state verify re-reads
     — site assigned MACs, staged license rows, merged ids/overlays)."""
-    payloads = {app: orch_deploy.build_deployment(ctx, app)
-                for app in ctx.appliances}
     return [
         ok(approved_rows()),                                # approved
         ok(approved_rows()),   # GET /appliance tree join (verify join)
@@ -1494,7 +1996,7 @@ def test_execute_full_build_happy_path_report_has_no_jwt(
     assert "inventory: assigned 2 mac(s)" in mist["summary"]
     verify_stage = by_name["verify"]
     assert verify_stage["ok"] is True
-    assert "15 check(s): 14 pass, 0 fail, 1 skipped" \
+    assert "16 check(s): 14 pass, 0 fail, 2 skipped" \
         in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     assert report["stages_skipped"] == []

@@ -47,15 +47,5 @@ docker compose up -d --build   # binds 8100:8100, volume ./data:/data
 
 Traefik route: `sitebuilder.lab.taylordit.com` → `http://192.168.254.64:8100` (file provider, `dynamic.yml` on traefik CT).
 
-## Reference sites (seed data)
-
-Known LAN subnets and taken site codes are seeded in `data/seed.json` — extend as sites are built.
-
-| Site  | Code | LAN              |
-|-------|------|------------------|
-| Pittsgrove-Taylor | PITT1 | 192.168.3.0/24   |
-| Yoder-Taylor     | YOD1  | 192.168.253.0/24 |
-| Sunnyvale-Taylor  | SUN1  | 192.168.249.0/24 |
-| Spring-Taylor     | SPR1  | 192.168.248.0/24 |
 
 Reserved: `192.168.92.0/24` (lab WAN), `192.168.254.0/24` (lab mgmt), `169.254.0.0/16` (HA links).

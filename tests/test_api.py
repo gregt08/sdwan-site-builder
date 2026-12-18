@@ -6,6 +6,7 @@ seed loader is exercised as well as the hardcoded fallback).
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -96,7 +97,7 @@ def test_seed_endpoint(client: TestClient):
     cidrs = {s["cidr"] for s in seed["subnets"]}
     assert "192.168.248.0/24" in cidrs and "169.254.0.0/16" in cidrs
     assert len(seed["subnets"]) == 7
-    assert set(seed["taken_codes"]) == {"SPR1", "SUN1", "YOD1", "PITT1"}
+    assert set(seed["taken_codes"]) == {"YOD1", "PITT1"}
 
 
 def test_index_serves_single_page_app(client: TestClient):
@@ -288,7 +289,7 @@ def test_duplicate_code_within_submission(client: TestClient):
 
 def test_code_format_and_reserved_codes(client: TestClient):
     for bad_code, expect in [
-        ("SPR1", "already taken"),
+        ("YOD1", "already taken"),
         ("ab", "3-6 characters"),
         ("TOOLONG9", "3-6 characters"),
         ("SP 1", "3-6 characters"),
@@ -299,6 +300,206 @@ def test_code_format_and_reserved_codes(client: TestClient):
         ).json()
         assert validated["valid"] is False, bad_code
         assert any(expect in m for m in validated["errors"]["0"]["code"]), bad_code
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 42), ("SUN1", 43)])
+def test_stale_code_reuse_requires_complete_mist_inventory(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    """SPR1/SUN1 are stale code reservations: live inventory must verify reuse."""
+    from app import main
+    from app.validate import RESERVED_SUBNETS, SEED_SUBNETS, SEED_TAKEN_CODES, load_seed
+
+    evidence_events: list[tuple[str, bool]] = []
+
+    def complete_snapshot(_data_dir, *, validation=False):
+        evidence_events.append(("snapshot", True))
+        return {
+            "options": {"mist_codes": [], "orchestrator_codes": []},
+            "code_claims": [],
+            "code_inventory_complete": True,
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": True,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", complete_snapshot)
+    build_manifest = main.build_manifest
+
+    def build_after_inventory(candidate):
+        assert evidence_events[-1] == ("snapshot", True)
+        return build_manifest(candidate)
+
+    monkeypatch.setattr(main, "build_manifest", build_after_inventory)
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is True, validated["errors"]
+    assert save(client, candidate).status_code == 200
+    assert evidence_events == [("snapshot", True), ("snapshot", True)]
+    assert (tmp_path / "sites" / f"{code}.json").is_file()
+
+    seed = load_seed(tmp_path)
+    assert not ({"SPR1", "SUN1"} & set(SEED_TAKEN_CODES))
+    assert not ({"SPR1", "SUN1"} & set(seed["taken_codes"]))
+    assert not ({"SPR1", "SUN1"} & set(json.loads(
+        (PROJECT_ROOT / "data" / "seed.json").read_text(encoding="utf-8")
+    )["taken_codes"]))
+    assert [entry["cidr"] for entry in seed["subnets"]] == [
+        entry["cidr"] for entry in SEED_SUBNETS
+    ]
+    assert [entry["cidr"] for entry in RESERVED_SUBNETS] == [
+        "192.168.254.0/24", "192.168.2.0/24", "192.168.92.0/24",
+        "192.168.93.0/24", "169.254.0.0/16",
+    ]
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 44), ("SUN1", 45)])
+def test_stale_code_inventory_collision_blocks_validate_and_save(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    from app import main
+
+    def complete_snapshot(_data_dir, *, validation=False):
+        return {
+            "options": {"mist_codes": [code], "orchestrator_codes": []},
+            "code_claims": [],
+            "code_inventory_complete": True,
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": True,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", complete_snapshot)
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is False
+    assert any("already exists in Mist" in message
+               for message in validated["errors"]["0"]["code"])
+
+    saved = save(client, candidate)
+    assert saved.status_code == 400
+    assert any("already exists in Mist" in message
+               for message in saved.json()["errors"]["0"]["code"])
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 46), ("SUN1", 47)])
+def test_stale_code_without_complete_inventory_is_unverified(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    """Missing live evidence is not treated as either free or statically taken."""
+    from app import main
+
+    def incomplete_snapshot(_data_dir, *, validation=False):
+        return {
+            "options": {},
+            "code_claims": [],
+            "code_inventory_complete": False,
+            "occupied": [],
+            "lan_complete": True,
+            "identity_complete": False,
+            "verified": {},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", incomplete_snapshot)
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    expected = "Cannot verify site identity because Mist inventory is incomplete"
+
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is False
+    assert expected in validated["errors"]["0"]["code"]
+
+    saved = save(client, candidate)
+    assert saved.status_code == 400
+    assert expected in saved.json()["errors"]["0"]["code"]
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("claims", "codes", "allowed"), [
+    ([{"source": "orchestrator", "site_code": "spr1"}], ["SPR1"], False),
+    ([], ["spr1"], False),
+    (None, ["SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "SPR1"}], [], False),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "OTHER"}], ["SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "spr1", "owner_code": "SPR1"}], ["SPR1"], True),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2,
+     ["SPR1", "SPR1"], True),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"},
+      {"source": "orchestrator", "site_code": "SPR1"}], ["SPR1", "SPR1"], False),
+    ([{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}],
+     ["SPR1", "SPR1"], False),
+    ([{"source": "unifi", "site_code": "SPR1", "owner_code": "SPR1"}], ["SPR1"], False),
+])
+@pytest.mark.parametrize("editing", [False, True])
+def test_orchestrator_code_claims_gate_validate_and_save(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    claims, codes, allowed: bool, editing: bool,
+):
+    from app import main
+
+    candidate = site(code="SPR1")
+    path = tmp_path / "sites" / "SPR1.json"
+    if editing:
+        assert save(client, candidate).status_code == 200
+    before = path.read_bytes() if path.exists() else None
+    candidate["notes"] = "updated"
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": codes},
+        "code_claims": claims,
+        "occupied": [],
+        "lan_complete": True,
+        "identity_complete": True,
+        "code_inventory_complete": True,
+        "verified": {},
+    })
+    admitted = editing and allowed
+    validated = client.post("/api/validate" + ("?exclude=SPR1" if editing else ""),
+                            json={"sites": [candidate]})
+    saved = (client.put("/api/sites/SPR1", json={"sites": [candidate]})
+             if editing else save(client, candidate))
+    assert saved.status_code == (200 if admitted else 400), saved.text
+    for response in (validated, saved):
+        body = response.json()
+        assert body["valid"] is admitted, body
+        if not admitted:
+            assert any("already exists on an Orchestrator appliance" in message
+                       for message in body["errors"]["0"]["code"])
+            assert set(body["errors"]["0"]) == {"code"}
+    if admitted:
+        assert json.loads(path.read_text())["site"]["notes"] == "updated"
+    else:
+        assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize("completeness", [{}, {"code_inventory_complete": False},
+                                         {"code_inventory_complete": None},
+                                         {"code_inventory_complete": 1}])
+def test_orchestrator_code_inventory_must_be_explicitly_complete(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completeness,
+):
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": []},
+        "code_claims": [], "occupied": [], "lan_complete": True,
+        "identity_complete": True, "verified": {}, **completeness,
+    })
+    candidates = [site(code="SPR1"), site(code="SUN1", lan_cidr="192.168.41.0/24", vlan=41)]
+    for response in (client.post("/api/validate", json={"sites": candidates}),
+                     save(client, *candidates)):
+        body = response.json()
+        assert not body["valid"]
+        for index in ("0", "1"):
+            assert body["errors"][index]["code"] == [
+                "Cannot verify site code availability because Orchestrator inventory is incomplete"
+            ]
+    assert response.status_code == 400
+    assert not list((tmp_path / "sites").glob("*.json"))
 
 
 def test_code_already_saved_is_rejected(client: TestClient):
@@ -670,6 +871,136 @@ def test_delete_and_404(client: TestClient):
     # traversal / malformed codes never resolve to a path
     assert client.get("/api/sites/badcode/manifest").status_code == 404
     assert client.delete("/api/sites/badcode").status_code == 404
+
+
+@pytest.mark.parametrize("evidence", [
+    "execute", "artifact", "deployed_devices",
+    "mac_assignment_complete", "mac_assignment_pending",
+])
+def test_delete_owned_record_requires_completed_decommission(client, tmp_path, evidence):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    manifest = tmp_path / "sites/RVB1.json"
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    instance = instances.read_instance(tmp_path, "RVB1")
+    if evidence in ("execute", "artifact"):
+        directory = tmp_path / "builds/RVB1-20261218T000000Z"
+        directory.mkdir(parents=True)
+        if evidence == "artifact":
+            (directory / "mist-site-execute.json").write_text(json.dumps({
+                "site": {"site_id": "owned-site"}}))
+        (tmp_path / "builds/failed-build.json").write_text(json.dumps({
+            "build_id": "failed-build", "code": "RVB1",
+            "site_instance_id": instance["instance_id"], "dry_run": False,
+            "status": "failed", "out_dir": str(directory),
+        }))
+    elif evidence == "deployed_devices":
+        instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                                   [["19.NE", "serial", "Riverbend-EC01"]])
+    else:
+        instance[evidence] = False
+        instance_path.write_text(json.dumps(instance))
+    before = manifest.read_bytes(), instance_path.read_bytes()
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 409, response.text
+    assert "decommission" in response.json()["detail"]
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+
+    job = tmp_path / "decommissions/RVB1-done/teardown.json"
+    job.parent.mkdir(parents=True)
+    digest = hashlib.sha256(instance_path.read_bytes()).hexdigest()
+    job.write_text(json.dumps({"code": "OTHER", "status": "done",
+                               "final_verification": True,
+                               "instance_digest": digest}))
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True}))
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    for invalid_digest in (None, "", 123, "outdated-digest"):
+        job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                                   "final_verification": True,
+                                   "instance_digest": invalid_digest}))
+        assert client.delete("/api/sites/RVB1").status_code == 409
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+    for verification in ({}, {"final_verification": False},
+                         {"final_verification": "true"}, {"final_verification": 1},
+                         {"final_verification": None}):
+        job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                                   "instance_digest": digest, **verification}))
+        assert client.delete("/api/sites/RVB1").status_code == 409
+        assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True,
+                               "instance_digest": digest}))
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200, response.text
+    assert not manifest.exists() and not instance_path.exists()
+
+
+@pytest.mark.parametrize("evidence", [
+    "execute", "deployed_devices",
+])
+def test_delete_owned_recreated_site_requires_current_decommission_digest(
+        client, tmp_path, evidence):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    manifest = tmp_path / "sites/RVB1.json"
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    previous_instance = instances.read_instance(tmp_path, "RVB1")
+    previous_digest = hashlib.sha256(instance_path.read_bytes()).hexdigest()
+    job = tmp_path / "decommissions/RVB1-done/teardown.json"
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True,
+                               "instance_digest": previous_digest}))
+    assert client.delete("/api/sites/RVB1").status_code == 200
+    assert save(client, site()).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    assert instance["instance_id"] != previous_instance["instance_id"]
+    if evidence == "execute":
+        directory = tmp_path / "builds"
+        directory.mkdir(exist_ok=True)
+        (directory / "failed-build.json").write_text(json.dumps({
+            "build_id": "failed-build", "code": "RVB1",
+            "site_instance_id": instance["instance_id"], "dry_run": False,
+            "status": "failed",
+        }))
+    else:
+        instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                                   [["19.NE", "serial", "Riverbend-EC01"]])
+    before = manifest.read_bytes(), instance_path.read_bytes()
+    digest = hashlib.sha256(before[1]).hexdigest()
+    assert digest != previous_digest
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 409, response.text
+    assert "decommission" in response.json()["detail"]
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True,
+                               "instance_digest": digest}))
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200, response.text
+    assert not manifest.exists() and not instance_path.exists()
+
+
+@pytest.mark.parametrize("record_type", ["dry_run", "previous_instance"])
+def test_delete_ignores_builds_without_current_execute_ownership(client, tmp_path, record_type):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    directory = tmp_path / "builds"
+    directory.mkdir(exist_ok=True)
+    (directory / "old.json").write_text(json.dumps({
+        "build_id": "old", "code": "RVB1",
+        "site_instance_id": (instance["instance_id"] if record_type == "dry_run"
+                             else "previous-instance"),
+        "dry_run": record_type == "dry_run",
+    }))
+    assert client.delete("/api/sites/RVB1").status_code == 200
 
 
 # ------------------------------------------------- review-gate regressions
