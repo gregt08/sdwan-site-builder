@@ -281,8 +281,18 @@ class BuildContext:
     #: serial (tag already set); the write + reboot re-registers it under a NEW
     #: serial.  The old discovery row can never be approved — the orch answers
     #: ``Unable to Connect to the appliance null`` / 500 because that serial is
-    #: gone.  ``ecv_register`` reads this set and retires those stale rows.
+    #: gone.  ``ecv_register`` uses this set to select stale-row candidates;
+    #: it must establish ownership separately before retiring them.
     mac_assigned_tags: set[str] = field(default_factory=set)
+    mac_assignment_unverified_tags: dict[str, str] = field(default_factory=dict)
+    mac_assignment_pending: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    mac_assignment_intended: dict[str, dict[str, str]] = field(default_factory=dict)
+    mac_assignment_durable: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    #: Current-build pre-assignment row evidence captured by mac_assign and
+    #: consumed only by ecv_register stale cleanup, not general ownership proof.
+    mac_assigned_identities: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict)
 
     #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this
     #: run was loaded from (None for CLI/fixture runs).  A stage that
