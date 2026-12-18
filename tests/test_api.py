@@ -911,15 +911,25 @@ def test_delete_owned_record_requires_completed_decommission(client, tmp_path, e
     job.parent.mkdir(parents=True)
     digest = hashlib.sha256(instance_path.read_bytes()).hexdigest()
     job.write_text(json.dumps({"code": "OTHER", "status": "done",
+                               "final_verification": True,
                                "instance_digest": digest}))
     assert client.delete("/api/sites/RVB1").status_code == 409
-    job.write_text(json.dumps({"code": "RVB1", "status": "done"}))
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True}))
     assert client.delete("/api/sites/RVB1").status_code == 409
     for invalid_digest in (None, "", 123, "outdated-digest"):
         job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                                   "final_verification": True,
                                    "instance_digest": invalid_digest}))
         assert client.delete("/api/sites/RVB1").status_code == 409
     assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+    for verification in ({}, {"final_verification": False},
+                         {"final_verification": "true"}, {"final_verification": 1},
+                         {"final_verification": None}):
+        job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                                   "instance_digest": digest, **verification}))
+        assert client.delete("/api/sites/RVB1").status_code == 409
+        assert (manifest.read_bytes(), instance_path.read_bytes()) == before
     job.write_text(json.dumps({"code": "RVB1", "status": "done",
                                "final_verification": True,
                                "instance_digest": digest}))
@@ -943,6 +953,7 @@ def test_delete_owned_recreated_site_requires_current_decommission_digest(
     job = tmp_path / "decommissions/RVB1-done/teardown.json"
     job.parent.mkdir(parents=True)
     job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True,
                                "instance_digest": previous_digest}))
     assert client.delete("/api/sites/RVB1").status_code == 200
     assert save(client, site()).status_code == 200
@@ -968,6 +979,7 @@ def test_delete_owned_recreated_site_requires_current_decommission_digest(
     assert (manifest.read_bytes(), instance_path.read_bytes()) == before
 
     job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "final_verification": True,
                                "instance_digest": digest}))
     response = client.delete("/api/sites/RVB1")
     assert response.status_code == 200, response.text

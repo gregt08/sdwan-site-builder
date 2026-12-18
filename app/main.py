@@ -526,6 +526,7 @@ def api_delete_site(code: str) -> dict[str, Any]:
         if (builds.direct_delete_ownership_reasons(code)
                 and not any(
                     job.get("code") == code and job.get("status") == "done"
+                    and job.get("final_verification") is True
                     and isinstance(job.get("instance_digest"), str)
                     and job["instance_digest"]
                     and job["instance_digest"] == digest
