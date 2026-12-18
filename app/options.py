@@ -251,7 +251,7 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
             if registration:
                 entry["registration"] = registration
             codes.append(entry)
-        else:
+        elif site:
             identity_complete = False
         try:
             body = read(f"/deployment?nePk={pk}")
@@ -531,7 +531,8 @@ class OptionsService:
         return payload
 
     # ---------------------------------------------------- occupied union
-    def lan_evidence(self, data_dir: Path | str, states: dict | None = None) -> dict[str, Any]:
+    def lan_evidence(self, data_dir: Path | str, states: dict | None = None, *,
+                     include_code_registration: bool = False) -> dict[str, Any]:
         """Only fresh, successfully parsed sources can establish absence."""
         entries = [dict(e) for e in reserved_entries(Path(data_dir))]
         if states is None:
@@ -569,7 +570,7 @@ class OptionsService:
                 if isinstance(devices, list) and devices:
                     verified[code] = (instance_id, devices)
 
-            def owned_entry(claim):
+            def owned_entry(claim, *, include_registration=False):
                 entry = dict(claim)
                 registration = entry.pop("registration", None)
                 code = entry.get("site_code")
@@ -580,10 +581,13 @@ class OptionsService:
                     for device in verified[code][1]
                 ):
                     entry["owner_code"] = code
+                if include_registration and registration:
+                    entry["registration"] = list(registration)
                 return entry
 
             entries.extend(owned_entry(claim) for claim in claims)
-            code_claims = [owned_entry(claim) for claim in lans["data"].get("codes", [])]
+            code_claims = [owned_entry(claim, include_registration=include_code_registration)
+                           for claim in lans["data"].get("codes", [])]
         for row in saved:
             if row.get("cidr"):
                 entries.append({
@@ -609,7 +613,7 @@ class OptionsService:
             )
             for name in self._locks
         }
-        evidence = self.lan_evidence(data_dir, states)
+        evidence = self.lan_evidence(data_dir, states, include_code_registration=validation)
         evidence["identity_complete"] = states["mist"]["status"] == "live"
         if validation:
             evidence["code_inventory_complete"] = (

@@ -663,7 +663,7 @@ def _execute_env_check() -> None:
         ) from None
 
 
-def _execute_code_inventory_check(code: str) -> str | None:
+def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
         evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
@@ -678,7 +678,7 @@ def _execute_code_inventory_check(code: str) -> str | None:
             or not isinstance(options.get("mist_codes"), list)
             or not isinstance(options.get("orchestrator_codes"), list)
             or any(not isinstance(value, str) or not CODE_RE.fullmatch(value.strip().upper())
-                   for value in options["orchestrator_codes"])):
+                   for value in options["mist_codes"] + options["orchestrator_codes"])):
         raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
 
     def matches(value: Any) -> bool:
@@ -703,7 +703,43 @@ def _execute_code_inventory_check(code: str) -> str | None:
         if (len(claims) != code_count
                 or any(entry.get("owner_code") != code for entry in claims)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
-    return admitted_mist_site_id
+    normalized = []
+    for entry in claims:
+        claim: dict[str, Any] = {"site_code": code, "owner_code": code}
+        label = entry.get("label", "")
+        registration = entry.get("registration")
+        if (not isinstance(label, str)
+                or (registration is not None
+                    and (not isinstance(registration, list) or len(registration) != 3
+                         or any(not isinstance(value, str) or not value.strip()
+                                for value in registration)))):
+            raise HTTPException(status_code=409, detail="Cannot verify site identity: malformed Orchestrator claim")
+        claim["label"] = label.strip()
+        if registration is not None:
+            claim["registration"] = [value.strip() for value in registration]
+            claim["registration"][2] = claim["registration"][2].lower()
+        normalized.append(claim)
+    normalized.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
+    if len({json.dumps(claim, sort_keys=True) for claim in normalized}) != len(normalized):
+        raise HTTPException(status_code=409, detail=f"Site code {code} has duplicate Orchestrator claims")
+    return admitted_mist_site_id, normalized
+
+
+def _execute_code_inventory_check(code: str) -> str | None:
+    return _execute_code_admission(code)[0]
+
+
+def _execute_code_revalidation(
+        code: str, expected_mist_site_id: str | None,
+        expected_orchestrator_claims: list[dict[str, Any]]) -> None:
+    try:
+        admitted_id, claims = _execute_code_admission(code)
+    except HTTPException as exc:
+        raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
+    if admitted_id != expected_mist_site_id:
+        raise ValueError("Execution ownership revalidation failed: Mist ownership changed")
+    if claims != expected_orchestrator_claims:
+        raise ValueError("Execution ownership revalidation failed: Orchestrator ownership changed")
 
 
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
@@ -824,19 +860,22 @@ def api_start_build(payload: BuildRequest) -> Any:
     # saved manifest with zero pipeline imports or live calls).
     admitted_mist_site_id = None
     owned_mist_site_ids = None
+    expected_orchestrator_claims = None
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
         manifest_code = str((manifest.get("site") or {}).get("code") or "").strip().upper()
         if manifest_code != code:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
-        admitted_mist_site_id = _execute_code_inventory_check(manifest_code)
+        admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
         owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute, expected=expected,
                                   admitted_mist_site_id=admitted_mist_site_id,
-                                  owned_mist_site_ids=owned_mist_site_ids)
+                                  owned_mist_site_ids=owned_mist_site_ids,
+                                  expected_orchestrator_claims=expected_orchestrator_claims,
+                                  revalidate_ownership=_execute_code_revalidation if payload.execute else None)
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

@@ -181,6 +181,7 @@ def run_build(
     expected: storage.Snapshot | None = None,
     admitted_mist_site_id: str | None = None,
     owned_mist_site_ids: list[str] | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -202,6 +203,8 @@ def run_build(
     ``on_stage(result)`` fires after every executed stage — the app turns
     that into live per-stage status.  ``echo=False`` silences the
     per-stage CLI lines (the server gets the status endpoint instead).
+    ``before_dispatch()`` revalidates execute ownership after HTTP setup
+    and before any stage is loaded; failures propagate as pre-flight errors.
 
     Execute mode (``dry_run=False``, issue #33 chunk 2):
 
@@ -313,6 +316,8 @@ def run_build(
         with storage.guard(root, code):
             snapshot.validate()
             lease.enter_context(storage.guard(root, code, lifecycle=True))
+        if not dry_run and before_dispatch is not None:
+            before_dispatch()
         for name in _select_stages(stages, ctx.lane):
             if stopped:
                 # stop_on_failure: remaining stages are reported, never executed

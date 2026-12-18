@@ -724,11 +724,13 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
     assert response.status_code == 200, response.text
     assert wait_build(client, response.json()["build_id"])["status"] == "ok"
     assert loaded == ZTP_STAGES
-    assert calls == [(tmp_path, True, True)]
+    assert calls == [(tmp_path, True, True)] * 2
     assert launches[0]["admitted_mist_site_id"] is None
     assert launches[0]["owned_mist_site_ids"] == []
-    assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
-    assert "owned_mist_site_ids" not in builds._BUILDS[response.json()["build_id"]]
+    record = builds._BUILDS[response.json()["build_id"]]
+    assert record["admitted_mist_site_id"] is None
+    assert record["owned_mist_site_ids"] == []
+    assert record["expected_orchestrator_claims"] == []
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
@@ -922,7 +924,8 @@ def test_stale_code_live_launch_refuses_before_start(
 
 
 @pytest.mark.parametrize("identity", [
-    {"site": "SPR1"}, {}, {"site": ""}, {"site": "bad-code"}, {"site": None},
+    {"site": "SPR1"}, {"site": "bad-code"}, {"site": None}, {"site": 123},
+    {"site": "SPR1", "applianceInfo": {"site": "OTH1"}},
 ])
 def test_stale_code_appliance_identity_without_lan_blocks_before_start(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -947,7 +950,7 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
                                       "lans": lambda: read})
     monkeypatch.setattr(main, "OPTIONS", service)
     evidence = service.snapshot(tmp_path, validation=True)
-    if identity.get("site") == "SPR1":
+    if identity == {"site": "SPR1"}:
         assert evidence["code_inventory_complete"]
         assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
         assert evidence["code_claims"][0]["site_code"] == "SPR1"
@@ -966,6 +969,168 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
     assert not builds._BUILDS and not loaded
 
 
+@pytest.mark.parametrize("identity", [
+    {}, {"site": ""}, {"site": "  "}, {"applianceInfo": {"site": ""}},
+])
+def test_unassigned_appliance_allows_execute_admission(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        identity: dict[str, Any]) -> None:
+    from app import main
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE", **identity}]
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "192.168.41.2", "mask": 24}]}]}
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                      "lans": lambda: read})
+    monkeypatch.setattr(main, "OPTIONS", service)
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"]
+    assert evidence["code_claims"] == evidence["options"]["orchestrator_codes"] == []
+    assert any(entry["source"] == "orchestrator" for entry in evidence["occupied"])
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 200, response.text
+    final = wait_build(client, response.json()["build_id"])
+    assert final["status"] == "ok", final
+    assert loaded == ZTP_STAGES
+
+
+@pytest.mark.parametrize("change", [
+    "unchanged", "reordered", "foreign_added", "foreign_replaced", "removed",
+    "owned_added", "relabeled", "registration_changed", "duplicate", "invalid_row",
+    "malformed_code", "orch_offline", "mist_offline", "mist_foreign",
+    "mist_owned_changed", "mist_removed", "mist_duplicate", "mist_new_owned",
+    "mist_new_foreign",
+])
+def test_execute_worker_revalidates_bound_ownership_before_dispatch(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        change: str) -> None:
+    from app import instances, main
+    from app.options import OptionsService
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    instances.remember_devices(tmp_path, "SPR1", instance["instance_id"],
+                               [["1.NE", "123", "edge"], ["2.NE", "456", "edge-2"]])
+    monkeypatch.setattr(builds, "instance_mist_site_ids",
+                        lambda code: {"site-1", "site-2"})
+    tree = [{"nePk": "1.NE", "site": "SPR1", "hostName": "Edge", "serial": "123"}]
+    if change == "reordered":
+        tree.append({"nePk": "2.NE", "site": "SPR1",
+                     "hostName": "Edge-2", "serial": "456"})
+    mist_sites = ([{"name": "Other"}] if change.startswith("mist_new") else
+                  [{"id": "site-1", "name": "Riverbend", "code": "SPR1"}])
+    changed = False
+    reads = {"mist": 0, "lans": 0}
+
+    def read(path):
+        if path == "/appliance":
+            reads["lans"] += 1
+            if changed and change == "orch_offline":
+                raise RuntimeError("offline")
+            return tree
+        return {"modeIfs": []}
+
+    def mist():
+        reads["mist"] += 1
+        if changed and change == "mist_offline":
+            raise RuntimeError("offline")
+        return mist_sites
+
+    service = OptionsService(fetchers={"mist": mist, "lans": lambda: read},
+                             clock=lambda: 100.0)
+    monkeypatch.setattr(main, "OPTIONS", service)
+    loaded = install_stages(monkeypatch)
+    live_calls = []
+
+    def no_live_calls(*args, **kwargs):
+        live_calls.append((args, kwargs))
+        raise AssertionError("ownership test attempted a live call")
+
+    monkeypatch.setattr(ExecuteHttp, "call", no_live_calls)
+    run_build = build_site.run_build
+
+    def mutate_before_worker_dispatch(*args, **kwargs):
+        nonlocal changed
+        changed = True
+        if change == "foreign_added":
+            tree.append({"nePk": "3.NE", "site": "SPR1",
+                         "hostName": "Foreign", "serial": "789"})
+        elif change == "foreign_replaced":
+            tree[0]["serial"] = "789"
+        elif change == "removed":
+            tree[0]["site"] = ""
+        elif change == "owned_added":
+            tree.append({"nePk": "2.NE", "site": "SPR1",
+                         "hostName": "Edge-2", "serial": "456"})
+        elif change == "relabeled":
+            tree[0]["hostName"] = "Renamed"
+        elif change == "registration_changed":
+            tree[0]["nePk"] = "2.NE"
+            tree[0]["serial"] = "456"
+        elif change == "duplicate":
+            tree.append(dict(tree[0]))
+        elif change == "invalid_row":
+            tree.append(None)
+        elif change == "malformed_code":
+            tree[0]["site"] = "bad-code"
+        elif change in ("mist_foreign", "mist_new_foreign"):
+            mist_sites[:] = [{"id": "foreign", "name": "Foreign", "code": "SPR1"}]
+        elif change in ("mist_owned_changed", "mist_new_owned"):
+            mist_sites[:] = [{"id": "site-2", "name": "Riverbend", "code": "SPR1"}]
+        elif change == "mist_removed":
+            mist_sites[:] = [{"name": "Other"}]
+        elif change == "mist_duplicate":
+            mist_sites.append(dict(mist_sites[0]))
+        elif change == "reordered":
+            tree.reverse()
+        return run_build(*args, **kwargs)
+
+    monkeypatch.setattr(build_site, "run_build", mutate_before_worker_dispatch)
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 200, response.text
+    build_id = response.json()["build_id"]
+    final = wait_build(client, build_id)
+    assert reads == {"mist": 2, "lans": 2}
+    assert not live_calls
+    if change in ("unchanged", "reordered"):
+        assert final["status"] == "ok", final
+        assert loaded == ZTP_STAGES
+    else:
+        assert final["status"] == "failed", final
+        assert "ownership revalidation failed" in final["error"]
+        assert not loaded
+        assert all(stage["status"] == "skipped" for stage in final["stages"])
+    record = json.loads((tmp_path / "builds" / f"{build_id}.json").read_text())
+    assert record["admitted_mist_site_id"] == (None if change.startswith("mist_new") else "site-1")
+    assert record["owned_mist_site_ids"] == ["site-1", "site-2"]
+    expected_claims = [{
+        "site_code": "SPR1", "label": "Edge", "owner_code": "SPR1",
+        "registration": ["1.NE", "123", "edge"],
+    }]
+    if change == "reordered":
+        expected_claims.append({
+            "site_code": "SPR1", "label": "Edge-2", "owner_code": "SPR1",
+            "registration": ["2.NE", "456", "edge-2"],
+        })
+    expected_claims.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
+    assert record["expected_orchestrator_claims"] == expected_claims
+    assert set(response.json()) == set(final) == STATUS_KEYS
+    builds._BUILDS.clear()
+    assert set(client.get(f"/api/build/{build_id}").json()) == STATUS_KEYS
+
+
 @pytest.mark.parametrize(("codes", "claims", "allowed"), [
     (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], True),
     (["SPR1"], [], False),
@@ -973,7 +1138,7 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
     ([], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
     (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1"}], False),
     (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
-    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2, True),
+    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2, False),
     (["SPR1", "SPR1"], [
         {"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"},
         {"source": "orchestrator", "site_code": "SPR1"},
@@ -1251,7 +1416,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         assert response.status_code == 409, response.text
         assert "Mist" in response.json()["detail"]
         assert not builds._BUILDS and not loaded
-    assert calls == {"mist": 2, "lans": 2}
+    assert calls == {"mist": 3 if admitted else 2, "lans": 3 if admitted else 2}
 
 
 def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(

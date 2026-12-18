@@ -857,7 +857,8 @@ def test_fetch_lans_records_code_without_lan_claim(client, monkeypatch, tmp_path
     assert evidence["options"]["mist_codes"] == []
     assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
     assert evidence["code_claims"] == [
-        {"source": "orchestrator", "site_code": "SPR1", "label": "Edge"}]
+        {"source": "orchestrator", "site_code": "SPR1", "label": "Edge",
+         "registration": ["1.NE", "123", "edge"]}]
     assert evidence["code_inventory_complete"]
     assert not evidence["lan_complete"]
     assert not any(entry.get("source") == "orchestrator" for entry in evidence["occupied"])
@@ -882,8 +883,11 @@ def test_fetch_lans_records_code_without_lan_claim(client, monkeypatch, tmp_path
     assert not list((tmp_path / "sites").glob("*.json"))
 
 
-@pytest.mark.parametrize("identity", [{}, {"site": ""}, {"site": "  "},
-                                      {"site": "bad-code"}, {"site": None}])
+@pytest.mark.parametrize("identity", [
+    {"site": "bad-code"}, {"site": None}, {"site": 123},
+    {"site": "SPR1", "applianceInfo": {"site": "OTH1"}},
+    {"site": "", "applianceInfo": {"site": "SPR1"}},
+])
 def test_unreadable_appliance_identity_makes_code_inventory_incomplete(
         client, monkeypatch, tmp_path, identity):
     def read(path):
@@ -898,13 +902,38 @@ def test_unreadable_appliance_identity_makes_code_inventory_incomplete(
         assert not body["valid"]
         assert any("Orchestrator inventory is incomplete" in message
                    for message in body["errors"]["0"]["code"])
-        if identity.get("site", "") is None:
+        if identity != {"site": "bad-code"}:
             assert set(body["errors"]["0"]) == {"code", "lan_cidr"}
             assert "UNKNOWN" in " ".join(body["errors"]["0"]["lan_cidr"])
         else:
             assert set(body["errors"]["0"]) == {"code"}
     assert response.status_code == 400
     assert not list((tmp_path / "sites").glob("*.json"))
+
+
+@pytest.mark.parametrize("identity", [
+    {}, {"site": ""}, {"site": "  "}, {"applianceInfo": {"site": "  "}},
+])
+def test_unassigned_appliance_preserves_code_completeness_and_lan_claims(
+        client, monkeypatch, tmp_path, identity):
+    from app.options import fetch_lans
+
+    def read(path):
+        return [{"nePk": "1.NE", **identity}] if path == "/appliance" else DEPLOYMENT
+
+    result = fetch_lans(read)
+    assert result["identity_complete"] and result["claims"] and not result["codes"]
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"] and evidence["lan_complete"]
+    assert evidence["code_claims"] == evidence["options"]["orchestrator_codes"] == []
+    assert any(entry["source"] == "orchestrator" for entry in evidence["occupied"])
+    payload = {"sites": [site(code="SPR1")]}
+    for endpoint in ("/api/validate", "/api/sites"):
+        response = client.post(endpoint, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()["valid"]
+    assert lan(client, 78)["verdict"] == "OCCUPIED"
 
 
 def test_code_ownership_requires_matching_pinned_registration(client, monkeypatch, tmp_path):

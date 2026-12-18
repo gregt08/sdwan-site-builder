@@ -68,6 +68,8 @@ _lock = threading.Lock()
 #: build_id -> record (see :func:`start_build` for the shape).
 _BUILDS: dict[str, dict[str, Any]] = {}
 
+OwnershipCheck = Callable[[str, str | None, list[dict[str, Any]]], None]
+
 
 class BuildConflictError(RuntimeError):
     """A build for this site is already running (HTTP 409)."""
@@ -367,7 +369,9 @@ def instance_mist_site_ids(code: str) -> set[str]:
 def start_build(code: str, lane: str, *, execute: bool = False,
                 expected: storage.Snapshot | None = None,
                 admitted_mist_site_id: str | None = None,
-                owned_mist_site_ids: list[str] | None = None) -> dict[str, Any]:
+                owned_mist_site_ids: list[str] | None = None,
+                expected_orchestrator_claims: list[dict[str, Any]] | None = None,
+                revalidate_ownership: OwnershipCheck | None = None) -> dict[str, Any]:
     root = data_dir()
     # The worker takes the mutation lock first too, so cannot race the
     # release of this admission lease. It revalidates before dispatch.
@@ -376,13 +380,17 @@ def start_build(code: str, lane: str, *, execute: bool = False,
         expected.validate()
         return _register(code, lane, execute, expected,
                          admitted_mist_site_id=admitted_mist_site_id,
-                         owned_mist_site_ids=owned_mist_site_ids)
+                         owned_mist_site_ids=owned_mist_site_ids,
+                         expected_orchestrator_claims=expected_orchestrator_claims,
+                         revalidate_ownership=revalidate_ownership)
 
 
 def _register(code: str, lane: str, execute: bool,
               expected: storage.Snapshot, *,
               admitted_mist_site_id: str | None = None,
-              owned_mist_site_ids: list[str] | None = None) -> dict[str, Any]:
+              owned_mist_site_ids: list[str] | None = None,
+              expected_orchestrator_claims: list[dict[str, Any]] | None = None,
+              revalidate_ownership: OwnershipCheck | None = None) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
 
     ``execute=False`` (the default) is the dry run — artifacts only, no
@@ -424,10 +432,10 @@ def _register(code: str, lane: str, execute: bool,
         "out_dir": str(out_dir),
         "site_instance_id": _site_instance_id(code),
     }
-    if admitted_mist_site_id is not None:
+    if execute:
         record["admitted_mist_site_id"] = admitted_mist_site_id
-    if owned_mist_site_ids:
-        record["owned_mist_site_ids"] = list(owned_mist_site_ids)
+        record["owned_mist_site_ids"] = list(owned_mist_site_ids or [])
+        record["expected_orchestrator_claims"] = expected_orchestrator_claims
     with _lock:
         for existing in _BUILDS.values():
             if existing.get("status") == "running" and existing.get("code") == code:
@@ -439,7 +447,7 @@ def _register(code: str, lane: str, execute: bool,
         snapshot = public_view(record)
     threading.Thread(
         target=_run_build,
-        args=(build_id, expected),
+        args=(build_id, expected, revalidate_ownership),
         daemon=True,
         name=f"site-build-{code}-{build_id[:8]}",
     ).start()
@@ -447,7 +455,8 @@ def _register(code: str, lane: str, execute: bool,
 
 
 # --------------------------------------------------------------- running
-def _run_build(build_id: str, expected: storage.Snapshot) -> None:
+def _run_build(build_id: str, expected: storage.Snapshot,
+               revalidate_ownership: OwnershipCheck | None = None) -> None:
     """Thread target: run the pipeline in-process, recording every stage."""
     with _lock:
         record = _BUILDS.get(build_id)
@@ -461,6 +470,7 @@ def _run_build(build_id: str, expected: storage.Snapshot) -> None:
         dry_run = bool(record.get("dry_run", True))
         admitted_mist_site_id = record.get("admitted_mist_site_id")
         owned_mist_site_ids = record.get("owned_mist_site_ids")
+        expected_orchestrator_claims = record.get("expected_orchestrator_claims")
         if record["stages"]:
             record["stages"][0]["status"] = "running"
             _persist(record)
@@ -486,6 +496,12 @@ def _run_build(build_id: str, expected: storage.Snapshot) -> None:
     status = "ok"
     error: str | None = None
     artifacts: list[str] = []
+
+    def before_dispatch() -> None:
+        if revalidate_ownership is None or expected_orchestrator_claims is None:
+            raise ValueError("Execution ownership revalidation failed: admission binding unavailable")
+        revalidate_ownership(code, admitted_mist_site_id, expected_orchestrator_claims)
+
     try:
         seed = data_dir() / "seed.json"
         exit_code, report = build_site.run_build(
@@ -502,6 +518,7 @@ def _run_build(build_id: str, expected: storage.Snapshot) -> None:
             expected=expected,
             admitted_mist_site_id=admitted_mist_site_id,
             owned_mist_site_ids=owned_mist_site_ids,
+            before_dispatch=before_dispatch if not dry_run else None,
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:
