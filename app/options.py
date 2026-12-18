@@ -396,7 +396,7 @@ class OptionsService:
             elif source == "unifi":
                 result = {"networks": _networks(result)}
             elif source == "mist":
-                sites = inventory.mist_sites(result, include_create_readback=True)
+                sites = inventory.mist_sites(result)
                 result = {
                     "sites": sites,
                     "names": [s["name"] for s in sites if s["name"]],
@@ -472,12 +472,6 @@ class OptionsService:
         merged = dict(STATIC_SOURCE_OPTIONS.get(source, {}))
         if isinstance(state.get("data"), dict):
             merged.update(state["data"])
-        if source == "mist" and isinstance(merged.get("sites"), list):
-            merged["sites"] = [
-                {key: value for key, value in site.items()
-                 if key != "_create_readback"}
-                for site in merged["sites"]
-            ]
         return merged
 
     def live_lists(self, states: dict | None = None) -> dict[str, list[Any]]:

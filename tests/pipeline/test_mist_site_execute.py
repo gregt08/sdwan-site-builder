@@ -684,28 +684,12 @@ def test_provisional_site_identity_survives_readback_failure_and_retry(
 
 @pytest.mark.parametrize("created", [
     {}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123},
-    {"id": True}, None, "", " ", 123, [],
+    {"id": True}, {"id": []}, {"id": {}}, None, "", " ", 123, [], True,
+    TimeoutError("lost response"), TransportError("POST", SITES_URL, "timed out"),
 ])
-def test_create_without_string_id_fails_when_readback_is_missing(
-        tmp_path: Path, created: Any) -> None:
-    ctx = make_ctx()
-    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], ok(created), ok([]))
-
-    result = mist_site.run(ctx, make_io(tmp_path, fake))
-
-    assert result.ok is False
-    assert result.summary.startswith("ValueError:")
-    assert "bind ownership" in result.summary
-    assert not fake.outcomes
-    assert len(fake.seen) == 7
-    assert fake.seen[-1]["method"] == "GET"
-    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
-    assert (tmp_path / "out" / "mist-site-create-intent.json").exists()
-
-
-@pytest.mark.parametrize("response", [{}, {"id": 123}, TimeoutError("lost response")])
-def test_create_ambiguous_response_adopts_exact_readback(
-        tmp_path: Path, response: Any) -> None:
+@pytest.mark.parametrize("landed", [False, True])
+def test_ambiguous_create_safe_stops_without_readback_or_ownership(
+        tmp_path: Path, created: Any, landed: bool) -> None:
     ctx = make_ctx()
     ctx.site_instance_id = "instance-1"
 
@@ -715,48 +699,43 @@ def test_create_ambiguous_response_adopts_exact_readback(
                 intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
                 assert intent["site_instance_id"] == ctx.site_instance_id
                 assert intent["body"] == mist_site.build_site_create(ctx)["body"]
+                assert intent["diagnostic_only"] is True
             return super().__call__(request, timeout)
 
+    readback = ok([YODER_ROW, site_row(ctx)] if landed else [YODER_ROW])
     fake = IntentCheckingTransport().add(
         *happy_outcomes(ctx)[:5],
-        response if isinstance(response, Exception) else ok(response),
-        *happy_outcomes(ctx)[6:])
+        created if isinstance(created, Exception) else ok(created),
+        readback)
 
     result = mist_site.run(ctx, make_io(tmp_path, fake))
 
-    assert result.ok, result.summary
-    assert not fake.outcomes
-    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
-               for call in fake.seen) == 1
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "safe stop" in result.summary
+    assert "Inspect Mist inventory for the intended site" in result.summary
+    assert ctx.name in result.summary and ctx.code in result.summary
+    assert "manually remove or reconcile it before rerunning admission" in result.summary
+    assert "No automatic retry adoption" in result.summary
+    assert fake.outcomes == [readback]
+    assert len(fake.seen) == 6
+    assert fake.seen[-1]["method"] == "POST"
+    assert [(call["method"], call["url"]) for call in fake.seen
+            if call["method"] != "GET"] == [("POST", SITES_URL)]
     intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
     assert intent == {"schema_version": 1, "code": ctx.code, "name": ctx.name,
                       "site_instance_id": "instance-1",
-                      "body": mist_site.build_site_create(ctx)["body"]}
-    assert json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())["site_id"] == SITE_ID
-
-
-@pytest.mark.parametrize("rows", [
-    [], [{"address": "wrong"}], [{}, {"id": "duplicate"}],
-    [{"name": "other"}], [{"id": ""}],
-])
-def test_create_ambiguous_response_refuses_unmatched_readback(
-        tmp_path: Path, rows: list[dict[str, Any]]) -> None:
-    ctx = make_ctx()
-    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], TimeoutError("lost"),
-                               ok([site_row(ctx, **row) for row in rows]))
-
-    result = mist_site.run(ctx, make_io(tmp_path, fake))
-
-    assert not result.ok
-    assert (tmp_path / "out" / "mist-site-create-intent.json").is_file()
+                      "body": mist_site.build_site_create(ctx)["body"],
+                      "diagnostic_only": True}
     assert not (tmp_path / "out" / "mist-site-identity.json").exists()
-    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
-               for call in fake.seen) == 1
+    assert not (tmp_path / "out" / "mist-site-execute.json").exists()
 
 
-def test_lost_create_response_recovers_through_admission_and_retry(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app import instances, main
+@pytest.mark.parametrize("response", [TimeoutError("POST response lost"), {}])
+def test_ambiguous_create_cannot_recover_through_admission(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: Any) -> None:
+    from app import builds, instances, main
+    from fastapi import HTTPException
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("MIST_ORG_ID", MIST_ORG)
@@ -767,20 +746,23 @@ def test_lost_create_response_recovers_through_admission_and_retry(
     ctx = make_ctx()
     failed_dir = tmp_path / "builds/SPR1-failed"
     failed = FakeTransport().add(*happy_outcomes(ctx)[:5],
-                                 TimeoutError("POST response lost"),
-                                 TimeoutError("GET unavailable"))
-    retry = FakeTransport().add(*rerun_outcomes(ctx))
-    transports = iter([failed, retry])
+                                 response if isinstance(response, Exception) else ok(response),
+                                 ok([YODER_ROW, site_row(ctx)]))
 
     def http_from_env(cls, ledger):
-        return make_io(tmp_path / "http-fixture", next(transports)).http
+        return make_io(tmp_path / "http-fixture", failed).http
 
     monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(http_from_env))
-    code, _ = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
-                                   dry_run=False, seed_path="none", echo=False)
+    code, report = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
+                                        dry_run=False, seed_path="none", echo=False)
     assert code == 1
+    assert "safe stop" in report["stages"][0]["summary"]
+    assert "manually remove or reconcile" in report["stages"][0]["summary"]
+    assert len(failed.seen) == 6
+    assert failed.seen[-1]["method"] == "POST"
     intent = json.loads((failed_dir / "mist-site-create-intent.json").read_text())
     assert intent["site_instance_id"] == instance["instance_id"]
+    assert intent["diagnostic_only"] is True
     assert not (failed_dir / "mist-site-identity.json").exists()
     (failed_dir.parent / "failed.json").write_text(json.dumps({
         "build_id": "failed", "code": "SPR1", "dry_run": False,
@@ -791,16 +773,18 @@ def test_lost_create_response_recovers_through_admission_and_retry(
         "options": {"mist_codes": ["SPR1"], "mist_sites": [site_row(ctx, code="SPR1")],
                     "orchestrator_codes": []},
     })
-    admitted, claims = main._execute_code_admission("SPR1")
-    assert admitted == SITE_ID and claims == []
-    assert json.loads((failed_dir / "mist-site-identity.json").read_text())["provisional"]
-    code, report = build_site.run_build(
-        manifest_path, tmp_path / "builds/SPR1-retry", stages="mist_site",
-        dry_run=False, seed_path="none", echo=False, admitted_mist_site_id=admitted,
-        before_dispatch=lambda: main._execute_code_revalidation("SPR1", admitted, claims))
-    assert code == 0, report
-    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
-               for call in failed.seen + retry.seen) == 1
+    before = instances.read_instance(tmp_path, "SPR1")
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_admission("SPR1")
+    assert exc.value.status_code == 409
+    assert "occupied in Mist" in exc.value.detail
+    assert "manually remove or reconcile" in exc.value.detail
+    with pytest.raises(ValueError, match="revalidation failed"):
+        main._execute_code_revalidation("SPR1", None, [])
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    assert instances.read_instance(tmp_path, "SPR1") == before
 
 
 def test_non_landed_create_intent_allows_admission_and_retry(
@@ -850,6 +834,7 @@ def test_non_landed_create_intent_allows_admission_and_retry(
     }))
     admitted, claims = main._execute_code_admission("SPR1")
     assert admitted is None and claims == []
+    assert not (failed_dir / "mist-site-identity.json").exists()
     code, report = build_site.run_build(
         manifest_path, tmp_path / "builds/SPR1-retry", stages="mist_site",
         dry_run=False, seed_path="none", echo=False, admitted_mist_site_id=admitted,
@@ -859,6 +844,7 @@ def test_non_landed_create_intent_allows_admission_and_retry(
     assert sum(call["method"] == "POST" and call["url"] == SITES_URL
                for call in retry.seen) == 1
     assert not retry.outcomes
+    assert not (failed_dir / "mist-site-identity.json").exists()
 
 
 @pytest.mark.parametrize("readback_overrides", [

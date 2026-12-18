@@ -1495,14 +1495,10 @@ def test_mist_admission_requires_current_instance_artifact(
     assert instance_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("case", [
-    "valid", "missing", "address", "name_whitespace", "duplicate",
-    "foreign_instance", "foreign_intent", "malformed", "dry_run",
-    "unsafe_path", "orch_conflict", "no_live_row", "invalid_identity_no_row",
-    "same_name_no_code", "empty_sites", "missing_sites", "malformed_sites",
-])
-def test_mist_admission_recovers_only_exact_current_instance_intent(
-        client, tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("intent_state", ["current", "old", "malformed"])
+@pytest.mark.parametrize("live_site", ["matching", "absent", "same_name_no_code"])
+def test_mist_diagnostic_intent_never_authorizes_or_blocks_admission(
+        client, tmp_path, monkeypatch, intent_state, live_site):
     from app import instances, main
     from app.options import OptionsService
     from pipeline.ctx import BuildContext
@@ -1516,87 +1512,53 @@ def test_mist_admission_recovers_only_exact_current_instance_intent(
     body = build_site_create(ctx)["body"]
     intent = {"schema_version": 1, "code": "SPR1", "name": ctx.name,
               "site_instance_id": instance["instance_id"], "body": body}
-    row = {"id": "recovered-site", "code": "SPR1", **body}
-    if case == "address":
-        row["address"] += " changed"
-    if case == "name_whitespace":
-        row["name"] += " "
-    if case == "same_name_no_code":
-        row = {"id": "ambiguous-site", "name": f" {ctx.name.swapcase()} "}
-    rows = [row, dict(row, id="duplicate")] if case == "duplicate" else [row]
+    rows = [{"id": "unowned-site", "code": "SPR1", **body}]
+    if live_site == "absent":
+        rows = [{"id": "other-site", "name": "Other", "code": "OTH1"}]
+    elif live_site == "same_name_no_code":
+        rows = [{"id": "unowned-site", "name": ctx.name}]
     directory = tmp_path / "builds/SPR1-failed"
     directory.mkdir(parents=True)
-    if case == "foreign_intent":
+    if intent_state == "old":
         intent["site_instance_id"] = "old-instance"
-    if case == "malformed":
+    elif intent_state == "malformed":
         del intent["body"]["address"]
     intent_path = directory / "mist-site-create-intent.json"
-    if case != "missing":
-        intent_path.write_text(json.dumps(intent))
-    if case == "invalid_identity_no_row":
-        (directory / "mist-site-identity.json").write_text("{}")
+    intent_path.write_text(json.dumps(intent))
     record = {"build_id": "failed", "code": "SPR1",
-              "site_instance_id": "old-instance" if case == "foreign_instance" else instance["instance_id"],
-              "dry_run": case == "dry_run", "status": "failed", "out_dir": str(directory)}
-    if case == "unsafe_path":
-        foreign = tmp_path / "foreign"
-        foreign.mkdir()
-        (foreign / intent_path.name).write_text(json.dumps(intent))
-        record["out_dir"] = str(foreign)
-    (directory.parent / "failed.json").write_text(json.dumps(record))
-    orch = [{"nePk": "1.NE", "site": "SPR1"}] if case == "orch_conflict" else [
-        {"nePk": "1.NE", "site": "OTH1"}]
+              "site_instance_id": instance["instance_id"],
+              "dry_run": False, "status": "failed", "out_dir": str(directory)}
+    record_path = directory.parent / "failed.json"
+    record_path.write_text(json.dumps(record))
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
-        "mist": lambda: [{"name": "Other", "code": "OTH1"}]
-        if case in ("no_live_row", "invalid_identity_no_row", "empty_sites",
-                    "missing_sites", "malformed_sites") else rows,
-        "lans": lambda: lambda path: orch,
+        "mist": lambda: rows,
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
     }))
-    if case in ("empty_sites", "missing_sites", "malformed_sites"):
-        snapshot = main.OPTIONS.snapshot
-
-        def altered_snapshot(*args, **kwargs):
-            evidence = snapshot(*args, **kwargs)
-            if case == "missing_sites":
-                del evidence["options"]["mist_sites"]
-            else:
-                evidence["options"]["mist_sites"] = [] if case == "empty_sites" else [None]
-            return evidence
-
-        monkeypatch.setattr(main.OPTIONS, "snapshot", altered_snapshot)
     loaded = install_stages(monkeypatch)
     identity_path = directory / "mist-site-identity.json"
+    instance_path = tmp_path / "sites/.instances/SPR1.json"
+    before = instance_path.read_bytes()
+    assert builds.instance_mist_site_ids("SPR1") == set()
     with pytest.raises(ValueError, match="revalidation failed"):
-        main._execute_code_revalidation("SPR1", "recovered-site", [])
-    if case == "invalid_identity_no_row":
-        assert identity_path.read_text() == "{}"
-    else:
-        assert not identity_path.exists()
+        main._execute_code_revalidation("SPR1", "unowned-site", [])
+    assert not identity_path.exists()
 
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
-    if case in ("valid", "no_live_row", "invalid_identity_no_row", "empty_sites"):
+    if live_site != "matching":
         assert response.status_code == 200, response.text
         assert wait_build(client, response.json()["build_id"])["status"] == "ok"
         assert loaded == ZTP_STAGES
-        if case == "valid":
-            assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == "recovered-site"
-            assert json.loads(identity_path.read_text()) == {
-                "schema_version": 1, "code": "SPR1", "name": ctx.name,
-                "site_id": "recovered-site", "provisional": True,
-            }
-        elif case == "invalid_identity_no_row":
-            assert identity_path.read_text() == "{}"
-        else:
-            assert not identity_path.exists()
+        assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] is None
     else:
         assert response.status_code == 409, response.text
+        assert "occupied in Mist" in response.json()["detail"]
+        assert "manually remove or reconcile" in response.json()["detail"]
         assert not loaded
-        if case == "invalid_identity_no_row":
-            assert identity_path.read_text() == "{}"
-        else:
-            assert not identity_path.exists()
-        if case == "unsafe_path":
-            assert not (foreign / "mist-site-identity.json").exists()
+    assert not identity_path.exists()
+    assert builds.instance_mist_site_ids("SPR1") == set()
+    assert instance_path.read_bytes() == before
+    assert json.loads(record_path.read_text()) == record
+    assert json.loads(intent_path.read_text()) == intent
 
 
 @pytest.mark.parametrize("conflict", [

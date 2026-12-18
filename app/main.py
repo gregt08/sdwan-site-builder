@@ -685,7 +685,7 @@ def _execute_env_check() -> None:
         ) from None
 
 
-def _execute_code_admission(code: str, *, allow_recovery: bool = True) -> tuple[str | None, list[dict[str, Any]]]:
+def _execute_code_admission(code: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
         evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
@@ -707,31 +707,7 @@ def _execute_code_admission(code: str, *, allow_recovery: bool = True) -> tuple[
         return isinstance(value, str) and value.strip().upper() == code
 
     admitted_mist_site_id = None
-    recovery: tuple[Path, dict[str, Any], str] | None = None
     mist_collision = any(matches(value) for value in options["mist_codes"])
-    if not mist_collision and allow_recovery:
-        unresolved = [
-            intent for directory, intent in builds.instance_mist_create_intents(code)
-            if not builds.mist_intent_has_identity(directory, intent)
-        ]
-        if unresolved:
-            from pipeline.stages.mist_site import _intent_matches_row
-
-            sites = options.get("mist_sites")
-            if (not isinstance(sites, list)
-                    or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
-                           for row in sites)):
-                raise HTTPException(status_code=409, detail="Cannot verify site identity: Mist inventory incomplete")
-            for intent in unresolved:
-                for row in sites:
-                    raw = row.get("_create_readback", row)
-                    if (row["name"].strip().casefold() == intent["name"].strip().casefold()
-                            or (isinstance(raw, dict)
-                                and _intent_matches_row(intent, {**raw, "code": row.get("code", "")}))):
-                        raise HTTPException(
-                            status_code=409,
-                            detail=f"Site code {code} has an unresolved Mist creation intent",
-                        )
     if mist_collision:
         sites = options.get("mist_sites")
         matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []
@@ -742,19 +718,12 @@ def _execute_code_admission(code: str, *, allow_recovery: bool = True) -> tuple[
                 or not matching[0]["id"].strip()):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
         if matching[0]["id"] not in owned_ids:
-            from pipeline.stages.mist_site import _intent_matches_row
-
-            row = matching[0]
-            raw = row.get("_create_readback", row)
-            intents = builds.instance_mist_create_intents(code) if allow_recovery else []
-            candidates = [(directory, intent) for directory, intent in intents
-                          if isinstance(raw, dict)
-                          and _intent_matches_row(intent, {**raw, "code": row["code"]})
-                          and not (directory / "mist-site-identity.json").exists()
-                          and not (directory / "mist-site-identity.json").is_symlink()]
-            if len(candidates) != 1:
-                raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
-            recovery = (*candidates[0], row["id"])
+            raise HTTPException(
+                status_code=409,
+                detail=f"Site code {code} is occupied in Mist. Inspect Mist inventory "
+                "for the intended site; an operator must manually remove or "
+                "reconcile it before rerunning admission. No automatic retry adoption.",
+            )
         admitted_mist_site_id = matching[0]["id"]
     code_count = sum(matches(value) for value in options["orchestrator_codes"])
     code_claims = evidence.get("code_claims")
@@ -783,19 +752,6 @@ def _execute_code_admission(code: str, *, allow_recovery: bool = True) -> tuple[
     normalized.sort(key=lambda claim: json.dumps(claim, sort_keys=True))
     if len({json.dumps(claim, sort_keys=True) for claim in normalized}) != len(normalized):
         raise HTTPException(status_code=409, detail=f"Site code {code} has duplicate Orchestrator claims")
-    if recovery is not None:
-        from pipeline.stages.mist_site import _atomic_json
-
-        directory, intent, site_id = recovery
-        if (directory, intent) not in builds.instance_mist_create_intents(code):
-            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
-        try:
-            _atomic_json(directory / "mist-site-identity.json", {
-                "schema_version": 1, "code": code, "name": intent["name"],
-                "site_id": site_id, "provisional": True,
-            }, exclusive=True)
-        except FileExistsError:
-            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist") from None
     return admitted_mist_site_id, normalized
 
 
@@ -807,7 +763,7 @@ def _execute_code_revalidation(
         code: str, expected_mist_site_id: str | None,
         expected_orchestrator_claims: list[dict[str, Any]]) -> None:
     try:
-        admitted_id, claims = _execute_code_admission(code, allow_recovery=False)
+        admitted_id, claims = _execute_code_admission(code)
     except HTTPException as exc:
         raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
     if admitted_id != expected_mist_site_id:

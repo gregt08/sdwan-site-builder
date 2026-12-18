@@ -27,7 +27,6 @@ Hard rules (ratified design, do not relax):
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import threading
@@ -365,77 +364,6 @@ def instance_mist_site_ids(code: str) -> set[str]:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return ids
-
-
-def instance_mist_create_intents(code: str) -> list[tuple[Path, dict[str, Any]]]:
-    """Validated creation intents from execute builds of the current instance."""
-    from pipeline.stages.mist_site import _site_code
-
-    instance_id = _site_instance_id(code)
-    if not instance_id:
-        return []
-    root = (data_dir() / "builds").resolve()
-    found = []
-    for path in root.glob("*.json"):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if (not isinstance(record, dict) or not BUILD_ID_RE.fullmatch(path.stem)
-                    or record.get("build_id") != path.stem
-                    or record.get("code") != code
-                    or record.get("site_instance_id") != instance_id
-                    or record.get("dry_run") is not False):
-                continue
-            directory = Path(record["out_dir"])
-            if (directory.is_symlink() or directory.resolve().parent != root
-                    or not directory.name.startswith(f"{code}-")):
-                continue
-            directory = directory.resolve()
-            intent_path = directory / "mist-site-create-intent.json"
-            if intent_path.is_symlink() or not intent_path.is_file():
-                continue
-            intent = json.loads(intent_path.read_text(encoding="utf-8"))
-            if (not isinstance(intent, dict)
-                    or type(intent.get("schema_version")) is not int
-                    or intent["schema_version"] != 1
-                    or intent.get("code") != code
-                    or intent.get("site_instance_id") != instance_id
-                    or not isinstance(intent.get("name"), str)
-                    or not intent["name"].strip()):
-                continue
-            body = intent.get("body")
-            if (not isinstance(body, dict)
-                    or set(body) != {"name", "address", "country_code", "timezone", "notes", "latlng"}
-                    or body.get("name") != intent["name"]
-                    or any(not isinstance(body.get(key), str) for key in
-                           ("name", "address", "country_code", "timezone", "notes"))
-                    or not isinstance(body.get("latlng"), dict)
-                    or set(body["latlng"]) != {"lat", "lng"}
-                    or any(value is not None and
-                           (type(value) not in (int, float) or not math.isfinite(value))
-                           for value in body["latlng"].values())
-                    or _site_code(body) != code):
-                continue
-            found.append((directory, intent))
-        except (OSError, ValueError, KeyError, TypeError, OverflowError):
-            continue
-    return found
-
-
-def mist_intent_has_identity(directory: Path, intent: dict[str, Any]) -> bool:
-    path = directory / "mist-site-identity.json"
-    if path.is_symlink():
-        return False
-    try:
-        identity = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (isinstance(identity, dict)
-            and type(identity.get("schema_version")) is int
-            and identity["schema_version"] == 1
-            and identity.get("code") == intent["code"]
-            and identity.get("name") == intent["name"]
-            and isinstance(identity.get("site_id"), str)
-            and bool(identity["site_id"].strip()))
 
 
 def direct_delete_ownership_reasons(code: str) -> list[str]:

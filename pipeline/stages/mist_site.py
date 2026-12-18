@@ -487,16 +487,6 @@ def _site_readback_mismatches(row: dict[str, Any],
     return bad
 
 
-def _intent_matches_row(intent: dict[str, Any], row: dict[str, Any]) -> bool:
-    body = intent["body"]
-    try:
-        return (_site_code(row) == intent["code"]
-                and row.get("name") == intent["name"]
-                and not _site_readback_mismatches(row, body))
-    except (ValueError, TypeError):
-        return False
-
-
 def _registration_code(payload: Any) -> str | None:
     """The saved JWT from a ``GET /mist/registration-code`` response.
 
@@ -821,8 +811,7 @@ def _persist_device_ids(ctx: BuildContext,
     return detail
 
 
-def _atomic_json(path: Path, payload: dict[str, Any], *,
-                 exclusive: bool = False) -> None:
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent),
                                prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -831,11 +820,7 @@ def _atomic_json(path: Path, payload: dict[str, Any], *,
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if exclusive:
-            os.link(tmp, path)
-            os.unlink(tmp)
-        else:
-            os.replace(tmp, path)
+        os.replace(tmp, path)
         directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
@@ -1034,40 +1019,31 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         intent = {
             "schema_version": 1, "code": ctx.code.upper(), "name": ctx.name,
             "site_instance_id": ctx.site_instance_id, "body": body,
+            "diagnostic_only": True,
         }
         _atomic_json(io.out_dir / "mist-site-create-intent.json", intent)
         from ..http import TransportError
+
+        safe_stop = (
+            "Mist site-create safe stop: POST /sites did not return a usable "
+            "site id. Inspect Mist inventory for the intended site "
+            f"{ctx.name!r} (code {ctx.code.upper()}); if present, an operator "
+            "must manually remove or reconcile it before rerunning admission. "
+            "No automatic retry adoption."
+        )
         try:
             created = io.call(STAGE, "mist", "POST", _org_path(ctx, "/sites"),
                               json=body, id_field="id")
-        except TransportError:
-            created = None
+        except TransportError as exc:
+            raise ValueError(safe_stop) from exc
         site_id = created.get("id") if isinstance(created, dict) else created
-        readback = None
         if not isinstance(site_id, str) or not site_id.strip():
-            readback = _site_rows(
-                io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
-            matching_code = [entry for entry in readback
-                             if _site_code(entry) == ctx.code.upper()]
-            matching_name = [entry for entry in readback
-                             if str(entry.get("name") or "").strip().casefold()
-                             == ctx.name.strip().casefold()]
-            if (len(matching_code) != 1 or len(matching_name) != 1
-                    or matching_code[0] is not matching_name[0]
-                    or not _intent_matches_row(intent, matching_code[0])
-                    or not isinstance(matching_code[0].get("id"), str)
-                    or not matching_code[0]["id"].strip()):
-                raise ValueError(
-                    "the site-create POST returned no usable id and readback "
-                    "cannot uniquely bind ownership to the creation intent"
-                )
-            site_id = matching_code[0]["id"]
+            raise ValueError(safe_stop)
         site_id = site_id.strip()
         site_detail = {"name": ctx.name, "site_id": site_id, "created": True}
         _persist_site_identity(ctx, io, site_detail, provisional=True)
-        if readback is None:
-            readback = _site_rows(
-                io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
+        readback = _site_rows(
+            io.call(STAGE, "mist", "GET", _org_path(ctx, "/sites")))
         created_rows = [row for row in readback if row.get("id") == site_id]
         if len(created_rows) != 1:
             raise ValueError(
