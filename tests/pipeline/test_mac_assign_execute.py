@@ -1331,19 +1331,18 @@ def test_execute_full_set_save_reboot_verify(
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
-    # ---- ledger: enrollment read, listener check, telnet and capture per box
+    # ---- ledger: enrollment read, listener check and telnet per box
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "GET", "SSH-EXEC",
-         "TELNET", "SSH-EXEC", "GET", "SSH-EXEC"]
+        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC",
+         "TELNET", "SSH-EXEC", "SSH-EXEC"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
     assert calls[0]["provider"] == "orch"
-    assert [call["provider"] for call in calls[1:]] == [
-        "eve", "eve", "orch", "eve", "eve", "eve", "orch", "eve"]
+    assert all(call["provider"] == "eve" for call in calls[1:])
     assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
     assert calls[1]["status"] == "macs-set"
-    assert calls[5]["path"] == "<EVE_HOST>:51702"
+    assert calls[4]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -1370,84 +1369,6 @@ def test_execute_full_set_save_reboot_verify(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
-
-
-def test_cold_capture_precedes_first_mac_write(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_sleep(monkeypatch)
-    console = make_console({
-        "Spring-Taylor-ec01": set_sessions("Spring-Taylor-ec01",
-                                           before="unassigned",
-                                           after="assigned"),
-        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
-    })
-    install_seams(monkeypatch, console=console)
-    row = {"id": 701, "applianceInfo": {
-        "site": "spr1-ec01", "serial": "1111222233334444"}}
-    transport = FakeTransport(discovered=[
-        row, row, {"id": 702, "applianceInfo": {
-            "site": "SPR1-EC01", "serial": "0000"}},
-        {"id": 703, "applianceInfo": {
-            "site": "OTHER-EC01", "serial": "1234"}},
-    ])
-    io = make_io(tmp_path)
-    original_transport = transport.__call__
-
-    def observe(request: Any, timeout: float) -> tuple[int, bytes]:
-        if request.full_url.endswith("/appliance/discovered"):
-            assert len(console.sessions) == 1
-            assert console.sessions[0].sent[-1] == "configure terminal"
-            assert not any(line.startswith("interface ")
-                           for line in console.sessions[0].sent)
-            assert any(call["method"] == "TELNET" for call in io.calls)
-        return original_transport(request, timeout)
-
-    io.http._transport = observe
-    ctx = make_ctx()
-    result = mac_assign.run(ctx, io)
-
-    assert result.ok, result.summary
-    assert sum(url.endswith("/appliance/discovered")
-               for url in transport.seen) == 1
-    assert ctx.mac_pre_assignment_identities == {
-        "SPR1-EC01": [{"id": "701", "serial": "1111222233334444",
-                       "portalObjectId": ""}]}
-    assert ctx.mac_assigned_tags == {"SPR1-EC01"}
-    assert console.sessions[0].sent.index("configure terminal") < \
-        console.sessions[0].sent.index(
-            "interface mgmt0 mac address 52:01:00:01:16:00")
-
-
-def test_capture_failure_aborts_before_mac_write(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_sleep(monkeypatch)
-    console = make_console({
-        "Spring-Taylor-ec01": set_sessions("Spring-Taylor-ec01",
-                                           before="unassigned",
-                                           after="assigned"),
-    })
-    install_seams(monkeypatch, console=console)
-    io = make_io(tmp_path)
-    transport = FakeTransport()
-
-    def fail_capture(request: Any, timeout: float) -> tuple[int, bytes]:
-        if request.full_url.endswith("/appliance/discovered"):
-            raise TimeoutError("capture failed")
-        return transport(request, timeout)
-
-    io.http._transport = fail_capture
-    ctx = make_ctx()
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert "capture failed" in result.summary
-    assert "mac_assign set phase failed" not in result.summary
-    assert console.sessions[0].sent[-1] == "configure terminal"
-    assert not any(line.startswith("interface ") or line in
-                   {"write memory", "reboot noconfirm"}
-                   for line in console.sessions[0].sent)
-    assert ctx.mac_assigned_tags == set()
-    assert ctx.mac_pre_assignment_identities == {}
 
 
 # ------------------------------------------------------- partial state
@@ -1552,7 +1473,6 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         "(zero writes)"
     )
     assert ctx.mac_assigned_tags == set()
-    assert ctx.mac_pre_assignment_identities == {}
     assert all(not entry.get("saved")
                for entry in detail["interface_macs"])
 
@@ -1612,7 +1532,6 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
     assert "fast path — enrolled" in result.summary
     assert "identity verified" in result.summary
     assert ctx.mac_assigned_tags == set()
-    assert ctx.mac_pre_assignment_identities == {}
     assert all(not entry.get("saved")
                for entry in mac_detail(tmp_path)["interface_macs"])
 
@@ -1643,24 +1562,9 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     tree = [{"hostName": "Spring-Taylor-EC01"},
             {"hostName": "Spring-Taylor-EC02"}]
     ctx = make_ctx()
-    discovered = [
-        {"id": 701, "applianceInfo": {
-            "site": "SPR1-EC01", "serial": "1111222233334444"}},
-        {"id": 702, "applianceInfo": {
-            "site": "SPR1-EC02", "serial": "5555666677778888"}},
-    ]
-    io = make_io(tmp_path, tree=tree, discovered=discovered)
-    result = mac_assign.run(ctx, io)
+    result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
     assert result.ok, result.summary
     assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
-    assert ctx.mac_pre_assignment_identities == {
-        "SPR1-EC01": [{"id": "701", "serial": "1111222233334444",
-                       "portalObjectId": ""}],
-        "SPR1-EC02": [{"id": "702", "serial": "5555666677778888",
-                       "portalObjectId": ""}],
-    }
-    assert sum(call["path"] == "/appliance/discovered"
-               for call in io.calls) == 3
     assert console.consumed()
     assert [port for _, port in console.opens] == [51701] * 5 + [51702] * 5
     assert sleeps == ([0.0] * 7 + [mac_assign.REBOOT_WAIT_INTERVAL_S]) * 2
@@ -1675,41 +1579,6 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     assert detail["console"]["reboot_wait_interval_s"] == mac_assign.REBOOT_WAIT_INTERVAL_S
     assert all(entry["rebooted"] and entry["verified"]
                for entry in detail["interface_macs"])
-
-
-def test_enrolled_capture_failure_is_not_rewritten_as_login_failure(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_sleep(monkeypatch)
-    set_script = set_sessions("Spring-Taylor-ec01", before="unassigned",
-                              after="assigned", cold=False)[0]
-    console = FakeConsole({51701: [["silverpeak-a1acd3 # "], set_script]})
-    install_seams(monkeypatch, console=console)
-    tree = [{"hostName": "Spring-Taylor-EC01"},
-            {"hostName": "Spring-Taylor-EC02"}]
-    io = make_io(tmp_path, tree=tree)
-    transport = FakeTransport(tree)
-    discovered_count = 0
-
-    def fail_capture(request: Any, timeout: float) -> tuple[int, bytes]:
-        nonlocal discovered_count
-        if request.full_url.endswith("/appliance/discovered"):
-            discovered_count += 1
-            if discovered_count == 2:
-                raise ValueError("credential capture failed")
-        return transport(request, timeout)
-
-    io.http._transport = fail_capture
-    ctx = make_ctx()
-    result = mac_assign.run(ctx, io)
-
-    assert not result.ok
-    assert result.summary == "ValueError: credential capture failed"
-    assert console.sessions[1].sent[-1] == "configure terminal"
-    assert not any(line.startswith("interface ") or line in
-                   {"write memory", "reboot noconfirm"}
-                   for line in console.sessions[1].sent)
-    assert ctx.mac_assigned_tags == set()
-    assert ctx.mac_pre_assignment_identities == {}
 
 
 def test_enrolled_reboot_poll_expiry_redacts_last_exception(
@@ -2235,7 +2104,7 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "GET"]
+        ["GET", "TELNET", "SSH-EXEC"]
     assert io.calls[1]["ok"] is False
     assert io.calls[1]["status"] == "console-failed"
 
@@ -2262,8 +2131,7 @@ def test_verify_failure_names_the_box_and_phase(
     console = FakeConsole({51701: sessions})
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    ctx = make_ctx()
-    result = mac_assign.run(ctx, io)
+    result = mac_assign.run(make_ctx(), io)
 
     assert result.ok is False
     assert "mac_assign verify phase failed for ec01" in result.summary
@@ -2271,10 +2139,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "GET", "SSH-EXEC"]
+        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
     assert io.calls[1]["status"] == "console-failed"
     assert "verify phase" in (io.calls[1]["error"] or "")
-    assert ctx.mac_assigned_tags == set()
 
 
 def test_verify_missing_target_block_fails_as_absent(

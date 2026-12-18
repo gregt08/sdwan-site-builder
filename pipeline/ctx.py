@@ -283,8 +283,6 @@ class BuildContext:
     #: ``Unable to Connect to the appliance null`` / 500 because that serial is
     #: gone.  ``ecv_register`` reads this set and retires those stale rows.
     mac_assigned_tags: set[str] = field(default_factory=set)
-    mac_pre_assignment_identities: dict[str, list[dict[str, Any]]] = field(
-        default_factory=dict)
 
     #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this
     #: run was loaded from (None for CLI/fixture runs).  A stage that

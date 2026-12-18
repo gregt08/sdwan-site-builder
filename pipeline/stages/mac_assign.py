@@ -758,8 +758,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        host: str, port: int, ledger: Any,
                        _adopt: Any, *, cold: bool = False,
                        targets: list[str] | None = None,
-                       listener_check: Callable[[], None] | None = None,
-                       before_mac_mutation: Callable[[], None] | None = None
+                       listener_check: Callable[[], None] | None = None
                        ) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
@@ -773,8 +772,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
     try:
         detail = _console_flow(ctx, appliance, host, port, cold=cold,
                                targets=targets,
-                               listener_check=listener_check,
-                               before_mac_mutation=before_mac_mutation)
+                               listener_check=listener_check)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -791,8 +789,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
 def _console_flow(ctx: BuildContext, appliance: Appliance,
                   host: str, port: int, *, cold: bool = False,
                   targets: list[str] | None = None,
-                  listener_check: Callable[[], None] | None = None,
-                  before_mac_mutation: Callable[[], None] | None = None
+                  listener_check: Callable[[], None] | None = None
                   ) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
@@ -804,7 +801,6 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                      else _targets(ctx, appliance)))
     phase = "set"
     session = None
-    callback_failed = False
     hosts = ecv_register.expected_prompt_hosts(ctx, appliance)
     try:
         if cold:
@@ -899,14 +895,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         _pace()
         _send(session, "configure terminal", appliance, port, phase)
         _read(session, appliance, port, phase)          # -> (config)#
-        for index, write in enumerate(detail["writes"]):
+        for write in detail["writes"]:
             _pace()
-            if index == 0 and before_mac_mutation is not None:
-                try:
-                    before_mac_mutation()
-                except Exception:
-                    callback_failed = True
-                    raise
             _send(session, f"interface {write['ifname']} mac address "
                            f"{write['mac']}", appliance, port, phase)
             reply = _read(session, appliance, port, phase)
@@ -997,8 +987,6 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         })
         return detail
     except Exception as exc:
-        if callback_failed:
-            raise
         if isinstance(exc, ValueError) and str(exc).startswith("mac_assign "):
             raise   # already phase-named (our own refusal / the wait)
         raise _phase_failure(exc, appliance, port, phase) from exc
@@ -1193,35 +1181,6 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     for appliance in ctx.appliances:
         if appliance not in cold and appliance not in enrolled:
             continue
-        callback_failed = False
-
-        def capture_pre_assignment() -> None:
-            nonlocal callback_failed
-            try:
-                rows = orch_group._discovered_rows(
-                    io.call(STAGE, "orch", "GET", "/appliance/discovered"))
-                tag = ctx.expected_tags[appliance].strip().upper()
-                identities: list[dict[str, Any]] = []
-                for row in rows:
-                    row_id = row.get("id")
-                    serial = ecv_register._row_serial(row)
-                    if (ecv_register._row_site(row).casefold() != tag.casefold()
-                            or row_id is None or not str(row_id).strip()
-                            or not ecv_register._valid_serial(serial)):
-                        continue
-                    identity = {
-                        "id": str(row_id).strip(),
-                        "serial": serial,
-                        "portalObjectId": str(
-                            row.get("portalObjectId") or "").strip(),
-                    }
-                    if identity not in identities:
-                        identities.append(identity)
-                ctx.mac_pre_assignment_identities[tag] = identities
-            except Exception:
-                callback_failed = True
-                raise
-
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
                                         ledger, _adopt)
@@ -1269,11 +1228,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                     "factory console flow cannot run")
             try:
                 detail = _assign_on_console(
-                    ctx, appliance, host, ports[appliance], ledger, _adopt,
-                    before_mac_mutation=capture_pre_assignment)
+                    ctx, appliance, host, ports[appliance], ledger, _adopt)
             except Exception as exc:
-                if callback_failed:
-                    raise
                 text = _error_chain_text(exc)
                 if ("login incorrect" in text or "credential" in text
                         or "factory-only path" in text):
@@ -1299,8 +1255,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             detail = _assign_on_console(
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
-                listener_check=listener_check,
-                before_mac_mutation=capture_pre_assignment)
+                listener_check=listener_check)
             if (detail.get("saved") and detail.get("rebooted")
                     and detail.get("verified")):
                 # The box is now booting with its FINAL MACs and will register
