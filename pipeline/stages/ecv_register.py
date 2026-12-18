@@ -910,34 +910,49 @@ def _ensure_traditional_ha_cluster_profile(
             f"observed profile names: {names or '<none/unreadable>'}")
     profile_id = str(profile["id"]).strip()
 
-    mapping = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
-    if mapping is None:
-        mapping = {}
-    if not isinstance(mapping, dict):
-        raise ValueError(
-            "unreadable GET /cluster/profileMapping; observed mapping "
-            f"type {type(mapping).__name__}")
+    def snapshot_mapping(payload: Any) -> dict[str, list[Any]]:
+        if not isinstance(payload, dict):
+            raise ValueError(
+                "unreadable GET /cluster/profileMapping; observed mapping "
+                f"type {type(payload).__name__}")
+        snapshot: dict[str, list[Any]] = {}
+        for key, sites in payload.items():
+            if not isinstance(sites, list):
+                raise ValueError(
+                    f"unreadable site list for profile {str(key)!r} in "
+                    f"GET /cluster/profileMapping; observed "
+                    f"{type(sites).__name__}")
+            snapshot[str(key)] = list(sites)
+        return snapshot
 
-    for key, sites in mapping.items():
-        if not isinstance(sites, list):
-            raise ValueError(
-                f"unreadable site list for profile {str(key)!r} in "
-                f"GET /cluster/profileMapping; observed "
-                f"{type(sites).__name__}")
-    merged = {str(key): list(sites) for key, sites in mapping.items()}
-    initial_mapping = {key: list(sites) for key, sites in merged.items()}
-    sites = merged.get(profile_id, [])
-    for other_profile_id, other_sites in merged.items():
-        if (other_profile_id != profile_id
-                and ctx.code in [str(site) for site in other_sites]):
-            raise ValueError(
-                f"site {ctx.code!r} is already mapped to conflicting "
-                f"cluster profile {other_profile_id!r}; refusing to move "
-                f"it to {profile_id!r}")
+    def reject_conflicts(mapping_snapshot: dict[str, list[Any]]) -> None:
+        for other_profile_id, other_sites in mapping_snapshot.items():
+            if (other_profile_id != profile_id
+                    and ctx.code in [str(site) for site in other_sites]):
+                raise ValueError(
+                    f"site {ctx.code!r} is already mapped to conflicting "
+                    f"cluster profile {other_profile_id!r}; refusing to move "
+                    f"it to {profile_id!r}")
+
+    mapping = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
+    initial_mapping = snapshot_mapping(mapping)
+    reject_conflicts(initial_mapping)
+    sites = initial_mapping.get(profile_id, [])
     if ctx.code in [str(site) for site in sites]:
         return {"name": expected, "profile_id": profile_id,
                 "mapped": False, "site": ctx.code}
 
+    latest_mapping = io.call(STAGE, "orch", "GET",
+                             "/cluster/profileMapping")
+    before_put_mapping = snapshot_mapping(latest_mapping)
+    reject_conflicts(before_put_mapping)
+    latest_sites = before_put_mapping.get(profile_id, [])
+    if ctx.code in [str(site) for site in latest_sites]:
+        return {"name": expected, "profile_id": profile_id,
+                "mapped": False, "site": ctx.code}
+
+    merged = {key: list(existing_sites)
+              for key, existing_sites in before_put_mapping.items()}
     merged.setdefault(profile_id, []).append(ctx.code)
     io.call(STAGE, "orch", "PUT", "/cluster/profileMapping",
             json=merged)
@@ -947,7 +962,7 @@ def _ensure_traditional_ha_cluster_profile(
             "unreadable GET /cluster/profileMapping readback; observed "
             f"type {type(readback).__name__}")
     observed_mapping = {str(key): value for key, value in readback.items()}
-    for existing_profile_id, existing_sites in initial_mapping.items():
+    for existing_profile_id, existing_sites in before_put_mapping.items():
         if existing_profile_id not in observed_mapping:
             raise ValueError(
                 f"Traditional-HA profile mapping readback dropped profile "
