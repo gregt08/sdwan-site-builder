@@ -1522,6 +1522,7 @@ def test_execute_build_happy_path_report(
              "port_usages": {"trunk": {"mode": "trunk",
                                        "networks": ["LAB-CORE", ctx.code],
                                        "stp_edge": False}}}]),
+        *[ok(payloads[app]) for app in ctx.appliances],
     ]
 
     def fake_transport(request: Any, timeout: float) -> Any:
@@ -1547,10 +1548,10 @@ def test_execute_build_happy_path_report(
     # 8 eve ssh interactions + the read-only verify GETs (the ecv
     # check skips: the chunk-9 manifest carries no appliance_macs;
     # -2: the VRRP reads verify no longer makes)
-    assert report["landed_calls"] == 19
+    assert report["landed_calls"] == 21
     assert report["failed_calls"] == 0
     assert [call["stage"] for call in report["calls"]] == \
-        ["eve_lab"] * 5 + ["verify"] * 14
+        ["eve_lab"] * 5 + ["verify"] * 16
     assert all(call["method"] == "GET" for call in report["calls"][5:])
     stage = report["stages"][0]
     assert stage["ok"] is True
@@ -1560,7 +1561,7 @@ def test_execute_build_happy_path_report(
     assert "eve-lab-execute.json" in report["artifacts"]
     verify_stage = report["stages"][2]
     assert verify_stage["ok"] is True
-    assert "15 check(s): 13 pass, 0 fail, 2 skipped" in verify_stage["summary"]
+    assert "16 check(s): 14 pass, 0 fail, 2 skipped" in verify_stage["summary"]
     assert "verify-execute.json" in report["artifacts"]
     # console_plan stays runbook-only: no calls of its own
     assert len(fake.execs) == 4 and len(fake.puts) == 1
