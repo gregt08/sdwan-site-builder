@@ -126,9 +126,10 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
 STAGE = "ecv_register"
 MANUAL_RECOVERY_MESSAGE = (
     "The row was left untouched. Manual recovery: confirm in the Orchestrator "
-    "whether this discovered row belongs to this site instance (it may belong "
-    "to another site or a previous instance); then deny or remove that "
-    "discovered row in the Orchestrator, and rerun the build."
+    "whether this discovered row is a stale pre-assignment row owned by this "
+    "site instance; if it is, deny or remove that discovered row and rerun the "
+    "build. If it belongs to another site or ownership is uncertain, leave it "
+    "untouched and resolve the tag/identity collision before rerunning."
 )
 
 #: Discovery poll (spec §3): 15 s cadence, 10 min TOTAL budget shared by
@@ -1165,19 +1166,7 @@ def _row_at_or_after_boundary(row_epoch: float | None, boundary: float) -> bool:
                  or (row_epoch == boundary and not row_epoch.is_integer())))
 
 
-def _check_row_instance_ownership(
-        ctx: BuildContext, appliance: Appliance, tag: str,
-        row: dict[str, Any],
-        boundary: InstanceBoundary | None, *, freshly_registered: bool = False,
-        fresh_registration_started: float | None = None,
-        current_build_stale_cleanup: bool = False) -> None:
-    """Refuse adopting a tag-matched row not proven to belong to this site."""
-    if boundary is None:
-        if not current_build_stale_cleanup:
-            return
-        created_utc, created_epoch, record = "unknown (unsaved site)", None, {}
-    else:
-        _sidecar, created_utc, created_epoch, record = boundary
+def _row_discovery_timestamp(row: dict[str, Any]) -> tuple[float | None, str]:
     row_epoch: float | None = None
     raw_timestamp: Any = None
     for candidate in (row.get("discoveredTime"), row.get("approvedTime")):
@@ -1206,6 +1195,23 @@ def _check_row_instance_ownership(
             row_timestamp = f"unparseable ({raw_timestamp!r})"
     elif raw_timestamp is not None:
         row_timestamp = f"unparseable ({raw_timestamp!r})"
+    return row_epoch, row_timestamp
+
+
+def _check_row_instance_ownership(
+        ctx: BuildContext, appliance: Appliance, tag: str,
+        row: dict[str, Any],
+        boundary: InstanceBoundary | None, *, freshly_registered: bool = False,
+        fresh_registration_started: float | None = None,
+        current_build_stale_cleanup: bool = False) -> None:
+    """Refuse adopting a tag-matched row not proven to belong to this site."""
+    if boundary is None:
+        if not current_build_stale_cleanup:
+            return
+        created_utc, created_epoch, record = "unknown (unsaved site)", None, {}
+    else:
+        _sidecar, created_utc, created_epoch, record = boundary
+    row_epoch, row_timestamp = _row_discovery_timestamp(row)
 
     identifiers = []
     if row.get("id") is not None:
@@ -2445,13 +2451,21 @@ def _execute(ctx: BuildContext, io: StageIO,
         for appliance in ctx.appliances
     }
 
-    def _check_unverified_rows(*groups: list[dict[str, Any]]) -> None:
+    def _check_unverified_rows(
+            *groups: list[dict[str, Any]],
+            registration_boundaries: dict[str, float] | None = None) -> None:
         for group in groups:
             for row in group:
                 row_tag = orch_group._tag_of(row)
                 if (row_tag in ctx.mac_assignment_unverified_tags
                         and row_tag in appliance_by_tag_norm):
                     confirmed = ctx.mac_assignment_unverified_tags[row_tag] == "confirmed"
+                    appliance = appliance_by_tag_norm[row_tag]
+                    attempt = (registration_boundaries or {}).get(appliance)
+                    if (confirmed and attempt is not None
+                            and _row_at_or_after_boundary(
+                                _row_discovery_timestamp(row)[0], attempt)):
+                        continue
                     event = ("a late pre-assignment row appeared after MAC mutation"
                              if confirmed else
                              "a pre-assignment row appeared after an unconfirmed "
@@ -2844,7 +2858,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
-        _check_unverified_rows(last_rows, last_approved)
+        _check_unverified_rows(
+            last_rows, last_approved, registration_boundaries=registration_attempt_at)
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         poll_matches = _resolve_rows(list(still_pending), last_rows + last_approved)
         for appliance in list(still_pending):

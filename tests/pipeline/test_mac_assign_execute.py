@@ -1579,6 +1579,66 @@ def test_saved_first_build_with_no_discovered_rows_completes_cold_assignment(
     )
 
 
+@pytest.mark.parametrize("approved", [False, True])
+def test_saved_first_build_without_stale_rows_registers_both_appliances(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    mac_io = make_io(tmp_path, discovered=[])
+
+    result = mac_assign.run(ctx, mac_io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert json.loads(path.read_text())["mac_assignment_unverified"] == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    rows = [registration._owned_row(101, "SPR1-EC01", 1797552665),
+            registration._owned_row(102, "SPR1-EC02", 1797552665)]
+    if approved:
+        for row in rows:
+            row["approvedTime"] = str(row.pop("discoveredTime"))
+            row["discoveredTime"] = "invalid"
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([]), registration.ok([]),  # prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok([] if approved else rows),
+        registration.ok(rows if approved else []))  # poll
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert all(entry["registered"] and not entry["already_registered"]
+               for entry in registration.execute_detail(tmp_path)["appliances"])
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert not any(call["method"] == "POST"
+                   and call["path"] == "/appliance/discovered/deny"
+                   for call in mac_io.calls)
+    sidecar = json.loads(path.read_text())
+    assert sidecar["instance_devices"] == {
+        f"ec0{i}": {"serial": row["applianceInfo"]["serial"]}
+        for i, row in enumerate(rows, 1)}
+    assert "mac_assignment_recovery" not in sidecar
+    assert "mac_assignment_pending" not in sidecar
+
+
 @pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])
 def test_ambiguous_discovery_refuses_before_any_console_or_journal(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str) -> None:
@@ -1596,7 +1656,9 @@ def test_ambiguous_discovery_refuses_before_any_console_or_journal(
     result = mac_assign.run(ctx, io)
 
     assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
-    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
+    assert "Manual recovery:" in result.summary and "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert tag in result.summary and tag[-4:].lower() in result.summary.lower()
     assert path.read_text() == original
     assert "mac_assignment_recovery" not in json.loads(path.read_text())
@@ -1937,7 +1999,9 @@ def test_uncorroborated_row_is_never_authorized_for_cleanup(
     result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
 
     assert not result.ok and "mac_assign ownership refusal" in result.summary
-    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
+    assert "Manual recovery:" in result.summary and "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
     record = json.loads(path.read_text())
     assert "mac_assignment_recovery" not in record
@@ -2071,17 +2135,23 @@ def test_prewrite_refresh_ambiguity_refuses_before_mac_write(
     result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
 
     assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
+    assert "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert not any(line.startswith("interface ") for line in console.sessions[0].sent)
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert path.read_text() == original
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])
+@pytest.mark.parametrize("visible_at_poll", [False, True])
 def test_unverified_prewrite_marker_survives_interrupted_mutation(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_ack: bool) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_ack: bool,
+        visible_at_poll: bool) -> None:
     import test_ecv_register_execute as registration
 
     patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
@@ -2108,10 +2178,20 @@ def test_unverified_prewrite_marker_survives_interrupted_mutation(
     fresh = BuildContext.from_manifest(
         ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
     old = registration._owned_row(91, "SPR1-EC01", 4102444800)
-    fake = registration.FakeTransport().add(
-        registration.ok(registration.portal_config()),
-        registration.ok([old]), registration.ok([]))
-    registration.install_seams(monkeypatch)
+    if visible_at_poll:
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([]), registration.ok([]),
+            registration.ok([]), registration.ok([]),
+            registration.ok([old]), registration.ok([]))
+        registration.install_seams(
+            monkeypatch, console=registration.FakeConsole(
+                registration.happy_console_scripts()))
+    else:
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([old]), registration.ok([]))
+        registration.install_seams(monkeypatch)
 
     result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
 

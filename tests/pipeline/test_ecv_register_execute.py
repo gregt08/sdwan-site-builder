@@ -1891,6 +1891,9 @@ def test_stale_cleanup_refuses_ambiguous_whole_second(
     result = ecv_register.run(ctx, make_io(tmp_path, fake))
 
     assert not result.ok and "ambiguous" in result.summary.lower()
+    assert "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert path.read_text() == original
     assert not ssh.calls and not console.opens
@@ -1958,7 +1961,9 @@ def test_stale_cleanup_rejects_unpinned_probe_rows_without_identity_proof(
     result = ecv_register.run(ctx, make_io(tmp_path, fake))
 
     _assert_ownership_refusal(result, "SPR1-EC01")
-    assert "Manual recovery:" in result.summary and "deny or remove" in result.summary
+    assert "Manual recovery:" in result.summary and "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert "mac_assign pre-assignment identity evidence" in result.summary.lower()
     assert not any(call["method"] == "POST"
                    and "/appliance/discovered/deny" in call["url"]
@@ -2197,6 +2202,96 @@ def test_unverified_row_blocks_other_tag_cleanup_before_any_deny(
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert path.read_text() == original
 
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([]), ok([]), ok([]), ok([]), ok([]),
+        ok([late]), ok([]))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "late pre-assignment row" in result.summary.lower()
+    assert "left untouched" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+    assert ssh.calls and len(console.sessions) == 2
+
+
+@pytest.mark.parametrize("timestamp,attempt", [
+    (1797552663, 1797552664.5),
+    (None, 1797552664.5),
+    ("invalid", 1797552664.5),
+    (1797552664, 1797552664.0),
+])
+@pytest.mark.parametrize("approved", [False, True])
+def test_confirmed_unverified_poll_refuses_old_or_ambiguous_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        timestamp: Any, attempt: float, approved: bool) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: attempt)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_unverified": {"SPR1-EC01": "confirmed"}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    row = _owned_row(91, "SPR1-EC01", timestamp)
+    original_row = json.loads(json.dumps(row))
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([]), ok([]), ok([]), ok([]),
+        ok([] if approved else [row]), ok([row] if approved else []))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "late pre-assignment row" in result.summary.lower()
+    assert "left untouched" in result.summary.lower()
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert ssh.calls and len(console.sessions) == 2
+    assert row == original_row and path.read_text() == original
+
+
+def test_confirmed_unverified_poll_uses_each_appliances_attempt(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    clock = [1797552700.5]
+    monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_unverified": {
+            "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    rows = [_owned_row(91, "SPR1-EC01", 1797552701),
+            _owned_row(92, "SPR1-EC02", 1797552705)]
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([]), ok([]), ok([]), ok([]), ok(rows), ok([]))
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+    register = ecv_register._register_on_console
+
+    def register_and_advance(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entry = register(*args, **kwargs)
+        clock[0] += 10
+        return entry
+
+    monkeypatch.setattr(ecv_register, "_register_on_console", register_and_advance)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "late pre-assignment row" in result.summary.lower()
+    assert "ec02" in result.summary.lower() and "left untouched" in result.summary.lower()
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert ssh.calls and len(console.sessions) == 2
+    assert path.read_text() == original
+
 
 @pytest.mark.parametrize("old_state", ["confirmed-identity", "confirmed-unverified"])
 def test_pending_mutation_overrides_older_confirmation(
@@ -2282,6 +2377,9 @@ def test_ambiguous_confirmed_recovery_refuses_all_denies(
     assert not result.ok and "ownership refusal" in result.summary.lower()
     assert "SPR1-EC01" in result.summary
     assert "ambiguous same-tag confirmed" in result.summary.lower()
+    assert "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert rows == original_rows and path.read_text() == original
     assert not ssh.calls and not console.opens

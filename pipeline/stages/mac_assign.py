@@ -106,6 +106,7 @@ from .ecv_register import (
     CONSOLE_PACE_S,
     CONSOLE_READ_TIMEOUT_S,
     LOGIN_PROMPT,
+    MANUAL_RECOVERY_MESSAGE,
     READ_PROMPTS,
     _PS_NAME_RE,
     _PORT_RE,
@@ -118,12 +119,6 @@ from .eve_start import _NAME_RE
 from .orch_deploy import _MAC_RE, build_deployment
 
 STAGE = "mac_assign"
-MANUAL_RECOVERY_MESSAGE = (
-    "The row was left untouched. Manual recovery: confirm in the Orchestrator "
-    "whether this discovered row belongs to this site instance (it may belong "
-    "to another site or a previous instance); then deny or remove that "
-    "discovered row in the Orchestrator, and rerun the build."
-)
 
 #: The pool source: ``show interfaces``'s ``eth0..eth3`` blocks'
 #: ``HW address:`` lines, read IN ORDER (bare-box ec01 live:
