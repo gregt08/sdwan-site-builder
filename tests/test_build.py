@@ -1499,6 +1499,7 @@ def test_mist_admission_requires_current_instance_artifact(
     "valid", "missing", "address", "name_whitespace", "duplicate",
     "foreign_instance", "foreign_intent", "malformed", "dry_run",
     "unsafe_path", "orch_conflict", "no_live_row", "invalid_identity_no_row",
+    "same_name_no_code", "empty_sites", "missing_sites", "malformed_sites",
 ])
 def test_mist_admission_recovers_only_exact_current_instance_intent(
         client, tmp_path, monkeypatch, case):
@@ -1520,6 +1521,8 @@ def test_mist_admission_recovers_only_exact_current_instance_intent(
         row["address"] += " changed"
     if case == "name_whitespace":
         row["name"] += " "
+    if case == "same_name_no_code":
+        row = {"id": "ambiguous-site", "name": f" {ctx.name.swapcase()} "}
     rows = [row, dict(row, id="duplicate")] if case == "duplicate" else [row]
     directory = tmp_path / "builds/SPR1-failed"
     directory.mkdir(parents=True)
@@ -1545,9 +1548,22 @@ def test_mist_admission_recovers_only_exact_current_instance_intent(
         {"nePk": "1.NE", "site": "OTH1"}]
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
         "mist": lambda: [{"name": "Other", "code": "OTH1"}]
-        if case in ("no_live_row", "invalid_identity_no_row") else rows,
+        if case in ("no_live_row", "invalid_identity_no_row", "empty_sites",
+                    "missing_sites", "malformed_sites") else rows,
         "lans": lambda: lambda path: orch,
     }))
+    if case in ("empty_sites", "missing_sites", "malformed_sites"):
+        snapshot = main.OPTIONS.snapshot
+
+        def altered_snapshot(*args, **kwargs):
+            evidence = snapshot(*args, **kwargs)
+            if case == "missing_sites":
+                del evidence["options"]["mist_sites"]
+            else:
+                evidence["options"]["mist_sites"] = [] if case == "empty_sites" else [None]
+            return evidence
+
+        monkeypatch.setattr(main.OPTIONS, "snapshot", altered_snapshot)
     loaded = install_stages(monkeypatch)
     identity_path = directory / "mist-site-identity.json"
     with pytest.raises(ValueError, match="revalidation failed"):
@@ -1558,15 +1574,20 @@ def test_mist_admission_recovers_only_exact_current_instance_intent(
         assert not identity_path.exists()
 
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
-    if case == "valid":
+    if case in ("valid", "no_live_row", "invalid_identity_no_row", "empty_sites"):
         assert response.status_code == 200, response.text
         assert wait_build(client, response.json()["build_id"])["status"] == "ok"
         assert loaded == ZTP_STAGES
-        assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == "recovered-site"
-        assert json.loads(identity_path.read_text()) == {
-            "schema_version": 1, "code": "SPR1", "name": ctx.name,
-            "site_id": "recovered-site", "provisional": True,
-        }
+        if case == "valid":
+            assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == "recovered-site"
+            assert json.loads(identity_path.read_text()) == {
+                "schema_version": 1, "code": "SPR1", "name": ctx.name,
+                "site_id": "recovered-site", "provisional": True,
+            }
+        elif case == "invalid_identity_no_row":
+            assert identity_path.read_text() == "{}"
+        else:
+            assert not identity_path.exists()
     else:
         assert response.status_code == 409, response.text
         assert not loaded

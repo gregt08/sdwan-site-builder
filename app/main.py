@@ -711,14 +711,27 @@ def _execute_code_admission(code: str, *, allow_recovery: bool = True) -> tuple[
     mist_collision = any(matches(value) for value in options["mist_codes"])
     if not mist_collision and allow_recovery:
         unresolved = [
-            directory for directory, intent in builds.instance_mist_create_intents(code)
+            intent for directory, intent in builds.instance_mist_create_intents(code)
             if not builds.mist_intent_has_identity(directory, intent)
         ]
         if unresolved:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Site code {code} has an unresolved Mist creation intent",
-            )
+            from pipeline.stages.mist_site import _intent_matches_row
+
+            sites = options.get("mist_sites")
+            if (not isinstance(sites, list)
+                    or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                           for row in sites)):
+                raise HTTPException(status_code=409, detail="Cannot verify site identity: Mist inventory incomplete")
+            for intent in unresolved:
+                for row in sites:
+                    raw = row.get("_create_readback", row)
+                    if (row["name"].strip().casefold() == intent["name"].strip().casefold()
+                            or (isinstance(raw, dict)
+                                and _intent_matches_row(intent, {**raw, "code": row.get("code", "")}))):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Site code {code} has an unresolved Mist creation intent",
+                        )
     if mist_collision:
         sites = options.get("mist_sites")
         matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []

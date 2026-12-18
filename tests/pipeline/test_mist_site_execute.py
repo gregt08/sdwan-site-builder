@@ -803,6 +803,64 @@ def test_lost_create_response_recovers_through_admission_and_retry(
                for call in failed.seen + retry.seen) == 1
 
 
+def test_non_landed_create_intent_allows_admission_and_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, main
+    from app.options import OptionsService
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MIST_ORG_ID", MIST_ORG)
+    manifest_path = tmp_path / "sites/SPR1.json"
+    manifest_path.parent.mkdir()
+    manifest_path.write_text(json.dumps(spring_manifest()))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    ctx = make_ctx()
+    live_sites = [dict(YODER_ROW)]
+
+    class SuccessfulCreateTransport(FakeTransport):
+        def __call__(self, request: Any, timeout: float) -> Any:
+            response = super().__call__(request, timeout)
+            if request.get_method() == "POST" and request.full_url == SITES_URL:
+                live_sites.append(site_row(ctx))
+            return response
+
+    failed = FakeTransport().add(*happy_outcomes(ctx)[:5],
+                                 TimeoutError("POST failed before reaching Mist"),
+                                 ok(live_sites))
+    retry = SuccessfulCreateTransport().add(*happy_outcomes(ctx))
+    transports = iter([failed, retry])
+
+    def http_from_env(cls, ledger):
+        return make_io(tmp_path / "http-fixture", next(transports)).http
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(http_from_env))
+    failed_dir = tmp_path / "builds/SPR1-failed"
+    code, _ = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
+                                   dry_run=False, seed_path="none", echo=False)
+    assert code == 1
+    assert (failed_dir / "mist-site-create-intent.json").is_file()
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    (failed_dir.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "dry_run": False,
+        "site_instance_id": instance["instance_id"], "out_dir": str(failed_dir),
+    }))
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: live_sites,
+        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+    }))
+    admitted, claims = main._execute_code_admission("SPR1")
+    assert admitted is None and claims == []
+    code, report = build_site.run_build(
+        manifest_path, tmp_path / "builds/SPR1-retry", stages="mist_site",
+        dry_run=False, seed_path="none", echo=False, admitted_mist_site_id=admitted,
+        before_dispatch=lambda: main._execute_code_revalidation("SPR1", admitted, claims))
+    assert code == 0, report
+    assert len([row for row in live_sites if row["name"] == ctx.name]) == 1
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in retry.seen) == 1
+    assert not retry.outcomes
+
+
 @pytest.mark.parametrize("readback_overrides", [
     [],
     [{"id": "other-site"}],
