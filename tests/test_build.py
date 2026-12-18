@@ -2480,6 +2480,188 @@ def _cli_args(root):
             "--out", str(root / "cli"), "--stages", "eve_lab"]
 
 
+def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
+    from app import instances, main
+    from app.options import OptionsService
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "RVB1")
+    assert instance
+    instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                               [["1.NE", "123", "edge"]])
+    directory = tmp_path / "builds" / "RVB1-previous"
+    directory.mkdir()
+    (directory / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "own-site"}}))
+    (tmp_path / "builds" / "old.json").write_text(json.dumps({
+        "build_id": "old", "code": "RVB1", "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory)}))
+    calls = {"mist": 0, "orchestrator": 0}
+
+    def mist():
+        calls["mist"] += 1
+        if condition == "mist unavailable":
+            raise RuntimeError("Mist unavailable")
+        return [{"id": "foreign" if condition == "identity mismatch" else "own-site",
+                 "name": "Riverbend", "code": "RVB1"}]
+
+    def read(path):
+        if path == "/appliance":
+            calls["orchestrator"] += 1
+            if condition == "orchestrator unavailable":
+                raise RuntimeError("Orchestrator unavailable")
+            if condition == "incomplete":
+                return [None]
+            return [{"nePk": "1.NE", "site": "RVB1",
+                     "hostName": "Edge", "serial": "123"}]
+        return {"modeIfs": []}
+
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(
+        fetchers={"mist": mist, "lans": lambda: read}))
+    return calls
+
+
+@pytest.mark.parametrize("condition", ["healthy", "mist unavailable", "orchestrator unavailable"])
+def test_ordinary_existing_site_web_rerun_requires_both_sources(
+        client, tmp_path, monkeypatch, condition):
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition)
+    before = set((tmp_path / "builds").iterdir())
+    loaded = install_stages(monkeypatch)
+
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    if condition == "healthy":
+        assert response.status_code == 200, response.text
+        assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+        assert loaded == ZTP_STAGES
+    else:
+        assert response.status_code == 409, response.text
+        assert "verify" in response.json()["detail"].lower()
+        assert not builds._BUILDS and not loaded
+        assert set((tmp_path / "builds").iterdir()) == before
+
+
+@pytest.mark.parametrize("condition", [
+    "healthy", "mist unavailable", "orchestrator unavailable", "incomplete", "identity mismatch",
+])
+def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
+        client, tmp_path, monkeypatch, capsys, condition):
+    from app import main
+    from pipeline import build_site
+    from pipeline.stages import StageResult
+
+    calls = _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition)
+    before = set((tmp_path / "builds").iterdir())
+    contexts = []
+    revalidations = []
+    revalidate = main._execute_code_revalidation
+
+    def capture_revalidation(code, admitted, claims):
+        revalidations.append((code, admitted, claims))
+        revalidate(code, admitted, claims)
+
+    def capture_context(ctx, io):
+        contexts.append((ctx.admitted_mist_site_id, ctx.owned_mist_site_ids))
+        return StageResult("eve_lab", True, [], "captured")
+
+    monkeypatch.setattr(main, "_execute_code_revalidation", capture_revalidation)
+    loaded = install_stages(monkeypatch, {"eve_lab": capture_context})
+    result = build_site.main(_cli_args(tmp_path) + ["--execute"])
+    if condition == "healthy":
+        assert result == 0
+        assert calls == {"mist": 2, "orchestrator": 2}
+        assert loaded == ["eve_lab"] and contexts == [("own-site", ("own-site",))]
+        assert revalidations == [("RVB1", "own-site", [{
+            "site_code": "RVB1", "owner_code": "RVB1", "label": "Edge",
+            "registration": ["1.NE", "123", "edge"],
+        }])]
+    else:
+        assert result == 2
+        error = capsys.readouterr().err
+        assert ("Mist" if condition == "identity mismatch" else "verify") in error
+        assert not loaded and not contexts and not revalidations
+        assert not (tmp_path / "cli").exists()
+    assert not builds._BUILDS
+    assert set((tmp_path / "builds").iterdir()) == before
+
+
+@pytest.mark.parametrize("change", ["mist", "orchestrator"])
+def test_standalone_revalidates_ownership_before_stage_dispatch(
+        client, tmp_path, monkeypatch, capsys, change):
+    from app import main
+    from pipeline import build_site
+
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    snapshot = main.OPTIONS.snapshot
+    calls = 0
+
+    def changed_snapshot(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        evidence = snapshot(*args, **kwargs)
+        if calls == 2:
+            if change == "mist":
+                evidence["options"]["mist_sites"][0]["id"] = "foreign"
+            else:
+                evidence["code_claims"][0]["label"] = "changed"
+        return evidence
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", changed_snapshot)
+    loaded = install_stages(monkeypatch)
+    assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
+    assert "ownership revalidation failed" in capsys.readouterr().err
+    assert calls == 2 and not loaded and not builds._BUILDS
+
+
+def test_standalone_dry_run_never_reads_inventory(client, tmp_path, monkeypatch):
+    from app import main
+    from pipeline import build_site
+
+    save(client, site())
+    loaded = install_stages(monkeypatch)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("dry run requested ownership inventory")
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", unexpected)
+    monkeypatch.setattr(builds, "instance_mist_site_ids", unexpected)
+    assert build_site.main(_cli_args(tmp_path)) == 0
+    assert loaded == ["eve_lab"]
+
+
+def test_standalone_unexpected_admission_error_refuses_before_output(
+        client, tmp_path, monkeypatch, capsys):
+    from app import main
+    from pipeline import build_site
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(main, "_execute_code_admission", broken)
+    assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
+    assert "ownership admission unavailable" in capsys.readouterr().err
+    assert not loaded and not (tmp_path / "cli").exists()
+
+
+def test_standalone_chains_before_dispatch(client, tmp_path, monkeypatch):
+    from pipeline import build_site
+
+    calls = _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    loaded = install_stages(monkeypatch)
+    callbacks = []
+    result, _ = build_site.run_build(
+        tmp_path / "sites/RVB1.json", tmp_path / "cli", stages="eve_lab",
+        dry_run=False, seed_path="none", echo=False, standalone_entry=True,
+        before_dispatch=lambda: callbacks.append((calls.copy(), list(loaded))))
+    assert result == 0
+    assert callbacks == [({"mist": 2, "orchestrator": 2}, [])]
+    assert loaded == ["eve_lab"]
+
+
 @pytest.mark.parametrize("code", ["SPR1", "SUN1"])
 def test_standalone_execute_refuses_reclaimed_code_before_http_or_stages(
         client, tmp_path, monkeypatch, capsys, code):

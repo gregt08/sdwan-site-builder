@@ -285,6 +285,35 @@ def run_build(
         # already passes stop_on_failure=True; the CLI gets it here).
         stop_on_failure = True
 
+    if standalone_entry and not dry_run:
+        try:
+            from fastapi import HTTPException
+            from app import builds, main
+        except Exception:
+            raise ValueError("Execution ownership admission unavailable") from None
+        try:
+            admitted, claims = main._execute_code_admission(code)
+            ctx.admitted_mist_site_id = admitted
+            ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
+        except HTTPException as exc:
+            raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
+        except Exception:
+            raise ValueError("Execution ownership admission unavailable") from None
+
+        prior_before_dispatch = before_dispatch
+
+        def revalidate_standalone_ownership() -> None:
+            try:
+                main._execute_code_revalidation(code, admitted, claims)
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("Execution ownership revalidation unavailable") from None
+            if prior_before_dispatch is not None:
+                prior_before_dispatch()
+
+        before_dispatch = revalidate_standalone_ownership
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
