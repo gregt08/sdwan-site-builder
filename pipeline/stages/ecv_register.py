@@ -431,6 +431,118 @@ def _read_instance_boundary(ctx: BuildContext) -> InstanceBoundary | None:
     return sidecar, created_utc, created_epoch, record
 
 
+def _saved_recovery_boundary(ctx: BuildContext) -> InstanceBoundary | None:
+    manifest = getattr(ctx, "manifest_path", None)
+    if (manifest is None or Path(manifest).parent.name != "sites"
+            or Path(manifest).name != f"{ctx.code}.json"):
+        return None
+    return _read_instance_boundary(ctx)
+
+
+def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    journal = record.get("mac_assignment_recovery", {})
+    if not isinstance(journal, dict):
+        raise ValueError("invalid mac_assignment_recovery in site instance sidecar")
+    for tag, identities in journal.items():
+        if (not isinstance(tag, str) or not tag.strip()
+                or not isinstance(identities, list) or not identities):
+            raise ValueError("invalid mac_assignment_recovery entry in site instance sidecar")
+        for identity in identities:
+            if (not isinstance(identity, dict)
+                    or set(identity) - {"id", "serial", "portalObjectId"}
+                    or not isinstance(identity.get("id"), str)
+                    or not isinstance(identity.get("serial"), str)
+                    or not identity["serial"].strip()
+                    or ("portalObjectId" in identity
+                        and not isinstance(identity["portalObjectId"], str))):
+                raise ValueError("invalid mac_assignment_recovery identity in site instance sidecar")
+    return journal
+
+
+def _write_instance_record(path: Path, record: dict[str, Any]) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(record, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        tmp_path.replace(path)
+    except OSError as exc:
+        raise ValueError(f"cannot write site instance sidecar {path}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _current_recovery_boundary(
+        ctx: BuildContext, boundary: InstanceBoundary | None) -> InstanceBoundary | None:
+    manifest = getattr(ctx, "manifest_path", None)
+    if (manifest is None or Path(manifest).parent.name != "sites"
+            or Path(manifest).name != f"{ctx.code}.json"):
+        return None
+    current = _saved_recovery_boundary(ctx)
+    if boundary is not None and (current is None
+            or current[3]["instance_id"] != boundary[3]["instance_id"]):
+        raise ValueError(f"site instance sidecar {boundary[0]} changed during recovery")
+    return current
+
+
+def load_mac_assignment_evidence(
+        ctx: BuildContext, boundary: InstanceBoundary | None = None) -> set[str]:
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is None:
+        return set()
+    journal = _recovery_journal(current[3])
+    for tag, identities in journal.items():
+        existing = ctx.mac_assigned_identities.setdefault(tag, [])
+        for identity in identities:
+            if identity not in existing:
+                existing.append(dict(identity))
+        ctx.mac_assigned_tags.add(tag)
+    return set(journal)
+
+
+def persist_mac_assignment_evidence(
+        ctx: BuildContext, tag: str, identities: list[dict[str, Any]],
+        boundary: InstanceBoundary | None = None) -> None:
+    current = _current_recovery_boundary(ctx, boundary)
+    existing = ctx.mac_assigned_identities.setdefault(tag, [])
+    for identity in identities:
+        if identity not in existing:
+            existing.append(dict(identity))
+    if current is None or not identities:
+        return
+    path, _created, _epoch, record = current
+    journal = _recovery_journal(record)
+    merged = list(journal.get(tag, []))
+    for identity in identities:
+        if identity not in merged:
+            merged.append(dict(identity))
+    journal[tag] = merged
+    record["mac_assignment_recovery"] = journal
+    _recovery_journal(record)
+    _write_instance_record(path, record)
+
+
+def clear_mac_assignment_evidence(
+        ctx: BuildContext, tag: str,
+        boundary: InstanceBoundary | None = None) -> None:
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is None:
+        return
+    path, _created, _epoch, record = current
+    journal = _recovery_journal(record)
+    if tag not in journal:
+        return
+    del journal[tag]
+    if journal:
+        record["mac_assignment_recovery"] = journal
+    else:
+        record.pop("mac_assignment_recovery", None)
+    _write_instance_record(path, record)
+
+
 def _normalized_identity(value: Any) -> str:
     return str(value or "").strip().casefold()
 
@@ -521,17 +633,18 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
     if devices == existing:
         return
     record["instance_devices"] = devices
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=f".{path.name}.", delete=False) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(record, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        tmp_path.replace(path)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+    _write_instance_record(path, record)
+
+
+def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:
+    return (row.get("id") is not None
+            and str(row["id"]).strip() == captured.get("id")
+            and bool(_row_serial(row))
+            and _normalized_identity(_row_serial(row))
+            == _normalized_identity(captured.get("serial"))
+            and (str(row["portalObjectId"]).strip()
+                 if row.get("portalObjectId") is not None else None)
+            == captured.get("portalObjectId"))
 
 
 def _check_row_instance_ownership(
@@ -604,14 +717,8 @@ def _check_row_instance_ownership(
             raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
     elif current_build_stale_cleanup:
         if (row.get("id") is None or not serial
-                or not any(
-                    str(row["id"]).strip() == captured.get("id")
-                    and _normalized_identity(serial)
-                    == _normalized_identity(captured.get("serial"))
-                    and (str(row["portalObjectId"]).strip()
-                         if row.get("portalObjectId") is not None else None)
-                    == captured.get("portalObjectId")
-                    for captured in ctx.mac_assigned_identities.get(tag, []))):
+                or not any(_matches_captured_identity(row, captured)
+                           for captured in ctx.mac_assigned_identities.get(tag, []))):
             raise ValueError(
                 prefix + "has missing or mismatched mac_assign pre-assignment "
                 "identity evidence; refusing stale cleanup.")
@@ -1683,6 +1790,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     live in locals only — never a record, artifact, or summary.
     """
     boundary = _read_instance_boundary(ctx)
+    journal_tags = load_mac_assignment_evidence(ctx, boundary)
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
@@ -1747,6 +1855,12 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = 0.0
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
+            if (tag in journal_tags and boundary is not None
+                    and _pinned_devices(ctx, boundary[3]).get(appliance)
+                    and not any(_matches_captured_identity(row, captured)
+                                for captured in ctx.mac_assigned_identities.get(tag, []))):
+                _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
+                continue  # replacement was pinned before an interrupted journal clear
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary,
                 current_build_stale_cleanup=True)
@@ -1774,6 +1888,20 @@ def _execute(ctx: BuildContext, io: StageIO,
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
     approved_rows = orch_group._discovered_rows(
         io.call(STAGE, "orch", "GET", "/appliance/approved"))
+
+    def _pin_replacement(appliance: Appliance, row: dict[str, Any],
+                         observed: list[dict[str, Any]]) -> None:
+        _pin_instance_devices(ctx, boundary, {appliance: row})
+        tag = tags[appliance]
+        captured = ctx.mac_assigned_identities.get(tag, [])
+        if (tag in journal_tags
+                and not any(_matches_captured_identity(candidate, identity)
+                            for candidate in [row, *observed]
+                            if _row_site(candidate).upper() == tag.upper()
+                            for identity in captured)):
+            clear_mac_assignment_evidence(ctx, tag, boundary)
+            journal_tags.remove(tag)
+
     entries: dict[str, dict[str, Any]] = {}
     identity_rows: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
@@ -1785,7 +1913,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary)
             identity_rows[appliance] = row
-            _pin_instance_devices(ctx, boundary, {appliance: row})
+            _pin_replacement(appliance, row, rows + approved_rows)
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1807,7 +1935,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             _check_row_instance_ownership(
                 ctx, appliance, tag, row, boundary)
             identity_rows[appliance] = row
-            _pin_instance_devices(ctx, boundary, {appliance: row})
+            _pin_replacement(appliance, row, rows + approved_rows)
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1830,6 +1958,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             boundary)
         if row is not None:
             identity_rows[appliance] = row
+            _pin_replacement(appliance, row, rows + approved_rows)
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1987,7 +2116,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             if row is None:
                 continue
             identity_rows[appliance] = row
-            _pin_instance_devices(ctx, boundary, {appliance: row})
+            _pin_replacement(appliance, row, last_rows + last_approved)
             matched_on[appliance] = attempts
             matched_list[appliance] = source
             still_pending.remove(appliance)

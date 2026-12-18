@@ -1482,6 +1482,87 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     }
 
 
+@pytest.mark.parametrize("rerun_mac", [False, True])
+def test_partial_assignment_journal_survives_fresh_context(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        rerun_mac: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    other = {"OTHER-EC01": [{"id": "other", "serial": "other-serial"}]}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"unrelated": {"keep": True},
+                       "mac_assignment_recovery": other})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old["portalObjectId"] = "old-portal"
+    expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+    })
+    install_seams(monkeypatch, console=console)
+    assign = mac_assign._assign_on_console
+
+    def fail_second(ctx: BuildContext, appliance: str, *args: Any,
+                    **kwargs: Any) -> dict[str, Any]:
+        if appliance == "ec02":
+            assert json.loads(path.read_text())["mac_assignment_recovery"][
+                "SPR1-EC01"] == [expected]
+            raise ValueError("simulated second appliance failure")
+        return assign(ctx, appliance, *args, **kwargs)
+
+    monkeypatch.setattr(mac_assign, "_assign_on_console", fail_second)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old]))
+    assert not result.ok and "simulated second" in result.summary
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        **other, "SPR1-EC01": [expected]}
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    assert not fresh.mac_assigned_tags and not fresh.mac_assigned_identities
+    if rerun_mac:
+        console = FakeConsole({
+            51701: [["Spring-Taylor-EC01 # "]],
+            51702: [["Spring-Taylor-EC02 # "]],
+        })
+        install_seams(monkeypatch, console=console)
+        tree = [{"hostName": "Spring-Taylor-EC01"},
+                {"hostName": "Spring-Taylor-EC02"}]
+        result = mac_assign.run(fresh, make_io(tmp_path, tree=tree, discovered=[old]))
+        assert result.ok, result.summary
+        assert fresh.mac_assigned_identities["SPR1-EC01"] == [expected]
+
+    fresh_rows = [
+        registration._owned_row(101, "SPR1-EC01", 1797552664),
+        registration._owned_row(102, "SPR1-EC02", 1797552664),
+    ]
+    live = registration._owned_row(101, "SPR1-EC01", 4102444800)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old, live]), registration.ok(None),
+        registration.ok([]), registration.ok([]),
+        registration.ok([]), registration.ok([]),
+        registration.ok(fresh_rows), registration.ok([]))
+    registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+    sidecar = json.loads(path.read_text())
+    assert sidecar["mac_assignment_recovery"] == other
+    assert sidecar["unrelated"] == {"keep": True}
+    assert sidecar["instance_devices"]["ec01"]["serial"] == \
+        fresh_rows[0]["applianceInfo"]["serial"]
+
+
 # ------------------------------------------------------- partial state
 def test_execute_partial_state_writes_only_the_missing_three(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

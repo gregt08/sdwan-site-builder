@@ -1134,6 +1134,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     from ..http import CallLedger, ConfigMissingError
     from . import eve_lab
 
+    recovery_boundary = ecv_register._saved_recovery_boundary(ctx)
+    ecv_register.load_mac_assignment_evidence(ctx, recovery_boundary)
     ledger = CallLedger()
 
     def _adopt(before: int) -> None:
@@ -1252,7 +1254,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             ctx.mac_assigned_tags.add(tag)
             # ecv_register may retire only these exact pre-assignment rows
             # without durable pins, never another row sharing the tag.
-            ctx.mac_assigned_identities[tag] = [
+            identities = [
                 {"id": str(row["id"]).strip(),
                  "serial": ecv_register._row_serial(row),
                  **({"portalObjectId": str(row["portalObjectId"]).strip()}
@@ -1262,6 +1264,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 and row.get("id") is not None
                 and ecv_register._row_serial(row)
             ]
+            ecv_register.persist_mac_assignment_evidence(
+                ctx, tag, identities, recovery_boundary)
             detail["pre_assignment_identities"] = ctx.mac_assigned_identities[tag]
         details.append(detail)
     return {
