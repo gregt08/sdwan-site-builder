@@ -291,6 +291,7 @@ class BuildContext:
     #: stops lying and the next run needs no rescue.
     manifest_path: Path | None = None
     writeback_snapshot: Snapshot | None = None
+    site_instance_id: str | None = None
     admitted_mist_site_id: str | None = None
     owned_mist_site_ids: tuple[str, ...] = ()
 

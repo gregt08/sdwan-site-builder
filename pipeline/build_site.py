@@ -182,6 +182,7 @@ def run_build(
     admitted_mist_site_id: str | None = None,
     owned_mist_site_ids: list[str] | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    standalone_entry: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -252,6 +253,22 @@ def run_build(
                                      admitted_mist_site_id=admitted_mist_site_id,
                                      owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
+    from app.instances import legacy_instance_id
+    if snapshot.instance is not None:
+        try:
+            instance = json.loads(snapshot.instance)
+        except (ValueError, UnicodeDecodeError):
+            instance = None
+        if isinstance(instance, dict) and isinstance(instance.get("instance_id"), str):
+            ctx.site_instance_id = instance["instance_id"] or None
+    else:
+        ctx.site_instance_id = legacy_instance_id(manifest.get("generated_utc"))
+
+    if standalone_entry and not dry_run and ctx.code.upper() in {"SPR1", "SUN1"}:
+        raise ValueError(
+            "Standalone execute cannot verify reclaimed-code ownership; "
+            "use the web execute entry point"
+        )
 
     # Execute mode (issue #33 chunk 2): build the provider registry ONCE,
     # up front, from env — stages never read env themselves.  Missing
@@ -361,6 +378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             source_lab=args.source_lab,
             seed_path=args.seed,
+            standalone_entry=True,
         )
     except ManifestError as exc:
         print(f"manifest rejected: {exc}", file=sys.stderr)

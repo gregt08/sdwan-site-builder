@@ -1495,6 +1495,89 @@ def test_mist_admission_requires_current_instance_artifact(
     assert instance_path.read_bytes() == before
 
 
+@pytest.mark.parametrize("case", [
+    "valid", "missing", "address", "name_whitespace", "duplicate",
+    "foreign_instance", "foreign_intent", "malformed", "dry_run",
+    "unsafe_path", "orch_conflict", "no_live_row", "invalid_identity_no_row",
+])
+def test_mist_admission_recovers_only_exact_current_instance_intent(
+        client, tmp_path, monkeypatch, case):
+    from app import instances, main
+    from app.options import OptionsService
+    from pipeline.ctx import BuildContext
+    from pipeline.stages.mist_site import build_site_create
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    manifest = json.loads((tmp_path / "sites/SPR1.json").read_text())
+    ctx = BuildContext.from_manifest(manifest)
+    body = build_site_create(ctx)["body"]
+    intent = {"schema_version": 1, "code": "SPR1", "name": ctx.name,
+              "site_instance_id": instance["instance_id"], "body": body}
+    row = {"id": "recovered-site", "code": "SPR1", **body}
+    if case == "address":
+        row["address"] += " changed"
+    if case == "name_whitespace":
+        row["name"] += " "
+    rows = [row, dict(row, id="duplicate")] if case == "duplicate" else [row]
+    directory = tmp_path / "builds/SPR1-failed"
+    directory.mkdir(parents=True)
+    if case == "foreign_intent":
+        intent["site_instance_id"] = "old-instance"
+    if case == "malformed":
+        del intent["body"]["address"]
+    intent_path = directory / "mist-site-create-intent.json"
+    if case != "missing":
+        intent_path.write_text(json.dumps(intent))
+    if case == "invalid_identity_no_row":
+        (directory / "mist-site-identity.json").write_text("{}")
+    record = {"build_id": "failed", "code": "SPR1",
+              "site_instance_id": "old-instance" if case == "foreign_instance" else instance["instance_id"],
+              "dry_run": case == "dry_run", "status": "failed", "out_dir": str(directory)}
+    if case == "unsafe_path":
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        (foreign / intent_path.name).write_text(json.dumps(intent))
+        record["out_dir"] = str(foreign)
+    (directory.parent / "failed.json").write_text(json.dumps(record))
+    orch = [{"nePk": "1.NE", "site": "SPR1"}] if case == "orch_conflict" else [
+        {"nePk": "1.NE", "site": "OTH1"}]
+    monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
+        "mist": lambda: [{"name": "Other", "code": "OTH1"}]
+        if case in ("no_live_row", "invalid_identity_no_row") else rows,
+        "lans": lambda: lambda path: orch,
+    }))
+    loaded = install_stages(monkeypatch)
+    identity_path = directory / "mist-site-identity.json"
+    with pytest.raises(ValueError, match="revalidation failed"):
+        main._execute_code_revalidation("SPR1", "recovered-site", [])
+    if case == "invalid_identity_no_row":
+        assert identity_path.read_text() == "{}"
+    else:
+        assert not identity_path.exists()
+
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    if case == "valid":
+        assert response.status_code == 200, response.text
+        assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+        assert loaded == ZTP_STAGES
+        assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] == "recovered-site"
+        assert json.loads(identity_path.read_text()) == {
+            "schema_version": 1, "code": "SPR1", "name": ctx.name,
+            "site_id": "recovered-site", "provisional": True,
+        }
+    else:
+        assert response.status_code == 409, response.text
+        assert not loaded
+        if case == "invalid_identity_no_row":
+            assert identity_path.read_text() == "{}"
+        else:
+            assert not identity_path.exists()
+        if case == "unsafe_path":
+            assert not (foreign / "mist-site-identity.json").exists()
+
+
 @pytest.mark.parametrize("conflict", [
     "no_record", "no_artifact", "sidecar_only", "other_id",
     "other_instance", "other_code", "dry_run", "duplicate",
@@ -2374,6 +2457,29 @@ def test_index_served_no_cache(client: TestClient) -> None:
 def _cli_args(root):
     return ["--manifest", str(root / "sites/RVB1.json"), "--seed", "none",
             "--out", str(root / "cli"), "--stages", "eve_lab"]
+
+
+@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+def test_standalone_execute_refuses_reclaimed_code_before_http_or_stages(
+        client, tmp_path, monkeypatch, capsys, code):
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp
+
+    save(client, site(code=code))
+    loaded = install_stages(monkeypatch)
+
+    def unexpected_http(*args, **kwargs):
+        pytest.fail("HTTP setup must not run")
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", unexpected_http)
+    args = ["--manifest", str(tmp_path / f"sites/{code}.json"), "--seed", "none",
+            "--out", str(tmp_path / "cli"), "--stages", "eve_lab"]
+    assert build_site.main(args + ["--execute"]) == 2
+    assert "cannot verify reclaimed-code ownership" in capsys.readouterr().err
+    assert not loaded and not (tmp_path / "cli").exists()
+    if code == "SPR1":
+        assert build_site.main(args) == 0
+        assert loaded == ["eve_lab"]
 
 
 @pytest.mark.parametrize("status", ["running", "failed"])

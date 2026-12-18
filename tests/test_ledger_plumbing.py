@@ -117,9 +117,11 @@ def spring_manifest() -> dict[str, Any]:
     }
 
 
-def write_manifest(tmp_path: Path) -> Path:
+def write_manifest(tmp_path: Path, *, code: str = "SPR1") -> Path:
     path = tmp_path / "manifest.json"
-    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    manifest = spring_manifest()
+    manifest["site"]["code"] = code
+    path.write_text(json.dumps(manifest), encoding="utf-8")
     return path
 
 
@@ -486,7 +488,7 @@ def test_cli_execute_maps_missing_env_to_exit_2(
         capsys: pytest.CaptureFixture) -> None:
     """``--execute`` without env: exit 2, names the VARS, never a value."""
     exit_code = build_site.main([
-        "--manifest", str(write_manifest(tmp_path)),
+        "--manifest", str(write_manifest(tmp_path, code="RVB1")),
         "--out", str(tmp_path / "out"),
         "--execute", "--seed", "none",
     ])
@@ -516,7 +518,7 @@ def test_cli_execute_implies_stop_on_failure(
              "json": {"name": "Spring"}}),
     })
     exit_code = build_site.main([
-        "--manifest", str(write_manifest(tmp_path)),
+        "--manifest", str(write_manifest(tmp_path, code="RVB1")),
         "--out", str(tmp_path / "out"),
         "--execute", "--seed", "none",
     ])

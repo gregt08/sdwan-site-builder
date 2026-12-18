@@ -98,7 +98,7 @@ def networks(payload: Any) -> list[dict]:
     return result
 
 
-def mist_sites(payload: Any) -> list[dict]:
+def mist_sites(payload: Any, *, include_create_readback: bool = False) -> list[dict]:
     """Flat Mist sites with a name and/or code. All Site code notes must agree."""
     result = []
     for row in collection(payload, "sites"):
@@ -124,6 +124,12 @@ def mist_sites(payload: Any) -> list[dict]:
                 site[key] = text(row[key])
         if "latlng" in row:
             site["latlng"] = dict(row["latlng"])
+        if include_create_readback:
+            site["_create_readback"] = {
+                key: row[key] for key in
+                ("name", "address", "country_code", "timezone", "notes", "latlng")
+                if key in row
+            }
         result.append(site)
     return result
 

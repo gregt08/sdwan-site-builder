@@ -686,20 +686,121 @@ def test_provisional_site_identity_survives_readback_failure_and_retry(
     {}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123},
     {"id": True}, None, "", " ", 123, [],
 ])
-def test_create_without_string_id_fails_before_readback(
+def test_create_without_string_id_fails_when_readback_is_missing(
         tmp_path: Path, created: Any) -> None:
     ctx = make_ctx()
-    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], ok(created))
+    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], ok(created), ok([]))
 
     result = mist_site.run(ctx, make_io(tmp_path, fake))
 
     assert result.ok is False
     assert result.summary.startswith("ValueError:")
-    assert "cannot bind ownership" in result.summary
+    assert "bind ownership" in result.summary
     assert not fake.outcomes
-    assert len(fake.seen) == 6
-    assert fake.seen[-1]["method"] == "POST"
+    assert len(fake.seen) == 7
+    assert fake.seen[-1]["method"] == "GET"
     assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+    assert (tmp_path / "out" / "mist-site-create-intent.json").exists()
+
+
+@pytest.mark.parametrize("response", [{}, {"id": 123}, TimeoutError("lost response")])
+def test_create_ambiguous_response_adopts_exact_readback(
+        tmp_path: Path, response: Any) -> None:
+    ctx = make_ctx()
+    ctx.site_instance_id = "instance-1"
+
+    class IntentCheckingTransport(FakeTransport):
+        def __call__(self, request: Any, timeout: float) -> Any:
+            if request.get_method() == "POST" and request.full_url == SITES_URL:
+                intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
+                assert intent["site_instance_id"] == ctx.site_instance_id
+                assert intent["body"] == mist_site.build_site_create(ctx)["body"]
+            return super().__call__(request, timeout)
+
+    fake = IntentCheckingTransport().add(
+        *happy_outcomes(ctx)[:5],
+        response if isinstance(response, Exception) else ok(response),
+        *happy_outcomes(ctx)[6:])
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in fake.seen) == 1
+    intent = json.loads((tmp_path / "out" / "mist-site-create-intent.json").read_text())
+    assert intent == {"schema_version": 1, "code": ctx.code, "name": ctx.name,
+                      "site_instance_id": "instance-1",
+                      "body": mist_site.build_site_create(ctx)["body"]}
+    assert json.loads((tmp_path / "out" / "mist-site-identity.json").read_text())["site_id"] == SITE_ID
+
+
+@pytest.mark.parametrize("rows", [
+    [], [{"address": "wrong"}], [{}, {"id": "duplicate"}],
+    [{"name": "other"}], [{"id": ""}],
+])
+def test_create_ambiguous_response_refuses_unmatched_readback(
+        tmp_path: Path, rows: list[dict[str, Any]]) -> None:
+    ctx = make_ctx()
+    fake = FakeTransport().add(*happy_outcomes(ctx)[:5], TimeoutError("lost"),
+                               ok([site_row(ctx, **row) for row in rows]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert (tmp_path / "out" / "mist-site-create-intent.json").is_file()
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in fake.seen) == 1
+
+
+def test_lost_create_response_recovers_through_admission_and_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, main
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MIST_ORG_ID", MIST_ORG)
+    manifest_path = tmp_path / "sites/SPR1.json"
+    manifest_path.parent.mkdir()
+    manifest_path.write_text(json.dumps(spring_manifest()))
+    instance = instances.create_instance(tmp_path, "SPR1")
+    ctx = make_ctx()
+    failed_dir = tmp_path / "builds/SPR1-failed"
+    failed = FakeTransport().add(*happy_outcomes(ctx)[:5],
+                                 TimeoutError("POST response lost"),
+                                 TimeoutError("GET unavailable"))
+    retry = FakeTransport().add(*rerun_outcomes(ctx))
+    transports = iter([failed, retry])
+
+    def http_from_env(cls, ledger):
+        return make_io(tmp_path / "http-fixture", next(transports)).http
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(http_from_env))
+    code, _ = build_site.run_build(manifest_path, failed_dir, stages="mist_site",
+                                   dry_run=False, seed_path="none", echo=False)
+    assert code == 1
+    intent = json.loads((failed_dir / "mist-site-create-intent.json").read_text())
+    assert intent["site_instance_id"] == instance["instance_id"]
+    assert not (failed_dir / "mist-site-identity.json").exists()
+    (failed_dir.parent / "failed.json").write_text(json.dumps({
+        "build_id": "failed", "code": "SPR1", "dry_run": False,
+        "site_instance_id": instance["instance_id"], "out_dir": str(failed_dir),
+    }))
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": ["SPR1"], "mist_sites": [site_row(ctx, code="SPR1")],
+                    "orchestrator_codes": []},
+    })
+    admitted, claims = main._execute_code_admission("SPR1")
+    assert admitted == SITE_ID and claims == []
+    assert json.loads((failed_dir / "mist-site-identity.json").read_text())["provisional"]
+    code, report = build_site.run_build(
+        manifest_path, tmp_path / "builds/SPR1-retry", stages="mist_site",
+        dry_run=False, seed_path="none", echo=False, admitted_mist_site_id=admitted,
+        before_dispatch=lambda: main._execute_code_revalidation("SPR1", admitted, claims))
+    assert code == 0, report
+    assert sum(call["method"] == "POST" and call["url"] == SITES_URL
+               for call in failed.seen + retry.seen) == 1
 
 
 @pytest.mark.parametrize("readback_overrides", [
