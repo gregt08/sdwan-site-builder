@@ -99,9 +99,11 @@ caveat).  Execute writes the same plan plus
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..ctx import (
@@ -374,6 +376,174 @@ def _row_hostname(row: dict[str, Any]) -> str:
 def _row_serial(row: dict[str, Any]) -> str:
     info = row.get("applianceInfo")
     return str((info or {}).get("serial") or "").strip() if isinstance(info, dict) else ""
+
+
+def _normalized_identity(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _valid_serial(value: Any) -> bool:
+    serial = _normalized_identity(value)
+    return bool(serial and serial.strip("0"))
+
+
+def _recorded_appliance_identities(
+        payload: dict[str, Any], appliance: Appliance
+        ) -> list[dict[str, Any]]:
+    """Read only explicitly named per-appliance identity from build data."""
+    found: list[dict[str, Any]] = []
+    identity_keys = ("identity", "device_identity", "deviceIdentity",
+                     "applianceInfo")
+
+    def add(value: Any) -> None:
+        if not isinstance(value, dict):
+            return
+        identity = dict(value)
+        for key in identity_keys:
+            nested = value.get(key)
+            if isinstance(nested, dict):
+                identity = {**nested, **identity}
+                break
+        if any(key in identity for key in ("serial", "nePk", "portalObjectId")):
+            found.append(identity)
+
+    def add_named(value: Any) -> None:
+        if isinstance(value, list):
+            for entry in value:
+                if (isinstance(entry, dict)
+                        and str(entry.get("appliance", entry.get("name", "")))
+                        .casefold() == appliance.casefold()):
+                    add(entry)
+        elif isinstance(value, dict):
+            entry = value.get(appliance)
+            if entry is None:
+                entry = next((item for key, item in value.items()
+                              if str(key).casefold() == appliance.casefold()),
+                             None)
+            add(entry)
+
+    add_named(payload.get("appliances"))
+    for key in ("instance_devices", "appliance_identities",
+                "device_identities", "devices"):
+        add_named(payload.get(key))
+    for key in identity_keys:
+        value = payload.get(key)
+        if isinstance(value, dict) and any(
+                str(name).casefold() == appliance.casefold()
+                for name in value):
+            add_named(value)
+    return found
+
+
+def _ecv_execute_artifact_paths(record: dict[str, Any],
+                                out_dir: Path) -> list[Path]:
+    """Resolve the EC-V execute artifact paths actually recorded by a build."""
+    raw_paths: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    if Path(item).name == "ecv-register-execute.json":
+                        raw_paths.append(item)
+                elif isinstance(item, dict):
+                    collect(item.get("artifacts"))
+        elif isinstance(value, dict):
+            collect(value.get("artifacts"))
+
+    collect(record.get("artifacts"))
+    stages = record.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if (isinstance(stage, dict)
+                    and stage.get("name") == STAGE):
+                collect(stage.get("artifacts"))
+
+    paths: list[Path] = []
+    for raw in raw_paths:
+        path = Path(raw)
+        resolved = path if path.is_absolute() else out_dir / path
+        if resolved not in paths:
+            paths.append(resolved)
+    return paths
+
+
+def _cleanup_build_identity(ctx: BuildContext, instance_id: str,
+                            appliance: Appliance
+                            ) -> tuple[dict[str, Any] | None, str]:
+    """Recover an appliance identity only from successful builds of this instance."""
+    manifest_path = getattr(ctx, "manifest_path", None)
+    if manifest_path is None:
+        return None, "saved build directory is unavailable"
+    builds = Path(manifest_path).parent.parent / "builds"
+    identities: list[dict[str, Any]] = []
+    found_record = False
+    for path in builds.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (not isinstance(record, dict) or record.get("code") != ctx.code
+                or record.get("site_instance_id") != instance_id
+                or record.get("status") != "ok"):
+            continue
+        found_record = True
+        raw_out_dir = record.get("out_dir")
+        if not isinstance(raw_out_dir, str) or not raw_out_dir.strip():
+            return None, "successful build record has no recorded output directory"
+        out_dir = Path(raw_out_dir)
+        if not out_dir.is_absolute():
+            out_dir = builds.parent / out_dir
+        artifact_paths = _ecv_execute_artifact_paths(record, out_dir)
+        if not artifact_paths:
+            return None, "successful build record has no recorded EC-V execute artifact"
+        artifact_identities: list[dict[str, Any]] = []
+        for artifact_path in artifact_paths:
+            try:
+                artifact = json.loads(
+                    artifact_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return None, "recorded EC-V execute artifact is unreadable"
+            if not isinstance(artifact, dict):
+                return None, "recorded EC-V execute artifact is invalid"
+            artifact_identities.extend(
+                _recorded_appliance_identities(artifact, appliance))
+        if not any(_valid_serial(identity.get("serial"))
+                   for identity in artifact_identities):
+            return None, f"build artifact has no valid identity for {appliance}"
+        identities.extend(artifact_identities)
+
+    if not found_record:
+        return None, "no successful build record exists for this site instance"
+    if not identities:
+        return None, f"build artifacts have no valid identity for {appliance}"
+
+    merged: dict[str, Any] = {}
+    for key in ("serial", "nePk", "portalObjectId"):
+        values = {_normalized_identity(identity.get(key))
+                  for identity in identities
+                  if _normalized_identity(identity.get(key))}
+        if len(values) > 1:
+            return None, "successful same-instance builds contain conflicting device identities"
+        if values:
+            merged[key] = next(iter(values))
+    if not _valid_serial(merged.get("serial")):
+        return None, f"build artifact has no valid non-zero serial for {appliance}"
+    return merged, ""
+
+
+def _matches_legacy_build_identity(row: dict[str, Any],
+                                   identity: dict[str, Any]) -> bool:
+    serial = _row_serial(row)
+    if (not _valid_serial(serial)
+            or _normalized_identity(serial)
+            != _normalized_identity(identity.get("serial"))):
+        return False
+    return all(
+        not _normalized_identity(identity.get(key))
+        or _normalized_identity(row.get(key))
+        == _normalized_identity(identity[key])
+        for key in ("nePk", "portalObjectId"))
 
 
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
@@ -1468,21 +1638,19 @@ def _execute(ctx: BuildContext, io: StageIO,
     # ---- R1: Cloud Portal account config (in-process only) -----------
     key, account, group = _portal_config(io)
 
-    # ---- R9a: retire PRE-ASSIGNMENT discovery rows (Greg 2026-12-12) ----
-    # A factory box phones home on its FIRST boot — before mac_assign wrote
-    # the ECOS MACs — carrying the site tag and the OLD serial.  The MAC
-    # write + reboot re-registers it under a NEW serial, so the old row can
-    # never be approved: the orch answers 500 / "Unable to Connect to the
-    # appliance null: null: null" and every poll burns its budget on a
-    # serial that no longer exists.  Retire exactly those rows: tag in this
-    # stage's set AND discovered BEFORE this stage began.  A warm box's row
-    # (mac_assign fast-pathed it, so its tag is not in the set) is never
-    # touched, and rows from other sites never match the tag.
+    # ---- R9a: retire PRE-ASSIGNMENT discovery rows --------------------
+    # Cleanup requires BOTH (a) durable-save proof: mac_assign tags a box
+    # only after it wrote MACs, write memory was acknowledged, the box
+    # rebooted, and post-reboot show interfaces verified the written values;
+    # and (b) ownership proof: this pre-assignment row matches the identity
+    # recorded by a prior successful build of the SAME site instance
+    # (ctx.site_instance_id). Never rely on tag + time alone.
     retired_rows: dict[str, Any] = {}
     fresh_after = time.time()
     stale_tags = {tags[appliance] for appliance in ctx.appliances
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
     if stale_tags:
+        candidates: list[tuple[str, Appliance, dict[str, Any]]] = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):
             tag = _row_site(row)
@@ -1493,14 +1661,57 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
                 discovered_at = 0.0
-            if discovered_at >= fresh_after:
+            if not discovered_at < fresh_after:
                 continue  # registered after the reboot: this is the live box
-            row_id = row.get("id")
-            if row_id is None:
-                continue
-            io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
-                    params={"id": row_id})
-            retired_rows[tag] = {"id": row_id, "serial": _row_serial(row)}
+            appliance = next(app for app in ctx.appliances
+                             if tags[app] == tag)
+            candidates.append((tag, appliance, row))
+
+        if candidates:
+            candidate_counts: dict[str, int] = {}
+            for tag, _appliance, _row in candidates:
+                candidate_counts[tag] = candidate_counts.get(tag, 0) + 1
+            identities: dict[Appliance, tuple[dict[str, Any] | None, str]] = {}
+            refusals: list[str] = []
+            for tag, appliance, row in candidates:
+                reason = ""
+                row_id = row.get("id")
+                if row_id is None or not str(row_id).strip():
+                    reason = "candidate row has no non-empty id"
+                elif candidate_counts[tag] > 1:
+                    reason = "multiple candidate rows exist for this tag"
+                elif not ctx.site_instance_id or not ctx.manifest_path:
+                    reason = "site instance identity or saved manifest path is unavailable"
+                else:
+                    if appliance not in identities:
+                        identities[appliance] = _cleanup_build_identity(
+                            ctx, ctx.site_instance_id, appliance)
+                    identity, identity_error = identities[appliance]
+                    if identity_error:
+                        reason = identity_error
+                    elif identity is None or not _matches_legacy_build_identity(
+                            row, identity):
+                        reason = "candidate row identity does not match the recorded build identity"
+                if reason:
+                    refusals.append(
+                        f"{appliance} (tag {tag}): {reason}")
+
+            if refusals:
+                raise ValueError(
+                    "R9a cleanup ownership could not be proven for "
+                    + "; ".join(refusals)
+                    + "; candidate rows were left untouched and no deny "
+                    "was issued. Verify the row in the Orchestrator UI and "
+                    "deny it manually if it belongs to this box's "
+                    "pre-MAC-change registration.")
+
+            for tag, _appliance, row in candidates:
+                row_id = row["id"]
+                io.call(STAGE, "orch", "POST",
+                        "/appliance/discovered/deny",
+                        params={"id": row_id})
+                retired_rows[tag] = {
+                    "id": row_id, "serial": _row_serial(row)}
 
     # ---- R9 pre-check: discovery rows that already carry the tag ----
     # One GET up front (it triggers a server-side refresh — documented):

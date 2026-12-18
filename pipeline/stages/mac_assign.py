@@ -853,6 +853,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             "current_macs": {t: current[t] or "Unassigned" for t in targets},
             "assigned": not missing,
             "writes": [],
+            "saved": False,
             "rebooted": False,
             "verified": False,
         }
@@ -914,7 +915,13 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         phase = "save"
         _pace()
         _send(session, "write memory", appliance, port, phase)
-        _read(session, appliance, port, phase)          # silent success
+        reply = _read(session, appliance, port, phase)
+        if re.search(r"\b(?:error|failed|failure|unrecognized)\b",
+                     reply, re.IGNORECASE):
+            raise ValueError(
+                f"mac_assign save phase failed for {appliance} "
+                f"(port {port}): console rejected `write memory`")
+        detail["saved"] = True
 
         phase = "reboot"
         _pace()
@@ -1234,7 +1241,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                         "credentials are never guessed)") from exc
                 raise
             detail["identity_evidence"] = evidence
-            if detail.get("rebooted") and detail.get("verified"):
+            if (detail.get("saved") and detail.get("rebooted")
+                    and detail.get("verified")):
                 ctx.mac_assigned_tags.add(tag)
             details.append(detail)
         else:
@@ -1248,7 +1256,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
                 listener_check=listener_check)
-            if detail.get("rebooted") and detail.get("verified"):
+            if (detail.get("saved") and detail.get("rebooted")
+                    and detail.get("verified")):
                 # The box is now booting with its FINAL MACs and will register
                 # under a new serial: remember it so ecv_register retires the
                 # pre-assignment discovery row instead of approving a serial

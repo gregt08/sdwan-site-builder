@@ -1282,7 +1282,8 @@ def test_execute_full_set_save_reboot_verify(
     })
     ssh, console = install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1354,9 +1355,11 @@ def test_execute_full_set_save_reboot_verify(
     assert [w["ifname"] for w in entry["writes"]] == TARGETS
     assert [w["mac"] for w in entry["writes"]] == POOL
     assert entry["reboot_required"] is True      # ECOS's own confirmation
+    assert entry["saved"] is True
     assert entry["rebooted"] is True and entry["verified"] is True
     assert entry["macs"] == {name: POOL[i]
                              for i, name in enumerate(TARGETS)}
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
 
     # ---- pacing: configure + 4 writes + save + reboot = 7 per box ---
     assert sleeps == [0.0] * 14
@@ -1387,7 +1390,8 @@ def test_execute_partial_state_writes_only_the_missing_three(
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1438,7 +1442,8 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1467,6 +1472,39 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         "(zero writes); ec02: fast path — all targets assigned "
         "(zero writes)"
     )
+    assert ctx.mac_assigned_tags == set()
+    assert all(not entry.get("saved")
+               for entry in detail["interface_macs"])
+
+
+@pytest.mark.parametrize("reply", [
+    "Error: save failed",
+    "write memory failed",
+    "Unrecognized command",
+])
+def test_write_memory_rejection_stops_before_reboot_and_tagging(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        reply: str) -> None:
+    set_eve_env(monkeypatch)
+    script = set_sessions("Spring-Taylor-ec01", before="unassigned",
+                          after="assigned")[0]
+    script[11] = f"{reply}\nSpring-Taylor-ec01(config)#"
+    console = make_console({
+        "Spring-Taylor-ec01": [script],
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    ctx = make_ctx()
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok is False
+    assert "mac_assign save phase failed" in result.summary
+    assert "console rejected `write memory`" in result.summary
+    assert console.sessions[0].sent[-1] == "write memory"
+    assert "reboot noconfirm" not in console.sessions[0].sent
+    assert ctx.mac_assigned_tags == set()
 
 
 def test_enrolled_boxes_verify_console_identity_before_fast_path(
@@ -1483,7 +1521,8 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
         {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02"},
     ]
     io = make_io(tmp_path, tree=tree)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert len(ssh.calls) == 1
@@ -1492,6 +1531,9 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
         ["GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert "fast path — enrolled" in result.summary
     assert "identity verified" in result.summary
+    assert ctx.mac_assigned_tags == set()
+    assert all(not entry.get("saved")
+               for entry in mac_detail(tmp_path)["interface_macs"])
 
 
 @pytest.mark.parametrize("poll_error", [TimeoutError, RuntimeError])

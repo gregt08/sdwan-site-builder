@@ -508,6 +508,81 @@ def execute_detail(tmp_path: Path) -> dict[str, Any]:
             encoding="utf-8"))
 
 
+def cleanup_build(ctx: BuildContext, tmp_path: Path, *,
+                  instance_id: str = "site-instance",
+                  identities: list[dict[str, Any]] | None = None,
+                  include_record: bool = True) -> None:
+    sites = tmp_path / "sites"
+    sites.mkdir(exist_ok=True)
+    manifest_path = sites / "SPR1.json"
+    manifest_path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    ctx.manifest_path = manifest_path
+    ctx.site_instance_id = "site-instance"
+    builds = tmp_path / "builds"
+    builds.mkdir(exist_ok=True)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(exist_ok=True)
+    artifact_path = out_dir / "ecv-register-execute.json"
+    if identities is None:
+        identities = [
+            {"appliance": "ec01", "serial": "1111222233334444",
+             "portalObjectId": "portal-ec01"},
+            {"appliance": "ec02", "serial": "5555666677778888",
+             "portalObjectId": "portal-ec02"},
+        ]
+    artifact_path.write_text(json.dumps({"appliances": identities}),
+                             encoding="utf-8")
+    if include_record:
+        record = {
+            "code": ctx.code,
+            "site_instance_id": instance_id,
+            "status": "ok",
+            "out_dir": "out",
+            "artifacts": ["ecv-register-execute.json"],
+        }
+        (builds / "build-1.json").write_text(json.dumps(record),
+                                             encoding="utf-8")
+
+
+def cleanup_row(tag: str, *, serial: str | None = None,
+                portal_id: str | None = None, row_id: Any = "old-ec01",
+                discovered_time: Any = 999.0) -> dict[str, Any]:
+    appliance = tag.rsplit("-", 1)[-1].lower()
+    row: dict[str, Any] = {
+        "discoveredTime": discovered_time,
+        "applianceInfo": {
+            "site": tag,
+            "serial": serial or (
+                "1111222233334444" if appliance == "ec01"
+                else "5555666677778888"),
+        },
+    }
+    if row_id is not None:
+        row["id"] = row_id
+    if portal_id is not None:
+        row["portalObjectId"] = portal_id
+    else:
+        row["portalObjectId"] = f"portal-{appliance}"
+    return row
+
+
+def cleanup_success_outcomes(candidate_rows: list[dict[str, Any]], *,
+                             include_deny: bool) -> tuple[Any, ...]:
+    outcomes: list[Any] = [ok(portal_config()), ok(candidate_rows)]
+    if include_deny:
+        outcomes.extend(ok(None) for _ in candidate_rows)
+    outcomes.extend((
+        ok([]),               # discovery pre-check
+        ok([]),               # approved pre-check
+        ok([]),               # appliance tree: cold
+        ok([]),               # denied pre-check
+        ok(DISCOVERED_ROWS),  # poll: both tags appear after registration
+        ok([]),               # approved poll
+        *gate_outcomes(),
+    ))
+    return tuple(outcomes)
+
+
 def no_secrets_anywhere(*texts: str) -> None:
     """The SECRET-ECHO GUARD: neither the fixture account key nor the
     account name (both echoed by the fake console, worst case) ever
@@ -995,6 +1070,204 @@ def test_execute_happy_path_console_sequence_and_poll3(
     # (pre-check show, configure, registration, exit, write memory,
     # verify show — 6 per appliance), then the two 15 s poll waits
     assert sleeps == [1.0] * 12 + [15.0, 15.0]
+
+
+def test_preassignment_cleanup_requires_recorded_identity_and_denies_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    cleanup_build(ctx, tmp_path)
+    stale = cleanup_row("SPR1-EC01", row_id=701)
+    fake = FakeTransport().add(
+        *cleanup_success_outcomes([stale], include_deny=True))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    deny_calls = [
+        (index, call) for index, call in enumerate(io.calls)
+        if call["method"] == "POST"
+        and call["path"] == "/appliance/discovered/deny"
+    ]
+    assert len(deny_calls) == 1
+    deny_index, deny = deny_calls[0]
+    assert deny["params"] == {"id": "701"}
+    assert io.calls[deny_index + 1]["path"] == "/appliance/discovered"
+    assert execute_detail(tmp_path)["stale_rows_retired"] == {
+        "SPR1-EC01": {"id": 701, "serial": "1111222233334444"},
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "no-build-record",
+    "different-instance",
+    "missing-context",
+    "different-serial",
+    "zero-serial",
+    "missing-serial",
+    "conflicting-identities",
+    "missing-id",
+    "duplicate-tag",
+])
+def test_unproven_preassignment_rows_are_left_untouched(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    row = cleanup_row("SPR1-EC01")
+    rows = [row]
+
+    if case == "no-build-record":
+        cleanup_build(ctx, tmp_path, include_record=False)
+        row["discoveredTime"] = "unparseable"
+    elif case == "different-instance":
+        cleanup_build(ctx, tmp_path, instance_id="other-instance")
+    elif case == "missing-context":
+        ctx.site_instance_id = None
+        ctx.manifest_path = None
+    elif case == "different-serial":
+        row["applianceInfo"]["serial"] = "9999888877776666"
+    elif case == "zero-serial":
+        row["applianceInfo"]["serial"] = "000000000000"
+    elif case == "missing-serial":
+        row["applianceInfo"].pop("serial")
+    elif case == "conflicting-identities":
+        cleanup_build(ctx, tmp_path, identities=[
+            {"appliance": "ec01", "serial": "1111222233334444",
+             "portalObjectId": "portal-ec01"},
+            {"appliance": "ec01", "serial": "9999888877776666",
+             "portalObjectId": "portal-ec01"},
+        ])
+    elif case == "missing-id":
+        row.pop("id")
+        cleanup_build(ctx, tmp_path)
+    elif case == "duplicate-tag":
+        cleanup_build(ctx, tmp_path)
+        duplicate = cleanup_row("SPR1-EC01", row_id="second-row")
+        rows.append(duplicate)
+
+    fake = FakeTransport().add(ok(portal_config()), ok(rows))
+    install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok is False
+    assert "ownership" in result.summary.lower()
+    assert "left untouched" in result.summary
+    assert "Orchestrator UI" in result.summary
+    assert not [
+        call for call in io.calls
+        if call["method"] == "POST"
+        and call["path"] == "/appliance/discovered/deny"
+    ]
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+def test_preassignment_cleanup_validates_all_candidates_before_denies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
+    cleanup_build(ctx, tmp_path)
+    rows = [
+        cleanup_row("SPR1-EC01", row_id=701),
+        cleanup_row("SPR1-EC02", row_id=702,
+                    serial="wrong-serial"),
+    ]
+    fake = FakeTransport().add(ok(portal_config()), ok(rows))
+    install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok is False
+    assert "ec02 (tag SPR1-EC02)" in result.summary
+    assert "left untouched" in result.summary
+    assert not [
+        call for call in io.calls
+        if call["method"] == "POST"
+        and call["path"] == "/appliance/discovered/deny"
+    ]
+
+
+def test_first_build_without_preassignment_rows_needs_no_ownership_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    fake = FakeTransport().add(*cleanup_success_outcomes(
+        [], include_deny=False))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not any(call["method"] == "POST"
+                   and call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
+
+
+def test_fresh_or_other_site_rows_are_skipped_without_identity_proof(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    rows = [
+        cleanup_row("SPR1-EC01", row_id=701, discovered_time=1000.0),
+        cleanup_row("OTHER-EC01", row_id=702, discovered_time=999.0),
+    ]
+    fake = FakeTransport().add(*cleanup_success_outcomes(
+        rows, include_deny=False))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not any(call["method"] == "POST"
+                   and call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
+
+
+def test_warm_rerun_with_no_assigned_tags_never_denies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = make_ctx()
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),               # discovery pre-check (no R9a read)
+        ok([]),               # approved pre-check
+        ok([]),               # appliance tree
+        ok([]),               # denied pre-check
+        ok(DISCOVERED_ROWS),  # poll
+        ok([]),               # approved poll
+        *gate_outcomes(),
+    )
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not any(call["method"] == "POST"
+                   and call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
 
 
 # -------------------------------------------------- idempotency flavors
