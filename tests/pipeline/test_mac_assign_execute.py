@@ -211,6 +211,18 @@ class FakeTransport:
         return 200, json.dumps(payload).encode("utf-8")
 
 
+class ReplayTransport:
+    """Replay ordered JSON payloads for a multi-stage execute test."""
+
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes = list(outcomes)
+
+    def __call__(self, request: Any, timeout: float) -> tuple[int, bytes]:
+        assert self.outcomes, f"unexpected HTTP request: {request.full_url}"
+        payload = self.outcomes.pop(0)
+        return 200, json.dumps(payload).encode("utf-8")
+
+
 def make_io(tmp_path: Path, *, tree: list[dict[str, Any]] | None = None,
             discovered: list[dict[str, Any]] | None = None,
             approved: list[dict[str, Any]] | None = None
@@ -1370,6 +1382,161 @@ def test_execute_full_set_save_reboot_verify(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
+
+
+def test_mac_assign_capture_proves_first_build_cleanup_through_both_stages(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A same-run MAC capture authorizes retiring the stale first-build row."""
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_BUDGET_S", 0.01)
+    monkeypatch.setattr(ecv_register, "PRECONFIG_GATE_INTERVAL_S", 0.0)
+
+    stale = {
+        "id": 701,
+        "discoveredTime": 900.0,
+        "portalObjectId": "",
+        "applianceInfo": {
+            "site": "SPR1-EC01",
+            "serial": "1111222233334444",
+            "hostname": "Spring-Taylor-EC01",
+        },
+    }
+    ctx = make_ctx()
+    ctx.site_instance_id = None
+    ctx.manifest_path = None
+    mac_console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": set_sessions(
+            "Spring-Taylor-ec02", before="unassigned", after="assigned"),
+    })
+    install_seams(monkeypatch, console=mac_console)
+
+    io1 = make_io(tmp_path, discovered=[stale])
+    mac_result = mac_assign.run(ctx, io1)
+
+    assert mac_result.ok, mac_result.summary
+    assert "SPR1-EC01" in ctx.mac_assigned_tags
+    assert ctx.mac_pre_assignment_identities["SPR1-EC01"] == [{
+        "id": "701",
+        "serial": "1111222233334444",
+        "portalObjectId": "",
+    }]
+
+    key = "FAKEPORTALKEY0123456789ABCDE1"
+    account = "Fake Portal Account chunk12"
+    group = "fakegroup1"
+
+    def registration_script(appliance: str, tag: str) -> list[str]:
+        node = f"Spring-Taylor-{appliance}"
+        return [
+            f"{node} login:",
+            "Password:",
+            f"{node} > ",
+            f"{node} # ",
+            "show system registration\nNo registration configured\n"
+            f"{node} # ",
+            "(config)#",
+            "Registration accepted\n" f"{node}(config)#",
+            f"{node} # ",
+            f"Configuration saved\n{node} # ",
+            "show system registration\n"
+            f"  Account Key   :  {key}\n"
+            f"  Account Name  :  {account}\n"
+            f"  Group         :  {group}\n"
+            f"  Site          :  {tag}\n"
+            f"{node} # ",
+        ]
+
+    register_console = FakeConsole({
+        51701: [registration_script("ec01", "SPR1-EC01")],
+        51702: [registration_script("ec02", "SPR1-EC02")],
+    })
+    install_seams(monkeypatch, console=register_console)
+
+    approved = [
+        {"id": 71, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC01",
+                           "hostname": "Spring-Taylor-EC01"}},
+        {"id": 72, "approved": True,
+         "applianceInfo": {"site": "SPR1-EC02",
+                           "hostname": "Spring-Taylor-EC02"}},
+    ]
+    tree = [
+        {"nePk": ne_pk, "hostName": hostname,
+         "ip": f"10.10.10.{11 + index}",
+         "portalObjectId": f"portal-{index + 1}",
+         "serial": f"001BBC4633{index:02d}",
+         "applianceInfo": {"site": "SPR1"}}
+        for index, (hostname, ne_pk) in enumerate((
+            ("Spring-Taylor-EC01", "19.NE"),
+            ("Spring-Taylor-EC02", "20.NE"),
+        ))
+    ]
+    staged = [
+        {"id": 30 + index, "name": hostname, "tag": tag,
+         "taskstatus": 2, "completionstatus": True, "nepk": ne_pk}
+        for index, (hostname, tag, ne_pk) in enumerate((
+            ("Spring-Taylor-EC01", "SPR1-EC01", "19.NE"),
+            ("Spring-Taylor-EC02", "SPR1-EC02", "20.NE"),
+        ))
+    ]
+    regions = {
+        "19.NE": {"regionId": 1, "regionName": "NorthAmerica"},
+        "20.NE": {"regionId": 1, "regionName": "NorthAmerica"},
+    }
+    post_registration_rows = [
+        {"id": 91, "applianceInfo": {
+            "site": "SPR1-EC01", "serial": "0011223344556677",
+            "hostname": "Spring-Taylor-EC01"}},
+        {"id": 92, "applianceInfo": {
+            "site": "SPR1-EC02", "serial": "8899AABBCCDDEEFF",
+            "hostname": "Spring-Taylor-EC02"}},
+    ]
+    outcomes = [
+        {"registration": {"key": key, "account": account, "group": group}},
+        [stale],                # R9a cleanup read
+        None,                   # deny the captured stale row
+        [],                     # discovery pre-check after cleanup
+        [],                     # approved pre-check
+        [],                     # appliance tree pre-check
+        [],                     # denied pre-check
+        post_registration_rows, # discovery poll
+        [],                     # approved-list poll
+        [],                     # convergence-gate discovery nudge
+        staged,
+        approved,
+        tree,
+        regions,
+    ]
+    ledger = CallLedger()
+    provider = Provider(
+        name="orch", base=ORCH_BASE,
+        headers={"X-Auth-Token": "fake-orch-key-first-build"})
+    replay = ReplayTransport(outcomes)
+    io2 = StageIO(
+        dry_run=False, out_dir=tmp_path / "out",
+        http=ExecuteHttp({"orch": provider}, ledger,
+                         transport=replay))
+    monkeypatch.setattr(ecv_register.time, "sleep", lambda _seconds: None)
+
+    register_result = ecv_register.run(ctx, io2)
+
+    assert register_result.ok, register_result.summary
+    assert register_console.consumed()
+    assert replay.outcomes == []
+    posts = [call for call in io2.calls if call["method"] == "POST"]
+    assert len(posts) == 1
+    assert posts[0]["path"] == "/appliance/discovered/deny"
+    assert posts[0]["params"] == {"id": "701"}
+    detail = json.loads(
+        (tmp_path / "out" / "ecv-register-execute.json").read_text(
+            encoding="utf-8"))
+    assert detail["stale_rows_retired"] == {
+        "SPR1-EC01": {"id": 701, "serial": "1111222233334444"},
+    }
 
 
 def test_cold_capture_precedes_first_mac_write(
