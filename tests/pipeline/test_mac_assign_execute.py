@@ -1371,6 +1371,105 @@ def test_execute_full_set_save_reboot_verify(
     )
 
 
+def test_first_build_unproven_preassignment_row_refuses_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful cold MAC assignment is not enough to prove ownership
+    of a stale same-tag discovery row on the first build."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    monkeypatch.setenv(
+        "CLOUD_PORTAL_ACCOUNT_KEY",
+        os.environ.get("CLOUD_PORTAL_ACCOUNT_KEY", ""),
+    )
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": set_sessions(
+            "Spring-Taylor-ec02", before="unassigned", after="assigned"),
+    })
+    install_seams(monkeypatch, console=console)
+    ctx = make_ctx()
+    io1 = make_io(tmp_path)
+
+    assert ctx.site_instance_id is None
+    assert ctx.manifest_path is None
+    assert not (tmp_path / "builds").exists()
+    mac_result = mac_assign.run(ctx, io1)
+
+    assert mac_result.ok, mac_result.summary
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert ctx.site_instance_id is None
+    assert ctx.manifest_path is None
+    assert not (tmp_path / "builds").exists()
+    assert console.consumed()
+    assert sleeps == [0.0] * 14
+
+    stale = {
+        "id": 701,
+        "discoveredTime": 900.0,
+        "applianceInfo": {
+            "site": "SPR1-EC01",
+            "serial": "1111222233334444",
+            "hostname": "Spring-Taylor-EC01",
+        },
+    }
+
+    class CleanupTransport:
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, str]] = []
+
+        def __call__(self, request: Any, timeout: float) -> tuple[int, bytes]:
+            method = request.get_method()
+            url = request.full_url
+            self.seen.append((method, url))
+            if url.endswith("/spPortal/config"):
+                payload: Any = {
+                    "registration": {
+                        "key": "fake-portal-key",
+                        "account": "Fake Portal Account",
+                        "group": "fake-group",
+                    },
+                }
+            elif url.endswith("/appliance/discovered"):
+                payload = [stale]
+            else:
+                payload = []
+            return 200, json.dumps(payload).encode("utf-8")
+
+    cleanup_transport = CleanupTransport()
+    cleanup_ledger = CallLedger()
+    provider = Provider(
+        name="orch", base=ORCH_BASE,
+        headers={"X-Auth-Token": "fake-orch-key-macassign"},
+    )
+    io2 = StageIO(
+        dry_run=False, out_dir=tmp_path / "out",
+        http=ExecuteHttp({"orch": provider}, cleanup_ledger,
+                         transport=cleanup_transport),
+    )
+
+    result = ecv_register.run(ctx, io2)
+
+    assert not result.ok
+    summary = result.summary.lower()
+    assert "ec01" in summary and "spr1-ec01" in summary
+    assert "cleanup ownership could not be proven" in summary
+    assert "no deny was issued" in summary
+    assert cleanup_transport.seen == [
+        ("GET", ORCH_BASE + "/spPortal/config"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+    ]
+    assert not [call for call in io2.calls if call["method"] == "POST"]
+    assert not any(
+        call.get("params", {}).get("id") == "701"
+        for call in io2.calls
+    )
+    assert "instance_devices" not in ctx.manifest
+    assert getattr(ctx, "instance_devices", None) is None
+    assert not (tmp_path / "out" / "ecv-register-execute.json").exists()
+
+
 # ------------------------------------------------------- partial state
 def test_execute_partial_state_writes_only_the_missing_three(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
