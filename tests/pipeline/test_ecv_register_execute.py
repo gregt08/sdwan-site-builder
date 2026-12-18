@@ -1757,6 +1757,342 @@ def test_failed_cleanup_retry_requires_manual_reconciliation(
     assert not ssh.calls and not console.opens
 
 
+@pytest.mark.parametrize("plan_kind", ["file", "symlink", "dangling-symlink"])
+def test_blocked_retry_preserves_reused_legacy_report(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan_kind: str) -> None:
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(json.dumps({"instance_id": "site-instance"}))
+    path, out = active_cleanup_record(tmp_path, "legacy")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    report_bytes = json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}).encode()
+    (out / "report.json").write_bytes(report_bytes)
+    plan = out / "plan.json"
+    target = tmp_path / "plan-target"
+    if plan_kind == "file":
+        plan.write_bytes(b"old plan\x00")
+        plan.chmod(0)
+    else:
+        if plan_kind == "symlink":
+            target.write_bytes(b"target plan")
+        plan.symlink_to(target)
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    monkeypatch.setattr(build_site, "load_stage",
+                        lambda name: pytest.fail(f"dispatched {name}"))
+
+    for _ in range(2):
+        exit_code, report = build_site.run_build(
+            ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
+            stages="ecv_register", source_lab=SOURCE_LAB,
+            before_dispatch=lambda: pytest.fail("dispatch was invoked"))
+        assert exit_code == 1 and not report["ok"]
+        assert "701" in report["stages"][0]["summary"]
+        assert not report["calls"] and not fake.seen
+        assert (out / "report.json").read_bytes() == report_bytes
+        if plan_kind == "file":
+            assert plan.stat().st_mode & 0o777 == 0
+            plan.chmod(0o600)
+            assert plan.read_bytes() == b"old plan\x00"
+            plan.chmod(0)
+        else:
+            assert plan.is_symlink() and os.readlink(plan) == str(target)
+            if plan_kind == "symlink":
+                assert target.read_bytes() == b"target plan"
+            else:
+                assert not target.exists()
+
+
+@pytest.mark.parametrize("report_kind", ["unreadable", "symlink", "dangling-symlink"])
+def test_blocked_retry_preserves_existing_report_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report_kind: str) -> None:
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(json.dumps({"instance_id": "site-instance"}))
+    path, out = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record["pending_cleanup"] = {
+        "schema_version": 1, "kind": "refusal", "site_instance_id": "site-instance",
+        "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701"}]}
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    report = out / "report.json"
+    target = tmp_path / "report-target"
+    if report_kind == "unreadable":
+        report.write_bytes(b"old report\x00")
+        report.chmod(0)
+    else:
+        if report_kind == "symlink":
+            target.write_bytes(b"target report")
+        report.symlink_to(target)
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    monkeypatch.setattr(build_site, "load_stage",
+                        lambda name: pytest.fail(f"dispatched {name}"))
+    for _ in range(2):
+        code, result = build_site.run_build(
+            ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
+            stages="ecv_register", source_lab=SOURCE_LAB,
+            before_dispatch=lambda: pytest.fail("dispatch was invoked"))
+        assert code == 1 and not result["calls"] and not fake.seen
+        assert "701" in result["stages"][0]["summary"]
+        if report_kind == "unreadable":
+            assert report.stat().st_mode & 0o777 == 0
+            report.chmod(0o600)
+            assert report.read_bytes() == b"old report\x00"
+            report.chmod(0)
+        else:
+            assert report.is_symlink() and os.readlink(report) == str(target)
+            if report_kind == "symlink":
+                assert target.read_bytes() == b"target report"
+            else:
+                assert not target.exists()
+
+
+@pytest.mark.parametrize("report_state", ["missing", "corrupt", "symlink"])
+@pytest.mark.parametrize("location", ["discovered", "approved", "replacement"])
+def test_reconciled_legacy_ids_survive_report_loss(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        report_state: str, location: str) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    report_path = out / "report.json"
+    report_path.write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}))
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=[], operator="test")
+    report_path.unlink()
+    if report_state == "corrupt":
+        report_path.write_text("{broken")
+    elif report_state == "symlink":
+        report_path.symlink_to(tmp_path / "missing-report")
+
+    if location == "replacement":
+        discovered, approved = DISCOVERED_ROWS, []
+    elif location == "discovered":
+        discovered, approved = [cleanup_row("SPR1-EC01", row_id=701)], []
+    else:
+        discovered, approved = [], [cleanup_row("OTHER-EC01", row_id=701)]
+    fake = FakeTransport().add(ok(portal_config()), ok(discovered), ok(approved),
+                               *gate_outcomes())
+    ssh, console = install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake)
+    result = ecv_register.run(ctx, io)
+
+    if location == "replacement":
+        assert result.ok, result.summary
+    else:
+        assert not result.ok and "701" in result.summary
+    assert not any(call["method"] == "POST" for call in io.calls)
+    assert not ssh.calls and not console.opens
+    assert json.loads(path.read_text())["cleanup_reconciliation"]["evidence"]["failed_ids"] == ["701"]
+
+
+def test_missing_reconciled_report_does_not_authorize_replacement_deny(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path, "legacy")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    report = out / "report.json"
+    report.write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}))
+    ecv_register.reconcile_cleanup(ctx, "legacy", ids=["701"], tags=[], operator="test")
+    report.unlink()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    _, current = active_cleanup_record(tmp_path, "current")
+    fake = FakeTransport().add(ok(portal_config()),
+                               ok([cleanup_row("SPR1-EC01", row_id=801)]), ok([]))
+    io = make_io(tmp_path, fake, out_dir=current)
+    result = ecv_register.run(ctx, io)
+    assert not result.ok and "ownership" in result.summary
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+@pytest.mark.parametrize("tamper", ["blank", "boolean", "duplicate", "foreign", "digest", "missing-evidence"])
+def test_legacy_reconciliation_rejects_invalid_acknowledgment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    report = out / "report.json"
+    report.write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}))
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=[], operator="test")
+    report.unlink()
+    record = json.loads(path.read_text())
+    ack = record["cleanup_reconciliation"]
+    if tamper == "missing-evidence":
+        del ack["evidence"]
+    elif tamper == "digest":
+        ack["evidence_sha256"] = "wrong"
+    else:
+        ack["ids"] = {"blank": [""], "boolean": [True],
+                      "duplicate": ["701", "701"], "foreign": ["702"]}[tamper]
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+@pytest.mark.parametrize("bad_id", ["", " 701 ", True, None])
+def test_legacy_failed_deny_requires_exact_id(
+        tmp_path: Path, bad_id: Any) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    _, out = active_cleanup_record(tmp_path)
+    out.mkdir()
+    (out / "report.json").write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": bad_id},
+            "ok": False}]}))
+    with pytest.raises(ValueError, match="Invalid failed R9a deny ID"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+def test_changed_legacy_failed_ids_require_new_acknowledgment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    call = {"stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}
+    report = out / "report.json"
+    report.write_text(json.dumps({"site": "SPR1", "dry_run": False, "calls": [call]}))
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=[], operator="test")
+    call["params"]["id"] = "702"
+    report.write_text(json.dumps({"site": "SPR1", "dry_run": False, "calls": [call]}))
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701", "702"], tags=[], operator="test")
+    ecv_register.refuse_unresolved_cleanup(ctx, None)
+    assert ecv_register._retained_cleanup_ids(ctx) == {"701", "702"}
+
+
+@pytest.mark.parametrize("duplicate", ["newer-same-tag", "unrelated", "keyed-conflict"])
+def test_candidate_id_must_be_unique_across_discovery(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duplicate: str) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    _, out = active_cleanup_record(tmp_path)
+    candidate = cleanup_row("SPR1-EC01", row_id=701)
+    if duplicate == "newer-same-tag":
+        rows = [candidate, cleanup_row("SPR1-EC01", row_id="701", discovered_time=2000)]
+    elif duplicate == "unrelated":
+        rows = [candidate, cleanup_row("OTHER-EC01", row_id="701")]
+    else:
+        rows = {"701": candidate, "702": cleanup_row("OTHER-EC01", row_id=701)}
+    fake = FakeTransport().add(ok(portal_config()), ok(rows))
+    ssh, console = install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake, out_dir=out)
+
+    result = ecv_register.run(ctx, io)
+
+    assert not result.ok and ("share an id" in result.summary or "Ambiguous" in result.summary)
+    assert not any(call["method"] == "POST" for call in io.calls)
+    assert not ssh.calls and not console.opens
+
+
+def test_keyed_candidate_preserves_explicit_id(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    cleanup_build(ctx, tmp_path)
+    _, out = active_cleanup_record(tmp_path)
+    stale = cleanup_row("SPR1-EC01", row_id=701)
+    outcomes = list(cleanup_success_outcomes([stale], include_deny=True))
+    outcomes[1] = ok({"701": stale})
+    fake = FakeTransport().add(*outcomes)
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake, out_dir=out)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    artifact = json.loads((out / "ecv-register-execute.json").read_text())
+    assert artifact["stale_rows_retired"]["SPR1-EC01"]["id"] == 701
+
+
+@pytest.mark.parametrize("bad_id", [" 701 ", True, ""])
+def test_invalid_candidate_id_persists_tag_only_refusal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_id: Any) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    cleanup_build(ctx, tmp_path)
+    path, out = active_cleanup_record(tmp_path)
+    fake = FakeTransport().add(ok(portal_config()),
+                               ok([cleanup_row("SPR1-EC01", row_id=bad_id)]))
+    io = make_io(tmp_path, fake, out_dir=out)
+    result = ecv_register.run(ctx, io)
+    assert not result.ok
+    assert json.loads(path.read_text())["pending_cleanup"]["rows"][0]["id"] is None
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
 @pytest.mark.parametrize("report_state", ["missing", "unreadable"])
 def test_interrupted_cleanup_blocks_before_dispatch_without_report(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

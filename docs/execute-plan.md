@@ -18,7 +18,9 @@ When ownership cannot be proven, execute instead records a refusal for every
 candidate in the current API build record and issues no denies. Refusal
 evidence is only a retry barrier, never proof of ownership or permission to
 adopt a row. If it cannot be persisted, execution fails with an explicit
-manual-reconciliation warning.
+manual-reconciliation warning. Before any deny, candidate IDs must also be
+unique across the entire discovery response, including newer and unrelated rows;
+ambiguous keyed identities are refused.
 
 Before dispatch and registration, a **local-only** guard checks retained
 same-instance pending and verified markers, including when `report.json` is
@@ -28,7 +30,9 @@ discovery read in this repository: `/appliance/discovered` triggers a refresh,
 and the approved list cannot prove discovery absence. The retry guard therefore
 does not call either endpoint or change remote configuration. In-run readback
 immediately after a deny remains separate and retains exact-ID and ambiguity
-checks.
+checks. A pre-dispatch refusal creates its plan and report only if absent;
+existing files and symlinks in a reused output directory are left untouched.
+The failure details remain available in the returned report and stage status.
 
 An operator must inspect and reconcile the relevant discovered and approved
 state in Orchestrator, including exact IDs regardless of tag, and tag-only
@@ -49,9 +53,13 @@ python -m pipeline.reconcile_cleanup CODE BUILD_ID --attest --operator NAME --id
 Repeat `--id` and `--tag` as needed. The command takes the site lifecycle
 lock, rejects running builds, never contacts Orchestrator, and records the
 operator, time and a digest of the exact evidence without deleting it. A
-changed marker or failed-ID set requires a new attestation. Malformed evidence
+changed marker or additional failed ID requires a new attestation; previously
+acknowledged IDs remain retained. Malformed evidence
 requires administrator repair of the retained record; do not simply remove it.
-Legacy failures absent from readable reports cannot be reconstructed.
+Reconciled legacy failed IDs are retained with their evidence in the same build
+record even if its report later disappears or becomes unreadable; they are
+blocking evidence, not ownership or deny authorization. Legacy failures absent
+from readable reports before reconciliation cannot be reconstructed.
 
 Even previously verified markers need an operator attestation. Attestation
 lifts only the local pre-dispatch stop: during registration, the existing

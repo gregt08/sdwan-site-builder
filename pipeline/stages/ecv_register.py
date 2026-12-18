@@ -833,6 +833,39 @@ def _cleanup_read_rows(io: StageIO, path: str) -> list[dict[str, Any]]:
     return orch_group._discovered_rows(source)
 
 
+def _candidate_discovery_rows(payload: Any) -> list[dict[str, Any]]:
+    """Preserve IDs while requiring an unambiguous complete discovery response."""
+    if isinstance(payload, list):
+        source = payload
+    elif isinstance(payload, dict):
+        keys = [key for key in ("appliances", "discovered", "data", "rows")
+                if key in payload]
+        if len(keys) == 1:
+            source = payload[keys[0]]
+        elif not keys:
+            source = []
+            for key, row in payload.items():
+                if (not isinstance(key, (str, int)) or isinstance(key, bool)
+                        or not str(key).strip() or str(key) != str(key).strip()
+                        or not isinstance(row, dict)):
+                    raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+                if "id" in row:
+                    row_id = row["id"]
+                    if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                            or str(row_id) != str(key)):
+                        raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+                    source.append(dict(row))
+                else:
+                    source.append(dict(row, id=key))
+        else:
+            source = None
+    else:
+        source = None
+    if not isinstance(source, list) or any(not isinstance(row, dict) for row in source):
+        raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+    return source
+
+
 def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
     """Find persisted failed R9a denies in API builds of this saved instance."""
     from app.builds import resolve_recorded_output_dir
@@ -875,6 +908,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                 or report.get("dry_run") is not False
                 or not isinstance(report.get("calls"), list)):
             continue
+        failed[path] = set()
         for call in report["calls"]:
             if (not isinstance(call, dict) or call.get("stage") != STAGE
                     or call.get("provider") != "orch"
@@ -884,10 +918,43 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                 continue
             params = call.get("params")
             row_id = params.get("id") if isinstance(params, dict) else None
-            if isinstance(row_id, (str, int)) and not isinstance(row_id, bool):
-                if str(row_id).strip():
-                    failed.setdefault(path, set()).add(str(row_id).strip())
+            if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                    or not str(row_id).strip() or str(row_id) != str(row_id).strip()):
+                raise ValueError(
+                    "Invalid failed R9a deny ID; manual reconciliation of the "
+                    "build report is required before retrying.")
+            failed[path].add(str(row_id))
     return failed
+
+
+def _evidence_acknowledgments(evidence: dict[str, Any]) -> tuple[set[str], set[str]]:
+    ids = set(evidence.get("failed_ids", []))
+    tags: set[str] = set()
+    for key in ("pending_cleanup", "verified_cleanup"):
+        for row in evidence.get(key, {}).get("rows", []):
+            if row.get("id") is None:
+                tags.add(row["tag"])
+            else:
+                ids.add(row["id"])
+    return ids, tags
+
+
+def _valid_cleanup_ack(ack: Any, evidence: dict[str, Any]) -> bool:
+    if not isinstance(ack, dict):
+        return False
+    expected_ids, expected_tags = _evidence_acknowledgments(evidence)
+    ids, tags = ack.get("ids"), ack.get("tags")
+    return (
+        isinstance(ids, list) and all(isinstance(value, str) and value
+                                     and value == value.strip() for value in ids)
+        and len(ids) == len(set(ids)) and set(ids) == expected_ids
+        and isinstance(tags, list) and all(isinstance(value, str) and value
+                                          and value == value.strip() for value in tags)
+        and len(tags) == len(set(tags)) and set(tags) == expected_tags
+        and isinstance(ack.get("operator"), str) and bool(ack["operator"].strip())
+        and isinstance(ack.get("timestamp_utc"), str) and bool(ack["timestamp_utc"].strip())
+        and ack.get("evidence_sha256") == _cleanup_digest(evidence)
+    )
 
 
 def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
@@ -895,8 +962,67 @@ def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
     for path, marker, _directory, needs_clear in _pending_cleanup_records(ctx):
         key = "pending_cleanup" if needs_clear else "verified_cleanup"
         evidence.setdefault(path, {})[key] = marker
-    for path, ids in _failed_cleanup_row_ids(ctx).items():
-        evidence.setdefault(path, {})["failed_ids"] = sorted(ids)
+    reported_ids = _failed_cleanup_row_ids(ctx)
+    for path, ids in reported_ids.items():
+        if ids:
+            evidence.setdefault(path, {})["failed_ids"] = sorted(ids)
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        return evidence
+    for path in (manifest.parent.parent / "builds").resolve().glob("*.json"):
+        try:
+            if path.is_symlink():
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (not isinstance(record, dict) or record.get("build_id") != path.stem
+                or record.get("code") != ctx.code
+                or record.get("site_instance_id") != ctx.site_instance_id
+                or record.get("dry_run") is not False):
+            continue
+        if "cleanup_reconciliation" not in record:
+            continue
+        ack = record["cleanup_reconciliation"]
+        if not isinstance(ack, dict):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        if "evidence" not in ack:
+            if path not in evidence:
+                raise ValueError("R9a reconciliation evidence is unavailable; manual reconciliation required.")
+            continue
+        from app.builds import resolve_recorded_output_dir
+        raw_dir = record.get("out_dir")
+        if not isinstance(raw_dir, str) or not raw_dir:
+            raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
+        directory = resolve_recorded_output_dir(raw_dir, manifest.parent.parent)
+        if (directory.is_symlink()
+                or directory.resolve().parent != path.parent
+                or not directory.name.startswith(f"{ctx.code}-")):
+            raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
+        snapshot = ack["evidence"]
+        if (not isinstance(snapshot, dict)
+                or not set(snapshot).issubset({"failed_ids", "pending_cleanup", "verified_cleanup"})
+                or not isinstance(snapshot.get("failed_ids", []), list)
+                or any(not isinstance(value, str) or not value
+                       or value != value.strip() for value in snapshot.get("failed_ids", []))
+                or len(snapshot.get("failed_ids", [])) != len(set(snapshot.get("failed_ids", [])))
+                or any(key in snapshot and key not in evidence.get(path, {})
+                       for key in ("pending_cleanup", "verified_cleanup"))):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        for key in ("pending_cleanup", "verified_cleanup"):
+            if key in snapshot:
+                _validate_cleanup_marker(ctx, record, snapshot[key], path.parent,
+                                         manifest.parent.parent,
+                                         historical=key == "verified_cleanup")
+        if not _valid_cleanup_ack(ack, snapshot):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        if snapshot.get("failed_ids"):
+            current = evidence.setdefault(path, {})
+            current["failed_ids"] = sorted(set(current.get("failed_ids", []))
+                                           | set(snapshot["failed_ids"]))
+        if path not in evidence:
+            raise ValueError("R9a cleanup evidence changed; manual reconciliation required.")
     return evidence
 
 
@@ -916,15 +1042,10 @@ def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
     if len(matches) != 1 or not operator.strip():
         raise ValueError("one matching cleanup record and an operator are required")
     path, value = matches[0]
-    expected_ids = set(value.get("failed_ids", []))
-    expected_tags: set[str] = set()
-    for key in ("pending_cleanup", "verified_cleanup"):
-        for row in value.get(key, {}).get("rows", []):
-            if row.get("id") is None:
-                expected_tags.add(row["tag"])
-            else:
-                expected_ids.add(row["id"])
-    if (len(ids) != len(set(ids)) or len(tags) != len(set(tags))
+    expected_ids, expected_tags = _evidence_acknowledgments(value)
+    if (any(not isinstance(item, str) or not item or item != item.strip()
+            for item in ids + tags)
+            or len(ids) != len(set(ids)) or len(tags) != len(set(tags))
             or set(ids) != expected_ids or set(tags) != expected_tags):
         raise ValueError("acknowledge every exact row ID and tag-only refusal, without duplicates")
     with builds._lock:
@@ -935,6 +1056,7 @@ def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
             raise ValueError("cannot reconcile a running build")
         record["cleanup_reconciliation"] = {
             "evidence_sha256": _cleanup_digest(value),
+            "evidence": value,
             "operator": operator.strip(), "timestamp_utc": builds._now(),
             "ids": sorted(ids), "tags": sorted(tags),
         }
@@ -951,7 +1073,7 @@ def refuse_unresolved_cleanup(ctx: BuildContext, io: StageIO) -> None:
         except (OSError, ValueError, UnicodeError) as exc:
             raise ValueError("Cannot read cleanup evidence; manual reconciliation required") from exc
         ack = record.get("cleanup_reconciliation")
-        if not isinstance(ack, dict) or ack.get("evidence_sha256") != _cleanup_digest(evidence):
+        if not _valid_cleanup_ack(ack, evidence):
             raise ValueError(
                 f"R9a cleanup evidence in build {path.stem}: {json.dumps(evidence, sort_keys=True)}; "
                 "manual reconciliation is required before retrying. No cleanup or registration was attempted.")
@@ -2097,7 +2219,8 @@ def _execute(ctx: BuildContext, io: StageIO,
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags]
     if stale_tags:
         candidates: list[tuple[str, Appliance, dict[str, Any]]] = []
-        rows = _registration_read("/appliance/discovered")
+        rows = (_registration_read("/appliance/discovered") if retained_ids else
+                _candidate_discovery_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered")))
         if retained_ids:
             approved_rows = _registration_read("/appliance/approved")
         for row in rows:
@@ -2118,12 +2241,20 @@ def _execute(ctx: BuildContext, io: StageIO,
 
         if candidates:
             candidate_counts: dict[str, int] = {}
-            candidate_ids: dict[str, int] = {}
+            discovery_ids: dict[str, int] = {}
+            ambiguous_discovery = False
+            for row in rows:
+                row_id = row.get("id")
+                if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                        or not str(row_id).strip() or str(row_id) != str(row_id).strip()):
+                    if all(row is not candidate for _, _, candidate in candidates):
+                        ambiguous_discovery = True
+                    continue
+                row_id = str(row_id)
+                discovery_ids[row_id] = discovery_ids.get(row_id, 0) + 1
             for tag, _appliance, _row in candidates:
                 tag_key = _registration_tag_key(tag)
                 candidate_counts[tag_key] = candidate_counts.get(tag_key, 0) + 1
-                row_id = str(_row.get("id", "")).strip()
-                candidate_ids[row_id] = candidate_ids.get(row_id, 0) + 1
             identities: dict[Appliance, tuple[dict[str, Any] | None, str]] = {}
             refusals: list[str] = []
             for tag, appliance, row in candidates:
@@ -2137,8 +2268,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                       or sum(_registration_tag_key(value) == _registration_tag_key(tag)
                              for value in tags.values()) > 1):
                     reason = "multiple candidate rows exist for this tag"
-                elif candidate_ids[str(row_id).strip()] > 1:
-                    reason = "multiple candidate rows share an id"
+                elif discovery_ids[str(row_id)] > 1:
+                    reason = "multiple discovery rows share an id"
+                elif ambiguous_discovery:
+                    reason = "discovery response contains an ambiguous row id"
                 elif not ctx.site_instance_id or not ctx.manifest_path:
                     reason = "site instance identity or saved manifest path is unavailable"
                 else:
@@ -2165,7 +2298,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                          "id": (str(row["id"]).strip()
                                 if isinstance(row.get("id"), (str, int))
                                 and not isinstance(row["id"], bool)
-                                and str(row["id"]).strip() else None)}
+                                and str(row["id"]).strip()
+                                and str(row["id"]) == str(row["id"]).strip()
+                                else None)}
                         for tag, appliance, row in candidates
                     ],
                 }
