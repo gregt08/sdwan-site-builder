@@ -1968,6 +1968,42 @@ def test_pending_cleanup_clears_only_after_complete_readback(
         ecv_register.refuse_unresolved_cleanup(ctx, io)
 
 
+@pytest.mark.parametrize(
+    ("payload", "should_clear"),
+    [
+        ({"701": cleanup_row("SPR1-EC01", row_id="702")}, False),
+        ({"702": cleanup_row("OTHER-EC01", row_id="702")}, True),
+    ],
+)
+def test_keyed_cleanup_readback_preserves_and_validates_row_ids(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        payload: dict[str, Any], should_clear: bool) -> None:
+    set_eve_env(monkeypatch)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    record_path, _ = active_cleanup_record(tmp_path)
+    marker = {"schema_version": 1, "site_instance_id": "site-instance",
+              "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
+                        "serial": "1111222233334444"}]}
+    record = json.loads(record_path.read_text())
+    record["pending_cleanup"] = marker
+    record_path.write_text(json.dumps(record))
+    io = make_io(tmp_path, FakeTransport().add(ok(payload), ok([])))
+
+    if should_clear:
+        ecv_register.refuse_unresolved_cleanup(ctx, io)
+        record = json.loads(record_path.read_text())
+        assert "pending_cleanup" not in record
+        assert record["verified_cleanup"] == marker
+        assert [call["method"] for call in io.calls] == ["GET", "GET"]
+    else:
+        with pytest.raises(ValueError, match="Cannot verify pending"):
+            ecv_register.refuse_unresolved_cleanup(ctx, io)
+        assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+        assert [call["method"] for call in io.calls] == ["GET"]
+
+
 @pytest.mark.parametrize("failure_at", [1, 2])
 def test_cleanup_status_update_fsync_failure_does_not_publish_or_lose_evidence(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int) -> None:
@@ -2038,10 +2074,16 @@ def test_uncertain_cleanup_clear_keeps_evidence_across_retry_and_restart(
     monkeypatch.setattr(builds.os, "fsync", fsync)
     if status_update:
         builds._update("active", lambda rec: rec.update(status="failed"))
+        if failure_at == 2:
+            assert "pending_cleanup" not in builds._BUILDS["active"]
+            assert builds._BUILDS["active"]["verified_cleanup"] == marker
     monkeypatch.delitem(builds._BUILDS, "active")
 
     disk = json.loads(record_path.read_text())
     assert marker in (disk.get("pending_cleanup"), disk.get("verified_cleanup"))
+    if failure_at == 2:
+        assert "pending_cleanup" not in disk
+        assert disk["verified_cleanup"] == marker
     io = make_io(tmp_path, FakeTransport().add(
         ok([cleanup_row("OTHER-EC01", row_id=701)]), ok([])))
     with pytest.raises(ValueError, match="manual reconciliation"):

@@ -264,6 +264,7 @@ def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
         if not isinstance(disk, dict):
             raise ValueError("build record is invalid during status update")
         for key in ("pending_cleanup", "verified_cleanup"):
+            record.pop(key, None)
             if key in disk:
                 record[key] = disk[key]
         mutate(record)
@@ -430,7 +431,10 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
     instance_id = _site_instance_id(code)
     if not instance_id:
         return set()
-    root = builds_dir()
+    root = data_dir() / "builds"
+    if root.is_symlink():
+        return set()
+    resolved_root = root.resolve()
     ids: set[str] = set()
     for path in root.glob("*.json"):
         try:
@@ -446,7 +450,8 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
             if directory.is_symlink():
                 continue
             directory = directory.resolve()
-            if directory.parent != root or not directory.name.startswith(f"{code}-"):
+            if (directory.parent != resolved_root
+                    or not directory.name.startswith(f"{code}-")):
                 continue
             identity_path = directory / "mist-site-identity.json"
             if (not identity_path.is_symlink() and identity_path.is_file()

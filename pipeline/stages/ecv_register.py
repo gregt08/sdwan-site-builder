@@ -726,7 +726,30 @@ def _cleanup_read_rows(io: StageIO, path: str) -> list[dict[str, Any]]:
         if envelope_key is not None:
             source = payload[envelope_key]
         elif all(isinstance(row, dict) for row in payload.values()):
-            source = [dict(row, id=key) for key, row in payload.items()]
+            source = []
+            seen_keys: set[str] = set()
+            for key, row in payload.items():
+                if (not isinstance(key, (str, int))
+                        or isinstance(key, bool)):
+                    raise ValueError(
+                        "Cannot verify pending R9a cleanup rows; manual "
+                        "reconciliation is required before retrying.")
+                key_id = str(key).strip()
+                has_explicit_id = "id" in row
+                explicit_id = row.get("id")
+                if (not key_id or key_id != str(key)
+                        or (has_explicit_id
+                            and (not isinstance(explicit_id, (str, int))
+                                 or isinstance(explicit_id, bool)
+                                 or not str(explicit_id).strip()
+                                 or str(explicit_id).strip() != key_id))
+                        or key_id in seen_keys):
+                    raise ValueError(
+                        "Cannot verify pending R9a cleanup rows; manual "
+                        "reconciliation is required before retrying.")
+                seen_keys.add(key_id)
+                source.append(dict(row) if has_explicit_id
+                              else dict(row, id=key))
         else:
             source = None
     else:
@@ -736,6 +759,11 @@ def _cleanup_read_rows(io: StageIO, path: str) -> list[dict[str, Any]]:
                    or not isinstance(row.get("id"), (str, int))
                    or isinstance(row.get("id"), bool)
                    or not str(row["id"]).strip() for row in source)):
+        raise ValueError(
+            "Cannot verify pending R9a cleanup rows; manual reconciliation "
+            "is required before retrying.")
+    row_ids = [str(row["id"]).strip() for row in source]
+    if len(row_ids) != len(set(row_ids)):
         raise ValueError(
             "Cannot verify pending R9a cleanup rows; manual reconciliation "
             "is required before retrying.")

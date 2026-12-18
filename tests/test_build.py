@@ -1807,6 +1807,39 @@ def test_provisional_mist_identity_rejects_foreign_build(
     assert builds.instance_provisional_mist_site_ids("SUN1") == set()
 
 
+def test_relative_data_dir_mist_site_history_uses_resolved_build_root(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATA_DIR", "data")
+    root = Path("data")
+    builds_dir = root / "builds"
+    out = builds_dir / "SPR1-relative"
+    (root / "sites" / ".instances").mkdir(parents=True)
+    out.mkdir(parents=True)
+    (root / "sites" / ".instances" / "SPR1.json").write_text(json.dumps({
+        "instance_id": "relative-instance",
+    }))
+    (out / "mist-site-identity.json").write_text(json.dumps({
+        "schema_version": 1, "code": "SPR1", "name": "Spring",
+        "site_id": "provisional-site", "provisional": True,
+    }))
+    (out / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "verified-site"},
+    }))
+    (builds_dir / "relative.json").write_text(json.dumps({
+        "build_id": "relative", "code": "SPR1",
+        "site_instance_id": "relative-instance", "dry_run": False,
+        "out_dir": str(out),
+    }))
+
+    assert builds.instance_mist_site_ids("SPR1") == {
+        "provisional-site", "verified-site",
+    }
+    assert builds.instance_provisional_mist_site_ids("SPR1") == {
+        "provisional-site",
+    }
+
+
 @pytest.mark.parametrize("ignored", [
     "foreign_code", "previous_instance", "dry_run", "mismatched_build_id",
     "no_record", "sidecar_only", "execute_only", "malformed_record",
