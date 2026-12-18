@@ -142,7 +142,8 @@ def _now() -> str:
 def _persist(record: dict[str, Any]) -> None:
     """Write-through the registry file (atomic-ish, same pattern as sites)."""
     path = builds_dir() / f"{record['build_id']}.json"
-    if "pending_cleanup" in record or "verified_cleanup" in record:
+    if any(key in record for key in
+           ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
         _persist_cleanup_record(path, record)
         return
     tmp = path.with_suffix(".tmp")
@@ -263,7 +264,7 @@ def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
             raise ValueError("build record is unreadable during status update") from exc
         if not isinstance(disk, dict):
             raise ValueError("build record is invalid during status update")
-        for key in ("pending_cleanup", "verified_cleanup"):
+        for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"):
             record.pop(key, None)
             if key in disk:
                 record[key] = disk[key]
@@ -390,7 +391,8 @@ def fail_interrupted_runs() -> int:
                 if isinstance(stage, dict) and stage.get("status") in (
                         "pending", "running"):
                     stage["status"] = "skipped"
-            if "pending_cleanup" in record or "verified_cleanup" in record:
+            if any(key in record for key in
+                   ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
                 _persist_cleanup_record(path, record)
             else:
                 tmp = path.with_suffix(".tmp")
@@ -446,7 +448,7 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
                     or record.get("dry_run") is not False
                     or record.get("build_id") != path.stem):
                 continue
-            directory = Path(record["out_dir"])
+            directory = resolve_recorded_output_dir(record["out_dir"], data_dir())
             if directory.is_symlink():
                 continue
             directory = directory.resolve()
@@ -556,7 +558,8 @@ def _register(code: str, lane: str, execute: bool,
     still running (double-click protection, HTTP 409).
     """
     build_id = uuid.uuid4().hex
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    started = datetime.now(timezone.utc)
+    stamp = started.strftime("%Y%m%dT%H%M%SZ")
     out_dir = builds_dir() / f"{code}-{stamp}"
     if out_dir.exists():  # two builds in the same second must not collide
         out_dir = builds_dir() / f"{code}-{stamp}-{build_id[:8]}"
@@ -566,7 +569,7 @@ def _register(code: str, lane: str, execute: bool,
         "lane": lane,
         "status": "running",
         "dry_run": not execute,
-        "started_utc": _now(),
+        "started_utc": started.isoformat(),
         "finished_utc": None,
         "stages": [
             {"name": name, "status": "pending", "ok": None,

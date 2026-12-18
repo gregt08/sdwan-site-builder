@@ -20,32 +20,54 @@ evidence is only a retry barrier, never proof of ownership or permission to
 adopt a row. If it cannot be persisted, execution fails with an explicit
 manual-reconciliation warning.
 
-Before dispatch and registration, retained same-instance build records are
-checked even when `report.json` is missing or unreadable. Invalid pending
-evidence blocks the retry. A pending ID still present in either discovered or
-approved rows blocks regardless of its current tag; the operator must
-manually reconcile it. A pending refusal without a usable ID blocks while its
-recorded tag is present, and incomplete readback also blocks. The guard does
-not deny or replay rows. Only a complete readback proving all marked IDs and
-pending tag-only refusals absent clears a marker; failed
-readback, failed persistence, interruptions, retries and dry runs do not
-silently erase it. Cleared row identities remain in the build record and
-are checked on later retries, including after an uncertain directory fsync
-or restart; a reappearing ID requires manual reconciliation even after an
-appliance is removed or its tag is changed in the manifest. A cleared tag-only
-refusal does not block a later row with the same tag. Pending evidence
-whose appliance or tag no longer matches the manifest remains fail closed.
-When retained evidence requires a retry check, EVE SSH configuration is
-validated before any guard transport or cleanup-evidence mutation, including
-the pre-dispatch check.
+Before dispatch and registration, a **local-only** guard checks retained
+same-instance pending and verified markers, including when `report.json` is
+missing. It also checks readable prior execute reports for failed R9a deny
+IDs. Invalid markers fail closed. There is no verified passive complete
+discovery read in this repository: `/appliance/discovered` triggers a refresh,
+and the approved list cannot prove discovery absence. The retry guard therefore
+does not call either endpoint or change remote configuration. In-run readback
+immediately after a deny remains separate and retains exact-ID and ambiguity
+checks.
 
-For compatibility, readable prior execute reports are also checked for failed
-`ecv_register` Orchestrator `POST /appliance/discovered/deny` calls. Their
-recorded IDs block while present with an expected tag. Legacy failures that
-were never recorded in a readable retained report cannot be reconstructed.
-Relative registry output paths follow the writer's working-directory convention;
-the existing data-root-relative record and output-relative artifact conventions
-are also supported.
+An operator must inspect and reconcile the relevant discovered and approved
+state in Orchestrator, including exact IDs regardless of tag, and tag-only
+refusals when no ID was recorded. Do not retry until that inspection and any
+necessary manual cleanup are complete. With `DATA_DIR` set to the application's
+volume, inspect each blocked build locally:
+
+```
+python -m pipeline.reconcile_cleanup CODE BUILD_ID
+```
+
+Then explicitly attest to **every** listed ID and tag-only refusal, for example:
+
+```
+python -m pipeline.reconcile_cleanup CODE BUILD_ID --attest --operator NAME --id 701 --tag CODE-EC02
+```
+
+Repeat `--id` and `--tag` as needed. The command takes the site lifecycle
+lock, rejects running builds, never contacts Orchestrator, and records the
+operator, time and a digest of the exact evidence without deleting it. A
+changed marker or failed-ID set requires a new attestation. Malformed evidence
+requires administrator repair of the retained record; do not simply remove it.
+Legacy failures absent from readable reports cannot be reconstructed.
+
+Even previously verified markers need an operator attestation. Attestation
+lifts only the local pre-dispatch stop: during registration, the existing
+discovered and approved reads are checked for every retained exact ID,
+regardless of tag, before cleanup or adoption and on subsequent registration
+reads. Ambiguous IDs fail closed. A reappearing ID requires manual
+reconciliation; a different ID with the same tag is not blocked by this check.
+Reconciled tag-only refusals likewise do not block same-tag replacements.
+Selected earlier stages may run after attestation, before registration performs
+this check. Runs that omit registration do not perform the exact-ID check.
+Successful same-instance build identity evidence must come from the recorded
+build's uniquely associated output directory under `builds`, with a matching
+registry filename/build ID and no symlink traversal. Relative registry and
+writer artifact paths remain supported. For older records, the directory
+timestamp must match the recorded start second or the preceding second;
+unusual larger clock or scheduling gaps require manual reconciliation.
 
 ---
 
