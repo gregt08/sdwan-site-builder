@@ -752,13 +752,21 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
 
 def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:
     return (row.get("id") is not None
-            and str(row["id"]).strip() == captured.get("id")
+            and _normalized_identity(row["id"]) == _normalized_identity(captured.get("id"))
             and bool(_row_serial(row))
             and _normalized_identity(_row_serial(row))
             == _normalized_identity(captured.get("serial"))
-            and (str(row["portalObjectId"]).strip()
-                 if row.get("portalObjectId") is not None else None)
-            == captured.get("portalObjectId"))
+            and _normalized_identity(row.get("portalObjectId"))
+            == _normalized_identity(captured.get("portalObjectId")))
+
+
+def _matches_pin(row: dict[str, Any], pin: dict[str, Any]) -> bool:
+    serial = _normalized_identity(_row_serial(row))
+    return (_valid_serial(serial)
+            and serial == _normalized_identity(pin.get("serial"))
+            and all(key not in row or key not in pin
+                    or _normalized_identity(row[key]) == _normalized_identity(pin[key])
+                    for key in ("nePk", "portalObjectId")))
 
 
 def _row_at_or_after_boundary(row_epoch: float | None, boundary: float) -> bool:
@@ -831,14 +839,7 @@ def _check_row_instance_ownership(
     pins = _pinned_devices(ctx, record)
     appliance_pins = pins.get(appliance, [])
     if appliance_pins:
-        serial = _normalized_identity(_row_serial(row))
-        if (not _valid_serial(serial)
-                or not any(
-                    serial == _normalized_identity(pin.get("serial"))
-                    and all(key not in row or key not in pin
-                            or _normalized_identity(row[key]) == _normalized_identity(pin[key])
-                            for key in ("nePk", "portalObjectId"))
-                    for pin in appliance_pins)):
+        if not any(_matches_pin(row, pin) for pin in appliance_pins):
             raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
     if current_build_stale_cleanup and (
             not appliance_pins or _captured_identities(ctx, tag)):
@@ -860,7 +861,58 @@ def _check_row_instance_ownership(
         raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
 
 
-def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
+def _row_identity(row: dict[str, Any]) -> tuple[str, str, str]:
+    return (_normalized_identity(row.get("id")),
+            _normalized_identity(_row_serial(row)),
+            _normalized_identity(row.get("portalObjectId")))
+
+
+def _unique_tag_row(rows: list[dict[str, Any]], tag: str, *,
+                    pins: list[dict[str, Any]],
+                    captured: list[dict[str, Any]], zero_serial: bool
+                    ) -> dict[str, Any] | None:
+    want = _normalized_tag(tag)
+    identities: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if (want and _normalized_tag(_row_site(row)) == want
+                and (_row_serial(row) == ZERO_SERIAL) == zero_serial):
+            identities.setdefault(_row_identity(row), []).append(row)
+    if not zero_serial and any(_valid_serial(key[1]) for key in identities):
+        identities = {key: group for key, group in identities.items()
+                      if _valid_serial(key[1])}
+    if not identities:
+        return None
+
+    def proven(row: dict[str, Any]) -> bool:
+        if any(_matches_captured_identity(row, identity) for identity in captured):
+            return True
+        if not zero_serial:
+            return any(_matches_pin(row, pin) for pin in pins)
+        return any(
+            any(_normalized_identity(pin.get(key))
+                and _normalized_identity(pin.get(key)) == _normalized_identity(row.get(key))
+                for key in ("nePk", "portalObjectId"))
+            and all(key not in row or key not in pin
+                    or _normalized_identity(row[key]) == _normalized_identity(pin[key])
+                    for key in ("nePk", "portalObjectId"))
+            for pin in pins)
+
+    if len(identities) == 1:
+        group = next(iter(identities.values()))
+    else:
+        matches = [group for group in identities.values() if any(map(proven, group))]
+        if len(matches) != 1:
+            raise ValueError(f"Ownership refusal for tag {tag}: ambiguous same-tag "
+                             "device identities; refusing adoption or modification.")
+        group = matches[0]
+    proven_rows = [row for row in group if proven(row)]
+    return min(proven_rows or group, key=lambda row: json.dumps(row, sort_keys=True))
+
+
+def match_discovered_row(rows: list[dict[str, Any]], tag: str, *,
+                         pins: list[dict[str, Any]] | None = None,
+                         captured: list[dict[str, Any]] | None = None
+                         ) -> dict[str, Any] | None:
     """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
 
     NEVER a zero-serial row, NEVER order, NEVER a bare hostname match: a
@@ -868,26 +920,17 @@ def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any]
     one, and a hostname-matched row whose site differs is the CALIBRATION
     stop (reported, never matched — spec R9 + the calibration caveat).
     """
-    want = tag.strip().upper()
-    if not want:
-        return None
-    for row in rows:
-        if _row_site(row).upper() == want and _row_serial(row) != ZERO_SERIAL:
-            return row
-    return None
+    return _unique_tag_row(rows, tag, pins=pins or [], captured=captured or [],
+                           zero_serial=False)
 
 
-def _zero_serial_row(rows: list[dict[str, Any]],
-                     tag: str) -> dict[str, Any] | None:
+def _zero_serial_row(rows: list[dict[str, Any]], tag: str, *,
+                     pins: list[dict[str, Any]] | None = None,
+                     captured: list[dict[str, Any]] | None = None
+                     ) -> dict[str, Any] | None:
     """A row carrying OUR tag whose portal serial is still ``000000000000``."""
-    want = tag.strip().upper()
-    if not want:
-        return None
-    for row in rows:
-        if _row_site(row).upper() == want and \
-                _row_serial(row) == ZERO_SERIAL:
-            return row
-    return None
+    return _unique_tag_row(rows, tag, pins=pins or [], captured=captured or [],
+                           zero_serial=True)
 
 
 def _tree_row_proves_identity(ctx: BuildContext,
@@ -912,6 +955,7 @@ def _tree_row_proves_identity(ctx: BuildContext,
     """
     code = str(getattr(ctx, "code", "") or "").strip().upper()
     want_host = ctx.hostnames[appliance].strip().lower()
+    matches = []
     for row in tree_rows:
         if _tree_field(row, "site").upper() != code:
             continue
@@ -919,7 +963,15 @@ def _tree_row_proves_identity(ctx: BuildContext,
             continue
         serial = _tree_field(row, "serial")
         if serial and serial != ZERO_SERIAL:
-            return row, serial
+            matches.append((row, serial))
+    identities = {(_normalized_identity(row.get("nePk")),
+                   _normalized_identity(row.get("portalObjectId")),
+                   _normalized_identity(serial)) for row, serial in matches}
+    if len(identities) > 1:
+        raise ValueError(f"Ownership refusal for appliance {appliance}: "
+                         "ambiguous appliance-tree identities; refusing corroboration.")
+    if matches:
+        return min(matches, key=lambda match: json.dumps(match[0], sort_keys=True))
     return None, ""
 
 
@@ -946,7 +998,9 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     """
     from . import orch_group
 
-    row = _zero_serial_row(rows, tag)
+    pins = _pinned_devices(ctx, boundary[3] if boundary else {}).get(appliance, [])
+    row = _zero_serial_row(rows, tag, pins=pins,
+                           captured=_captured_identities(ctx, tag))
     if row is None:
         return None, ""
     if "tree" not in cache:
@@ -2033,6 +2087,14 @@ def _execute(ctx: BuildContext, io: StageIO,
         initial_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         _check_replacement_ambiguity(initial_rows)
+        for row_tag in stale_tags_norm:
+            appliance = appliance_by_tag_norm[row_tag]
+            tag = tags[appliance]
+            pins = _pinned_devices(ctx, boundary[3] if boundary else {}).get(appliance, [])
+            captured = _captured_identities(ctx, tag)
+            row = match_discovered_row(initial_rows, tag, pins=pins, captured=captured)
+            if row is None:
+                _zero_serial_row(initial_rows, tag, pins=pins, captured=captured)
         journal = _recovery_journal(boundary[3]) if boundary is not None else {}
         for row in initial_rows:
             row_tag = orch_group._tag_of(row)
@@ -2081,7 +2143,10 @@ def _execute(ctx: BuildContext, io: StageIO,
             row_id = row.get("id")
             if row_id is None:
                 continue
-            stale_rows.append((tag, row_id, row))
+            if not any(_normalized_tag(existing_tag) == row_tag
+                       and _row_identity(existing_row) == _row_identity(row)
+                       for existing_tag, _, existing_row in stale_rows):
+                stale_rows.append((tag, row_id, row))
         for tag, row_id, row in stale_rows:
             io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
                     params={"id": row_id})
@@ -2149,10 +2214,25 @@ def _execute(ctx: BuildContext, io: StageIO,
     identity_rows: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     tree_cache: dict[str, Any] = {}
+
+    def _resolve_rows(appliances: list[Appliance], candidates: list[dict[str, Any]]
+                      ) -> dict[str, dict[str, Any] | None]:
+        resolved: dict[str, dict[str, Any] | None] = {}
+        for appliance in appliances:
+            tag = tags[appliance]
+            pins = _pinned_devices(ctx, boundary[3] if boundary else {}).get(appliance, [])
+            captured = _captured_identities(ctx, tag)
+            row = match_discovered_row(candidates, tag, pins=pins, captured=captured)
+            if row is None:
+                _zero_serial_row(candidates, tag, pins=pins, captured=captured)
+            resolved[appliance] = row
+        return resolved
+
+    precheck_rows = _resolve_rows(list(ctx.appliances), rows + approved_rows)
     for appliance in ctx.appliances:
         tag = tags[appliance]
-        row = match_discovered_row(rows, tag)
-        if row is not None:
+        row = precheck_rows[appliance]
+        if row is not None and row in rows:
             _check_precheck_ownership(appliance, tag, row)
             identity_rows[appliance] = row
             _pin_replacement(appliance, row, rows + approved_rows)
@@ -2172,7 +2252,6 @@ def _execute(ctx: BuildContext, io: StageIO,
                 "poll_attempts": 0,
             }
             continue
-        row = match_discovered_row(approved_rows, tag)
         if row is not None:
             _check_precheck_ownership(appliance, tag, row)
             identity_rows[appliance] = row
@@ -2262,8 +2341,9 @@ def _execute(ctx: BuildContext, io: StageIO,
     if pending:
         denied_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/denied"))
+        denied_matches = _resolve_rows(list(pending), denied_rows)
         for appliance in list(pending):
-            row = match_discovered_row(denied_rows, tags[appliance])
+            row = denied_matches[appliance]
             if row is None:
                 continue
             _check_row_instance_ownership(
@@ -2337,13 +2417,11 @@ def _execute(ctx: BuildContext, io: StageIO,
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
+        poll_matches = _resolve_rows(list(still_pending), last_rows + last_approved)
         for appliance in list(still_pending):
             tag = tags[appliance]
-            row = match_discovered_row(last_rows, tag)
-            source = "discovered"
-            if row is None:
-                row = match_discovered_row(last_approved, tag)
-                source = "approved"
+            row = poll_matches[appliance]
+            source = "discovered" if row in last_rows else "approved"
             if row is not None:
                 _check_row_instance_ownership(
                     ctx, appliance, tag, row, boundary,

@@ -1155,6 +1155,128 @@ def _assert_ownership_refusal(result: Any, tag: str) -> None:
     assert "created_utc" in message
 
 
+@pytest.mark.parametrize("phase", ["discovered-precheck", "approved-precheck",
+                                    "discovered-poll", "approved-poll"])
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_tag_identities_require_unique_ownership(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        phase: str, pinned: bool, reverse: bool) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552663.5)
+    pins = {"ec01": {"serial": "1111222233330091"},
+            "ec02": {"serial": "1111222233330092"}} if pinned else {}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"instance_devices": pins} if pinned else None)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    # Make the second appliance ambiguous so no earlier pin can be written.
+    rows = [_owned_row(91, "SPR1-EC01", 1797552664),
+            _owned_row(92, "SPR1-EC02", 1797552664),
+            _owned_row(93, "SPR1-EC02", 1797552664)]
+    if reverse:
+        rows.reverse()
+    discovered = rows if phase.startswith("discovered") else []
+    approved = rows if phase.startswith("approved") else []
+    if phase.endswith("precheck"):
+        outcomes = [ok(portal_config()), ok(discovered), ok(approved)]
+    else:
+        outcomes = [ok(portal_config()), ok([]), ok([]), ok([]), ok([]),
+                    ok(discovered), ok(approved)]
+    fake = FakeTransport().add(*outcomes)
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    if pinned:
+        assert result.ok, result.summary
+        entries = {entry["appliance"]: entry
+                   for entry in execute_detail(tmp_path)["appliances"]}
+        assert entries["ec02"]["serial"] == "1111222233330092"
+        assert entries["ec02"].get("discovery_id" if phase.startswith("discovered")
+                                    else "approved_id") == 92
+        assert json.loads(path.read_text())["instance_devices"] == pins
+    else:
+        assert not result.ok
+        assert "ownership" in result.summary.lower()
+        assert "ambiguous" in result.summary.lower()
+        assert "spr1-ec02" in result.summary.lower()
+        assert path.read_text() == original
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    if phase.endswith("precheck"):
+        assert not ssh.calls and not console.opens
+
+
+def test_same_tag_duplicate_and_captured_identity_resolution() -> None:
+    first = _owned_row(91, "SPR1-EC01", 1797552664)
+    second = _owned_row(92, "SPR1-EC01", 1797552664)
+    duplicate = json.loads(json.dumps(first))
+    duplicate["id"] = " 91 "
+    duplicate["applianceInfo"]["serial"] = " 1111222233330091 "
+    selected = ecv_register.match_discovered_row([first, duplicate], "SPR1-EC01")
+    assert selected == ecv_register.match_discovered_row(
+        [duplicate, first], "SPR1-EC01")
+    assert ecv_register._row_identity(selected) == ecv_register._row_identity(first)
+    captured = [{"id": "91", "serial": "1111222233330091",
+                 "portalObjectId": None}]
+    assert ecv_register.match_discovered_row(
+        [second, first], "SPR1-EC01", captured=captured) == first
+    with pytest.raises(ValueError, match="ambiguous"):
+        ecv_register.match_discovered_row([first, second], "SPR1-EC01")
+
+
+def test_zero_serial_candidates_require_unique_identity() -> None:
+    first = _owned_row(91, "SPR1-EC01", 1797552664)
+    second = _owned_row(92, "SPR1-EC01", 1797552664)
+    for row in (first, second):
+        row["applianceInfo"]["serial"] = "000000000000"
+    first["portalObjectId"] = "portal-one"
+    second["portalObjectId"] = "portal-two"
+    with pytest.raises(ValueError, match="ambiguous"):
+        ecv_register._zero_serial_row([first, second], "SPR1-EC01")
+    assert ecv_register._zero_serial_row(
+        [second, first], "SPR1-EC01",
+        pins=[{"portalObjectId": "portal-one"}]) == first
+
+
+@pytest.mark.parametrize("phase", ["precheck", "poll", "denied", "zero"])
+def test_ambiguity_across_lists_and_later_appliances_is_write_free(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552663.5)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    first = _owned_row(91, "SPR1-EC01", 1797552664)
+    second = _owned_row(92, "SPR1-EC02", 1797552664)
+    conflict = _owned_row(93, "SPR1-EC02", 1797552664)
+    if phase == "zero":
+        second["applianceInfo"]["serial"] = "000000000000"
+        conflict["applianceInfo"]["serial"] = "000000000000"
+    if phase in ("precheck", "zero"):
+        outcomes = [ok(portal_config()), ok([first, second]), ok([conflict])]
+    elif phase == "poll":
+        outcomes = [ok(portal_config()), ok([]), ok([]), ok([]), ok([]),
+                    ok([first, second]), ok([conflict])]
+    else:
+        outcomes = [ok(portal_config()), ok([]), ok([]), ok([]),
+                    ok([first, second, conflict])]
+    fake = FakeTransport().add(*outcomes)
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "ambiguous" in result.summary.lower()
+    assert "ownership" in result.summary.lower()
+    assert path.read_text() == original
+    assert not any(call["method"] == "POST" for call in fake.seen)
+
+
 def test_reused_site_code_rejects_old_discovery_rows(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
@@ -1903,6 +2025,31 @@ def test_ambiguous_confirmed_recovery_refuses_all_denies(
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert rows == original_rows and path.read_text() == original
     assert not ssh.calls and not console.opens
+
+
+def test_stale_cleanup_refuses_multiple_rows_matching_one_pin(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"instance_devices": {
+            "ec01": {"serial": "1111222233330091"}}})
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    first = _owned_row(91, "SPR1-EC01", 1797552663)
+    second = _owned_row(92, "SPR1-EC01", 1797552663)
+    second["applianceInfo"]["serial"] = first["applianceInfo"]["serial"]
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([first, second]))
+    install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "ambiguous" in result.summary.lower()
+    assert "ownership" in result.summary.lower()
+    assert path.read_text() == original
+    assert not any(call["method"] == "POST" for call in fake.seen)
 
 
 @pytest.mark.parametrize(("timestamp", "confirmation"), [
