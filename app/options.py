@@ -434,8 +434,8 @@ class OptionsService:
         )
         return state
 
-    def _state_for(self, source: str) -> dict[str, Any]:
-        """Current state, refreshing first when the TTL has expired."""
+    def _state_for(self, source: str, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Current state, refreshing when forced or the TTL has expired."""
         if source not in self._locks:
             raise KeyError(f"unknown option source: {source!r}")
         with self._locks[source]:
@@ -445,7 +445,7 @@ class OptionsService:
                 or state["fetched_at"] is None
                 or (self._clock() - state["fetched_at"]) >= self.ttl
             )
-            if stale:
+            if force_refresh or stale:
                 state = self._refresh(source)
             else:
                 assert state is not None  # narrowed by `stale` being False
@@ -582,9 +582,15 @@ class OptionsService:
         """Known claims only. Use lan_evidence to establish availability."""
         return self.lan_evidence(data_dir)["occupied"]
 
-    def snapshot(self, data_dir: Path | str, *, validation: bool = False) -> dict[str, Any]:
-        """Capture each cache state once, including across a TTL boundary."""
-        states = {name: self._state_for(name) for name in self._locks}
+    def snapshot(self, data_dir: Path | str, *, validation: bool = False,
+                 refresh_code_inventory: bool = False) -> dict[str, Any]:
+        """Capture each cache state once, optionally refreshing code inventories."""
+        states = {
+            name: self._state_for(
+                name, force_refresh=refresh_code_inventory and name in ("mist", "lans")
+            )
+            for name in self._locks
+        }
         evidence = self.lan_evidence(data_dir, states)
         evidence["identity_complete"] = states["mist"]["status"] == "live"
         if validation:

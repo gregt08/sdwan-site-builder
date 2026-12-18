@@ -661,7 +661,7 @@ def _execute_env_check() -> None:
 def _execute_code_inventory_check(code: str) -> None:
     """Verify stale-code reuse against both authoritative live inventories."""
     try:
-        evidence = OPTIONS.snapshot(data_dir(), validation=True)
+        evidence = OPTIONS.snapshot(data_dir(), validation=True, refresh_code_inventory=True)
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory unavailable") from None
     if not isinstance(evidence, dict):
