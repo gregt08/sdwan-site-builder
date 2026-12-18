@@ -1133,7 +1133,7 @@ def test_idempotent_discovery_precheck_zero_console_writes(
                         json.dumps(detail))
 
 
-def _owned_row(row_id: int, tag: str, timestamp: int | None) -> dict[str, Any]:
+def _owned_row(row_id: int, tag: str, timestamp: int | float | None) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": row_id,
         "applianceInfo": {
@@ -1223,8 +1223,6 @@ def test_reused_site_code_rejects_matching_row_without_timestamp(
 def test_same_site_instance_rows_keep_zero_console_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
-    # The first row is exactly the integer second of the fractional site
-    # creation time; integer Orchestrator timestamps are intentionally valid.
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00.500000+00:00",
         sidecar_extra={
@@ -1235,7 +1233,7 @@ def test_same_site_instance_rows_keep_zero_console_fast_path(
             "other_metadata": {"preserved": True},
         },
         deployment_lane="wizard")
-    discovered = [_owned_row(91, "SPR1-EC01", 1797552000)]
+    discovered = [_owned_row(91, "SPR1-EC01", 1797552001)]
     approved = [_owned_row(92, "SPR1-EC02", 1797552663)]
     approved[0]["approvedTime"] = approved[0].pop("discoveredTime")
     fake = FakeTransport().add(
@@ -1407,8 +1405,8 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
         sidecar_extra={"unrelated": "keep"})
     ctx.writeback_snapshot = Snapshot.read(ctx.manifest_path, ctx.code)
     original_snapshot = ctx.writeback_snapshot
-    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
-            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows = [_owned_row(91, "SPR1-EC01", 1797552664),
+            _owned_row(92, "SPR1-EC02", 1797552664)]
     rows[0].update({"nePk": "19.NE", "portalObjectId": "portal-19"})
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]), ok([]), ok(rows), ok([]))
@@ -1483,7 +1481,7 @@ def test_poll_adoption_requires_current_registration_attempt(
 
     assert ssh.calls and len(console.sessions) == 2
     assert not fake.outcomes
-    if offset < 0:
+    if offset <= 0:
         _assert_ownership_refusal(result, "SPR1-EC01")
         assert "predates" in result.summary.lower()
         assert "registration attempt" in result.summary.lower()
@@ -1525,6 +1523,122 @@ def test_fresh_unpinned_ownership_requires_valid_timestamp(
             freshly_registered=True, fresh_registration_started=1797552700)
 
 
+@pytest.mark.parametrize(("created", "attempt", "timestamp", "accepted"), [
+    (1000.9, 500.0, 1000.1, False),
+    (1000.9, 500.0, 1000, False),
+    (1000.9, 500.0, 1000.95, True),
+    (1000.0, 500.0, 1000, False),
+    (1000.0, 500.0, 1001, True),
+    (1000.0, 2000.9, 2000.1, False),
+    (1000.0, 2000.9, 2000, False),
+    (1000.0, 2000.9, 2000.95, True),
+    (1000.0, 2000.0, 2000, False),
+    (1000.0, 2000.0, 2001, True),
+    (1000.0, 2000.5, 2000.5, True),
+])
+def test_ownership_uses_precise_boundaries(
+        tmp_path: Path, created: float, attempt: float,
+        timestamp: int | float, accepted: bool) -> None:
+    ctx = make_saved_instance_ctx(tmp_path, "1970-01-01T00:16:40Z")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    boundary = ecv_register._read_instance_boundary(ctx)
+    assert boundary is not None
+    boundary = (boundary[0], boundary[1], created, boundary[3])
+    row = _owned_row(91, "SPR1-EC01", timestamp)
+    if accepted:
+        ecv_register._check_row_instance_ownership(
+            ctx, "ec01", "SPR1-EC01", row, boundary,
+            freshly_registered=True, fresh_registration_started=attempt)
+    else:
+        with pytest.raises(ValueError, match="Ownership refusal"):
+            ecv_register._check_row_instance_ownership(
+                ctx, "ec01", "SPR1-EC01", row, boundary,
+                freshly_registered=True, fresh_registration_started=attempt)
+    assert path.read_text() == original
+    assert row == _owned_row(91, "SPR1-EC01", timestamp)
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+@pytest.mark.parametrize(("timestamp", "accepted"), [
+    (1000.1, False), (1000, False), (1000.95, True), (1001, True),
+])
+def test_pinned_or_captured_row_respects_creation_precision(
+        tmp_path: Path, cleanup: bool,
+        timestamp: int | float, accepted: bool) -> None:
+    row = _owned_row(91, "SPR1-EC01", timestamp)
+    serial = row["applianceInfo"]["serial"]
+    ctx = make_saved_instance_ctx(
+        tmp_path, "1970-01-01T00:16:40.900000Z",
+        sidecar_extra={} if cleanup else {
+            "instance_devices": {"ec01": {"serial": serial}}})
+    if cleanup:
+        ctx.mac_assigned_identities["SPR1-EC01"] = [{"id": "91", "serial": serial}]
+    boundary = ecv_register._read_instance_boundary(ctx)
+    if accepted:
+        ecv_register._check_row_instance_ownership(
+            ctx, "ec01", "SPR1-EC01", row, boundary,
+            current_build_stale_cleanup=cleanup)
+    else:
+        with pytest.raises(ValueError, match="Ownership refusal"):
+            ecv_register._check_row_instance_ownership(
+                ctx, "ec01", "SPR1-EC01", row, boundary,
+                current_build_stale_cleanup=cleanup)
+
+
+@pytest.mark.parametrize(("created_utc", "timestamp"), [
+    ("1970-01-01T00:16:40.900000Z", 1000.1),
+    ("1970-01-01T00:16:40.900000Z", 1000),
+    ("1970-01-01T00:16:40Z", 1000),
+])
+def test_stale_cleanup_refuses_creation_boundary(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        created_utc: str, timestamp: int | float) -> None:
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 2000.5)
+    ctx = make_saved_instance_ctx(tmp_path, created_utc, deployment_lane="wizard")
+    row = _owned_row(91, "SPR1-EC01", timestamp)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    ctx.mac_assigned_identities["SPR1-EC01"] = [{
+        "id": "91", "serial": row["applianceInfo"]["serial"]}]
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+    assert row == _owned_row(91, "SPR1-EC01", timestamp)
+    assert not ssh.calls and not console.opens
+
+
+@pytest.mark.parametrize("cutoff", [2000.0, 2000.9])
+def test_stale_cleanup_refuses_ambiguous_whole_second(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cutoff: float) -> None:
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: cutoff)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "1970-01-01T00:16:40Z", deployment_lane="wizard")
+    row = _owned_row(91, "SPR1-EC01", 2000)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    ctx.mac_assigned_identities["SPR1-EC01"] = [{
+        "id": "91", "serial": row["applianceInfo"]["serial"]}]
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "ambiguous" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+    assert not ssh.calls and not console.opens
+
+
 def test_poll_uses_each_appliances_registration_attempt(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
@@ -1533,7 +1647,7 @@ def test_poll_uses_each_appliances_registration_attempt(
     monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
-    rows = [_owned_row(91, "SPR1-EC01", 1797552700),
+    rows = [_owned_row(91, "SPR1-EC01", 1797552701),
             _owned_row(92, "SPR1-EC02", 1797552705)]
     fake = FakeTransport().add(ok(portal_config()), ok([]), ok([]),
                                ok([]), ok([]), ok(rows), ok([]))
@@ -1633,8 +1747,8 @@ def test_stale_cleanup_accepts_exact_current_build_identity(
             "id": str(row["id"]), "serial": f"old-{row['id']}",
             **({"portalObjectId": "123"} if row["id"] == 91 else {}),
         }]
-    fresh_rows = [_owned_row(101, "SPR1-EC01", 1797552664),
-                  _owned_row(102, "SPR1-EC02", 1797552664)]
+    fresh_rows = [_owned_row(101, "SPR1-EC01", 1797552665),
+                  _owned_row(102, "SPR1-EC02", 1797552665)]
     live_row = _owned_row(103, "SPR1-EC01", int(time.time()) + 60)
     fake = FakeTransport().add(
         ok(portal_config()), ok([*rows, live_row]), ok(None), ok(None),
@@ -1791,11 +1905,17 @@ def test_ambiguous_confirmed_recovery_refuses_all_denies(
     assert not ssh.calls and not console.opens
 
 
-@pytest.mark.parametrize("timestamp", [1797552663, None])
+@pytest.mark.parametrize(("timestamp", "confirmation"), [
+    (1797552663, 1797552664.5),
+    (1797552664, 1797552664.5),
+    (1797552664.1, 1797552664.5),
+    (None, 1797552664.5),
+    (1797552664, 1797552664.0),
+])
 @pytest.mark.parametrize("source", ["discovered", "approved"])
 def test_replacement_before_confirmation_or_without_time_is_not_adopted(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        timestamp: int | None, source: str) -> None:
+        timestamp: int | float | None, confirmation: float, source: str) -> None:
     set_eve_env(monkeypatch)
     monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552665.5)
     old = _owned_row(91, "SPR1-EC01", 1797552663)
@@ -1808,7 +1928,7 @@ def test_replacement_before_confirmation_or_without_time_is_not_adopted(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
         sidecar_extra={
             "mac_assignment_recovery": {"SPR1-EC01": [evidence]},
-            "mac_assignment_recovery_confirmed_at": {"SPR1-EC01": 1797552664.5}})
+            "mac_assignment_recovery_confirmed_at": {"SPR1-EC01": confirmation}})
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
     fake = FakeTransport().add(
         ok(portal_config()), ok([old, replacement]), ok(None),
@@ -1826,7 +1946,7 @@ def test_replacement_before_confirmation_or_without_time_is_not_adopted(
     assert "instance_devices" not in record
     assert record["mac_assignment_recovery"]["SPR1-EC01"] == [evidence]
     assert record["mac_assignment_recovery_confirmed_at"] == {
-        "SPR1-EC01": 1797552664.5}
+        "SPR1-EC01": confirmation}
     assert not ssh.calls and not console.opens
 
 
@@ -1896,7 +2016,7 @@ def test_approved_replacement_after_confirmation_is_adopted(
     monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552665.5)
     old = _owned_row(91, "SPR1-EC01", 1797552663)
     replacement = _owned_row(101, "SPR1-EC01", None)
-    replacement["approvedTime"] = 1797552664
+    replacement["approvedTime"] = 1797552664.75
     second = _owned_row(102, "SPR1-EC02", 1797552664)
     evidence = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "mac_change_confirmed": True}
@@ -1940,8 +2060,8 @@ def test_pending_recovery_never_authorizes_cleanup(
         sidecar_extra={"mac_assignment_recovery": {
             "SPR1-EC01": [confirmed, pending], "OTHER-TAG": [other]}})
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
-    replacements = [_owned_row(101, "SPR1-EC01", 1797552664),
-                    _owned_row(102, "SPR1-EC02", 1797552664)]
+    replacements = [_owned_row(101, "SPR1-EC01", 1797552665),
+                    _owned_row(102, "SPR1-EC02", 1797552665)]
     fake = FakeTransport().add(
         ok(portal_config()), ok([old, pending_row] if pending_visible else [old]),
         *([] if pending_visible else [
@@ -2106,8 +2226,8 @@ def test_unconfirmed_assignment_requires_console_readback(
     assert fresh.mac_assigned_identities == {"SPR1-EC01": [captured]}
     assert json.loads(path.read_text())["mac_assignment_recovery"] == {
         "SPR1-EC01": [{**captured, "mac_change_confirmed": True}]}
-    replacements = [_owned_row(101, "SPR1-EC01", 1797552664),
-                    _owned_row(102, "SPR1-EC02", 1797552664)]
+    replacements = [_owned_row(101, "SPR1-EC01", 1797552665),
+                    _owned_row(102, "SPR1-EC02", 1797552665)]
     fake = FakeTransport().add(
         ok(portal_config()), ok([old]), ok(None), ok([]), ok([]),
         ok([]), ok([]), ok(replacements), ok([]))
@@ -2217,8 +2337,8 @@ def test_reboot_timeout_recovers_through_fresh_context_mac_fast_path(
     assert fresh.mac_assigned_tags == {"SPR1-EC01"}
     assert fresh.mac_assigned_identities["SPR1-EC01"] == [captured]
 
-    replacements = [_owned_row(101, "SPR1-EC01", 1797552664),
-                    _owned_row(102, "SPR1-EC02", 1797552664)]
+    replacements = [_owned_row(101, "SPR1-EC01", 1797552665),
+                    _owned_row(102, "SPR1-EC02", 1797552665)]
     fake = FakeTransport().add(
         ok(portal_config()), ok([old]), ok(None), ok([]), ok([]),
         ok([]), ok([]), ok(replacements), ok([]))
@@ -2269,8 +2389,8 @@ def test_recovery_journal_remains_when_replacement_pin_fails(
         sidecar_extra={"mac_assignment_recovery": {"SPR1-EC01": [captured]}})
     path = tmp_path / "sites" / ".instances" / "SPR1.json"
     old = _owned_row(91, "SPR1-EC01", 1797552663)
-    fresh = [_owned_row(101, "SPR1-EC01", 1797552664),
-             _owned_row(102, "SPR1-EC02", 1797552664)]
+    fresh = [_owned_row(101, "SPR1-EC01", 1797552665),
+             _owned_row(102, "SPR1-EC02", 1797552665)]
     fake = FakeTransport().add(
         ok(portal_config()), ok([old]), ok(None), ok([]), ok([]),
         ok([]), ok([]), ok(fresh), ok([]))
@@ -2434,8 +2554,8 @@ def test_pins_persist_before_preconfig_gate_failure_and_enable_zero_console_reru
     ctx = make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z",
         deployment_lane="preconfig_ztp")
-    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
-            _owned_row(92, "SPR1-EC02", 1797552663)]
+    rows = [_owned_row(91, "SPR1-EC01", 1797552664),
+            _owned_row(92, "SPR1-EC02", 1797552664)]
     fake = FakeTransport().add(
         ok(portal_config()),
         ok([]),                 # discovery pre-check

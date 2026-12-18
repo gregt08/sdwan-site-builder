@@ -1575,8 +1575,8 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     recovery = json.loads(sidecar_path.read_text())["mac_assignment_recovery"]
     assert set(recovery) == set(expected_tags.values())
     fresh_rows = [
-        registration._owned_row(101, "SPR1-EC01", 1797552664),
-        registration._owned_row(102, "SPR1-EC02", 1797552664),
+        registration._owned_row(101, "SPR1-EC01", 1797552665),
+        registration._owned_row(102, "SPR1-EC02", 1797552665),
     ]
     fake = registration.FakeTransport().add(
         registration.ok(registration.portal_config()),
@@ -1625,7 +1625,7 @@ def test_fresh_context_adopts_replacement_seen_with_old_row(
     clock = [1797552664.5]
     monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
     old = registration._owned_row(91, "SPR1-EC01", 1797552663)
-    replacement = registration._owned_row(101, "SPR1-EC01", 1797552664)
+    replacement = registration._owned_row(101, "SPR1-EC01", 1797552664.75)
     second = registration._owned_row(102, "SPR1-EC02", 1797552664)
     ctx = registration.make_saved_instance_ctx(
         tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
@@ -1724,8 +1724,8 @@ def test_partial_assignment_journal_survives_fresh_context(
         assert fresh.mac_assigned_identities["SPR1-EC01"] == [expected]
 
     fresh_rows = [
-        registration._owned_row(101, "SPR1-EC01", 1797552664),
-        registration._owned_row(102, "SPR1-EC02", 1797552664),
+        registration._owned_row(101, "SPR1-EC01", 1797552665),
+        registration._owned_row(102, "SPR1-EC02", 1797552665),
     ]
     live = registration._owned_row(101, "SPR1-EC01", 4102444800)
     fake = registration.FakeTransport().add(

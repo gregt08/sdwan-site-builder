@@ -761,6 +761,13 @@ def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) ->
             == captured.get("portalObjectId"))
 
 
+def _row_at_or_after_boundary(row_epoch: float | None, boundary: float) -> bool:
+    # An integral timestamp may have been truncated by the source.
+    return (row_epoch is not None
+            and (row_epoch > boundary
+                 or (row_epoch == boundary and not row_epoch.is_integer())))
+
+
 def _check_row_instance_ownership(
         ctx: BuildContext, appliance: Appliance, tag: str,
         row: dict[str, Any],
@@ -815,7 +822,7 @@ def _check_row_instance_ownership(
         f"{tag}{identity}: row timestamp {row_timestamp}; site instance "
         f"created_utc {created_utc}. This pre-existing appliance row ")
     if created_epoch is not None and (
-            row_epoch is None or row_epoch < int(created_epoch)):
+            not _row_at_or_after_boundary(row_epoch, created_epoch)):
         reason = "predates or lacks ownership for the current site instance"
         if freshly_registered and row_epoch is None:
             reason += " and lacks a valid timestamp for the current registration attempt"
@@ -846,7 +853,7 @@ def _check_row_instance_ownership(
                 or not math.isfinite(fresh_registration_started)
                 or fresh_registration_started <= 0):
             raise ValueError(prefix + "has no valid current registration attempt boundary; refusing adoption.")
-        if row_epoch is None or row_epoch < int(fresh_registration_started):
+        if not _row_at_or_after_boundary(row_epoch, fresh_registration_started):
             raise ValueError(prefix + "predates or lacks a valid timestamp for the current registration attempt; refusing adoption.")
     elif (not appliance_pins and not current_build_stale_cleanup
           and not _has_prior_success(ctx, record["instance_id"])):
@@ -2038,6 +2045,13 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
                 discovered_at = 0.0
+            if (math.isfinite(discovered_at) and discovered_at > 0
+                    and discovered_at.is_integer()
+                    and discovered_at <= fresh_after < discovered_at + 1):
+                raise ValueError(
+                    f"Ownership refusal for appliance {appliance} tag {tag}: "
+                    "whole-second discovery timestamp is ambiguous relative to "
+                    "the stale cleanup cutoff; refusing stale cleanup.")
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
             captured = _captured_identities(ctx, tag)
