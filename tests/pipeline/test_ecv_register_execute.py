@@ -1743,6 +1743,24 @@ def test_recovery_journal_merges_and_preserves_nonempty_entries(tmp_path: Path) 
     assert fresh.mac_assigned_identities["SPR1-EC01"] == [first, second]
 
 
+def test_recovery_journal_tag_keys_match_case_insensitively(tmp_path: Path) -> None:
+    captured = {"id": "91", "serial": "old-91"}
+    unrelated = {"id": "92", "serial": "old-92"}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"mac_assignment_recovery": {
+            "spr1-ec01": [captured], "OTHER-TAG": [unrelated]}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+
+    assert ecv_register.load_mac_assignment_evidence(ctx) == {
+        "SPR1-EC01", "OTHER-TAG"}
+    assert ecv_register._captured_identities(ctx, "SPR1-EC01") == [captured]
+    ecv_register.clear_mac_assignment_evidence(ctx, "SPR1-EC01")
+
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        "OTHER-TAG": [unrelated]}
+
+
 def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import test_mac_assign_execute as assignment

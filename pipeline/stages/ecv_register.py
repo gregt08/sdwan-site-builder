@@ -375,6 +375,18 @@ def _row_site(row: dict[str, Any]) -> str:
     return str((info or {}).get("site") or "").strip() if isinstance(info, dict) else ""
 
 
+def _normalized_tag(tag: Any) -> str:
+    return str(tag or "").strip().upper()
+
+
+def _captured_identities(ctx: BuildContext, tag: str) -> list[dict[str, Any]]:
+    normalized = _normalized_tag(tag)
+    return [identity
+            for key, identities in ctx.mac_assigned_identities.items()
+            if _normalized_tag(key) == normalized
+            for identity in identities]
+
+
 def _row_hostname(row: dict[str, Any]) -> str:
     info = row.get("applianceInfo")
     return str((info or {}).get("hostname") or "").strip() if isinstance(info, dict) else ""
@@ -528,7 +540,7 @@ def load_mac_assignment_evidence(
             if identity not in existing:
                 existing.append(dict(identity))
         ctx.mac_assigned_tags.add(tag)
-    return set(journal)
+    return {_normalized_tag(tag) for tag in journal}
 
 
 def persist_mac_assignment_evidence(
@@ -561,9 +573,12 @@ def clear_mac_assignment_evidence(
         return
     path, _created, _epoch, record = current
     journal = _recovery_journal(record)
-    if tag not in journal:
+    matching_keys = [key for key in journal
+                     if _normalized_tag(key) == _normalized_tag(tag)]
+    if not matching_keys:
         return
-    del journal[tag]
+    for key in matching_keys:
+        del journal[key]
     if journal:
         record["mac_assignment_recovery"] = journal
     else:
@@ -747,7 +762,7 @@ def _check_row_instance_ownership(
     elif current_build_stale_cleanup:
         if (row.get("id") is None or not serial
                 or not any(_matches_captured_identity(row, captured)
-                           for captured in ctx.mac_assigned_identities.get(tag, []))):
+                           for captured in _captured_identities(ctx, tag))):
             raise ValueError(
                 prefix + "has missing or mismatched mac_assign pre-assignment "
                 "identity evidence; refusing stale cleanup.")
@@ -1875,16 +1890,26 @@ def _execute(ctx: BuildContext, io: StageIO,
     # selects candidates only; ownership is checked independently before deny.
     retired_rows: dict[str, Any] = {}
     fresh_after = time.time()
-    stale_tags = {tags[appliance] for appliance in ctx.appliances
-                  if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
-    if stale_tags:
+    mac_assigned_tags_norm = {
+        _normalized_tag(tag) for tag in ctx.mac_assigned_tags
+    }
+    stale_tags_norm = {_normalized_tag(tags[appliance])
+                       for appliance in ctx.appliances
+                       if _normalized_tag(ctx.expected_tags[appliance])
+                       in mac_assigned_tags_norm}
+    appliance_by_tag_norm = {
+        _normalized_tag(tags[appliance]): appliance
+        for appliance in ctx.appliances
+    }
+    if stale_tags_norm:
         stale_rows = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):
-            tag = _row_site(row)
-            if tag not in stale_tags:
+            row_tag = orch_group._tag_of(row)
+            if row_tag not in stale_tags_norm:
                 continue
-            appliance = next(app for app in ctx.appliances if tags[app] == tag)
+            appliance = appliance_by_tag_norm[row_tag]
+            tag = tags[appliance]
             discovered_at = row.get("discoveredTime") or 0
             try:
                 discovered_at = float(discovered_at)
@@ -1892,10 +1917,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = 0.0
             if discovered_at >= fresh_after:
                 continue  # registered after the reboot: this is the live box
-            if (tag in journal_tags and boundary is not None
+            if (row_tag in journal_tags and boundary is not None
                     and _pinned_devices(ctx, boundary[3]).get(appliance)
                     and not any(_matches_captured_identity(row, captured)
-                                for captured in ctx.mac_assigned_identities.get(tag, []))):
+                                for captured in _captured_identities(ctx, tag))):
                 _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
                 continue  # replacement was pinned before an interrupted journal clear
             _check_row_instance_ownership(
@@ -1930,14 +1955,15 @@ def _execute(ctx: BuildContext, io: StageIO,
                          observed: list[dict[str, Any]]) -> None:
         _pin_instance_devices(ctx, boundary, {appliance: row})
         tag = tags[appliance]
-        captured = ctx.mac_assigned_identities.get(tag, [])
-        if (tag in journal_tags
+        normalized_tag = _normalized_tag(tag)
+        captured = _captured_identities(ctx, tag)
+        if (normalized_tag in journal_tags
                 and not any(_matches_captured_identity(candidate, identity)
                             for candidate in [row, *observed]
-                            if _row_site(candidate).upper() == tag.upper()
+                            if orch_group._tag_of(candidate) == normalized_tag
                             for identity in captured)):
             clear_mac_assignment_evidence(ctx, tag, boundary)
-            journal_tags.remove(tag)
+            journal_tags.remove(normalized_tag)
 
     entries: dict[str, dict[str, Any]] = {}
     identity_rows: dict[str, dict[str, Any]] = {}

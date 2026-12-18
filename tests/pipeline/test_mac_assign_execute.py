@@ -1462,14 +1462,21 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
         "/appliance", "/appliance/discovered"]
 
 
+@pytest.mark.parametrize("lowercase_manifest", [False, True])
 def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        lowercase_manifest: bool) -> None:
     import test_ecv_register_execute as registration
 
     patch_sleep(monkeypatch)
     monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    expected_tags = {
+        "ec01": "spr1-ec01" if lowercase_manifest else "SPR1-EC01",
+        "ec02": "SPR1-EC02",
+    }
     ctx = registration.make_saved_instance_ctx(
-        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        **({"appliance_tags": expected_tags} if lowercase_manifest else {}))
     sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
     assert "instance_devices" not in json.loads(sidecar_path.read_text())
     assert not (tmp_path / "builds").exists()
@@ -1477,6 +1484,8 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
         registration._owned_row(91, "SPR1-EC01", 1797552663),
         registration._owned_row(92, "SPR1-EC02", 1797552663),
     ]
+    stale_rows[0]["applianceInfo"]["site"] = (
+        "SPR1-EC01" if lowercase_manifest else "spr1-ec01")
     for row in stale_rows:
         row["portalObjectId"] = f"old-portal-{row['id']}"
     console = make_console({
@@ -1490,11 +1499,13 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     assert mac_result.ok, mac_result.summary
     assert console.consumed()
     assert ctx.mac_assigned_identities == {
-        f"SPR1-EC0{i}": [
+        expected_tags[f"ec0{i}"]: [
             {"id": str(row["id"]), "serial": row["applianceInfo"]["serial"],
              "portalObjectId": row["portalObjectId"]}]
         for i, row in enumerate(stale_rows, 1)
     }
+    recovery = json.loads(sidecar_path.read_text())["mac_assignment_recovery"]
+    assert set(recovery) == set(expected_tags.values())
     fresh_rows = [
         registration._owned_row(101, "SPR1-EC01", 1797552664),
         registration._owned_row(102, "SPR1-EC02", 1797552664),
@@ -1520,7 +1531,8 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
             and "/appliance/discovered/deny" in call["url"]] == ["91", "92"]
     detail = registration.execute_detail(tmp_path)
     assert detail["stale_rows_retired"] == {
-        f"SPR1-EC0{i}": {"id": row["id"], "serial": row["applianceInfo"]["serial"]}
+        expected_tags[f"ec0{i}"]: {
+            "id": row["id"], "serial": row["applianceInfo"]["serial"]}
         for i, row in enumerate(stale_rows, 1)
     }
     assert ssh.calls and len(register_console.sessions) == 2
@@ -1529,10 +1541,12 @@ def test_first_build_mac_assignment_then_registration_retires_exact_old_rows(
     assert all(any(line.startswith("system registration ")
                    for line in session.sent)
                for session in register_console.sessions)
-    assert json.loads(sidecar_path.read_text())["instance_devices"] == {
+    sidecar = json.loads(sidecar_path.read_text())
+    assert sidecar["instance_devices"] == {
         "ec01": {"serial": fresh_rows[0]["applianceInfo"]["serial"]},
         "ec02": {"serial": fresh_rows[1]["applianceInfo"]["serial"]},
     }
+    assert "mac_assignment_recovery" not in sidecar
 
 
 @pytest.mark.parametrize("rerun_mac", [False, True])
