@@ -93,6 +93,8 @@ WAN_LABEL_IDS: dict[str, str] = {
     "LOCAL_INET2": "19",
 }
 LAN_LABEL_ID: str = "8"  # "Cluster" — the LAN-side label in every payload
+LAN_CLUSTER_LABEL: str = "Cluster"
+TRADITIONAL_HA_CLUSTER_PROFILE: str = "Traditional-HA"
 
 #: Mgmt / DNS addresses shared by every lab appliance.
 MGMT_NEXTHOP: str = "192.168.254.1"

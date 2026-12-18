@@ -231,6 +231,68 @@ def test_preconfig_sections_calls_unreadable_evidence_unknown() -> None:
     assert status == "unknown", obs
 
 
+def test_traditional_preconfig_contract_passes_with_cluster_and_failover() -> None:
+    ctx = traditional_ctx()
+    status, obs = verify.preconfig_sections_verdict(ctx, _rows_for(ctx))
+    assert status == "pass", obs
+    contract = verify.expected_preconfig_contract(ctx)
+    assert contract["cluster_profile"] == "Traditional-HA"
+    assert contract["lan_label"] == "Cluster"
+    assert contract["dhcp"]["ec01"]["role"] == "primary"
+    assert contract["dhcp"]["ec02"]["role"] == "secondary"
+
+
+def test_preconfig_contract_rejects_stale_dhcp_failover_without_role() -> None:
+    ctx = traditional_ctx()
+    ctx.manifest["lan_dhcp"] = {"ha_failover": False}
+    rows = _rows_for(ctx)
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "pass", obs
+
+    doc = yaml.safe_load(base64.b64decode(rows[0]["configData"]))
+    doc["deploymentInfo"]["dhcpInfo"][0]["dhcpHA"] = {}
+    rows[0]["configData"] = base64.b64encode(
+        yaml.safe_dump(doc).encode()).decode()
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "fail"
+    assert "dhcpHA: expected absent" in json.dumps(obs)
+
+
+@pytest.mark.parametrize(("path", "value", "expected_field"), [
+    ("clusterProfile", None, "applianceInfo.clusterProfile"),
+    ("clusterProfile", "EdgeHA", "applianceInfo.clusterProfile"),
+    ("lanLabel", None, "interfaceLabel"),
+    ("dhcpRole", "secondary", "dhcpFailoverRole"),
+    ("dhcpRelationship", "wrong-relationship", "foRelationshipName"),
+])
+def test_traditional_preconfig_contract_rejects_drift(
+        path: str, value: str | None, expected_field: str) -> None:
+    ctx = traditional_ctx()
+    rows = _rows_for(ctx)
+    doc = yaml.safe_load(base64.b64decode(rows[0]["configData"]))
+    if path == "clusterProfile":
+        if value is None:
+            doc["applianceInfo"].pop("clusterProfile")
+        else:
+            doc["applianceInfo"]["clusterProfile"] = value
+    elif path == "lanLabel":
+        lan = next(row for row in
+                   doc["deploymentInfo"]["deploymentInterfaces"]
+                   if row["interfaceType"] == "lan")
+        lan.pop("interfaceLabel")
+    elif path == "dhcpRole":
+        doc["deploymentInfo"]["dhcpInfo"][0]["dhcpHA"][
+            "dhcpFailoverRole"] = value
+    else:
+        doc["deploymentInfo"]["dhcpInfo"][0]["dhcpHA"][
+            "foRelationshipName"] = value
+    rows[0]["configData"] = base64.b64encode(
+        yaml.safe_dump(doc).encode()).decode()
+    status, obs = verify.preconfig_sections_verdict(ctx, rows)
+    assert status == "fail"
+    assert expected_field in json.dumps(obs)
+
+
 class FakeSettleClock:
     """Stand-in for the ``time`` module inside verify's overlay settle.
 
@@ -397,6 +459,28 @@ def make_ctx(**overrides: Any) -> BuildContext:
     return ctx
 
 
+def traditional_ctx() -> BuildContext:
+    manifest = spring_manifest(deployment_type="traditional_ha",
+                               edge_ha=False)
+    manifest["site"]["code"] = "SPR01"
+    manifest["lan"] = {
+        "cidr": "192.168.245.0/24", "vlan": 245,
+        "gateway": "192.168.245.1", "ec01_ip": "192.168.245.2",
+        "ec02_ip": "192.168.245.3",
+    }
+    manifest["vrrp"] = {
+        "instances": [{"side": "lan", "vlan": 245,
+                       "vip": "192.168.245.1", "group": 245}],
+        "ec01_priority": 200, "ec02_priority": 128,
+    }
+    manifest["wan_labels"] = {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET", "LOCAL_INET2"],
+    }
+    manifest["deployment_lane"] = "preconfig_ztp"
+    return BuildContext.from_manifest(manifest)
+
+
 # ------------------------------------------------------- scripted worlds
 def approved_rows(ec01_pk: str = "19.NE",
                   ec02_pk: str = "20.NE") -> list[dict[str, Any]]:
@@ -480,7 +564,7 @@ def verify_outcomes(ctx: BuildContext) -> list[Any]:
         ok({pk: {"regionId": 1, "regionName": "NorthAmerica"}
             for pk in ctx.ne_pks}),              # 3 regions readback
     ]
-    if ctx.is_edge_ha:
+    if ctx.is_edge_ha or ctx.is_traditional_ha:
         outcomes.append(ok({ctx.code: {"clusterName": ctx.code,
                                        "inSync": True,
                                        "members": list(ctx.ne_pks)}})
@@ -658,6 +742,28 @@ def test_execute_cluster_read_falls_back_to_cached_on_500(
         f"cluster '{ctx.code}' carries both pair nePks in "
         "GET /cluster?cached=true")
     assert cluster_check["inSync"] is True
+
+
+def test_execute_traditional_ha_reads_cluster_pair(
+        tmp_path: Path) -> None:
+    ctx = traditional_ctx()
+    FakeTransport.FALLBACKS["/gms/appliance/preconfiguration"] = _rows_for(ctx)
+    FakeTransport.FALLBACKS["/networktemplates"] = [
+        {"id": "tmpl-1", "name": "SPR01-vEX-Baseline",
+         "port_usages": {"trunk": {"mode": "trunk",
+                                   "networks": ["LAB-CORE", "SPR01"],
+                                   "stp_edge": False}}},
+    ]
+    fake = FakeTransport().add(*verify_outcomes(ctx))
+    io = make_io(tmp_path, fake)
+    result = verify.run(ctx, io)
+
+    assert result.ok, result.summary
+    cluster = next(check for check in verify_detail(tmp_path)["checks"]
+                   if check["id"] == "orch-cluster")
+    assert cluster["status"] == "pass"
+    assert cluster["inSync"] is True
+    assert any(call["url"] == CLUSTER_URL for call in fake.seen)
 
 
 def test_execute_failing_check_recorded_not_crashed(tmp_path: Path) -> None:

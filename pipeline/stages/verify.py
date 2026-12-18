@@ -49,7 +49,9 @@ import base64
 import time
 from typing import Any, Mapping
 
-from ..ctx import BuildContext
+from ..ctx import (
+    LAN_CLUSTER_LABEL, TRADITIONAL_HA_CLUSTER_PROFILE, BuildContext,
+)
 from . import StageIO, StageResult
 # Execute helpers reused, not duplicated (the landed chunk-6/7 pattern:
 # pure helpers imported from the stages that proved them — no stage is
@@ -166,9 +168,9 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "how": "GET /gms/appliance/preconfiguration; decode configData",
             "expected": "businessIntentOverlays + appExpressGroups + "
                         "deploymentInfo + vrrp.vrrpEntries on each "
-                        f"{ctx.code}-EC row.  NOT dhcpInfo: the preconfig "
-                        "validator rejects it (live 400 'Unrecognized "
-                        "field') — the DHCP server is applied by orch_deploy",
+                        f"{ctx.code}-EC row, including renderer-required "
+                        "dhcpInfo/dhcpHA; Traditional-HA also requires its "
+                        "clusterProfile and LAN Cluster label",
         },
         {
             "id": "orch-appexpress",
@@ -217,6 +219,16 @@ def _base_checks(ctx: BuildContext) -> list[dict[str, Any]]:
             "check": "edge-HA cluster initialized with both appliances",
             "how": "POST /cluster/initForEdgeHA result + GET edge-ha groups",
             "expected": f"cluster over {', '.join(ctx.ne_pks)}; haIf wan1",
+        })
+    elif ctx.is_traditional_ha:
+        checks.insert(2, {
+            "id": "orch-cluster",
+            "area": "cluster",
+            "check": "Traditional-HA cluster initialized with both appliances",
+            "how": "GET /cluster?cached=false (cached fallback on ServerError)",
+            "expected": (f"cluster over {', '.join(ctx.ne_pks)} in sync; "
+                         f"profile {TRADITIONAL_HA_CLUSTER_PROFILE}; "
+                         f"LAN label {LAN_CLUSTER_LABEL}"),
         })
     return checks
 
@@ -414,14 +426,17 @@ def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
     dhcp: dict[str, Any] = {}
     for appliance in ctx.appliances:
         block = _pc._lan_dhcp(ctx, appliance)
-        if block:
-            dhcp[appliance] = {
+        dhcp[appliance] = ({
                 "path": "deploymentInfo.dhcpInfo",
                 "interface": str(block.get("interface") or ""),
                 "start": str(block.get("start") or ""),
                 "end": str(block.get("end") or ""),
                 "gateway": str(block.get("gateway") or ""),
-            }
+                "role": block.get("role"),
+                "own_ip": str(block.get("own_ip") or ""),
+                "peer_ip": str(block.get("peer_ip") or ""),
+                "relationship": str(block.get("relationship") or ""),
+            } if block else None)
     overlays = _pc.business_intent_overlays(ctx)
     groups = [str(name) for name in
               (ctx.manifest.get("app_express_groups") or [])]
@@ -431,7 +446,15 @@ def expected_preconfig_contract(ctx: BuildContext) -> dict[str, Any]:
                 str(inst.get("side") or "lan").lower() == "lan":
             vip = str(inst.get("vip") or "")
             break
-    return {"dhcp": dhcp, "overlays": overlays, "groups": groups, "vip": vip}
+    return {
+        "dhcp": dhcp,
+        "overlays": overlays,
+        "groups": groups,
+        "vip": vip,
+        "lan_label": LAN_CLUSTER_LABEL if ctx.is_traditional_ha else "",
+        "cluster_profile": (TRADITIONAL_HA_CLUSTER_PROFILE
+                            if ctx.is_traditional_ha else ""),
+    }
 
 
 def preconfig_sections_verdict(ctx: BuildContext,
@@ -476,7 +499,16 @@ def preconfig_sections_verdict(ctx: BuildContext,
 
         problems: list[str] = []
         want_dhcp = contract["dhcp"].get(appliance)
-        if want_dhcp:
+        if want_dhcp is None:
+            entries = ((parsed.get("deploymentInfo") or {})
+                       .get("dhcpInfo") or [])
+            if not isinstance(entries, list):
+                entries = [entries] if entries else []
+            if entries:
+                problems.append(
+                    "deploymentInfo.dhcpInfo: expected no server entry, "
+                    f"observed {len(entries)} entr(y/ies)")
+        else:
             entries = ((parsed.get("deploymentInfo") or {})
                        .get("dhcpInfo") or [])
             if not isinstance(entries, list):
@@ -499,6 +531,57 @@ def preconfig_sections_verdict(ctx: BuildContext,
                         problems.append(
                             f"{want_dhcp['path']}[{field}]: expected "
                             f"{want!r}, observed {got!r}")
+                dhcp_ha = match.get("dhcpHA")
+                if want_dhcp["role"] is None:
+                    if dhcp_ha is not None:
+                        problems.append(
+                            f"{want_dhcp['path']}.dhcpHA: expected absent, "
+                            f"observed {dhcp_ha!r}")
+                else:
+                    expected_ha = {
+                        "dhcpFailoverRole": want_dhcp["role"],
+                        "ipAddress": want_dhcp["own_ip"],
+                        "peerIpAddress": want_dhcp["peer_ip"],
+                        "foRelationshipName": want_dhcp["relationship"],
+                    }
+                    for field, want in expected_ha.items():
+                        got = (dhcp_ha or {}).get(field) \
+                            if isinstance(dhcp_ha, dict) else None
+                        if str(got or "") != want:
+                            problems.append(
+                                f"{want_dhcp['path']}.dhcpHA.{field}: "
+                                f"expected {want!r}, observed "
+                                f"{str(got or '')!r}")
+
+        if contract["cluster_profile"]:
+            got_profile = str((parsed.get("applianceInfo") or {}).get(
+                "clusterProfile") or "")
+            if got_profile != contract["cluster_profile"]:
+                problems.append(
+                    "applianceInfo.clusterProfile: expected "
+                    f"{contract['cluster_profile']!r}, observed "
+                    f"{got_profile or '<none>'!r}")
+            from .preconfig_ztp import interface_plan as _interface_plan
+            lan_name = next(
+                (str(intf["name"]) for intf in
+                 _interface_plan(ctx, appliance)
+                 if intf.get("type") == "lan"),
+                f"lan0.{ctx.lan_vlan}")
+            interfaces = ((parsed.get("deploymentInfo") or {})
+                          .get("deploymentInterfaces") or [])
+            lan_intf = next((intf for intf in interfaces
+                             if isinstance(intf, dict)
+                             and str(intf.get("interfaceName") or "")
+                             == lan_name
+                             and str(intf.get("interfaceType") or "")
+                             == "lan"), None)
+            got_label = str((lan_intf or {}).get("interfaceLabel") or "")
+            if got_label != contract["lan_label"]:
+                problems.append(
+                    f"deploymentInfo.deploymentInterfaces[{lan_name}]"
+                    ".interfaceLabel: expected "
+                    f"{contract['lan_label']!r}, observed "
+                    f"{got_label or '<none>'!r}")
 
         got_overlays = {
             str(o.get("name") or "") if isinstance(o, dict) else str(o)
@@ -678,7 +761,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     )
 
     # ---- 3. cluster (edge_ha only; the checklist adds the item there) --
-    if ctx.is_edge_ha:
+    if ctx.is_edge_ha or ctx.is_traditional_ha:
         # GET /cluster?cached=false (the FULL list) — 404 (NotFound) is
         # tolerated as "cluster absent"; matching is by MEMBER nePks,
         # never by name ([live 2026-12-08] the orch names init-created

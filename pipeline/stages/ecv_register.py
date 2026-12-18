@@ -104,7 +104,9 @@ import re
 import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from ..ctx import Appliance, BuildContext
+from ..ctx import (
+    TRADITIONAL_HA_CLUSTER_PROFILE, Appliance, BuildContext,
+)
 from . import StageIO, StageResult
 from .eve_start import _NAME_RE
 
@@ -884,6 +886,64 @@ def _tree_field(row: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+def _ensure_traditional_ha_cluster_profile(
+        ctx: BuildContext, io: StageIO) -> dict[str, Any]:
+    """Read-gated, idempotent site mapping for the Traditional-HA profile."""
+    expected = TRADITIONAL_HA_CLUSTER_PROFILE
+    profiles_payload = io.call(STAGE, "orch", "GET", "/cluster/profiles")
+    if isinstance(profiles_payload, list):
+        profiles = profiles_payload
+    elif (isinstance(profiles_payload, dict)
+          and isinstance(profiles_payload.get("profiles"), list)):
+        profiles = profiles_payload["profiles"]
+    else:
+        profiles = []
+    names = [str(row.get("name") or "") for row in profiles
+             if isinstance(row, dict) and row.get("name")]
+    profile = next((row for row in profiles
+                    if isinstance(row, dict)
+                    and row.get("name") == expected
+                    and row.get("isEdgeHaProfile") is not True), None)
+    if profile is None or not str(profile.get("id") or "").strip():
+        raise ValueError(
+            f"expected cluster profile {expected!r} with a readable id; "
+            f"observed profile names: {names or '<none/unreadable>'}")
+    profile_id = str(profile["id"]).strip()
+
+    mapping = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
+    if mapping is None:
+        mapping = {}
+    if not isinstance(mapping, dict):
+        raise ValueError(
+            "unreadable GET /cluster/profileMapping; observed mapping "
+            f"type {type(mapping).__name__}")
+
+    sites = mapping.get(profile_id, [])
+    if not isinstance(sites, list):
+        raise ValueError(
+            f"unreadable site list for profile {profile_id!r} in "
+            f"GET /cluster/profileMapping; observed {type(sites).__name__}")
+    if ctx.code in [str(site) for site in sites]:
+        return {"name": expected, "profile_id": profile_id,
+                "mapped": False, "site": ctx.code}
+
+    io.call(STAGE, "orch", "PUT", "/cluster/profileMapping",
+            json={profile_id: [ctx.code]})
+    readback = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
+    observed_sites: list[str] = []
+    if isinstance(readback, dict):
+        value = readback.get(profile_id, [])
+        if isinstance(value, list):
+            observed_sites = [str(site) for site in value]
+    if ctx.code not in observed_sites:
+        raise ValueError(
+            f"Traditional-HA profile mapping readback for profile "
+            f"{profile_id!r} did not include site {ctx.code!r}; observed "
+            f"mapping for that profile: {observed_sites!r}")
+    return {"name": expected, "profile_id": profile_id,
+            "mapped": True, "site": ctx.code}
+
+
 def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                                 tags: dict[str, str]) -> dict[str, Any]:
     """[Greg 2026-12-11] wait for the staged preconfig to converge, then
@@ -1649,8 +1709,11 @@ def _execute(ctx: BuildContext, io: StageIO,
     # site / IP / ECOS pin / region.  The wizard lane has no staged rows
     # and keeps its byte-identical run, so the gate is lane-gated.
     gate: dict[str, Any] | None = None
+    cluster_profile: dict[str, Any] | None = None
     if ctx.lane == "preconfig_ztp":
         gate = _preconfig_convergence_gate(ctx, io, tags)
+        if ctx.is_traditional_ha:
+            cluster_profile = _ensure_traditional_ha_cluster_profile(ctx, io)
 
     detail: dict[str, Any] = {
         "code": ctx.code,
@@ -1676,6 +1739,8 @@ def _execute(ctx: BuildContext, io: StageIO,
         detail["preconfig_convergence"] = gate
         _mirror_ownership_identity(detail["appliances"],
                                    gate.get("appliances") or [])
+    if cluster_profile is not None:
+        detail["cluster_profile"] = cluster_profile
     return detail
 
 

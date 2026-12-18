@@ -62,9 +62,8 @@ Decisions (issue #19 plan):
   softwareVersion render from manifest data (the 2026-12-08
   "as much as possible" expansion); NO ``vrrp:`` / ``ipSlaRule:``
   sections (Greg 2026-12-11: "the preconfig doesn't need a VRRP
-  ipsla"); the LAN DHCP server + failover stay
-  in ``orch_deploy``'s proven deployment POST (dhcpInfo is
-  live-REJECTED by the preconfig validator).
+  ipsla"); LAN DHCP is rendered in ``deploymentInfo.dhcpInfo`` with
+  mirrored ``dhcpHA`` for HA pairs that have an eligible LAN VIP.
 
 [2026-12-09 expansion, Greg — "as much as possible needs to be added to
 the preconfig"] the render now also carries the redundant-site sections
@@ -86,6 +85,7 @@ No network: the artifacts are the request bodies a live run would POST.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import time
 from pathlib import Path
@@ -93,7 +93,10 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
-from ..ctx import LAN_DNS, Appliance, BuildContext
+from ..ctx import (
+    LAN_CLUSTER_LABEL, LAN_DNS, TRADITIONAL_HA_CLUSTER_PROFILE,
+    Appliance, BuildContext,
+)
 from . import StageIO, StageResult
 # [ZTP lane redesign 2026-12-09] the group recipe lives in ONE place —
 # orch_group owns the parent constants and the tree matcher, this stage
@@ -372,7 +375,7 @@ def interface_plan(ctx: BuildContext, appliance: Appliance) -> list[dict[str, An
         "name": f"lan0.{ctx.lan_vlan}",
         "type": "lan",
         "comment": f"{ctx.code} lab LAN",
-        "label": "",
+        "label": LAN_CLUSTER_LABEL if ctx.is_traditional_ha else "",
         "ip_address_mask": f"{lan_ip}/{ctx.lan_mask}",
         "next_hop": "",
         "segment": LAN_SEGMENT,
@@ -582,7 +585,7 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
           "dns": ["1.1.1.1", "8.8.8.8"],
           "default_lease": 3600,
           "maximum_lease": 7200,
-          "ha_failover": true              # Edge HA pair -> dhcpHA
+          "ha_failover": true              # HA pair -> dhcpHA with eligible LAN VIP
         }
     """
     # [Greg 2026-12-13] the LAN hands out addresses as part of the site
@@ -597,23 +600,57 @@ def _lan_dhcp(ctx: BuildContext, appliance: Appliance) -> dict[str, Any] | None:
     net = ctx.lan_net
     own_ip = ctx.ec01_ip if appliance == "ec01" else (ctx.ec02_ip or "")
     peer_ip = ctx.ec02_ip if appliance == "ec01" else ctx.ec01_ip
-    role: str | None = None
-    if cfg.get("ha_failover") and ctx.is_edge_ha:
-        role = "primary" if appliance == "ec01" else "secondary"
-    # [Greg 2026-12-13] with VRRP present the LAN side has a SHARED virtual
-    # IP — clients must be handed the VIP, not one member's own address,
-    # otherwise a failover takes the default gateway with it.
-    gateway = own_ip
+    interface = str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}")
+    start = str(cfg.get("start") or (net.network_address + 100))
+    end = str(cfg.get("end") or (net.network_address + 200))
+    pool_start = ipaddress.IPv4Address(start)
+    pool_end = ipaddress.IPv4Address(end)
+    own_ips = {ipaddress.IPv4Address(value) for value in
+               (ctx.ec01_ip, ctx.ec02_ip or "") if value}
+    eligible: list[tuple[int, ipaddress.IPv4Address]] = []
     for inst in (ctx.manifest.get("vrrp") or {}).get("instances") or []:
-        if isinstance(inst, dict) and str(inst.get("side") or "lan").lower() == "lan":
-            if inst.get("vip"):
-                gateway = str(inst["vip"])
-                break
+        if not isinstance(inst, dict) or str(inst.get("side") or "lan").lower() != "lan":
+            continue
+        if inst.get("interface"):
+            if str(inst["interface"]) != interface:
+                continue
+            rank = 2
+        elif inst.get("vlan") is not None:
+            if interface != f"lan0.{inst['vlan']}":
+                continue
+            rank = 1
+        else:
+            if interface != "lan0":
+                continue
+            rank = 0
+        try:
+            vip = ipaddress.ip_address(str(inst.get("vip") or ""))
+        except ValueError:
+            continue
+        if not isinstance(vip, ipaddress.IPv4Address):
+            continue
+        if (vip not in ctx.lan_net or vip in {
+                ctx.lan_net.network_address, ctx.lan_net.broadcast_address}
+                or vip in own_ips
+                or min(pool_start, pool_end) <= vip <= max(pool_start, pool_end)):
+            continue
+        eligible.append((rank, vip))
+    shared_vip = str(max(eligible, key=lambda candidate: candidate[0])[1]) \
+        if eligible else ""
+    failover_desired = cfg.get("ha_failover", True) is not False
+    role: str | None = None
+    if ctx.appliances == ["ec01", "ec02"] and failover_desired and shared_vip:
+        role = "primary" if appliance == "ec01" else "secondary"
+    if ctx.appliances == ["ec01", "ec02"] and appliance == "ec02" and role is None:
+        return None
+    # Clients receive the eligible shared VIP, otherwise the sole server's
+    # own address; a LAN VRRP instance is not sufficient unless eligible.
+    gateway = shared_vip or own_ip
     return {
-        "interface": str(cfg.get("interface") or f"lan0.{ctx.lan_vlan}"),
+        "interface": interface,
         "network": str(cfg.get("network") or net),
-        "start": str(cfg.get("start") or (net.network_address + 100)),
-        "end": str(cfg.get("end") or (net.network_address + 200)),
+        "start": start,
+        "end": end,
         "gateway": gateway,
         "own_ip": own_ip,
         # [Greg 2026-12-16] the site LAN hands out the shared lab DNS
@@ -725,6 +762,8 @@ def render_context(ctx: BuildContext, appliance: Appliance) -> dict[str, Any]:
         # orch_extras association still covers it).
         "business_intent_overlays": business_intent_overlays(ctx),
         "deployment_mode": DEPLOYMENT_MODE,
+        "cluster_profile": (TRADITIONAL_HA_CLUSTER_PROFILE
+                            if ctx.is_traditional_ha else ""),
         # LAN-side DHCP server (preconfig dhcpInfo; Edge HA -> dhcpHA)
         "lan_dhcp": _lan_dhcp(ctx, appliance),
         # shared-VIP VRRP (manifest.vrrp) and AppExpress group association

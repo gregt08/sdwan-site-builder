@@ -92,12 +92,13 @@ def fixture_manifest(deployment_type: str = "edge_ha",
     if deployment_type == "traditional_ha":
         manifest["vrrp"] = {
             "instances": [
-                {"side": "wan", "vlan": 10, "vip": "10.254.0.1", "group": 10},
-                {"side": "wan", "vlan": 11, "vip": "10.254.0.10", "group": 11},
+                {"side": "lan", "vlan": 248, "vip": "192.168.248.1",
+                 "group": 248},
             ],
             "ec01_priority": 200,
             "ec02_priority": 128,
         }
+        manifest["wan_labels"]["ec02"] = list(manifest["wan_labels"]["ec01"])
     elif deployment_type == "standalone":
         manifest["vrrp"] = None
         manifest["lan"]["ec02_ip"] = None
@@ -109,6 +110,29 @@ def make_ctx(deployment_type: str = "edge_ha", **overrides: Any) -> BuildContext
     return BuildContext.from_manifest(
         fixture_manifest(deployment_type, **overrides), source_lab=FIXTURE_LAB
     )
+
+
+def spr01_traditional_ctx(**overrides: Any) -> BuildContext:
+    """Greg's pre-staged SPR01 shape with LAN-side VRRP and shared labels."""
+    manifest = fixture_manifest("traditional_ha")
+    manifest["site"].update({"code": "SPR01", "name": "Spring-Taylor"})
+    manifest["lan"] = {
+        "cidr": "192.168.245.0/24", "vlan": 245,
+        "gateway": "192.168.245.1", "ec01_ip": "192.168.245.2",
+        "ec02_ip": "192.168.245.3",
+    }
+    manifest["vrrp"] = {
+        "instances": [{"side": "lan", "vlan": 245,
+                       "vip": "192.168.245.1", "group": 245}],
+        "ec01_priority": 200, "ec02_priority": 128,
+    }
+    manifest["wan_labels"] = {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET", "LOCAL_INET2"],
+    }
+    manifest["ecos_version"] = "9.7.2.2_110370"
+    manifest.update(overrides)
+    return BuildContext.from_manifest(manifest, source_lab=FIXTURE_LAB)
 
 
 def write_manifest(tmp_path: Path, manifest: dict[str, Any],
@@ -327,6 +351,10 @@ def test_rendered_yaml_is_valid_and_shaped(
         if intf["interfaceType"] == "lan":
             assert intf["zone"] == "Trusted"
             assert intf["segment"] == "Default"
+            if deployment_type == "traditional_ha":
+                assert intf["interfaceLabel"] == "Cluster"
+            else:
+                assert "interfaceLabel" not in intf
             assert "inboundMaxBandwidth" not in intf  # LAN is not shaped
             assert "nextHop" not in intf
         else:
@@ -353,6 +381,10 @@ def test_rendered_yaml_is_valid_and_shaped(
         assert len(with_bw) == 1  # the real WAN only — no cross-connects
     assert deployment["totalInboundBandwidth"] == 500000 * counted
     assert deployment["totalOutboundBandwidth"] == 100000 * counted
+    if deployment_type == "traditional_ha":
+        assert info["clusterProfile"] == "Traditional-HA"
+    else:
+        assert "clusterProfile" not in info
 
     # ------------------------------------------ template groups / routes / licensing
     assert doc["templateGroups"]["groups"] == [
@@ -375,6 +407,103 @@ def test_rendered_yaml_is_valid_and_shaped(
             {"featureKey": "adv_sec_unlimited", "featureEnable": True},
         ],
     }
+
+
+def test_spr01_traditional_ha_render_contract() -> None:
+    ctx = spr01_traditional_ctx(deployment_lane="preconfig_ztp")
+    docs = {
+        app: yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+        for app in ctx.appliances
+    }
+    for app, doc in docs.items():
+        info = doc["applianceInfo"]
+        assert info["clusterProfile"] == "Traditional-HA"
+        deployment = doc["deploymentInfo"]
+        assert "haConfig" not in deployment
+        interfaces = deployment["deploymentInterfaces"]
+        lan = next(row for row in interfaces
+                   if row["interfaceType"] == "lan")
+        assert lan["interfaceName"] == "lan0.245"
+        assert lan["interfaceLabel"] == "Cluster"
+        assert lan["ipAddressMask"] == (
+            f"192.168.245.{2 if app == 'ec01' else 3}/24")
+        assert not [row for row in interfaces
+                    if row["interfaceName"].startswith("wan1.")]
+        assert {
+            row["interfaceName"]: row.get("interfaceLabel")
+            for row in interfaces if row["interfaceName"] in {
+                "wan0.92", "wan0.93"}
+        } == {"wan0.92": "LOCAL_INET", "wan0.93": "LOCAL_INET2"}
+    entries = {
+        app: docs[app]["deploymentInfo"]["dhcpInfo"][0]
+        for app in ctx.appliances
+    }
+    assert entries["ec01"]["gatewayIpAddress"] == "192.168.245.1"
+    assert entries["ec02"]["gatewayIpAddress"] == "192.168.245.1"
+    assert entries["ec01"]["dhcpHA"] == {
+        "dhcpFailoverRole": "primary",
+        "ipAddress": "192.168.245.2",
+        "ipAddressPort": 647,
+        "peerIpAddress": "192.168.245.3",
+        "peerIpAddressPort": 647,
+        "mclt": 3600,
+        "split": 128,
+        "maxResponseDelay": 10,
+        "maxUnackedUpdates": 10,
+        "loadBalanceMaxSeconds": 5,
+        "foRelationshipName": "dhcp-failover-lan0-245",
+    }
+    assert entries["ec02"]["dhcpHA"]["dhcpFailoverRole"] == "secondary"
+    assert entries["ec01"]["dhcpHA"]["foRelationshipName"] == \
+        entries["ec02"]["dhcpHA"]["foRelationshipName"]
+
+
+@pytest.mark.parametrize("case", [
+    ({"lan_dhcp": {"ha_failover": False}}, "192.168.245.1"),
+    ({"vrrp": {"instances": [
+        {"side": "wan", "vlan": 92, "vip": "192.168.92.1"}]}},
+     "192.168.245.2"),
+])
+def test_ha_dhcp_without_failover_vip_uses_only_ec01(
+        case: tuple[dict[str, Any], str]) -> None:
+    override, expected_gateway = case
+    ctx = spr01_traditional_ctx(deployment_lane="preconfig_ztp", **override)
+    ec01 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec01"))
+    ec02 = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, "ec02"))
+    entry = ec01["deploymentInfo"]["dhcpInfo"][0]
+    assert "dhcpHA" not in entry
+    assert entry["gatewayIpAddress"] == expected_gateway
+    assert not ec02["deploymentInfo"].get("dhcpInfo")
+
+
+def test_lan_dhcp_uses_highest_priority_eligible_parsed_vip() -> None:
+    ctx = spr01_traditional_ctx(deployment_lane="preconfig_ztp")
+    ctx.manifest["lan_dhcp"] = {
+        "interface": "lan0.245",
+        "start": "192.168.245.100",
+        "end": "192.168.245.200",
+    }
+    ctx.manifest["vrrp"]["instances"] = [
+        {"side": "lan", "vip": "192.168.245.9"},
+        {"side": "lan", "vlan": 245, "vip": "192.168.245.0"},
+        {"side": "lan", "vlan": 244, "vip": "192.168.245.8"},
+        {"side": "lan", "interface": "lan0.245",
+         "vip": "192.168.245.100"},
+        {"side": "lan", "interface": "lan0.245",
+         "vip": "192.168.245.7"},
+    ]
+    assert preconfig_ztp._lan_dhcp(ctx, "ec01")["gateway"] == \
+        "192.168.245.7"
+
+
+def test_edge_ha_default_failover_is_mirrored_when_lan_vip_exists() -> None:
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp")
+    entries = {}
+    for app in ctx.appliances:
+        doc = yaml.safe_load(preconfig_ztp.render_preconfig(ctx, app))
+        entries[app] = doc["deploymentInfo"]["dhcpInfo"][0]
+    assert entries["ec01"]["dhcpHA"]["dhcpFailoverRole"] == "primary"
+    assert entries["ec02"]["dhcpHA"]["dhcpFailoverRole"] == "secondary"
 
 
 @pytest.mark.parametrize(
@@ -583,7 +712,11 @@ def test_manifest_lan_dhcp_renders_dhcpinfo_with_failover() -> None:
     ``haConfig``, not a child of an interface entry — and an Edge HA pair
     carries ``dhcpHA`` with mirrored roles and the SAME foRelationshipName.
     """
-    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp", lan_dhcp={
+    ctx = make_ctx("edge_ha", deployment_lane="preconfig_ztp", lan={
+        "cidr": "192.168.228.0/24", "vlan": 228,
+        "gateway": "192.168.228.1", "ec01_ip": "192.168.228.2",
+        "ec02_ip": "192.168.228.3",
+    }, lan_dhcp={
         "enabled": True,
         "interface": "lan0.228",
         "network": "192.168.228.0/24",
