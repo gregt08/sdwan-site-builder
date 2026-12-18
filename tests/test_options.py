@@ -691,7 +691,7 @@ def test_supported_inventory_independent_of_dropdowns(client, monkeypatch):
         assert verdict["next_free"] == picker["next_free"]
         payload = {"sites": [site(lan_cidr=f"192.168.{octet}.0/24")]}
         assert "lan_cidr" in client.post("/api/validate", json=payload).json()["errors"]["0"]
-    assert client.post("/api/sites", json={"sites": [site(code="SPR1")]}).status_code == 400
+    assert client.post("/api/sites", json={"sites": [site(code="YOD1")]}).status_code == 400
     assert client.post("/api/sites", json={"sites": [site(lan_cidr="192.168.255.0/24")]}).status_code == 200
 
 

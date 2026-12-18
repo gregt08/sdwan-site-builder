@@ -96,7 +96,7 @@ def test_seed_endpoint(client: TestClient):
     cidrs = {s["cidr"] for s in seed["subnets"]}
     assert "192.168.248.0/24" in cidrs and "169.254.0.0/16" in cidrs
     assert len(seed["subnets"]) == 7
-    assert set(seed["taken_codes"]) == {"SPR1", "SUN1", "YOD1", "PITT1"}
+    assert set(seed["taken_codes"]) == {"YOD1", "PITT1"}
 
 
 def test_index_serves_single_page_app(client: TestClient):
@@ -288,7 +288,7 @@ def test_duplicate_code_within_submission(client: TestClient):
 
 def test_code_format_and_reserved_codes(client: TestClient):
     for bad_code, expect in [
-        ("SPR1", "already taken"),
+        ("YOD1", "already taken"),
         ("ab", "3-6 characters"),
         ("TOOLONG9", "3-6 characters"),
         ("SP 1", "3-6 characters"),
@@ -299,6 +299,16 @@ def test_code_format_and_reserved_codes(client: TestClient):
         ).json()
         assert validated["valid"] is False, bad_code
         assert any(expect in m for m in validated["errors"]["0"]["code"]), bad_code
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 42), ("SUN1", 43)])
+def test_legacy_seed_codes_are_accepted_by_validate_and_save(
+    client: TestClient, code: str, octet: int,
+):
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    validated = client.post("/api/validate", json={"sites": [candidate]}).json()
+    assert validated["valid"] is True, validated["errors"]
+    assert save(client, candidate).status_code == 200
 
 
 def test_code_already_saved_is_rejected(client: TestClient):

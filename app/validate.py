@@ -40,7 +40,7 @@ SEED_SUBNETS: list[dict[str, str]] = [
     {"cidr": "192.168.254.0/24", "label": "lab mgmt"},
     {"cidr": "169.254.0.0/16", "label": "HA links"},
 ]
-SEED_TAKEN_CODES: list[str] = ["SPR1", "SUN1", "YOD1", "PITT1"]
+SEED_TAKEN_CODES: list[str] = ["YOD1", "PITT1"]
 
 #: Built-in reserved ranges (issue #18) — the lab segments no site LAN may
 #: ever overlap.  Defined ONCE here (``$DATA_DIR/seed.json`` extends it at
