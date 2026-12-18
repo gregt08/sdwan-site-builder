@@ -15,9 +15,8 @@
 #   interface names lan0/wan0/wan1.<vlan>  orch_deploy._vrrp_interface
 #
 # Deliberately NOT in this document — staged post-approval by other stages:
-#   DHCP failover on lan0 -> orch_deploy deploy-<appliance>.json
-#     (dhcpInfo is LIVE-REJECTED by the preconfig validator; the
-#      deployment POST's proven dhcpd-server shape carries it)
+#   DHCP: deploymentInfo.dhcpInfo is rendered below; HA failover uses
+#     dhcpHA when an eligible shared LAN VIP exists
 #   edge-HA MAC assignment / cluster init -> orch_deploy (ECOS-side MACs
 #     are genuinely OUTSIDE preconfig; cluster-init stays until the next
 #     cold run's readbacks prove haConfig formed the pair at approval)
@@ -51,6 +50,9 @@ applianceInfo:
     phoneNumber: {{ contact_phone | quote }}
 {% if software_version %}
   softwareVersion: {{ software_version | quote }}
+{% endif %}
+{% if cluster_profile %}
+  clusterProfile: {{ cluster_profile | quote }}
 {% endif %}
 
 {% if business_intent_overlays %}

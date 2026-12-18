@@ -398,16 +398,12 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
             if isinstance(inst, dict) and inst.get("group") is None:
                 inst["group"] = inst.get("vlan")
         out["vrrp"] = vrrp
-        # [2026-12-12 live ALP1] edge-ha renders the SAME wan_labels list on
-        # both boxes, so an identical pair gives two interfaces one label and
-        # the orchestrator rejects the preconfig/mac render outright
-        # ("wan label 'LOCAL_INET' would render IDENTICALLY on both
-        # appliances").  The proven convention is a MIRROR — Orono:
-        # ec01 [LOCAL_INET, LOCAL_INET2] / ec02 [LOCAL_INET2, LOCAL_INET] —
-        # so derive it whenever the pair arrives identical instead of
-        # failing a build for something that is fully derivable.
+        # [2026-12-12 live ALP1] Edge HA requires mirrored WAN labels:
+        # identical input labels are reversed on EC02 because identical
+        # labels on both peers are rejected. Traditional HA uses the same
+        # label per VLAN on both peers, so preserve its input unchanged.
         labels = out.get("wan_labels")
-        if isinstance(labels, dict):
+        if deployment == "edge_ha" and isinstance(labels, dict):
             ec01, ec02 = labels.get("ec01"), labels.get("ec02")
             if (isinstance(ec01, list) and isinstance(ec02, list)
                     and ec01 and ec01 == ec02):

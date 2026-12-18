@@ -109,7 +109,7 @@ PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and
     "ec01_priority": 200,
     "ec02_priority": 128
   },
-  "wan_labels": { "ec01": ["LOCAL_INET", "LOCAL_INET2"], "ec02": ["LOCAL_INET2", "LOCAL_INET"] },
+  "wan_labels": { "ec01": ["LOCAL_INET", "LOCAL_INET2"], "ec02": ["LOCAL_INET", "LOCAL_INET2"] },
   "region": "NorthAmerica",
   "template_groups": ["Default Template Group", "SEC", "PEER-PRIORITY"],
   "base_license_tier": { "display": "Unlimited", "bandwidth": 1000000000 },
@@ -125,7 +125,7 @@ PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and
 - `deployment_type`: read this, not the derived `edge_ha`. `standalone` → single-appliance site: `lan.ec02_ip` and `vrrp` are `null`; no DHCP failover, no cluster init.
 - `vrrp.instances[].side` decides where each instance lives: `lan` (SPR1-style VRRP on lan0.248) or `wan` (PITT1-style VRRP on wan0.10/wan0.11). Never assume wan-only.
 - `ids_mode`: `off` | `ids` | `ips_lookaside` (IPS-Performant) | `ips_inline`. Anything but `off` requires `advanced_security_license: true` (warning).
-- `wan_labels` pairs are swapped between HA peers by design — never "fix" the asymmetry. Labels are names: 1-2 per appliance, each 2-32 chars of `A-Z 0-9 _ -`.
+- `wan_labels` behavior depends on HA type: `edge_ha` mirrors an identical pair by reversing EC02's list; `traditional_ha` keeps the same label per VLAN on both peers. Deliberate asymmetries are preserved. Labels are names: 1-2 per appliance, each 2-32 chars of `A-Z 0-9 _ -`.
 - `geocode_needed: true` → the pipeline must resolve lat/lng (Nominatim) before Orchestrator approval.
 - `template_groups` must match the reference site set exactly.
 - `deployment_lane`: `wizard` (default) | `preconfig_ztp`. Selects how EdgeConnect config is delivered. `wizard` emits the appliance-approval wizard payloads (`wizard-ec0N.json`). `preconfig_ztp` stages the same config on the Orchestrator as preconfig YAML **before** appliance approval (ZTP): `POST /gms/appliance/preconfiguration/validate` + `POST /gms/appliance/preconfiguration` (form data, `configData` = base64 of the YAML, `autoApply: false`). **[2026-12-09 ZTP lane redesign]** in the `preconfig_ztp` lane the stage runs immediately after discovery (`ecv_register`) and BEFORE approval (`orch_group`), so approval auto-applies the staged YAML — the ECOS image upgrade rides the YAML's `applianceInfo.softwareVersion` pin (manifest `ecos_version`); there is no separate upgrade stage in either default lane. VRRP, DHCP failover, and cluster-init remain post-approval steps in both lanes (documented in the YAML header). The CLI can override the manifest with `--lane`.

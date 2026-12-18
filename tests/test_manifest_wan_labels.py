@@ -58,3 +58,12 @@ def test_standalone_manifests_are_untouched() -> None:
     doc["deployment_type"] = "standalone"
     assert manifest_mod.normalize(doc)["wan_labels"] == (
         _doc()["wan_labels"])
+
+
+def test_traditional_ha_keeps_identical_pairs() -> None:
+    doc = _doc()
+    doc["deployment_type"] = "traditional_ha"
+    assert manifest_mod.normalize(doc)["wan_labels"] == {
+        "ec01": ["LOCAL_INET", "LOCAL_INET2"],
+        "ec02": ["LOCAL_INET", "LOCAL_INET2"],
+    }
