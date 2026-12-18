@@ -281,7 +281,8 @@ class BuildContext:
     #: serial (tag already set); the write + reboot re-registers it under a NEW
     #: serial.  The old discovery row can never be approved — the orch answers
     #: ``Unable to Connect to the appliance null`` / 500 because that serial is
-    #: gone.  ``ecv_register`` reads this set and retires those stale rows.
+    #: gone.  ``ecv_register`` uses this set to select stale-row candidates;
+    #: it must establish ownership separately before retiring them.
     mac_assigned_tags: set[str] = field(default_factory=set)
 
     #: [2026-12-12, zero-touch MAC write-back] the SAVED site manifest this

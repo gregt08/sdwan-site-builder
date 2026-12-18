@@ -537,8 +537,7 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
 def _check_row_instance_ownership(
         ctx: BuildContext, appliance: Appliance, tag: str,
         row: dict[str, Any],
-        boundary: InstanceBoundary | None, *, freshly_registered: bool = False,
-        current_build_stale_cleanup: bool = False) -> None:
+        boundary: InstanceBoundary | None, *, freshly_registered: bool = False) -> None:
     """Refuse adopting a tag-matched row not proven to belong to this site."""
     if boundary is None:
         return
@@ -586,8 +585,6 @@ def _check_row_instance_ownership(
     if row_epoch is None or row_epoch < int(created_epoch):
         raise ValueError(prefix + "predates or lacks ownership for the current site instance; refusing adoption.")
 
-    current_build_evidence = (
-        current_build_stale_cleanup and tag in ctx.mac_assigned_tags)
     pins = _pinned_devices(ctx, record)
     appliance_pins = pins.get(appliance, [])
     if appliance_pins:
@@ -600,8 +597,7 @@ def _check_row_instance_ownership(
                             for key in ("nePk", "portalObjectId"))
                     for pin in appliance_pins)):
             raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
-    elif (not appliance_pins and not freshly_registered
-          and not current_build_evidence
+    elif (not freshly_registered
           and not _has_prior_success(ctx, record["instance_id"])):
         raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
 
@@ -694,8 +690,6 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     row = _zero_serial_row(rows, tag)
     if row is None:
         return None, ""
-    _check_row_instance_ownership(ctx, appliance, tag, row, boundary,
-                                  freshly_registered=freshly_registered)
     if "tree" not in cache:
         cache["tree"] = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
@@ -706,6 +700,8 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     info = dict(corroborated.get("applianceInfo") or {})
     info["serial"] = serial
     corroborated["applianceInfo"] = info
+    _check_row_instance_ownership(ctx, appliance, tag, corroborated, boundary,
+                                  freshly_registered=freshly_registered)
     return corroborated, "zero-serial-row+tree"
 
 
@@ -1712,7 +1708,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     # serial that no longer exists.  Retire exactly those rows: tag in this
     # stage's set AND discovered BEFORE this stage began.  A warm box's row
     # (mac_assign fast-pathed it, so its tag is not in the set) is never
-    # touched, and rows from other sites never match the tag.
+    # touched, and rows from other sites never match the tag.  The tag set
+    # selects candidates only; ownership is checked independently before deny.
     retired_rows: dict[str, Any] = {}
     fresh_after = time.time()
     stale_tags = {tags[appliance] for appliance in ctx.appliances
@@ -1725,9 +1722,7 @@ def _execute(ctx: BuildContext, io: StageIO,
             if tag not in stale_tags:
                 continue
             appliance = next(app for app in ctx.appliances if tags[app] == tag)
-            _check_row_instance_ownership(
-                ctx, appliance, tag, row, boundary,
-                current_build_stale_cleanup=True)
+            _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
             discovered_at = row.get("discoveredTime") or 0
             try:
                 discovered_at = float(discovered_at)
