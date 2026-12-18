@@ -248,10 +248,11 @@ def fetch_lans(read: Callable[[str], Any]) -> dict[str, Any]:
             deployed = inventory.deployment(body, host or name or pk)
             # Registration corroborates site + rendered hostname + nonzero serial.
             # Never promote the display-name/nePk fallback to a hostname.
-            if site and host and serial.strip("0:-"):
+            if site:
                 for claim in deployed:
                     claim["site_code"] = site
-                    claim["registration"] = [pk, serial, host.lower()]
+                    if host and serial.strip("0:-"):
+                        claim["registration"] = [pk, serial, host.lower()]
             claims.extend(deployed)
         except Exception:  # A separate, clean deployment still proves occupancy.
             complete = False
@@ -487,6 +488,14 @@ class OptionsService:
                 out["mist_codes"] = codes
             if names:
                 out["mist_names"] = names
+            out["mist_sites"] = list(mist.get("sites", []))
+            out["mist_codes"] = codes
+        lans = states.get("lans", {}).get("data")
+        if isinstance(lans, dict):
+            out["orchestrator_codes"] = [
+                str(c["site_code"]) for c in lans.get("claims", [])
+                if c.get("site_code")
+            ]
         return out
 
     def status(self, source: str) -> dict[str, Any]:
@@ -542,7 +551,7 @@ class OptionsService:
                 devices = instance.get("deployed_devices")
                 if devices is None:
                     devices = [c["registration"] for c in claims
-                               if c.get("site_code") == code and c["label"].lower() in row["hosts"]
+                               if c.get("registration") and c.get("site_code") == code and c["label"].lower() in row["hosts"]
                                and c["cidr"] == row["cidr"]]
                 if isinstance(devices, list) and devices:
                     verified[code] = (instance_id, devices)
@@ -579,6 +588,11 @@ class OptionsService:
         evidence = self.lan_evidence(data_dir, states)
         evidence["identity_complete"] = states["mist"]["status"] == "live"
         if validation:
+            evidence["code_inventory_complete"] = (
+                evidence["identity_complete"]
+                and states["lans"]["status"] == "live"
+                and states["lans"]["data"]["complete"] is True
+            )
             return {**evidence, "options": self.live_lists(states)}
         evidence.pop("verified")
         return {

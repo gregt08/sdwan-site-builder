@@ -658,6 +658,43 @@ def _execute_env_check() -> None:
         ) from None
 
 
+def _execute_code_inventory_check(code: str) -> None:
+    """Verify stale-code reuse against both authoritative live inventories."""
+    try:
+        evidence = OPTIONS.snapshot(data_dir(), validation=True)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory unavailable") from None
+    if not isinstance(evidence, dict):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
+    options = evidence.get("options", {})
+    if (evidence.get("identity_complete") is not True
+            or evidence.get("code_inventory_complete") is not True
+            or not isinstance(options, dict)
+            or not isinstance(options.get("mist_codes"), list)
+            or not isinstance(options.get("orchestrator_codes"), list)):
+        raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
+
+    def matches(value: Any) -> bool:
+        return isinstance(value, str) and value.strip().upper() == code
+
+    mist_collision = any(matches(value) for value in options["mist_codes"])
+    if mist_collision:
+        sites = options.get("mist_sites")
+        matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []
+        owned_ids = builds.instance_mist_site_ids(code)
+        if (len(owned_ids) != 1 or len(matching) != 1
+                or len(matching) != sum(matches(value) for value in options["mist_codes"])
+                or any(not site.get("id") or site["id"] not in owned_ids for site in matching)):
+            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
+    if any(matches(value) for value in options["orchestrator_codes"]):
+        occupied = evidence.get("occupied")
+        claims = [entry for entry in occupied if isinstance(entry, dict)
+                  and entry.get("source") == "orchestrator" and matches(entry.get("site_code"))] if isinstance(occupied, list) else []
+        if (len(claims) != sum(matches(value) for value in options["orchestrator_codes"])
+                or any(entry.get("owner_code") != code for entry in claims)):
+            raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
+
+
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
     """Pre-flight the chunk-3 tag contract (issue #33 app follow-up).
 
@@ -777,6 +814,11 @@ def api_start_build(payload: BuildRequest) -> Any:
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
+        manifest_code = str((manifest.get("site") or {}).get("code") or "").strip().upper()
+        if manifest_code in {"SPR1", "SUN1"}:
+            if manifest_code != code:
+                raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
+            _execute_code_inventory_check(manifest_code)
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute, expected=expected)

@@ -117,7 +117,8 @@ def mist_sites(payload: Any) -> list[dict]:
             codes.add(token[1].upper())
         require(len(codes) <= 1 and all(CODE_RE.fullmatch(c) for c in codes))
         require(name or codes)
-        result.append({"name": name, "code": next(iter(codes), "")})
+        result.append({"name": name, "code": next(iter(codes), ""),
+                       "id": text(row.get("id", ""))})
     return result
 
 

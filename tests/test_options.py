@@ -825,6 +825,43 @@ def test_fetch_lans_registration_tree():
     ]
 
 
+def test_code_inventory_snapshot_requires_live_complete_sources(tmp_path):
+    from app.options import OptionsService
+
+    clock = FakeClock()
+    tree = [{"nePk": "19.NE", "applianceInfo": {"site": "sun1"}}]
+    fail = False
+
+    def mist():
+        if fail:
+            raise RuntimeError("offline")
+        return [{"id": "m1", "name": "Existing", "code": "SPR1"}]
+
+    def read(path):
+        return tree if path == "/appliance" else DEPLOYMENT
+
+    service = OptionsService(fetchers={"mist": mist, "lans": lambda: read},
+                             ttl=1, clock=clock)
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert evidence["code_inventory_complete"]
+    assert evidence["options"]["mist_codes"] == ["SPR1"]
+    assert evidence["options"]["mist_sites"][0]["id"] == "m1"
+    assert evidence["options"]["orchestrator_codes"] == ["SUN1", "SUN1"]
+    assert all("owner_code" not in entry for entry in evidence["occupied"]
+               if entry.get("source") == "orchestrator")
+
+    fail = True
+    clock.advance(2)
+    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+
+    def incomplete_read(path):
+        return tree if path == "/appliance" else {"modeIfs": []}
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                     "lans": lambda: incomplete_read})
+    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+
+
 @pytest.mark.parametrize("override", [
     {}, {"applianceInfo": {"site": "OTH1"}}, {"hostName": "Other-EC02"},
     {"applianceInfo": {}}, {"serial": "000000000000"},

@@ -649,6 +649,156 @@ def _clear_execute_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.mark.parametrize("by_index", [False, True])
+def test_stale_code_live_launch_requires_complete_collision_free_inventory(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        code: str, by_index: bool) -> None:
+    """Stale code reservations are removed, not reserved subnets; live reuse needs both inventories."""
+    from app import main
+
+    save(client, site(code=code))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+    calls = []
+
+    def snapshot(root, *, validation=False):
+        calls.append((root, validation))
+        return {"identity_complete": True, "code_inventory_complete": True,
+                "options": {"mist_codes": [], "orchestrator_codes": []}}
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", snapshot)
+    request = {"index": 0} if by_index else {"code": code}
+    response = client.post("/api/build", json={**request, "execute": True})
+    assert response.status_code == 200, response.text
+    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert loaded == ZTP_STAGES
+    assert calls == [(tmp_path, True)]
+
+
+@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.mark.parametrize("failure", ["mist", "orchestrator", "identity",
+                                     "incomplete", "missing", "unavailable", "empty"])
+def test_stale_code_live_launch_refuses_before_start(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        code: str, failure: str) -> None:
+    from app import main
+
+    save(client, site(code=code))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+    evidence = {"identity_complete": True, "code_inventory_complete": True,
+                "options": {"mist_codes": [], "orchestrator_codes": []},
+                "occupied": []}
+    if failure == "mist":
+        evidence["options"]["mist_codes"] = [code.lower()]
+    elif failure == "orchestrator":
+        evidence["options"]["orchestrator_codes"] = [code.lower()]
+    elif failure == "identity":
+        evidence["identity_complete"] = False
+    elif failure == "incomplete":
+        evidence["code_inventory_complete"] = False
+    elif failure == "missing":
+        del evidence["options"]["orchestrator_codes"]
+
+    def snapshot(root, *, validation=False):
+        assert root == tmp_path and validation
+        if failure == "unavailable":
+            raise RuntimeError("offline")
+        if failure == "empty":
+            return None
+        return evidence
+
+    def no_start(*args, **kwargs):
+        pytest.fail("build started before inventory verification")
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", snapshot)
+    monkeypatch.setattr(builds, "start_build", no_start)
+    response = client.post("/api/build", json={"code": code, "execute": True})
+    assert response.status_code == 409
+    assert ("occupied" if failure in ("mist", "orchestrator") else "verify") in response.json()["detail"].lower()
+    assert not builds._BUILDS and not list((tmp_path / "builds").iterdir())
+    assert not loaded
+
+
+@pytest.mark.parametrize(("code", "execute"), [("SPR1", False), ("RVB1", True)])
+def test_other_launches_do_not_check_stale_code_inventory(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch, code: str,
+        execute: bool) -> None:
+    from app import main
+
+    save(client, site(code=code))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("unrelated launch requested inventory")
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", unexpected_snapshot)
+    for _ in range(2):
+        response = client.post("/api/build", json={"code": code, "execute": execute})
+        assert response.status_code == 200, response.text
+        assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert loaded == ZTP_STAGES * 2
+
+
+def test_stale_code_rerun_excludes_only_verified_instance_owners(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main, instances
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    directory = tmp_path / "builds" / "SPR1-20260101T000000Z"
+    directory.mkdir()
+    (directory / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "own-site"}}))
+    (tmp_path / "builds" / "old.json").write_text(json.dumps({
+        "build_id": "old", "code": "SPR1", "site_instance_id": instance["instance_id"],
+        "dry_run": False, "out_dir": str(directory)}))
+    tree = [{"nePk": "1.NE", "hostName": "Riverbend-EC01", "serial": "123456",
+             "applianceInfo": {"site": "SPR1"}}]
+    mist = [{"id": "own-site", "name": "Riverbend", "code": "SPR1"}]
+
+    def read(path):
+        if path == "/appliance":
+            return tree
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "192.168.40.2", "mask": 24}]}]}
+
+    def service():
+        return OptionsService(fetchers={"mist": lambda: mist, "lans": lambda: read})
+
+    monkeypatch.setattr(main, "OPTIONS", service())
+    install_stages(monkeypatch)
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 200, response.text
+    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+
+    tree.append({"nePk": "2.NE", "hostName": "Other-EC01", "serial": "654321",
+                 "applianceInfo": {"site": "SPR1"}})
+    monkeypatch.setattr(main, "OPTIONS", service())
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 409 and "Orchestrator" in response.json()["detail"]
+
+    tree.pop()
+    mist[0]["id"] = "foreign-site"
+    monkeypatch.setattr(main, "OPTIONS", service())
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 409 and "Mist" in response.json()["detail"]
+
+    mist[0]["id"] = "own-site"
+    record_path = tmp_path / "builds" / "old.json"
+    record = json.loads(record_path.read_text())
+    record["site_instance_id"] = "previous-instance"
+    record_path.write_text(json.dumps(record))
+    monkeypatch.setattr(main, "OPTIONS", service())
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 409 and "Mist" in response.json()["detail"]
+
+
 def test_execute_build_runs_pipeline_with_mocked_stages(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """{execute:true} + faked env + mocked stages -> dry_run False end to end.

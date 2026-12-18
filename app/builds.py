@@ -318,6 +318,35 @@ def _site_instance_id(code: str) -> str | None:
     return site_instances.legacy_instance_id(manifest.get("generated_utc"))
 
 
+def instance_mist_site_ids(code: str) -> set[str]:
+    """Mist site IDs recorded by execute builds of the current instance."""
+    instance_id = _site_instance_id(code)
+    if not instance_id:
+        return set()
+    root = data_dir() / "builds"
+    ids: set[str] = set()
+    for path in root.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(record, dict) or record.get("code") != code
+                    or record.get("site_instance_id") != instance_id
+                    or record.get("dry_run") is not False
+                    or record.get("build_id") != path.stem):
+                continue
+            directory = Path(record["out_dir"]).resolve()
+            if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
+                continue
+            artifact = json.loads((directory / "mist-site-execute.json").read_text(encoding="utf-8"))
+            site = artifact.get("site")
+            if isinstance(site, dict) and isinstance(site.get("site_id"), str):
+                site_id = site["site_id"].strip()
+                if site_id:
+                    ids.add(site_id)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return ids
+
+
 def start_build(code: str, lane: str, *, execute: bool = False,
                 expected: storage.Snapshot | None = None) -> dict[str, Any]:
     root = data_dir()
