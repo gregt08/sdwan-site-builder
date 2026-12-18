@@ -682,7 +682,7 @@ def _execute_code_inventory_check(code: str) -> None:
         sites = options.get("mist_sites")
         matching = [site for site in sites if isinstance(site, dict) and matches(site.get("code"))] if isinstance(sites, list) else []
         owned_ids = builds.instance_mist_site_ids(code)
-        if (len(owned_ids) != 1 or len(matching) != 1
+        if (len(matching) != 1
                 or len(matching) != sum(matches(value) for value in options["mist_codes"])
                 or any(not site.get("id") or site["id"] not in owned_ids for site in matching)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")

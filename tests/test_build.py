@@ -861,11 +861,18 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
     assert response.status_code == 409 and "Mist" in response.json()["detail"]
 
 
+@pytest.mark.parametrize(("live_ids", "admitted"), [
+    (["replacement-site"], True),
+    (["foreign-site"], False),
+    (["old-site", "replacement-site"], False),
+    (["replacement-site", "foreign-site"], False),
+    ([""], False),
+])
 def test_stale_code_retry_accepts_durable_mist_identity(
         client: TestClient, tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed execute's verified identity admits a retry against refreshed
-    inventory, without accepting an unverified site-code collision."""
+        monkeypatch: pytest.MonkeyPatch, live_ids: list[str],
+        admitted: bool) -> None:
+    """Only a sole live site verified for this instance admits a retry."""
     from app import instances, main
     from app.options import OptionsService
 
@@ -874,22 +881,27 @@ def test_stale_code_retry_accepts_durable_mist_identity(
     instance = instances.read_instance(tmp_path, "SPR1")
     assert instance
 
-    directory = tmp_path / "builds" / "SPR1-20261218T000000Z"
-    directory.mkdir(parents=True)
-    (directory / "mist-site-identity.json").write_text(json.dumps({
-        "schema_version": 1, "code": "SPR1",
-        "name": "Riverbend", "site_id": "verified-site",
-    }))
-    (tmp_path / "builds" / "failed-build.json").write_text(json.dumps({
-        "build_id": "failed-build", "code": "SPR1",
-        "site_instance_id": instance["instance_id"],
-        "dry_run": False, "out_dir": str(directory),
-    }))
+    for index, site_id in enumerate(("old-site", "replacement-site")):
+        directory = tmp_path / "builds" / f"SPR1-20261218T00000{index}Z"
+        directory.mkdir(parents=True)
+        (directory / "mist-site-identity.json").write_text(json.dumps({
+            "schema_version": 1, "code": "SPR1",
+            "name": "Riverbend", "site_id": site_id,
+        }))
+        (tmp_path / "builds" / f"failed-build-{index}.json").write_text(json.dumps({
+            "build_id": f"failed-build-{index}", "code": "SPR1",
+            "site_instance_id": instance["instance_id"],
+            "dry_run": False, "out_dir": str(directory),
+        }))
+    assert builds.instance_mist_site_ids("SPR1") == {"old-site", "replacement-site"}
 
     calls = {"mist": 0, "lans": 0}
+    live = ["old-site"]
+
     def mist():
         calls["mist"] += 1
-        return [{"id": "verified-site", "name": "Riverbend", "code": "SPR1"}]
+        return [{"id": site_id, "name": "Riverbend", "code": "SPR1"}
+                for site_id in live]
 
     def read(path):
         if path == "/appliance":
@@ -901,19 +913,48 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         calls["lans"] += 1
         return read
 
-    monkeypatch.setattr(main, "OPTIONS", OptionsService(
+    service = OptionsService(
         fetchers={"mist": mist, "lans": lans,
                   "orchestrator": lambda: {},
                   "unifi": lambda: [{"ip_subnet": "10.1.0.1/24"}]},
-        clock=lambda: 100.0))
+        clock=lambda: 100.0)
+    monkeypatch.setattr(main, "OPTIONS", service)
+    service.snapshot(tmp_path, validation=True)
+    live[:] = live_ids
     loaded = install_stages(monkeypatch)
 
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
-    assert response.status_code == 200, response.text
-    final = wait_build(client, response.json()["build_id"])
-    assert final["status"] == "ok", final
-    assert loaded == ZTP_STAGES
-    assert calls == {"mist": 1, "lans": 1}
+    if admitted:
+        assert response.status_code == 200, response.text
+        final = wait_build(client, response.json()["build_id"])
+        assert final["status"] == "ok", final
+        assert loaded == ZTP_STAGES
+    else:
+        assert response.status_code == 409, response.text
+        assert "Mist" in response.json()["detail"]
+        assert not builds._BUILDS and not loaded
+    assert calls == {"mist": 2, "lans": 2}
+
+
+def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main
+
+    monkeypatch.setattr(builds, "instance_mist_site_ids",
+                        lambda code: {"old-site", "replacement-site"})
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True,
+        "code_inventory_complete": True,
+        "options": {
+            "mist_codes": ["SPR1", "spr1"],
+            "mist_sites": [{"id": "replacement-site", "code": "SPR1"}],
+            "orchestrator_codes": [],
+        },
+    })
+    with pytest.raises(HTTPException) as exc:
+        main._execute_code_inventory_check("SPR1")
+    assert exc.value.status_code == 409
+    assert "Mist" in exc.value.detail
 
 
 @pytest.mark.parametrize("identity", [
