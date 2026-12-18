@@ -546,6 +546,23 @@ def _matches_legacy_build_identity(row: dict[str, Any],
         for key in ("nePk", "portalObjectId"))
 
 
+def _matches_captured_preassignment_identity(
+        row: dict[str, Any], captured: dict[str, Any]) -> bool:
+    row_id = row.get("id")
+    captured_id = captured.get("id")
+    serial = _row_serial(row)
+    return (
+        row_id is not None and bool(str(row_id).strip())
+        and captured_id is not None
+        and str(row_id).strip() == str(captured_id).strip()
+        and _valid_serial(serial)
+        and _normalized_identity(serial)
+        == _normalized_identity(captured.get("serial"))
+        and _normalized_identity(row.get("portalObjectId"))
+        == _normalized_identity(captured.get("portalObjectId"))
+    )
+
+
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
     """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
 
@@ -1642,9 +1659,9 @@ def _execute(ctx: BuildContext, io: StageIO,
     # Cleanup requires BOTH (a) durable-save proof: mac_assign tags a box
     # only after it wrote MACs, write memory was acknowledged, the box
     # rebooted, and post-reboot show interfaces verified the written values;
-    # and (b) ownership proof: this pre-assignment row matches the identity
-    # recorded by a prior successful build of the SAME site instance
-    # (ctx.site_instance_id). Never rely on tag + time alone.
+    # and (b) ownership proof: this pre-assignment row matches a pre-write
+    # capture from this run or an identity recorded by a prior successful
+    # build of the SAME site instance. Never rely on tag + time alone.
     retired_rows: dict[str, Any] = {}
     fresh_after = time.time()
     stale_tags = {tags[appliance] for appliance in ctx.appliances
@@ -1680,6 +1697,11 @@ def _execute(ctx: BuildContext, io: StageIO,
                     reason = "candidate row has no non-empty id"
                 elif candidate_counts[tag] > 1:
                     reason = "multiple candidate rows exist for this tag"
+                elif any(
+                        _matches_captured_preassignment_identity(row, captured)
+                        for captured in ctx.mac_pre_assignment_identities.get(
+                            tag.strip().upper(), [])):
+                    pass
                 elif not ctx.site_instance_id or not ctx.manifest_path:
                     reason = "site instance identity or saved manifest path is unavailable"
                 else:

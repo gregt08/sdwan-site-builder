@@ -1103,6 +1103,39 @@ def test_preassignment_cleanup_requires_recorded_identity_and_denies_once(
     }
 
 
+@pytest.mark.parametrize("portal_id", ["portal-ec01", ""])
+def test_preassignment_cleanup_proven_by_current_run_capture_without_build_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        portal_id: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    ctx.site_instance_id = None
+    ctx.manifest_path = None
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    ctx.mac_pre_assignment_identities["SPR1-EC01"] = [{
+        "id": "701", "serial": "1111222233334444",
+        "portalObjectId": portal_id.upper()}]
+    stale = cleanup_row("SPR1-EC01", row_id=701)
+    if not portal_id:
+        stale.pop("portalObjectId")
+    fake = FakeTransport().add(
+        *cleanup_success_outcomes([stale], include_deny=True))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    deny = [call for call in io.calls if call["method"] == "POST"
+            and call["path"] == "/appliance/discovered/deny"]
+    assert len(deny) == 1
+    assert deny[0]["params"] == {"id": "701"}
+    assert execute_detail(tmp_path)["stale_rows_retired"] == {
+        "SPR1-EC01": {"id": 701, "serial": "1111222233334444"}}
+
+
 @pytest.mark.parametrize("case", [
     "no-build-record",
     "different-instance",
@@ -1113,6 +1146,11 @@ def test_preassignment_cleanup_requires_recorded_identity_and_denies_once(
     "conflicting-identities",
     "missing-id",
     "duplicate-tag",
+    "capture-different-id",
+    "capture-different-serial",
+    "capture-different-portal",
+    "capture-other-tag",
+    "capture-empty",
 ])
 def test_unproven_preassignment_rows_are_left_untouched(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
@@ -1152,6 +1190,18 @@ def test_unproven_preassignment_rows_are_left_untouched(
         cleanup_build(ctx, tmp_path)
         duplicate = cleanup_row("SPR1-EC01", row_id="second-row")
         rows.append(duplicate)
+    elif case.startswith("capture-"):
+        capture = {"id": "old-ec01", "serial": "1111222233334444",
+                   "portalObjectId": "portal-ec01"}
+        if case == "capture-different-id":
+            capture["id"] = "other-id"
+        elif case == "capture-different-serial":
+            capture["serial"] = "9999888877776666"
+        elif case == "capture-different-portal":
+            capture["portalObjectId"] = "other-portal"
+        tag = "SPR1-EC02" if case == "capture-other-tag" else "SPR1-EC01"
+        ctx.mac_pre_assignment_identities[tag] = (
+            [] if case == "capture-empty" else [capture])
 
     fake = FakeTransport().add(ok(portal_config()), ok(rows))
     install_seams(monkeypatch, console=FakeConsole({}))
@@ -1179,6 +1229,9 @@ def test_preassignment_cleanup_validates_all_candidates_before_denies(
     ctx = make_ctx()
     ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
     cleanup_build(ctx, tmp_path)
+    ctx.mac_pre_assignment_identities["SPR1-EC01"] = [{
+        "id": "701", "serial": "1111222233334444",
+        "portalObjectId": "portal-ec01"}]
     rows = [
         cleanup_row("SPR1-EC01", row_id=701),
         cleanup_row("SPR1-EC02", row_id=702,
