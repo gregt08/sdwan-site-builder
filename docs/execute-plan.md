@@ -7,6 +7,23 @@ document; probes printed status codes and paths only.
 Legend: **[V]** verified live (GET/OPTIONS, 2026-12-06) · **[U]** UNVERIFIED (payload/provenance-derived
 best guess) · **[X]** provenance says the stage's current shape is wrong or the route is absent.
 
+### R9a failed-deny retry safety
+
+For saved sites, execute checks all retained API build records for the same
+site code and instance and their execute `report.json` call ledgers. A failed
+`ecv_register` Orchestrator `POST /appliance/discovered/deny` with a recorded
+row ID blocks the retry while that ID still appears with an expected tag in
+discovered or approved rows. The operator must manually reconcile the named
+row; the guard does not deny or replay it. Later failed retries and dry runs
+do not erase the evidence. A row no longer present does not block the retry.
+
+This detects only failures recorded in readable, retained API build records
+and completed-stage reports with the structured call and ID. Reports are
+written after stages, not after each call: a process crash before the R9a
+stage report is persisted can lose the deny evidence. Standalone outputs
+without an associated API build record, missing or unreadable reports, and
+failures without a recorded row ID are not covered.
+
 ---
 
 ## 0. What exists today (facts from source)

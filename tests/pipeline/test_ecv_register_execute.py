@@ -1200,6 +1200,170 @@ def test_preassignment_cleanup_validates_all_candidates_before_denies(
     ]
 
 
+def test_failed_cleanup_retry_requires_manual_reconciliation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from pipeline import http as http_module
+    from pipeline.stages import StageResult
+
+    for key, value in {**PROVIDER_ENV, **EVE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ssh, console = install_seams(monkeypatch)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, instance_id="site-instance")
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(
+        json.dumps({"instance_id": "site-instance"}), encoding="utf-8")
+    manifest_path = tmp_path / "sites" / "SPR1.json"
+    builds = tmp_path / "builds"
+
+    def record(build_id: str, *, instance: str = "site-instance",
+               code: str = "SPR1", dry_run: bool = False) -> Path:
+        out = builds / f"SPR1-{build_id}"
+        (builds / f"{build_id}.json").write_text(json.dumps({
+            "build_id": build_id, "code": code, "site_instance_id": instance,
+            "dry_run": dry_run, "out_dir": str(out), "status": "failed",
+        }), encoding="utf-8")
+        return out
+
+    original_load = build_site.load_stage
+
+    def load_with_assignment(name: str) -> Any:
+        if name == "mac_assign":
+            def assign(context: BuildContext, _io: StageIO) -> StageResult:
+                context.mac_assigned_tags.update(context.expected_tags.values())
+                return StageResult(name, True, [], "assigned")
+            return SimpleNamespace(run=assign)
+        return original_load(name)
+
+    monkeypatch.setattr(build_site, "load_stage", load_with_assignment)
+    rows = [cleanup_row("SPR1-EC01", row_id=701),
+            cleanup_row("SPR1-EC02", row_id=702)]
+    fake = FakeTransport().add(ok(portal_config()), ok(rows),
+                               ok(None), http_error(500))
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    first_out = record("first")
+    exit_code, first_report = build_site.run_build(
+        manifest_path, first_out, dry_run=False, seed_path="none", echo=False,
+        source_lab=SOURCE_LAB, stages="mac_assign,ecv_register")
+    assert exit_code == 1
+    denies = [call for call in first_report["calls"]
+              if call["path"] == "/appliance/discovered/deny"]
+    assert [(call["params"]["id"], call["ok"]) for call in denies] == [
+        ("701", True), ("702", False)]
+    assert json.loads((first_out / "report.json").read_text()) == first_report
+
+    fresh_ctx = make_ctx()
+    fresh_ctx.manifest_path = manifest_path
+    fresh_ctx.site_instance_id = "site-instance"
+    assert not fresh_ctx.mac_assigned_tags
+    stage_fake = FakeTransport().add(ok([rows[1]]), ok([]))
+    stage_io = make_io(tmp_path, stage_fake)
+    result = ecv_register.run(fresh_ctx, stage_io)
+    assert not result.ok
+    assert "manual reconciliation" in result.summary and "702" in result.summary
+    assert all(call["method"] == "GET" for call in stage_io.calls)
+    assert not ssh.calls and not console.opens
+
+    # A failed retry and a dry run must not mask the older failure.
+    for attempt in ("retry", "retry-again"):
+        retry_out = record(attempt)
+        fake = FakeTransport().add(ok([rows[1]]), ok([]))
+        monkeypatch.setattr(http_module, "urllib_transport", fake)
+        monkeypatch.setattr(build_site, "load_stage",
+                            lambda name: pytest.fail(f"dispatched {name}"))
+        exit_code, report = build_site.run_build(
+            manifest_path, retry_out, dry_run=False, seed_path="none",
+            echo=False, source_lab=SOURCE_LAB,
+            stages="mac_assign,ecv_register,orch_group")
+        assert exit_code == 1
+        summary = report["stages"][0]["summary"]
+        assert "manual reconciliation" in summary
+        assert "ec02" in summary and "SPR1-EC02" in summary and "702" in summary
+        assert all(call["method"] == "GET" for call in report["calls"])
+        assert not ssh.calls and not console.opens
+        if attempt == "retry":
+            monkeypatch.setattr(build_site, "load_stage", original_load)
+            dry_out = record("dry", dry_run=True)
+            assert build_site.run_build(
+                manifest_path, dry_out, dry_run=True, seed_path="none",
+                echo=False, source_lab=SOURCE_LAB,
+                stages="ecv_register")[0] == 0
+
+    # Once the failed row is gone, an otherwise verified rerun may proceed.
+    monkeypatch.setattr(build_site, "load_stage", original_load)
+    fake = FakeTransport().add(
+        ok([]), ok([]),  # pre-dispatch history check
+        ok([]), ok([]),  # stage history check
+        ok(portal_config()), ok(DISCOVERED_ROWS), ok([]), *gate_outcomes())
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    exit_code, report = build_site.run_build(
+        manifest_path, record("reconciled"), dry_run=False, seed_path="none",
+        echo=False, source_lab=SOURCE_LAB, stages="ecv_register")
+    assert exit_code == 0, report
+    assert not ssh.calls and not console.opens
+
+
+@pytest.mark.parametrize("history", [
+    "other-instance", "other-site", "dry-run", "other-row",
+    "successful-deny", "different-call", "unrelated-live-tag",
+])
+def test_unrelated_cleanup_history_does_not_block(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    out = tmp_path / "builds" / "SPR1-history"
+    out.mkdir()
+    call = {"stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "702"},
+            "ok": False}
+    record = {"build_id": "history", "code": "SPR1",
+              "site_instance_id": "site-instance", "dry_run": False,
+              "out_dir": str(out)}
+    if history == "other-instance":
+        record["site_instance_id"] = "other"
+    elif history == "other-site":
+        record["code"] = "OTHER"
+    elif history == "dry-run":
+        record["dry_run"] = True
+    elif history == "other-row":
+        call["params"] = {"id": "999"}
+    elif history == "successful-deny":
+        call["ok"] = True
+    else:
+        call["stage"] = "orch_group"
+    (tmp_path / "builds" / "history.json").write_text(
+        json.dumps(record), encoding="utf-8")
+    (out / "report.json").write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [call]}), encoding="utf-8")
+    fake = FakeTransport().add(ok([cleanup_row("SPR1-EC02", row_id=702)]), ok([]))
+    if history == "unrelated-live-tag":
+        fake = FakeTransport().add(ok([cleanup_row("OTHER-EC02", row_id=702)]), ok([]))
+    ecv_register.refuse_unresolved_cleanup(ctx, make_io(tmp_path, fake))
+
+
+def test_failed_cleanup_in_approved_rows_is_refused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path)
+    out = tmp_path / "builds" / "SPR1-history"
+    out.mkdir()
+    (tmp_path / "builds" / "history.json").write_text(json.dumps({
+        "build_id": "history", "code": "SPR1", "site_instance_id": "site-instance",
+        "dry_run": False, "out_dir": str(out)}), encoding="utf-8")
+    (out / "report.json").write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "702"},
+            "ok": False}]}), encoding="utf-8")
+    fake = FakeTransport().add(ok([]), ok([cleanup_row("SPR1-EC02", row_id=702)]))
+    with pytest.raises(ValueError, match=r"ec02 .*SPR1-EC02.*702.*manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, make_io(tmp_path, fake))
+
+
 def test_first_build_without_preassignment_rows_needs_no_ownership_record(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)

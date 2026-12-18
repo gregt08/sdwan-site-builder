@@ -242,8 +242,8 @@ class CallLedger:
     """Append-before-dispatch call ledger.
 
     Every dispatched call appends its intent record BEFORE the request leaves
-    (``status: "in-flight"``) and is updated on completion — so a hard crash
-    mid-call still leaves an accurate report of what was attempted.
+    (``status: "in-flight"``) and is updated on completion. The ledger is
+    in memory until the pipeline writes its next stage report.
     """
 
     def __init__(self) -> None:

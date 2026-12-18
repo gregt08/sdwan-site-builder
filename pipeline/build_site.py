@@ -30,7 +30,8 @@ chunks 2+): the provider registry is built once from env (missing
 credentials abort pre-flight with a named ``config-missing`` error),
 execute implies stop-on-failure, and every dispatched call is recorded
 in the per-stage call ledger, flattened into ``report.json`` after
-EVERY stage (so a hard crash still leaves an exact record).
+EVERY completed stage. Calls in a stage interrupted before its report is
+written are not durably recorded.
 ``run_build(dry_run=False)`` is the in-process core for that too; the
 app wires its Build button through it (execute flag lands in chunk 10).
 Dry-run safety additionally rests on stages staying pure, which the
@@ -218,8 +219,8 @@ def run_build(
     * Every dispatched call is recorded in the ledger and flattened into
       ``report["calls"]`` with ``landed_calls`` / ``failed_calls`` counts
       (execute-only keys; dry-run reports stay byte-identical).
-    * ``report.json`` is re-written after EVERY stage, so a hard crash
-      mid-site still leaves an exact record of the calls that landed.
+    * ``report.json`` is re-written after every completed stage; a crash
+      before that write can lose the current stage's calls.
     """
     path = Path(manifest_path).resolve()
     root = storage.site_root(path)
@@ -327,10 +328,9 @@ def run_build(
     def _write_report() -> dict[str, Any]:
         """Snapshot the run so far as report.json (incremental, §4).
 
-        Re-written after EVERY stage so a hard crash mid-site still leaves
-        an exact record of which calls landed.  Dry-run reports keep the
-        historical key set byte-identically; the flattened call ledger and
-        its counts are execute-only keys.
+        Re-written after every completed stage. Calls made after the last
+        write can be lost on a crash. Dry-run reports keep the historical
+        key set; the flattened call ledger and counts are execute-only.
         """
         report: dict[str, Any] = {
             "site": ctx.code,
@@ -364,6 +364,24 @@ def run_build(
             lease.enter_context(storage.guard(root, code, lifecycle=True))
         if not dry_run and before_dispatch is not None:
             before_dispatch()
+        if not dry_run:
+            from .http import HttpCallError
+            from .stages.ecv_register import refuse_unresolved_cleanup
+
+            try:
+                refuse_unresolved_cleanup(ctx, io)
+            except (HttpCallError, ValueError) as exc:
+                result = StageResult("ecv_register", False, [],
+                                     f"{type(exc).__name__}: {exc}",
+                                     calls=list(io.calls))
+                results.append(result)
+                skipped.extend(name for name in _select_stages(stages, ctx.lane)
+                               if name != "ecv_register")
+                if echo:
+                    print(f"[FAILED] {result.name}: {result.summary}")
+                if on_stage is not None:
+                    on_stage(result)
+                return 1, _write_report()
         for name in _select_stages(stages, ctx.lane):
             if stopped:
                 # stop_on_failure: remaining stages are reported, never executed

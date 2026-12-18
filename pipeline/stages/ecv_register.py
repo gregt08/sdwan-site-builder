@@ -546,6 +546,86 @@ def _matches_legacy_build_identity(row: dict[str, Any],
         for key in ("nePk", "portalObjectId"))
 
 
+def _failed_cleanup_row_ids(ctx: BuildContext) -> set[str]:
+    """Find persisted failed R9a denies in API builds of this saved instance."""
+    manifest_path = ctx.manifest_path
+    if (not manifest_path or not ctx.site_instance_id
+            or manifest_path.parent.name != "sites"
+            or manifest_path.stem != ctx.code):
+        return set()
+    builds = manifest_path.parent.parent / "builds"
+    if builds.is_symlink():
+        return set()
+    failed: set[str] = set()
+    for path in builds.glob("*.json"):
+        try:
+            if path.is_symlink():
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(record, dict)
+                    or record.get("build_id") != path.stem
+                    or record.get("code") != ctx.code
+                    or record.get("site_instance_id") != ctx.site_instance_id
+                    or record.get("dry_run") is not False):
+                continue
+            raw_dir = record.get("out_dir")
+            if not isinstance(raw_dir, str) or not raw_dir:
+                continue
+            directory = Path(raw_dir)
+            if directory.is_symlink():
+                continue
+            directory = directory.resolve()
+            if (directory.parent != builds.resolve()
+                    or not directory.name.startswith(f"{ctx.code}-")):
+                continue
+            report_path = directory / "report.json"
+            if report_path.is_symlink():
+                continue
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (not isinstance(report, dict) or report.get("site") != ctx.code
+                or report.get("dry_run") is not False
+                or not isinstance(report.get("calls"), list)):
+            continue
+        for call in report["calls"]:
+            if (not isinstance(call, dict) or call.get("stage") != STAGE
+                    or call.get("provider") != "orch"
+                    or call.get("method") != "POST"
+                    or call.get("path") != "/appliance/discovered/deny"
+                    or call.get("ok") is not False):
+                continue
+            params = call.get("params")
+            row_id = params.get("id") if isinstance(params, dict) else None
+            if isinstance(row_id, (str, int)) and not isinstance(row_id, bool):
+                if str(row_id).strip():
+                    failed.add(str(row_id).strip())
+    return failed
+
+
+def refuse_unresolved_cleanup(ctx: BuildContext, io: StageIO) -> None:
+    """Refuse a surviving failed-deny row before any retry can mutate it."""
+    failed = _failed_cleanup_row_ids(ctx)
+    if not failed:
+        return
+    from . import orch_group
+
+    rows = []
+    for path in ("/appliance/discovered", "/appliance/approved"):
+        rows.extend(orch_group._discovered_rows(io.call(STAGE, "orch", "GET", path)))
+    for appliance in ctx.appliances:
+        tag = ctx.expected_tags[appliance]
+        for row in rows:
+            row_id = row.get("id")
+            if (row_id is not None and str(row_id).strip() in failed
+                    and _row_site(row).casefold() == tag.casefold()):
+                raise ValueError(
+                    f"R9a failed deny remains unresolved for {appliance} "
+                    f"(tag {tag}), row {row_id}; manual reconciliation in "
+                    "Orchestrator is required before retrying. No cleanup "
+                    "or registration was attempted.")
+
+
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
     """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
 
@@ -1606,6 +1686,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     """
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
+
+    refuse_unresolved_cleanup(ctx, io)
 
     # ---- env gate: EVE ssh transport before ANY connection (E1 style)
     host, _user, _key_path = eve_lab._ssh_env()
