@@ -455,7 +455,7 @@ def _saved_recovery_boundary(ctx: BuildContext) -> InstanceBoundary | None:
     return _read_instance_boundary(ctx)
 
 
-def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     journal = record.get("mac_assignment_recovery", {})
     if not isinstance(journal, dict):
         raise ValueError("invalid mac_assignment_recovery in site instance sidecar")
@@ -465,12 +465,15 @@ def _recovery_journal(record: dict[str, Any]) -> dict[str, list[dict[str, str]]]
             raise ValueError("invalid mac_assignment_recovery entry in site instance sidecar")
         for identity in identities:
             if (not isinstance(identity, dict)
-                    or set(identity) - {"id", "serial", "portalObjectId"}
+                    or set(identity) - {"id", "serial", "portalObjectId",
+                                        "mac_change_confirmed"}
                     or not isinstance(identity.get("id"), str)
                     or not isinstance(identity.get("serial"), str)
                     or not identity["serial"].strip()
                     or ("portalObjectId" in identity
-                        and not isinstance(identity["portalObjectId"], str))):
+                        and not isinstance(identity["portalObjectId"], str))
+                    or ("mac_change_confirmed" in identity
+                        and not isinstance(identity["mac_change_confirmed"], bool))):
                 raise ValueError("invalid mac_assignment_recovery identity in site instance sidecar")
     return journal
 
@@ -534,30 +537,35 @@ def load_mac_assignment_evidence(
     if current is None:
         return set()
     journal = _recovery_journal(current[3])
+    confirmed_tags: set[str] = set()
     for tag, identities in journal.items():
-        existing = ctx.mac_assigned_identities.setdefault(tag, [])
         for identity in identities:
-            if identity not in existing:
-                existing.append(dict(identity))
-        ctx.mac_assigned_tags.add(tag)
-    return {_normalized_tag(tag) for tag in journal}
+            if identity.get("mac_change_confirmed") is True:
+                captured = {key: value for key, value in identity.items()
+                            if key != "mac_change_confirmed"}
+                existing = ctx.mac_assigned_identities.setdefault(tag, [])
+                if captured not in existing:
+                    existing.append(captured)
+                ctx.mac_assigned_tags.add(tag)
+                confirmed_tags.add(_normalized_tag(tag))
+    return confirmed_tags
 
 
 def persist_mac_assignment_evidence(
         ctx: BuildContext, tag: str, identities: list[dict[str, Any]],
         boundary: InstanceBoundary | None = None) -> None:
     current = _current_recovery_boundary(ctx, boundary)
-    existing = ctx.mac_assigned_identities.setdefault(tag, [])
-    for identity in identities:
-        if identity not in existing:
-            existing.append(dict(identity))
     if current is None or not identities:
         return
     path, _created, _epoch, record = current
     journal = _recovery_journal(record)
     merged = list(journal.get(tag, []))
     for identity in identities:
-        if identity not in merged:
+        if "mac_change_confirmed" in identity:
+            raise ValueError("confirmation is not permitted in pre-write evidence")
+        if not any({key: value for key, value in entry.items()
+                    if key != "mac_change_confirmed"} == identity
+                   for entry in merged):
             merged.append(dict(identity))
     journal[tag] = merged
     record["mac_assignment_recovery"] = journal
@@ -565,9 +573,33 @@ def persist_mac_assignment_evidence(
     _write_instance_record(ctx, path, record)
 
 
-def clear_mac_assignment_evidence(
+def confirm_mac_assignment_evidence(
         ctx: BuildContext, tag: str,
         boundary: InstanceBoundary | None = None) -> None:
+    current = _current_recovery_boundary(ctx, boundary)
+    if current is None:
+        return
+    path, _created, _epoch, record = current
+    journal = _recovery_journal(record)
+    matching = [key for key in journal
+                if _normalized_tag(key) == _normalized_tag(tag)]
+    if not matching:
+        return
+    changed = False
+    for key in matching:
+        for identity in journal[key]:
+            if identity.get("mac_change_confirmed") is not True:
+                identity["mac_change_confirmed"] = True
+                changed = True
+    if changed:
+        _write_instance_record(ctx, path, record)
+    load_mac_assignment_evidence(ctx, boundary)
+
+
+def clear_mac_assignment_evidence(
+        ctx: BuildContext, tag: str,
+        boundary: InstanceBoundary | None = None, *,
+        confirmed_only: bool = False) -> None:
     current = _current_recovery_boundary(ctx, boundary)
     if current is None:
         return
@@ -578,6 +610,11 @@ def clear_mac_assignment_evidence(
     if not matching_keys:
         return
     for key in matching_keys:
+        if confirmed_only:
+            journal[key] = [identity for identity in journal[key]
+                            if identity.get("mac_change_confirmed") is not True]
+            if journal[key]:
+                continue
         del journal[key]
     if journal:
         record["mac_assignment_recovery"] = journal
@@ -1962,7 +1999,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                             for candidate in [row, *observed]
                             if orch_group._tag_of(candidate) == normalized_tag
                             for identity in captured)):
-            clear_mac_assignment_evidence(ctx, tag, boundary)
+            clear_mac_assignment_evidence(ctx, tag, boundary, confirmed_only=True)
             journal_tags.remove(normalized_tag)
 
     entries: dict[str, dict[str, Any]] = {}

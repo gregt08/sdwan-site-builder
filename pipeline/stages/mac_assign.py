@@ -759,7 +759,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        _adopt: Any, *, cold: bool = False,
                        targets: list[str] | None = None,
                        listener_check: Callable[[], None] | None = None,
-                       before_mac_mutation: Callable[[], None] | None = None
+                       before_mac_mutation: Callable[[], None] | None = None,
+                       on_mac_change_confirmed: Callable[[], None] | None = None
                        ) -> dict[str, Any]:
     """Ledger wrapper around :func:`_console_flow` for ONE appliance.
 
@@ -774,7 +775,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
         detail = _console_flow(ctx, appliance, host, port, cold=cold,
                                targets=targets,
                                listener_check=listener_check,
-                               before_mac_mutation=before_mac_mutation)
+                               before_mac_mutation=before_mac_mutation,
+                               on_mac_change_confirmed=on_mac_change_confirmed)
     except Exception as exc:
         if ledger.records[seq - 1]["ok"] is None:
             error = (_console_tail(exc)
@@ -792,7 +794,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                   host: str, port: int, *, cold: bool = False,
                   targets: list[str] | None = None,
                   listener_check: Callable[[], None] | None = None,
-                  before_mac_mutation: Callable[[], None] | None = None
+                  before_mac_mutation: Callable[[], None] | None = None,
+                  on_mac_change_confirmed: Callable[[], None] | None = None
                   ) -> dict[str, Any]:
     """The per-appliance console sequence (see the module docstring).
 
@@ -805,6 +808,18 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
     phase = "set"
     session = None
     callback_failed = False
+    confirmed = False
+
+    def confirm() -> None:
+        nonlocal callback_failed, confirmed
+        if not confirmed and on_mac_change_confirmed is not None:
+            try:
+                on_mac_change_confirmed()
+            except Exception:
+                callback_failed = True
+                raise
+            confirmed = True
+
     hosts = ecv_register.expected_prompt_hosts(ctx, appliance)
     try:
         if cold:
@@ -867,6 +882,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             detail["skip_reason"] = (
                 "fast path: every target already carries a valid MAC "
                 "(zero writes, no write memory, no reboot, zero sleeps)")
+            confirm()
             return detail
 
         # ---- the FIXED positional map: targets[i] -> pool[i] --------
@@ -917,6 +933,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                     "command' in the reply, redacted) — check the ECOS "
                     "interface-MAC syntax against the live recipe"
                 )
+            if index == 0:
+                confirm()
             if "REBOOT required" in reply:
                 # ECOS's own confirmation — recorded, never assumed.
                 detail["reboot_required"] = True
@@ -982,6 +1000,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 "`show interfaces` readback still shows "
                 + "; ".join(problems)
             )
+        confirm()
         detail.update({
             "assigned": True,
             "rebooted": True,
@@ -1202,9 +1221,23 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             and row.get("id") is not None
             and ecv_register._row_serial(row)
         ]
+        mutation_started = False
+
         def before_mac_mutation() -> None:
+            nonlocal mutation_started
             ecv_register.persist_mac_assignment_evidence(
                 ctx, tag, identities, recovery_boundary)
+            mutation_started = True
+
+        def on_mac_change_confirmed() -> None:
+            ecv_register.confirm_mac_assignment_evidence(
+                ctx, tag, recovery_boundary)
+            if mutation_started and (recovery_boundary is None or not identities):
+                ctx.mac_assigned_tags.add(tag)
+                existing = ctx.mac_assigned_identities.setdefault(tag, [])
+                for identity in identities:
+                    if identity not in existing:
+                        existing.append(dict(identity))
 
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
@@ -1253,7 +1286,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             try:
                 detail = _assign_on_console(
                     ctx, appliance, host, ports[appliance], ledger, _adopt,
-                    before_mac_mutation=before_mac_mutation)
+                    before_mac_mutation=before_mac_mutation,
+                    on_mac_change_confirmed=on_mac_change_confirmed)
             except Exception as exc:
                 text = _error_chain_text(exc)
                 if ("login incorrect" in text or "credential" in text
@@ -1277,12 +1311,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 ctx, appliance, cold_host, cold_port, ledger, _adopt, cold=True,
                 targets=cold_targets[appliance],
                 listener_check=listener_check,
-                before_mac_mutation=before_mac_mutation)
+                before_mac_mutation=before_mac_mutation,
+                on_mac_change_confirmed=on_mac_change_confirmed)
         if detail.get("rebooted") and detail.get("verified"):
-            ctx.mac_assigned_tags.add(tag)
-            ecv_register.persist_mac_assignment_evidence(
-                ctx, tag, identities, recovery_boundary)
-            detail["pre_assignment_identities"] = ctx.mac_assigned_identities[tag]
+            on_mac_change_confirmed()
+            detail["pre_assignment_identities"] = \
+                ctx.mac_assigned_identities.get(tag, [])
         details.append(detail)
     return {
         "stage": STAGE,

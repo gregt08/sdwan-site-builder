@@ -159,6 +159,7 @@ def saved_ctx(tmp_path: Path) -> Any:
     ctx.expected_tags = {"ec01": "ORO1-EC01", "ec02": "ORO1-EC02"}
     ctx.hostnames = {"ec01": "Orono-Taylor-EC01", "ec02": "Orono-Taylor-EC02"}
     ctx.mac_assigned_identities = {}
+    ctx.mac_assigned_tags = set()
     return ctx
 
 
@@ -213,6 +214,11 @@ def test_recovery_journal_writes_each_advance_snapshot(saved_ctx: Any) -> None:
         "ORO1-EC01": [identity]}
     persisted.validate()
 
+    ecv_register.confirm_mac_assignment_evidence(saved_ctx, "oro1-ec01")
+    confirmed = saved_ctx.writeback_snapshot
+    assert json.loads(confirmed.instance)["mac_assignment_recovery"] == {
+        "ORO1-EC01": [{**identity, "mac_change_confirmed": True}]}
+    confirmed.validate()
     _pin(saved_ctx)
     pinned = saved_ctx.writeback_snapshot
     ecv_register.clear_mac_assignment_evidence(saved_ctx, "ORO1-EC01")
@@ -224,6 +230,21 @@ def test_recovery_journal_writes_each_advance_snapshot(saved_ctx: Any) -> None:
     cleared.validate()
     assert mist_site._persist_device_ids(
         saved_ctx, {"ec01": "020001c82da2"})["verified"] is True
+
+
+def test_recovery_confirmation_refuses_concurrent_sidecar_edit(saved_ctx: Any) -> None:
+    identity = {"id": "91", "serial": "serial-01"}
+    ecv_register.persist_mac_assignment_evidence(saved_ctx, "ORO1-EC01", [identity])
+    snapshot = saved_ctx.writeback_snapshot
+    path = snapshot.root / "sites" / ".instances" / "ORO1.json"
+    path.write_bytes(path.read_bytes() + b"\n")
+    changed = path.read_bytes()
+
+    with pytest.raises(ValueError, match="concurrent instance-sidecar change"):
+        ecv_register.confirm_mac_assignment_evidence(saved_ctx, "ORO1-EC01")
+    assert path.read_bytes() == changed
+    assert saved_ctx.writeback_snapshot is snapshot
+    assert not saved_ctx.mac_assigned_tags and not saved_ctx.mac_assigned_identities
 
 
 @pytest.mark.parametrize("changed", ["manifest", "instance-sidecar"])

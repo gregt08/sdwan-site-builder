@@ -875,6 +875,50 @@ def test_console_flow_mutation_callback_boundary(
         assert seen == [] and writes == []
 
 
+@pytest.mark.parametrize("scenario", [
+    "assigned", "acknowledged", "send-error", "read-error", "rejected",
+    "show-error",
+])
+def test_console_flow_confirmation_boundary(
+        monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    node = "Spring-Taylor-ec01"
+    script = (fast_sessions(node)[0] if scenario == "assigned" else
+              set_sessions(node, before="unassigned", after="assigned")[0])
+    if scenario == "show-error":
+        script[5] = TimeoutError("show failed")
+    elif scenario == "read-error":
+        script[7] = TimeoutError("reply lost")
+    elif scenario == "rejected":
+        script[7] = f"Unrecognized command\n{node}(config)#"
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    original_send = FakeSession.send_line
+
+    def send(session: FakeSession, text: str) -> None:
+        if scenario == "send-error" and text.startswith("interface "):
+            raise OSError("send failed")
+        original_send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", send)
+    events: list[str] = []
+    kwargs = dict(cold=True,
+                  before_mac_mutation=lambda: events.append("before"),
+                  on_mac_change_confirmed=lambda: events.append("confirmed"))
+    if scenario in {"assigned", "acknowledged"}:
+        mac_assign._console_flow(make_ctx(), "ec01", "host", 51701, **kwargs)
+    else:
+        with pytest.raises(ValueError):
+            mac_assign._console_flow(make_ctx(), "ec01", "host", 51701, **kwargs)
+    assert events == {
+        "assigned": ["confirmed"],
+        "acknowledged": ["before", "confirmed"],
+        "send-error": ["before"],
+        "read-error": ["before"],
+        "rejected": ["before"],
+        "show-error": [],
+    }[scenario]
+
+
 def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_eve_env(monkeypatch)
@@ -1567,6 +1611,7 @@ def test_partial_assignment_journal_survives_fresh_context(
     old["portalObjectId"] = "old-portal"
     expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
                 "portalObjectId": "old-portal"}
+    confirmed = {**expected, "mac_change_confirmed": True}
     console = make_console({
         "Spring-Taylor-ec01": set_sessions(
             "Spring-Taylor-ec01", before="unassigned", after="assigned"),
@@ -1578,7 +1623,7 @@ def test_partial_assignment_journal_survives_fresh_context(
                     **kwargs: Any) -> dict[str, Any]:
         if appliance == "ec02":
             assert json.loads(path.read_text())["mac_assignment_recovery"][
-                "SPR1-EC01"] == [expected]
+                "SPR1-EC01"] == [confirmed]
             raise ValueError("simulated second appliance failure")
         return assign(ctx, appliance, *args, **kwargs)
 
@@ -1586,7 +1631,7 @@ def test_partial_assignment_journal_survives_fresh_context(
     result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old]))
     assert not result.ok and "simulated second" in result.summary
     assert json.loads(path.read_text())["mac_assignment_recovery"] == {
-        **other, "SPR1-EC01": [expected]}
+        **other, "SPR1-EC01": [confirmed]}
 
     fresh = BuildContext.from_manifest(
         ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
@@ -2371,8 +2416,11 @@ def test_reboot_timeout_persists_saved_pre_assignment_evidence(
 
     def assert_durable_before_mutation(session: FakeSession, text: str) -> None:
         if text.startswith("interface ") or text == "reboot noconfirm":
+            identity = (expected if not any(
+                line.startswith("interface ") for line in session.sent)
+                else {**expected, "mac_change_confirmed": True})
             assert json.loads(path.read_text())["mac_assignment_recovery"] == {
-                "SPR1-EC01": [expected]}
+                "SPR1-EC01": [identity]}
         send_line(session, text)
 
     monkeypatch.setattr(FakeSession, "send_line", assert_durable_before_mutation)
@@ -2391,7 +2439,7 @@ def test_reboot_timeout_persists_saved_pre_assignment_evidence(
     assert "reboot noconfirm" in assigned.sent
     assert all(session.closed for session in console.sessions)
     assert json.loads(path.read_text())["mac_assignment_recovery"] == {
-        "SPR1-EC01": [expected]}
+        "SPR1-EC01": [{**expected, "mac_change_confirmed": True}]}
     assert ctx.mac_assigned_identities == {"SPR1-EC01": [expected]}
 
 
