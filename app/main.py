@@ -5,6 +5,7 @@ manifests under ``$DATA_DIR`` (``/data`` in the container, ``./data`` locally).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -520,9 +521,15 @@ def api_delete_site(code: str) -> dict[str, Any]:
             raise HTTPException(
                 status_code=409,
                 detail="Protected site cannot be deleted directly; use the decommission workflow")
+        snapshot = storage.Snapshot.read(path, code)
+        digest = hashlib.sha256(snapshot.instance or snapshot.manifest).hexdigest()
         if (builds.direct_delete_ownership_reasons(code)
-                and not any(job.get("code") == code and job.get("status") == "done"
-                            for job in service.list())):
+                and not any(
+                    job.get("code") == code and job.get("status") == "done"
+                    and isinstance(job.get("instance_digest"), str)
+                    and job["instance_digest"]
+                    and job["instance_digest"] == digest
+                    for job in service.list())):
             raise HTTPException(
                 status_code=409,
                 detail="Site has deployment ownership evidence; use the resumable decommission workflow")

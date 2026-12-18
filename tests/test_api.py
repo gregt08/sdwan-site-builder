@@ -6,6 +6,7 @@ seed loader is exercised as well as the hardcoded fallback).
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -910,10 +911,68 @@ def test_delete_owned_record_requires_completed_decommission(client, tmp_path, e
 
     job = tmp_path / "decommissions/RVB1-done/teardown.json"
     job.parent.mkdir(parents=True)
-    job.write_text(json.dumps({"code": "OTHER", "status": "done"}))
+    digest = hashlib.sha256(instance_path.read_bytes()).hexdigest()
+    job.write_text(json.dumps({"code": "OTHER", "status": "done",
+                               "instance_digest": digest}))
     assert client.delete("/api/sites/RVB1").status_code == 409
+    job.write_text(json.dumps({"code": "RVB1", "status": "done"}))
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    for invalid_digest in (None, "", 123, "outdated-digest"):
+        job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                                   "instance_digest": invalid_digest}))
+        assert client.delete("/api/sites/RVB1").status_code == 409
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
     job.write_text(json.dumps({"code": "RVB1", "status": "done",
-                               "final_verification": True}))
+                               "final_verification": True,
+                               "instance_digest": digest}))
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 200, response.text
+    assert not manifest.exists() and not instance_path.exists()
+
+
+@pytest.mark.parametrize("evidence", [
+    "execute", "provisional_mist_site_ids", "deployed_devices",
+])
+def test_delete_owned_recreated_site_requires_current_decommission_digest(
+        client, tmp_path, evidence):
+    from app import instances
+
+    assert save(client, site()).status_code == 200
+    manifest = tmp_path / "sites/RVB1.json"
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    previous_instance = instances.read_instance(tmp_path, "RVB1")
+    previous_digest = hashlib.sha256(instance_path.read_bytes()).hexdigest()
+    job = tmp_path / "decommissions/RVB1-done/teardown.json"
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "instance_digest": previous_digest}))
+    assert client.delete("/api/sites/RVB1").status_code == 200
+    assert save(client, site()).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    assert instance["instance_id"] != previous_instance["instance_id"]
+    if evidence == "execute":
+        directory = tmp_path / "builds"
+        directory.mkdir(exist_ok=True)
+        (directory / "failed-build.json").write_text(json.dumps({
+            "build_id": "failed-build", "code": "RVB1",
+            "site_instance_id": instance["instance_id"], "dry_run": False,
+            "status": "failed",
+        }))
+    elif evidence == "provisional_mist_site_ids":
+        instances.remember_provisional_mist_site(tmp_path, "RVB1", "owned-site")
+    else:
+        instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                                   [["19.NE", "serial", "Riverbend-EC01"]])
+    before = manifest.read_bytes(), instance_path.read_bytes()
+    digest = hashlib.sha256(before[1]).hexdigest()
+    assert digest != previous_digest
+    response = client.delete("/api/sites/RVB1")
+    assert response.status_code == 409, response.text
+    assert "decommission" in response.json()["detail"]
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
+
+    job.write_text(json.dumps({"code": "RVB1", "status": "done",
+                               "instance_digest": digest}))
     response = client.delete("/api/sites/RVB1")
     assert response.status_code == 200, response.text
     assert not manifest.exists() and not instance_path.exists()
