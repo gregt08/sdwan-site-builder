@@ -118,6 +118,7 @@ from app import storage
 from ..ctx import Appliance, BuildContext
 from . import StageIO, StageResult
 from .eve_start import _NAME_RE
+from .orch_deploy import _MAC_RE
 
 if TYPE_CHECKING:  # pragma: no cover - annotation-only, keeps dry-run light
     from ..http import CallLedger as CallLedgerLike
@@ -518,6 +519,20 @@ def _pending_mac_assignments(record: dict[str, Any]) -> dict[str, list[dict[str,
     return pending
 
 
+def _mac_assignment_mappings(record: dict[str, Any], field: str) -> dict[str, dict[str, str]]:
+    mappings = record.get(field, {})
+    if not isinstance(mappings, dict):
+        raise ValueError(f"invalid {field} in site instance sidecar")
+    for tag, mapping in mappings.items():
+        if (not isinstance(tag, str) or not tag or tag != _normalized_tag(tag)
+                or not isinstance(mapping, dict) or not mapping
+                or any(not isinstance(name, str) or not name or name != name.strip()
+                       or not isinstance(mac, str) or not _MAC_RE.fullmatch(mac)
+                       for name, mac in mapping.items())):
+            raise ValueError(f"invalid {field} entry in site instance sidecar")
+    return mappings
+
+
 def _write_instance_record(ctx: BuildContext, path: Path,
                            record: dict[str, Any]) -> None:
     snap = getattr(ctx, "writeback_snapshot", None)
@@ -580,6 +595,8 @@ def load_mac_assignment_evidence(
     _recovery_confirmed_at(current[3])
     ctx.mac_assignment_unverified_tags.update(_unverified_mac_assignments(current[3]))
     ctx.mac_assignment_pending = _pending_mac_assignments(current[3])
+    ctx.mac_assignment_intended = _mac_assignment_mappings(current[3], "mac_assignment_intended")
+    ctx.mac_assignment_durable = _mac_assignment_mappings(current[3], "mac_assignment_durable")
     confirmed_tags: set[str] = set()
     for tag, identities in journal.items():
         for identity in identities:
@@ -596,22 +613,27 @@ def load_mac_assignment_evidence(
 
 def start_mac_assignment(ctx: BuildContext, tag: str,
                          identities: list[dict[str, Any]],
-                         boundary: InstanceBoundary | None = None) -> None:
+                         boundary: InstanceBoundary | None = None, *,
+                         intended: dict[str, str]) -> None:
     normalized = _normalized_tag(tag)
+    _mac_assignment_mappings({"mac_assignment_intended": {normalized: intended}},
+                             "mac_assignment_intended")
     current = _current_recovery_boundary(ctx, boundary)
     if current is None:
+        is_new = normalized not in ctx.mac_assignment_pending
         ctx.mac_assignment_pending.setdefault(normalized, [dict(i) for i in identities])
-        if not identities:
+        ctx.mac_assignment_intended[normalized] = dict(intended)
+        ctx.mac_assignment_durable.pop(normalized, None)
+        if is_new and not identities:
             mark_mac_assignment_unverified(ctx, tag, boundary, confirmed=False)
         return
     path, _created, _epoch, record = current
     pending = _pending_mac_assignments(record)
-    if normalized in pending:
-        ctx.mac_assignment_pending = pending
-        return
     journal = _recovery_journal(record)
     _recovery_confirmed_at(record)
-    if identities:
+    intended_mappings = _mac_assignment_mappings(record, "mac_assignment_intended")
+    durable = _mac_assignment_mappings(record, "mac_assignment_durable")
+    if normalized not in pending and identities:
         merged = list(journal.get(tag, []))
         for identity in identities:
             if "mac_change_confirmed" in identity:
@@ -622,18 +644,49 @@ def start_mac_assignment(ctx: BuildContext, tag: str,
         journal[tag] = merged
         record["mac_assignment_recovery"] = journal
         _recovery_journal(record)
-    else:
+    elif normalized not in pending:
         markers = _unverified_mac_assignments(record)
         if markers.get(normalized) != "confirmed":
             markers[normalized] = "pending"
         record["mac_assignment_unverified"] = markers
-    pending[normalized] = [dict(identity) for identity in identities]
+    pending.setdefault(normalized, [dict(identity) for identity in identities])
     record["mac_assignment_pending"] = pending
+    intended_mappings[normalized] = dict(intended)
+    record["mac_assignment_intended"] = intended_mappings
+    durable.pop(normalized, None)
+    if durable:
+        record["mac_assignment_durable"] = durable
+    else:
+        record.pop("mac_assignment_durable", None)
     _pending_mac_assignments(record)
     _write_instance_record(ctx, path, record)
     ctx.mac_assignment_pending = pending
-    if not identities:
-        ctx.mac_assignment_unverified_tags[normalized] = markers[normalized]
+    ctx.mac_assignment_intended = intended_mappings
+    ctx.mac_assignment_durable = durable
+    if not identities and normalized in _unverified_mac_assignments(record):
+        ctx.mac_assignment_unverified_tags[normalized] = record["mac_assignment_unverified"][normalized]
+
+
+def mark_mac_assignment_durable(ctx: BuildContext, tag: str,
+                                macs: dict[str, str],
+                                boundary: InstanceBoundary | None = None) -> None:
+    normalized = _normalized_tag(tag)
+    _mac_assignment_mappings({"mac_assignment_durable": {normalized: macs}},
+                             "mac_assignment_durable")
+    current = _current_recovery_boundary(ctx, boundary)
+    pending = (_pending_mac_assignments(current[3]) if current is not None
+               else ctx.mac_assignment_pending)
+    if normalized not in pending:
+        raise ValueError(f"missing pending MAC assignment for tag {normalized}")
+    if current is not None:
+        path, _created, _epoch, record = current
+        durable = _mac_assignment_mappings(record, "mac_assignment_durable")
+        durable[normalized] = dict(macs)
+        record["mac_assignment_durable"] = durable
+        _write_instance_record(ctx, path, record)
+        ctx.mac_assignment_durable = durable
+    else:
+        ctx.mac_assignment_durable[normalized] = dict(macs)
 
 
 def finish_mac_assignment(ctx: BuildContext, tag: str,
@@ -674,11 +727,20 @@ def finish_mac_assignment(ctx: BuildContext, tag: str,
             record["mac_assignment_pending"] = pending
         else:
             record.pop("mac_assignment_pending", None)
+        for field in ("mac_assignment_intended", "mac_assignment_durable"):
+            mappings = _mac_assignment_mappings(record, field)
+            mappings.pop(normalized, None)
+            if mappings:
+                record[field] = mappings
+            else:
+                record.pop(field, None)
         _write_instance_record(ctx, path, record)
         ctx.mac_assignment_pending = pending
         load_mac_assignment_evidence(ctx, boundary)
     else:
         del pending[normalized]
+        ctx.mac_assignment_intended.pop(normalized, None)
+        ctx.mac_assignment_durable.pop(normalized, None)
         if identities:
             ctx.mac_assigned_tags.add(tag)
             existing = ctx.mac_assigned_identities.setdefault(tag, [])

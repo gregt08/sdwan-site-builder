@@ -2199,6 +2199,20 @@ def test_invalid_pending_mac_assignment_refuses(
         ecv_register.load_mac_assignment_evidence(ctx)
 
 
+@pytest.mark.parametrize("field", ["mac_assignment_intended", "mac_assignment_durable"])
+@pytest.mark.parametrize("mapping", [
+    None, [], {"spr1-ec01": {"lan0": "52:01:00:01:16:01"}},
+    {"SPR1-EC01": {}}, {"SPR1-EC01": {"": "52:01:00:01:16:01"}},
+    {"SPR1-EC01": {"lan0": None}}, {"SPR1-EC01": {"lan0": "not-a-mac"}},
+])
+def test_invalid_mac_assignment_mapping_refuses(
+        tmp_path: Path, field: str, mapping: Any) -> None:
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", sidecar_extra={field: mapping})
+    with pytest.raises(ValueError, match=f"invalid {field}"):
+        ecv_register.load_mac_assignment_evidence(ctx)
+
+
 @pytest.mark.parametrize("markers", [
     None, [], {"spr1-ec01": True}, {"SPR1-EC01": False},
 ])
@@ -2599,7 +2613,7 @@ def test_cold_mac_fast_path_does_not_journal_or_deny_live_discovery(
         node: assignment.fast_sessions(node) for node in assignment.NODE_PORTS})
     assignment.install_seams(monkeypatch, console=console)
 
-    result = mac_assign.run(ctx, assignment.make_io(tmp_path, discovered=[row]))
+    result = mac_assign.run(ctx, assignment.make_io(tmp_path))
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -3017,7 +3031,7 @@ def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_cons
     fast path; registration then verifies tags without another console."""
     set_eve_env(monkeypatch)
     tree = gate_world()["tree"]
-    mac_fake = FakeTransport().add(ok(tree), ok(DISCOVERED_ROWS), ok([]))
+    mac_fake = FakeTransport().add(ok(tree), ok([]), ok(DISCOVERED_ROWS))
     console = FakeConsole({
         NODE_PORTS["Spring-Taylor-ecv01"]: ["Spring-Taylor-EC01 # "],
         NODE_PORTS["Spring-Taylor-ecv02"]: ["Spring-Taylor-EC02 # "],

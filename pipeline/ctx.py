@@ -286,6 +286,8 @@ class BuildContext:
     mac_assigned_tags: set[str] = field(default_factory=set)
     mac_assignment_unverified_tags: dict[str, str] = field(default_factory=dict)
     mac_assignment_pending: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    mac_assignment_intended: dict[str, dict[str, str]] = field(default_factory=dict)
+    mac_assignment_durable: dict[str, dict[str, str]] = field(default_factory=dict)
 
     #: Current-build pre-assignment row evidence captured by mac_assign and
     #: consumed only by ecv_register stale cleanup, not general ownership proof.

@@ -761,7 +761,8 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                        _adopt: Any, *, cold: bool = False,
                        targets: list[str] | None = None,
                        listener_check: Callable[[], None] | None = None,
-                       before_mac_mutation: Callable[[], None] | None = None,
+                       before_mac_mutation: Callable[[dict[str, str]], None] | None = None,
+                       on_mac_durable: Callable[[dict[str, str]], None] | None = None,
                        on_mac_change_confirmed: Callable[[], None] | None = None,
                        pending_mutation: bool = False
                        ) -> dict[str, Any]:
@@ -779,6 +780,7 @@ def _assign_on_console(ctx: BuildContext, appliance: Appliance,
                                targets=targets,
                                listener_check=listener_check,
                                before_mac_mutation=before_mac_mutation,
+                               on_mac_durable=on_mac_durable,
                                on_mac_change_confirmed=on_mac_change_confirmed,
                                pending_mutation=pending_mutation)
     except Exception as exc:
@@ -798,7 +800,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                   host: str, port: int, *, cold: bool = False,
                   targets: list[str] | None = None,
                   listener_check: Callable[[], None] | None = None,
-                  before_mac_mutation: Callable[[], None] | None = None,
+                  before_mac_mutation: Callable[[dict[str, str]], None] | None = None,
+                  on_mac_durable: Callable[[dict[str, str]], None] | None = None,
                   on_mac_change_confirmed: Callable[[], None] | None = None,
                   pending_mutation: bool = False
                   ) -> dict[str, Any]:
@@ -880,6 +883,30 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             "rebooted": False,
             "verified": False,
         }
+        tag = ecv_register._normalized_tag(ctx.expected_tags[appliance])
+        intended = ctx.mac_assignment_intended.get(tag) if pending_mutation else None
+        durable = ctx.mac_assignment_durable.get(tag) if pending_mutation else None
+        for label, mapping in (("intended", intended), ("durable", durable)):
+            if mapping is not None and (
+                    set(mapping) != set(targets)
+                    or any(current[t].upper() != mapping[t].upper()
+                           for t in targets if t not in missing)):
+                raise ValueError(
+                    f"mac_assign verify phase failed for {appliance} (port {port}): "
+                    f"pending {label} MAC mapping does not match observed targets")
+        if intended is not None and durable is not None and any(
+                intended[t].upper() != durable[t].upper() for t in targets):
+            raise ValueError(
+                f"mac_assign verify phase failed for {appliance} (port {port}): "
+                "pending intended and durable MAC mappings differ")
+        if not missing and pending_mutation and durable is not None:
+            confirm()
+            detail["macs"] = dict(current)
+            detail["verified"] = True
+            detail["skip_reason"] = (
+                "durable readback verified: zero writes, no write memory, "
+                "no reboot, zero sleeps")
+            return detail
         if not missing and not pending_mutation:
             # Fast path (re-run doctrine): zero writes, no save, no
             # reboot, zero sleeps.
@@ -913,8 +940,15 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
         detail["writes"] = [{"ifname": t, "mac": padded[i]}
                             for i, t in plan]
         written = {w["ifname"]: w["mac"] for w in detail["writes"]}
-        expected = ({**{t: current[t] for t in targets if t not in missing},
-                     **written} if pending_mutation else written)
+        planned = {**{t: current[t] for t in targets if t not in missing}, **written}
+        if pending_mutation and any(
+                mapping is not None and any(
+                    planned[t].upper() != mapping[t].upper() for t in targets)
+                for mapping in (intended, durable)):
+            raise ValueError(
+                f"mac_assign verify phase failed for {appliance} (port {port}): "
+                "pending MAC mapping does not match planned targets")
+        expected = planned
 
         # ---- the writes at (config)# --------------------------------
         if detail["writes"]:
@@ -925,7 +959,7 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
             _pace()
             if index == 0 and before_mac_mutation is not None:
                 try:
-                    before_mac_mutation()
+                    before_mac_mutation(planned)
                 except Exception:
                     callback_failed = True
                     raise
@@ -1007,6 +1041,8 @@ def _console_flow(ctx: BuildContext, appliance: Appliance,
                 "`show interfaces` readback still shows "
                 + "; ".join(problems)
             )
+        if on_mac_durable is not None:
+            on_mac_durable({t: str(after[t]) for t in targets})
         confirm()
         detail.update({
             "assigned": True,
@@ -1203,7 +1239,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
     def tagged_identities(rows: list[dict[str, Any]], appliance: Appliance,
-                          tag: str) -> tuple[list[dict[str, Any]], bool]:
+                          tag: str) -> list[dict[str, Any]]:
         candidates: dict[tuple[str, str, str],
                          list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         saw_tag = False
@@ -1231,18 +1267,20 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             group = next(iter(candidates.values()))
             if all(ecv_register._corroborates_pre_assignment_row(
                     ctx, appliance, row, recovery_boundary) for row, _ in group):
-                return [group[0][1]], False
-        return [], saw_tag
+                return [group[0][1]]
+        if saw_tag:
+            raise ValueError(
+                f"mac_assign ownership refusal for {appliance} tag {tag}: "
+                "same-tag discovered row ownership could not be corroborated; "
+                "row left untouched, refusing console mutation")
+        return []
 
     identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
-    unverified_rows: dict[Appliance, bool] = {}
     for appliance in ctx.appliances:
         if appliance not in cold and appliance not in enrolled:
             continue
         tag = ctx.expected_tags[appliance]
-        identities, unverified = tagged_identities(discovered_rows, appliance, tag)
-        identities_by_appliance[appliance] = identities
-        unverified_rows[appliance] = unverified
+        identities_by_appliance[appliance] = tagged_identities(discovered_rows, appliance, tag)
     host = ""
     port_fallback = ""
     ports: dict[Appliance, int] = {}
@@ -1263,35 +1301,43 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
             continue
         tag = ctx.expected_tags[appliance]
         identities = identities_by_appliance[appliance]
-        mutation_started = False
         pending_mutation = appliance in pending_appliances
 
-        def before_mac_mutation() -> None:
-            nonlocal mutation_started
-            if pending_mutation:
-                mutation_started = True
-                return
-            if identities:
-                refreshed, unverified = tagged_identities(
-                    discovered_rows, appliance, tag)
-                identities[:] = refreshed
-                unverified_rows[appliance] |= unverified
-            if not identities:
+        def before_mac_mutation(intended: dict[str, str]) -> None:
+            if not pending_mutation and identities:
+                identities[:] = tagged_identities(discovered_rows, appliance, tag)
+            if not pending_mutation and not identities:
                 for attempt in range(PRE_WRITE_DISCOVERY_ATTEMPTS):
                     if attempt:
                         time.sleep(PRE_WRITE_DISCOVERY_INTERVAL_S)
                     rows = orch_group._discovered_rows(
                         io.call(STAGE, "orch", "GET", "/appliance/discovered"))
-                    found, unverified = tagged_identities(rows, appliance, tag)
-                    identities.extend(found)
-                    unverified_rows[appliance] |= unverified
+                    identities.extend(tagged_identities(rows, appliance, tag))
                     if identities:
                         break
-            ecv_register.start_mac_assignment(ctx, tag, identities, recovery_boundary)
-            mutation_started = True
+            try:
+                ecv_register.start_mac_assignment(
+                    ctx, tag, identities, recovery_boundary, intended=intended)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"mac_assign set phase failed for {appliance}: "
+                    f"cannot persist pending MAC assignment: {exc}") from exc
+
+        def on_mac_durable(macs: dict[str, str]) -> None:
+            try:
+                ecv_register.mark_mac_assignment_durable(ctx, tag, macs, recovery_boundary)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"mac_assign verify phase failed for {appliance}: "
+                    f"cannot persist durable MAC readback: {exc}") from exc
 
         def on_mac_change_confirmed() -> None:
-            ecv_register.finish_mac_assignment(ctx, tag, recovery_boundary)
+            try:
+                ecv_register.finish_mac_assignment(ctx, tag, recovery_boundary)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"mac_assign verify phase failed for {appliance}: "
+                    f"cannot confirm durable MAC assignment: {exc}") from exc
 
         if appliance in enrolled:
             observed = (_probe_identity(host, ports[appliance], appliance,
@@ -1341,6 +1387,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 detail = _assign_on_console(
                     ctx, appliance, host, ports[appliance], ledger, _adopt,
                     before_mac_mutation=before_mac_mutation,
+                    on_mac_durable=on_mac_durable,
                     on_mac_change_confirmed=on_mac_change_confirmed,
                     pending_mutation=pending_mutation)
             except Exception as exc:
@@ -1367,16 +1414,12 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 targets=cold_targets[appliance],
                 listener_check=listener_check,
                 before_mac_mutation=before_mac_mutation,
+                on_mac_durable=on_mac_durable,
                 on_mac_change_confirmed=on_mac_change_confirmed,
                 pending_mutation=pending_mutation)
         if detail.get("rebooted") and detail.get("verified"):
             detail["pre_assignment_identities"] = \
                 ctx.mac_assigned_identities.get(tag, [])
-        if mutation_started and not identities and unverified_rows[appliance]:
-            detail["ownership_warning"] = (
-                "A pre-assignment row's ownership could not be verified; "
-                "the row was left untouched. Operator recovery is needed: "
-                "verify ownership and resolve the unverified state before rerunning.")
         details.append(detail)
     return {
         "stage": STAGE,
