@@ -1430,6 +1430,125 @@ def test_new_registration_pins_devices_for_zero_console_rerun(
     assert json.loads(path.read_text()) == sidecar
 
 
+def test_first_build_mac_assignment_retires_post_creation_stale_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    ctx.mac_assigned_tags.update({"SPR1-EC01", "SPR1-EC02"})
+    stale_rows = [
+        _owned_row(91, "SPR1-EC01", 1797552663),
+        _owned_row(92, "SPR1-EC02", 1797552663),
+    ]
+    current_rows = [
+        _owned_row(91, "SPR1-EC01", 1797552663),
+        _owned_row(92, "SPR1-EC02", 1797552663),
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok(stale_rows),        # stale-row cleanup read
+        ok(None),              # deny stale ec01 row
+        ok(None),              # deny stale ec02 row
+        ok([]),                # discovery pre-check after cleanup
+        ok([]),                # approved pre-check
+        ok([]),                # appliance tree: cold
+        ok([]),                # denied pre-check
+        ok(current_rows),      # poll: newly registered rows
+        ok([]),                # poll: approved
+    )
+    console = FakeConsole(happy_console_scripts())
+    install_seams(monkeypatch, console=console)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    denies = [call for call in fake.seen
+              if call["method"] == "POST"
+              and "/appliance/discovered/deny" in call["url"]]
+    assert sorted(call["url"].rsplit("id=", 1)[1] for call in denies) \
+        == ["91", "92"]
+    detail = execute_detail(tmp_path)
+    assert sorted(detail["stale_rows_retired"]) == ["SPR1-EC01", "SPR1-EC02"]
+    assert all(not entry["already_registered"]
+               for entry in detail["appliances"])
+
+
+def test_denied_old_row_refuses_before_rediscover_post(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(tmp_path, "2026-12-18T00:00:00Z")
+    denied = _owned_row(41, "SPR1-EC01", 1000)
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),                 # discovery pre-check
+        ok([]),                 # approved pre-check
+        ok([]),                 # appliance tree: cold
+        ok([denied]),           # denied row must be ownership-checked
+    )
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "predates" in result.summary.lower()
+    assert not any(call["method"] == "POST"
+                   and call["url"].endswith("/appliance/rediscoverAppliance")
+                   for call in fake.seen)
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+
+
+def test_pins_persist_before_preconfig_gate_failure_and_enable_zero_console_rerun(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        deployment_lane="preconfig_ztp")
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC02", 1797552663)]
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([]),                 # discovery pre-check
+        ok([]),                 # approved pre-check
+        ok([]),                 # appliance tree: cold
+        ok([]),                 # denied pre-check
+        ok(rows),               # poll: newly registered rows
+        ok([]),                 # poll: approved
+    )
+    console = FakeConsole(happy_console_scripts())
+    ssh, console = install_seams(monkeypatch, console=console)
+
+    def fail_gate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise ValueError("forced convergence-gate failure")
+
+    monkeypatch.setattr(ecv_register, "_preconfig_convergence_gate", fail_gate)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert "forced convergence-gate failure" in result.summary
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    sidecar = json.loads(sidecar_path.read_text())
+    assert sidecar["instance_devices"] == {
+        "ec01": {"serial": "1111222233330091"},
+        "ec02": {"serial": "1111222233330092"},
+    }
+    assert ssh.calls and console.opens and console.sessions
+
+    monkeypatch.setattr(ecv_register, "_preconfig_convergence_gate",
+                        lambda *_args, **_kwargs: {})
+    rerun_fake = FakeTransport().add(
+        ok(portal_config()), ok(rows), ok([]))
+    rerun_ssh, rerun_console = install_seams(monkeypatch)
+    rerun = ecv_register.run(ctx, make_io(tmp_path, rerun_fake))
+
+    assert rerun.ok, rerun.summary
+    assert rerun_ssh.calls == []
+    assert rerun_console.opens == [] and rerun_console.sessions == []
+    assert all(entry["already_registered"]
+               for entry in execute_detail(tmp_path)["appliances"])
+
+
 @pytest.mark.parametrize("old_first", [True, False])
 def test_stale_rows_all_checked_before_any_deny(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_first: bool) -> None:
