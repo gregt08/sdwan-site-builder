@@ -567,19 +567,19 @@ def test_traditional_profile_mapping_puts_and_confirms_readback(
         ("PUT", ORCH_BASE + "/cluster/profileMapping"),
         ("GET", ORCH_BASE + "/cluster/profileMapping"),
     ]
-    assert json.loads(fake.seen[3]["body"]) == {
-        profile_id: ["SITE-A", "SPR1"],
-        "other-profile-id": ["SITE-B"],
-        "concurrent-profile-id": ["SITE-C"],
-    }
+    assert json.loads(fake.seen[3]["body"]) == {profile_id: ["SPR1"]}
 
 
 @pytest.mark.parametrize(
-    ("unreadable", "observed_type"),
-    [(None, "NoneType"), ([], "list"), ("not-a-mapping", "str")],
+    ("unreadable", "observed_type", "error"),
+    [(None, "NoneType", "unreadable GET"),
+     ([], "list", "unreadable GET"),
+     ("not-a-mapping", "str", "unreadable GET"),
+     ({"bad-profile": None}, "NoneType", "unreadable site list.*bad-profile")],
 )
 def test_traditional_profile_mapping_unreadable_initial_read_fails_closed(
-        tmp_path: Path, unreadable: Any, observed_type: str) -> None:
+        tmp_path: Path, unreadable: Any, observed_type: str,
+        error: str) -> None:
     profile_id = "traditional-profile-id"
     fake = FakeTransport().add(
         ok([{"id": profile_id, "name": "Traditional-HA"}]),
@@ -587,7 +587,7 @@ def test_traditional_profile_mapping_unreadable_initial_read_fails_closed(
     )
     ctx = make_ctx(deployment_type="traditional_ha", edge_ha=False)
 
-    with pytest.raises(ValueError, match="unreadable GET") as exc:
+    with pytest.raises(ValueError, match=error) as exc:
         ecv_register._ensure_traditional_ha_cluster_profile(
             ctx, make_io(tmp_path, fake))
 
@@ -644,10 +644,41 @@ def test_traditional_profile_mapping_merges_concurrent_update(
 
     assert detail == {"name": "Traditional-HA", "profile_id": profile_id,
                       "mapped": True, "site": "SPR1"}
-    assert json.loads(fake.seen[3]["body"]) == {
-        "profile-a": ["SITE-A", "SPR1"],
-        "profile-b": ["SITE-B"],
-    }
+    assert json.loads(fake.seen[3]["body"]) == {profile_id: ["SPR1"]}
+
+
+def test_traditional_profile_mapping_readback_rejects_dropped_initial_entry(
+        tmp_path: Path) -> None:
+    profile_id = "profile-a"
+    fake = FakeTransport().add(
+        ok([{"id": profile_id, "name": "Traditional-HA"}]),
+        ok({"profile-a": ["SITE-A"], "profile-b": ["SITE-B"]}),
+        ok({"profile-a": ["SITE-A"]}),
+        ok({}),
+        ok({"profile-a": ["SITE-A", "SPR1"]}),
+    )
+    ctx = make_ctx(deployment_type="traditional_ha", edge_ha=False)
+
+    with pytest.raises(ValueError, match="profile-b"):
+        ecv_register._ensure_traditional_ha_cluster_profile(
+            ctx, make_io(tmp_path, fake))
+
+
+def test_traditional_profile_mapping_rejects_unreadable_extra_readback(
+        tmp_path: Path) -> None:
+    profile_id = "profile-a"
+    fake = FakeTransport().add(
+        ok([{"id": profile_id, "name": "Traditional-HA"}]),
+        ok({"profile-a": ["SITE-A"]}),
+        ok({"profile-a": ["SITE-A"]}),
+        ok({}),
+        ok({"profile-a": ["SITE-A", "SPR1"], "profile-b": None}),
+    )
+    ctx = make_ctx(deployment_type="traditional_ha", edge_ha=False)
+
+    with pytest.raises(ValueError, match="profile-b"):
+        ecv_register._ensure_traditional_ha_cluster_profile(
+            ctx, make_io(tmp_path, fake))
 
 
 def test_traditional_profile_mapping_readback_rejects_dropped_concurrent_entry(

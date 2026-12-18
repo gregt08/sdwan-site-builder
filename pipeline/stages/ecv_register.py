@@ -951,39 +951,28 @@ def _ensure_traditional_ha_cluster_profile(
         return {"name": expected, "profile_id": profile_id,
                 "mapped": False, "site": ctx.code}
 
-    merged = {key: list(existing_sites)
-              for key, existing_sites in before_put_mapping.items()}
-    merged.setdefault(profile_id, []).append(ctx.code)
+    # This endpoint merges mappings and moves only the sites in the request.
     io.call(STAGE, "orch", "PUT", "/cluster/profileMapping",
-            json=merged)
+            json={profile_id: [ctx.code]})
     readback = io.call(STAGE, "orch", "GET", "/cluster/profileMapping")
-    if not isinstance(readback, dict):
-        raise ValueError(
-            "unreadable GET /cluster/profileMapping readback; observed "
-            f"type {type(readback).__name__}")
-    observed_mapping = {str(key): value for key, value in readback.items()}
-    for existing_profile_id, existing_sites in before_put_mapping.items():
-        if existing_profile_id not in observed_mapping:
-            raise ValueError(
-                f"Traditional-HA profile mapping readback dropped profile "
-                f"{existing_profile_id!r}")
-        observed_sites = observed_mapping[existing_profile_id]
-        if not isinstance(observed_sites, list):
-            raise ValueError(
-                f"Traditional-HA profile mapping readback for profile "
-                f"{existing_profile_id!r} has unreadable site list "
-                f"{type(observed_sites).__name__}")
-        remaining = list(observed_sites)
-        for existing_site in existing_sites:
-            for index, observed_site in enumerate(remaining):
-                if observed_site == existing_site:
-                    del remaining[index]
-                    break
-            else:
+    observed_mapping = snapshot_mapping(readback)
+    for previous_mapping in (initial_mapping, before_put_mapping):
+        for existing_profile_id, existing_sites in previous_mapping.items():
+            if existing_profile_id not in observed_mapping:
                 raise ValueError(
-                    f"Traditional-HA profile mapping readback dropped site "
-                    f"{existing_site!r} from profile "
+                    f"Traditional-HA profile mapping readback dropped profile "
                     f"{existing_profile_id!r}")
+            remaining = list(observed_mapping[existing_profile_id])
+            for existing_site in existing_sites:
+                for index, observed_site in enumerate(remaining):
+                    if observed_site == existing_site:
+                        del remaining[index]
+                        break
+                else:
+                    raise ValueError(
+                        f"Traditional-HA profile mapping readback dropped site "
+                        f"{existing_site!r} from profile "
+                        f"{existing_profile_id!r}")
     observed_sites = observed_mapping.get(profile_id)
     if not isinstance(observed_sites, list) or ctx.code not in [
             str(site) for site in observed_sites]:
