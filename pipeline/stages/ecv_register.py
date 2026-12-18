@@ -99,9 +99,13 @@ caveat).  Execute writes the same plan plus
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..ctx import (
@@ -376,6 +380,107 @@ def _row_serial(row: dict[str, Any]) -> str:
     return str((info or {}).get("serial") or "").strip() if isinstance(info, dict) else ""
 
 
+def _read_instance_boundary(
+        ctx: BuildContext) -> tuple[Path, str, float] | None:
+    """Read the immutable saved-site creation boundary, if one exists."""
+    manifest_path = getattr(ctx, "manifest_path", None)
+    if manifest_path is None:
+        return None
+    sidecar = Path(manifest_path).parent / ".instances" / f"{ctx.code}.json"
+    try:
+        with sidecar.open(encoding="utf-8") as handle:
+            record = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(
+            f"site instance sidecar {sidecar} is unreadable: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ValueError(
+            f"site instance sidecar {sidecar} has invalid JSON or encoding: "
+            f"{exc}") from exc
+
+    if not isinstance(record, dict):
+        raise ValueError(
+            f"site instance sidecar {sidecar} must contain a JSON object")
+    if not isinstance(record.get("instance_id"), str):
+        raise ValueError(
+            f"site instance sidecar {sidecar} is missing a string instance_id")
+    created_utc = record.get("created_utc")
+    if not isinstance(created_utc, str):
+        raise ValueError(
+            f"site instance sidecar {sidecar} is missing string created_utc")
+    try:
+        created = datetime.fromisoformat(
+            created_utc.replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created_epoch = created.timestamp()
+        if not math.isfinite(created_epoch):
+            raise ValueError("created_utc does not resolve to a finite timestamp")
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError(
+            f"site instance sidecar {sidecar} has unparseable "
+            f"created_utc {created_utc!r}: {exc}") from exc
+    return sidecar, created_utc, created_epoch
+
+
+def _check_row_instance_ownership(
+        ctx: BuildContext, appliance: Appliance, tag: str,
+        row: dict[str, Any],
+        boundary: tuple[Path, str, float] | None) -> None:
+    """Refuse adopting a tag-matched row not proven to belong to this site."""
+    if boundary is None:
+        return
+    _sidecar, created_utc, created_epoch = boundary
+    row_epoch: float | None = None
+    raw_timestamp: Any = None
+    for candidate in (row.get("discoveredTime"), row.get("approvedTime")):
+        if candidate is None:
+            continue
+        if raw_timestamp is None:
+            raw_timestamp = candidate
+        if not isinstance(candidate, (int, float, str)) or \
+                isinstance(candidate, bool):
+            continue
+        try:
+            parsed = float(candidate)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(parsed) and parsed > 0:
+            row_epoch = parsed
+            raw_timestamp = candidate
+            break
+    row_timestamp = "missing"
+    if row_epoch is not None:
+        try:
+            row_timestamp = datetime.fromtimestamp(
+                row_epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OverflowError, OSError, ValueError):
+            row_epoch = None
+            row_timestamp = f"unparseable ({raw_timestamp!r})"
+    elif raw_timestamp is not None:
+        row_timestamp = f"unparseable ({raw_timestamp!r})"
+
+    if row_epoch is not None and row_epoch >= int(created_epoch):
+        return
+
+    identifiers = []
+    if row.get("id") is not None:
+        identifiers.append(f"id {row['id']}")
+    serial = _row_serial(row)
+    if serial:
+        identifiers.append(f"serial {serial}")
+    identity = f" ({', '.join(identifiers)})" if identifiers else ""
+    appliance_name = ctx.hostnames.get(appliance, appliance)
+    raise ValueError(
+        f"Ownership refusal for appliance {appliance_name} expected tag "
+        f"{tag}{identity}: row timestamp {row_timestamp}; site instance "
+        f"created_utc {created_utc}. This pre-existing appliance row "
+        f"predates or lacks ownership for the current site instance; "
+        f"refusing adoption.")
+
+
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
     """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
 
@@ -442,7 +547,8 @@ def _tree_row_proves_identity(ctx: BuildContext,
 def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
                              ctx: BuildContext, appliance: Appliance,
                              tag: str, rows: list[dict[str, Any]],
-                             cache: dict[str, Any]
+                             cache: dict[str, Any],
+                             boundary: tuple[Path, str, float] | None
                              ) -> tuple[dict[str, Any] | None, str]:
     """Accept a zero-serial row carrying OUR tag ONLY on tree corroboration.
 
@@ -462,6 +568,7 @@ def _corroborate_zero_serial(io: "StageIO",  # noqa: F821
     row = _zero_serial_row(rows, tag)
     if row is None:
         return None, ""
+    _check_row_instance_ownership(ctx, appliance, tag, row, boundary)
     if "tree" not in cache:
         cache["tree"] = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
@@ -1434,6 +1541,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     refusal / loud failure diagnostics).  The account key and name
     live in locals only — never a record, artifact, or summary.
     """
+    boundary = _read_instance_boundary(ctx)
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
@@ -1524,6 +1632,8 @@ def _execute(ctx: BuildContext, io: StageIO,
         tag = tags[appliance]
         row = match_discovered_row(rows, tag)
         if row is not None:
+            _check_row_instance_ownership(
+                ctx, appliance, tag, row, boundary)
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1542,6 +1652,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             continue
         row = match_discovered_row(approved_rows, tag)
         if row is not None:
+            _check_row_instance_ownership(
+                ctx, appliance, tag, row, boundary)
             entries[appliance] = {
                 "appliance": appliance,
                 "hostname": ctx.hostnames[appliance],
@@ -1560,7 +1672,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             }
             continue
         row, provenance = _corroborate_zero_serial(
-            io, ctx, appliance, tag, rows + approved_rows, tree_cache)
+            io, ctx, appliance, tag, rows + approved_rows, tree_cache,
+            boundary)
         if row is not None:
             entries[appliance] = {
                 "appliance": appliance,
@@ -1702,6 +1815,9 @@ def _execute(ctx: BuildContext, io: StageIO,
             if row is None:
                 row = match_discovered_row(last_approved, tag)
                 source = "approved"
+            if row is not None:
+                _check_row_instance_ownership(
+                    ctx, appliance, tag, row, boundary)
             if row is None:
                 # a tag-carrying row whose portal serial never populated:
                 # accept ONLY when the appliance tree independently proves
@@ -1709,7 +1825,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                 # fresh EVERY iteration — never a stale tree read.
                 row, source = _corroborate_zero_serial(
                     io, ctx, appliance, tag, last_rows + last_approved,
-                    tree_probe)
+                    tree_probe, boundary)
             if row is None:
                 continue
             matched_on[appliance] = attempts

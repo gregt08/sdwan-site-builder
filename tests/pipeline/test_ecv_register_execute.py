@@ -210,6 +210,26 @@ def make_ctx(**manifest_overrides: Any) -> BuildContext:
         spring_manifest(**manifest_overrides), source_lab=SOURCE_LAB)
 
 
+def make_saved_instance_ctx(
+        tmp_path: Path, created_utc: str,
+        **manifest_overrides: Any) -> BuildContext:
+    sites_dir = tmp_path / "sites"
+    manifest_path = sites_dir / "SPR1.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = spring_manifest(**manifest_overrides)
+    manifest_path.write_text(
+        json.dumps(manifest), encoding="utf-8")
+    sidecar_path = sites_dir / ".instances" / "SPR1.json"
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_path.write_text(json.dumps({
+        "instance_id": "instance-uuid-for-test",
+        "created_utc": created_utc,
+    }), encoding="utf-8")
+    return BuildContext.from_manifest(
+        manifest, source_lab=SOURCE_LAB,
+        manifest_path=manifest_path)
+
+
 def set_eve_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in EVE_ENV.items():
         monkeypatch.setenv(name, value)
@@ -1107,6 +1127,148 @@ def test_idempotent_discovery_precheck_zero_console_writes(
     assert "every tag already in discovery (zero polls)" in result.summary
     no_secrets_anywhere(result.summary, json.dumps(io.calls),
                         json.dumps(detail))
+
+
+def _owned_row(row_id: int, tag: str, timestamp: int | None) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": row_id,
+        "applianceInfo": {
+            "site": tag,
+            "serial": f"111122223333{row_id:04d}",
+        },
+    }
+    if timestamp is not None:
+        row["discoveredTime"] = timestamp
+    return row
+
+
+def _assert_ownership_refusal(result: Any, tag: str) -> None:
+    assert result.ok is False
+    message = result.summary.lower()
+    assert "ownership" in message
+    assert "pre-existing appliance row" in message
+    assert tag.lower() in message
+    assert "created_utc" in message
+
+
+def test_reused_site_code_rejects_old_discovery_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00+00:00")
+    rows = [
+        _owned_row(91, "SPR1-EC01", 1000),
+        _owned_row(92, "SPR1-EC02", 1000),
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()), ok(rows), ok([]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "predates" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert len(fake.seen) == 3
+    assert not any("/appliance/denied" in call["url"]
+                   for call in fake.seen)
+
+
+def test_reused_site_code_rejects_old_approved_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00+00:00")
+    rows = [
+        _owned_row(91, "SPR1-EC01", 1000),
+        _owned_row(92, "SPR1-EC02", 1000),
+    ]
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([]), ok(rows))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "predates" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert len(fake.seen) == 3
+    assert not any("/appliance/denied" in call["url"]
+                   for call in fake.seen)
+
+
+def test_reused_site_code_rejects_matching_row_without_timestamp(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00+00:00")
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([_owned_row(91, "SPR1-EC01", None)]),
+        ok([]))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    _assert_ownership_refusal(result, "SPR1-EC01")
+    assert "timestamp missing" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert len(fake.seen) == 3
+
+
+def test_same_site_instance_rows_keep_zero_console_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    # The first row is exactly the integer second of the fractional site
+    # creation time; integer Orchestrator timestamps are intentionally valid.
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00.500000+00:00",
+        deployment_lane="wizard")
+    discovered = [_owned_row(91, "SPR1-EC01", 1797552000)]
+    approved = [_owned_row(92, "SPR1-EC02", 1797552663)]
+    approved[0]["approvedTime"] = approved[0].pop("discoveredTime")
+    fake = FakeTransport().add(
+        ok(portal_config()), ok(discovered), ok(approved))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    detail = execute_detail(tmp_path)
+    assert all(entry["already_registered"]
+               for entry in detail["appliances"])
+    assert detail["discovery"]["polls"] == 0
+    assert len(fake.seen) == 3
+
+
+@pytest.mark.parametrize(
+    ("sidecar_contents", "expected_reason"),
+    [
+        ("{not-json", "invalid json"),
+        ('{"instance_id": "test", "created_utc": "not-a-time"}',
+         "created_utc"),
+    ],
+)
+def test_malformed_site_instance_sidecar_fails_before_orchestrator_calls(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sidecar_contents: str, expected_reason: str) -> None:
+    set_eve_env(monkeypatch)
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00+00:00")
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    sidecar_path.write_text(sidecar_contents, encoding="utf-8")
+    fake = FakeTransport()
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert str(sidecar_path) in result.summary
+    assert expected_reason in result.summary.lower()
+    assert fake.seen == []
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
 
 
 def test_enrolled_combined_mac_assign_verifies_identity_then_register_skips_console(
