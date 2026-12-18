@@ -489,7 +489,8 @@ LATEST_KEYS = {"build_id", "status", "execute", "dry_run", "started"}
 
 
 def test_latest_build_running_in_memory(client: TestClient,
-                                        monkeypatch: pytest.MonkeyPatch) -> None:
+                                        monkeypatch: pytest.MonkeyPatch,
+                                        collision_free_inventory) -> None:
     """A live run answers from the in-memory registry, in both modes."""
     save(client, site())
     release = threading.Event()
@@ -649,7 +650,48 @@ def _clear_execute_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.fixture
+def collision_free_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main
+
+    snapshot = main.OPTIONS.snapshot
+
+    def fake_snapshot(*args, **kwargs):
+        if not kwargs.get("refresh_code_inventory"):
+            return snapshot(*args, **kwargs)
+        return {
+            "identity_complete": True, "code_inventory_complete": True,
+            "code_claims": [],
+            "options": {"mist_codes": [], "orchestrator_codes": []},
+        }
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", fake_snapshot)
+
+
+def test_execute_rejects_manifest_filename_mismatch_before_admission(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main
+
+    save(client, site())
+    path = tmp_path / "sites" / "RVB1.json"
+    manifest = json.loads(path.read_text())
+    manifest["site"]["code"] = "OTH1"
+    path.write_text(json.dumps(manifest))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("mismatched identity reached admission or build")
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", unexpected)
+    monkeypatch.setattr(builds, "start_build", unexpected)
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert response.status_code == 409
+    assert "filename" in response.json()["detail"].lower()
+    assert not loaded and not builds._BUILDS
+
+
+@pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
 @pytest.mark.parametrize("by_index", [False, True])
 def test_stale_code_live_launch_requires_complete_collision_free_inventory(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -687,7 +729,7 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
     assert "admitted_mist_site_id" not in builds._BUILDS[response.json()["build_id"]]
 
 
-@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
 def test_owned_mist_admission_reaches_build_context(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         code: str) -> None:
@@ -818,7 +860,7 @@ def test_stale_code_live_launch_with_incomplete_lan_inventory(
     assert loaded == ZTP_STAGES
 
 
-@pytest.mark.parametrize("code", ["SPR1", "SUN1"])
+@pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
 @pytest.mark.parametrize("failure", ["mist", "orchestrator", "identity",
                                      "incomplete", "missing", "unreadable",
                                      "unavailable", "empty"])
@@ -836,8 +878,12 @@ def test_stale_code_live_launch_refuses_before_start(
                 "occupied": []}
     if failure == "mist":
         evidence["options"]["mist_codes"] = [code.lower()]
+        evidence["options"]["mist_sites"] = [{"id": "foreign", "code": code}]
+        monkeypatch.setattr(builds, "instance_mist_site_ids", lambda value: set())
     elif failure == "orchestrator":
         evidence["options"]["orchestrator_codes"] = [code.lower()]
+        evidence["code_claims"] = [{"source": "orchestrator", "site_code": code,
+                                    "owner_code": "OTHER"}]
     elif failure == "identity":
         evidence["identity_complete"] = False
     elif failure == "incomplete":
@@ -1020,9 +1066,9 @@ def test_stale_code_execute_refreshes_cached_inventory_before_start(
 
 
 @pytest.mark.parametrize(("code", "execute"), [
-    ("SPR1", False), ("SUN1", False), ("RVB1", True),
+    ("SPR1", False), ("SUN1", False), ("RVB1", False),
 ])
-def test_other_launches_do_not_check_stale_code_inventory(
+def test_dry_runs_do_not_check_code_inventory(
         client: TestClient, monkeypatch: pytest.MonkeyPatch, code: str,
         execute: bool) -> None:
     from app import main
@@ -1237,7 +1283,8 @@ def test_malformed_or_unrelated_mist_identity_is_not_owned(
 
 
 def test_execute_build_runs_pipeline_with_mocked_stages(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: TestClient, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory) -> None:
     """{execute:true} + faked env + mocked stages -> dry_run False end to end.
 
     The report gains the execute-only ledger keys (chunk 2); the response
@@ -1276,7 +1323,8 @@ def test_execute_build_runs_pipeline_with_mocked_stages(
 
 
 def test_execute_stop_on_failure_skips_later_stages(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: TestClient, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory) -> None:
     """Execute stops at the first failed stage; later stages never load."""
     _fake_execute_env(monkeypatch)
     save(client, site(appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
@@ -1389,7 +1437,8 @@ def test_execute_env_values_never_reach_the_422_detail(
 
 # --------------------------------------- tag pre-flight (chunk-3 contract)
 def test_execute_tagless_site_derives_default_tags_and_builds(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: TestClient, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory) -> None:
     """[Amended 2026-12-07 per Greg: no manual tag entry] {execute:true}
     with a tagless saved site DERIVES the CODE-ECn tags from the site
     code and builds — no 422, no manual entry. The dry run is untouched:
@@ -1410,7 +1459,8 @@ def test_execute_tagless_site_derives_default_tags_and_builds(
 
 
 def test_execute_partial_tags_derive_the_missing_one(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: TestClient, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory) -> None:
     """One explicit tag, one missing: the missing appliance DERIVES its
     CODE-ECn default and the build proceeds. A blank-but-present value
     is treated as missing (stringly empty tags never pass as-is) and
@@ -1437,7 +1487,8 @@ def test_execute_partial_tags_derive_the_missing_one(
 
 
 def test_execute_standalone_needs_only_ec01_tag(
-        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: TestClient, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory) -> None:
     """Standalone drops EC02: a saved ec02 tag is ignored (never
     emitted, never demanded), and a tagless standalone site DERIVES its
     ec01 default and builds."""

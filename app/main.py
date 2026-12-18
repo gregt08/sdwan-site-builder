@@ -827,10 +827,9 @@ def api_start_build(payload: BuildRequest) -> Any:
         _execute_env_check()
         _execute_tags_check(manifest)
         manifest_code = str((manifest.get("site") or {}).get("code") or "").strip().upper()
-        if manifest_code in {"SPR1", "SUN1"}:
-            if manifest_code != code:
-                raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
-            admitted_mist_site_id = _execute_code_inventory_check(manifest_code)
+        if manifest_code != code:
+            raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
+        admitted_mist_site_id = _execute_code_inventory_check(manifest_code)
     try:
         return builds.start_build(code=code, lane=lane,
                                   execute=payload.execute, expected=expected,

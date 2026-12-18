@@ -891,21 +891,37 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     existing = None
     if ctx.admitted_mist_site_id:
         existing = _find_site_by_id(rows, ctx.admitted_mist_site_id)
-        if existing is not None:
-            try:
-                observed_code = _site_code(existing)
-            except ValueError:
-                raise ValueError(
-                    f"admitted Mist site {ctx.admitted_mist_site_id!r} has "
-                    "an invalid or conflicting site code — refusing to write"
-                ) from None
-            if observed_code != ctx.code.upper():
-                raise ValueError(
-                    f"admitted Mist site {ctx.admitted_mist_site_id!r} "
-                    f"has missing or mismatched site code: expected "
-                    f"{ctx.code.upper()!r}, observed {observed_code!r} "
-                    "— refusing to write"
-                )
+        if existing is None:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} is missing "
+                "or ownership changed — rerun admission before writing"
+            )
+        try:
+            observed_code = _site_code(existing)
+        except ValueError:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} has "
+                "an invalid or conflicting site code — refusing to write"
+            ) from None
+        if observed_code != ctx.code.upper():
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} "
+                f"has missing or mismatched site code: expected "
+                f"{ctx.code.upper()!r}, observed {observed_code!r} "
+                "— refusing to write"
+            )
+        try:
+            matching = [row for row in rows if _site_code(row) == ctx.code.upper()]
+        except ValueError:
+            raise ValueError(
+                "Mist site listing has an invalid or conflicting site code "
+                "— rerun admission before writing"
+            ) from None
+        if len(matching) != 1 or matching[0].get("id") != ctx.admitted_mist_site_id:
+            raise ValueError(
+                f"admitted Mist site {ctx.admitted_mist_site_id!r} is not "
+                "the unique site claiming this code — rerun admission before writing"
+            )
     matched_by_id = existing is not None
     if existing is None:
         existing = _find_site(rows, ctx.name)

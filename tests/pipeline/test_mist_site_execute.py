@@ -405,7 +405,7 @@ def test_admitted_site_id_converges_name_drift(
     else:
         stale["notes"] = "sItE cOdE: spr1\nLab LAN: 192.168.248.0/24"
     fresh = site_row(ctx, id="site-1")
-    decoy = site_row(ctx, id="different-site")
+    decoy = site_row(ctx, id="different-site", notes="")
     outcomes = list(rerun_outcomes(ctx))
     approved = approved_rows()
     for row, appliance in zip(approved, ctx.appliances):
@@ -480,24 +480,46 @@ def test_admitted_site_id_matching_body_is_zero_write(tmp_path: Path) -> None:
     assert identity["site_id"] == SITE_ID
 
 
-@pytest.mark.parametrize("exists_by_name", [False, True])
-def test_absent_admitted_site_id_falls_back_to_name_or_create(
-        tmp_path: Path, exists_by_name: bool) -> None:
+@pytest.mark.parametrize("replacement", ["none", "same_name", "same_code"])
+def test_absent_admitted_site_id_fails_closed(
+        tmp_path: Path, replacement: str) -> None:
     ctx = make_ctx()
     ctx.admitted_mist_site_id = "missing-site"
-    outcomes = rerun_outcomes(ctx) if exists_by_name else happy_outcomes(ctx)
-    fake = FakeTransport().add(*outcomes)
+    rows = [YODER_ROW]
+    if replacement == "same_name":
+        rows.append(site_row(ctx, notes="Site code: SUN1"))
+    elif replacement == "same_code":
+        rows.append(site_row(ctx, name="New site"))
+    fake = FakeTransport().add(*rerun_outcomes(ctx)[:4], ok(rows))
 
     result = mist_site.run(ctx, make_io(tmp_path, fake))
 
-    assert result.ok, result.summary
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "missing" in result.summary and "rerun admission" in result.summary
     assert not fake.outcomes
-    detail = mist_detail(tmp_path)["site"]
-    assert detail["site_id"] == SITE_ID
-    assert detail["created"] is not exists_by_name
-    creates = [call for call in fake.seen
-               if call["method"] == "POST" and call["url"] == SITES_URL]
-    assert len(creates) == (0 if exists_by_name else 1)
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
+
+
+@pytest.mark.parametrize("code_source", ["code", "notes"])
+def test_admitted_site_id_with_duplicate_code_fails_closed(
+        tmp_path: Path, code_source: str) -> None:
+    ctx = make_ctx()
+    ctx.admitted_mist_site_id = SITE_ID
+    duplicate = {"id": "foreign", "name": "Other"}
+    duplicate[code_source] = "spr1" if code_source == "code" else "Site code: spr1"
+    fake = FakeTransport().add(*rerun_outcomes(ctx)[:4],
+                               ok([site_row(ctx), duplicate]))
+
+    result = mist_site.run(ctx, make_io(tmp_path, fake))
+
+    assert result.ok is False
+    assert result.summary.startswith("ValueError:")
+    assert "unique" in result.summary and "rerun admission" in result.summary
+    assert not fake.outcomes
+    assert all(call["method"] == "GET" for call in fake.seen)
+    assert not (tmp_path / "out" / "mist-site-identity.json").exists()
 
 
 def test_verified_site_identity_survives_later_failure_and_rerun(
