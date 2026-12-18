@@ -1191,6 +1191,31 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
     if enrolled:
         approved_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    identities_by_appliance: dict[Appliance, list[dict[str, Any]]] = {}
+    for appliance in ctx.appliances:
+        if appliance not in cold and appliance not in enrolled:
+            continue
+        tag = ctx.expected_tags[appliance]
+        identities: list[dict[str, Any]] = []
+        for row in discovered_rows:
+            if (orch_group._tag_of(row) != ecv_register._normalized_tag(tag)
+                    or row.get("id") is None or not str(row["id"]).strip()
+                    or not ecv_register._row_serial(row)):
+                continue
+            identity = {
+                "id": str(row["id"]).strip(),
+                "serial": ecv_register._row_serial(row),
+                **({"portalObjectId": str(row["portalObjectId"]).strip()}
+                   if row.get("portalObjectId") is not None else {}),
+            }
+            if identity not in identities:
+                identities.append(identity)
+        if len(identities) > 1:
+            raise ValueError(
+                f"mac_assign ownership refusal for {appliance} tag {tag}: "
+                f"ambiguous same-tag discovered rows ({len(identities)} distinct "
+                "identities; IDs and serials redacted); refusing console mutation")
+        identities_by_appliance[appliance] = identities
     host = ""
     port_fallback = ""
     ports: dict[Appliance, int] = {}
@@ -1210,17 +1235,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
         if appliance not in cold and appliance not in enrolled:
             continue
         tag = ctx.expected_tags[appliance]
-        # Recovery may retire only these exact pre-assignment identities.
-        identities = [
-            {"id": str(row["id"]).strip(),
-             "serial": ecv_register._row_serial(row),
-             **({"portalObjectId": str(row["portalObjectId"]).strip()}
-                if row.get("portalObjectId") is not None else {})}
-            for row in discovered_rows
-            if orch_group._tag_of(row) == tag.upper()
-            and row.get("id") is not None
-            and ecv_register._row_serial(row)
-        ]
+        identities = identities_by_appliance[appliance]
         mutation_started = False
 
         def before_mac_mutation() -> None:
@@ -1231,7 +1246,7 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
 
         def on_mac_change_confirmed() -> None:
             ecv_register.confirm_mac_assignment_evidence(
-                ctx, tag, recovery_boundary)
+                ctx, tag, recovery_boundary, identities=identities)
             if mutation_started and (recovery_boundary is None or not identities):
                 ctx.mac_assigned_tags.add(tag)
                 existing = ctx.mac_assigned_identities.setdefault(tag, [])

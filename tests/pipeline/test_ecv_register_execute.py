@@ -1733,21 +1733,111 @@ def test_recovery_journal_merges_and_preserves_nonempty_entries(tmp_path: Path) 
     second = {"id": "2", "serial": "old-2", "portalObjectId": "p"}
     ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC01", [first])
     ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC01", [])
-    ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC01", [first, second])
+    ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC01", [first])
+    ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC02", [second])
     assert json.loads(path.read_text())["mac_assignment_recovery"] == {
-        "SPR1-EC01": [first, second]}
+        "SPR1-EC01": [first], "SPR1-EC02": [second]}
     fresh = BuildContext.from_manifest(
         ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
     assert ecv_register.load_mac_assignment_evidence(fresh) == set()
     assert not fresh.mac_assigned_tags and not fresh.mac_assigned_identities
     ecv_register.confirm_mac_assignment_evidence(ctx, "spr1-ec01")
+    ecv_register.confirm_mac_assignment_evidence(ctx, "SPR1-EC02")
     ecv_register.persist_mac_assignment_evidence(ctx, "SPR1-EC01", [first])
     assert json.loads(path.read_text())["mac_assignment_recovery"] == {
-        "SPR1-EC01": [{**first, "mac_change_confirmed": True},
-                       {**second, "mac_change_confirmed": True}]}
-    assert ecv_register.load_mac_assignment_evidence(fresh) == {"SPR1-EC01"}
-    assert fresh.mac_assigned_tags == {"SPR1-EC01"}
-    assert fresh.mac_assigned_identities["SPR1-EC01"] == [first, second]
+        "SPR1-EC01": [{**first, "mac_change_confirmed": True}],
+        "SPR1-EC02": [{**second, "mac_change_confirmed": True}]}
+    assert ecv_register.load_mac_assignment_evidence(fresh) == {
+        "SPR1-EC01", "SPR1-EC02"}
+    assert fresh.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert fresh.mac_assigned_identities == {
+        "SPR1-EC01": [first], "SPR1-EC02": [second]}
+
+
+def test_ambiguous_confirmed_recovery_refuses_all_denies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    rows = [_owned_row(91, "SPR1-EC01", 1797552663),
+            _owned_row(92, "SPR1-EC01", 1797552663)]
+    evidence = [{"id": str(row["id"]), "serial": row["applianceInfo"]["serial"],
+                 "mac_change_confirmed": True} for row in rows]
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_recovery": {"SPR1-EC01": evidence}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    original_rows = json.loads(json.dumps(rows))
+    fake = FakeTransport().add(ok(portal_config()), ok(rows))
+    ssh, console = install_seams(monkeypatch)
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok and "ownership refusal" in result.summary.lower()
+    assert "SPR1-EC01" in result.summary
+    assert "ambiguous same-tag confirmed" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert rows == original_rows and path.read_text() == original
+    assert not ssh.calls and not console.opens
+
+
+@pytest.mark.parametrize("pending_visible", [False, True])
+def test_pending_recovery_never_authorizes_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        pending_visible: bool) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    old = _owned_row(91, "SPR1-EC01", 1797552663)
+    pending_row = _owned_row(92, "SPR1-EC01", 1797552663)
+    confirmed = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                 "mac_change_confirmed": True}
+    pending = {"id": "92", "serial": pending_row["applianceInfo"]["serial"],
+               "mac_change_confirmed": False}
+    other = {"id": "93", "serial": "other", "mac_change_confirmed": False}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_recovery": {
+            "SPR1-EC01": [confirmed, pending], "OTHER-TAG": [other]}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    replacements = [_owned_row(101, "SPR1-EC01", 1797552664),
+                    _owned_row(102, "SPR1-EC02", 1797552664)]
+    fake = FakeTransport().add(
+        ok(portal_config()), ok([old, pending_row] if pending_visible else [old]),
+        *([] if pending_visible else [
+            ok(None), ok([]), ok([]), ok([]), ok([]),
+            ok(replacements), ok([])]))
+    install_seams(monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    posts = [call for call in fake.seen if call["method"] == "POST"]
+    assert "ambiguous" not in result.summary.lower()
+    if pending_visible:
+        _assert_ownership_refusal(result, "SPR1-EC01")
+        assert not posts
+        assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+            "SPR1-EC01": [confirmed, pending], "OTHER-TAG": [other]}
+    else:
+        assert result.ok, result.summary
+        assert [call["url"].rsplit("id=", 1)[1] for call in posts
+                if "/appliance/discovered/deny" in call["url"]] == ["91"]
+        assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+            "SPR1-EC01": [pending], "OTHER-TAG": [other]}
+
+
+def test_confirmation_only_confirms_observed_identity(tmp_path: Path) -> None:
+    first = {"id": "91", "serial": "old-91"}
+    pending = {"id": "92", "serial": "old-92"}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"mac_assignment_recovery": {"SPR1-EC01": [first, pending]}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+
+    ecv_register.confirm_mac_assignment_evidence(ctx, "SPR1-EC01", identities=[first])
+
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        "SPR1-EC01": [{**first, "mac_change_confirmed": True}, pending]}
+    assert ecv_register._captured_identities(ctx, "SPR1-EC01") == [first]
 
 
 def test_recovery_journal_tag_keys_match_case_insensitively(tmp_path: Path) -> None:

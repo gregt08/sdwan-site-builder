@@ -384,7 +384,8 @@ def _captured_identities(ctx: BuildContext, tag: str) -> list[dict[str, Any]]:
     return [identity
             for key, identities in ctx.mac_assigned_identities.items()
             if _normalized_tag(key) == normalized
-            for identity in identities]
+            for identity in identities
+            if identity.get("mac_change_confirmed", True) is True]
 
 
 def _row_hostname(row: dict[str, Any]) -> str:
@@ -575,7 +576,8 @@ def persist_mac_assignment_evidence(
 
 def confirm_mac_assignment_evidence(
         ctx: BuildContext, tag: str,
-        boundary: InstanceBoundary | None = None) -> None:
+        boundary: InstanceBoundary | None = None, *,
+        identities: list[dict[str, Any]] | None = None) -> None:
     current = _current_recovery_boundary(ctx, boundary)
     if current is None:
         return
@@ -588,7 +590,10 @@ def confirm_mac_assignment_evidence(
     changed = False
     for key in matching:
         for identity in journal[key]:
-            if identity.get("mac_change_confirmed") is not True:
+            captured = {field: value for field, value in identity.items()
+                        if field != "mac_change_confirmed"}
+            if (identity.get("mac_change_confirmed") is not True
+                    and (identities is None or captured in identities)):
                 identity["mac_change_confirmed"] = True
                 changed = True
     if changed:
@@ -796,21 +801,23 @@ def _check_row_instance_ownership(
                             for key in ("nePk", "portalObjectId"))
                     for pin in appliance_pins)):
             raise ValueError(prefix + "does not match the pinned device identity; refusing adoption.")
-    elif current_build_stale_cleanup:
+    if current_build_stale_cleanup and (
+            not appliance_pins or _captured_identities(ctx, tag)):
         if (row.get("id") is None or not serial
                 or not any(_matches_captured_identity(row, captured)
                            for captured in _captured_identities(ctx, tag))):
             raise ValueError(
                 prefix + "has missing or mismatched mac_assign pre-assignment "
                 "identity evidence; refusing stale cleanup.")
-    elif freshly_registered:
+    elif not appliance_pins and freshly_registered:
         if (fresh_registration_started is None
                 or not math.isfinite(fresh_registration_started)
                 or fresh_registration_started <= 0):
             raise ValueError(prefix + "has no valid current registration attempt boundary; refusing adoption.")
         if row_epoch is None or row_epoch < int(fresh_registration_started):
             raise ValueError(prefix + "predates or lacks a valid timestamp for the current registration attempt; refusing adoption.")
-    elif not _has_prior_success(ctx, record["instance_id"]):
+    elif (not appliance_pins and not current_build_stale_cleanup
+          and not _has_prior_success(ctx, record["instance_id"])):
         raise ValueError(prefix + "has no durable device identity pinned for this site instance; refusing tag-only adoption.")
 
 
@@ -1939,6 +1946,19 @@ def _execute(ctx: BuildContext, io: StageIO,
         for appliance in ctx.appliances
     }
     if stale_tags_norm:
+        for row_tag in stale_tags_norm:
+            appliance = appliance_by_tag_norm[row_tag]
+            tag = tags[appliance]
+            identities = _captured_identities(ctx, tag)
+            distinct = {(identity.get("id"), identity.get("serial"),
+                         identity.get("portalObjectId"))
+                        for identity in identities}
+            if len(distinct) > 1:
+                raise ValueError(
+                    f"Ownership refusal for appliance {appliance} tag {tag}: "
+                    f"ambiguous same-tag confirmed discovery identities "
+                    f"({len(distinct)} distinct; IDs and serials redacted); "
+                    "refusing stale cleanup.")
         stale_rows = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):

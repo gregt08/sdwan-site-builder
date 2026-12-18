@@ -1478,7 +1478,8 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
     rows = [
         {"id": 91, "portalObjectId": 123,
          "applianceInfo": {"site": "spr1-ec01", "serial": " OLD-91 "}},
-        {"id": "92", "applianceInfo": {"site": "SPR1-EC01", "serial": 1234}},
+        {"id": "91", "portalObjectId": "123",
+         "applianceInfo": {"site": "SPR1-EC01", "serial": "OLD-91"}},
         {"applianceInfo": {"site": "SPR1-EC01", "serial": "missing-id"}},
         {"id": 93, "applianceInfo": {"site": "SPR1-EC01", "serial": " "}},
         {"id": 94, "applianceInfo": {"site": "OTHER-EC02", "serial": "other"}},
@@ -1494,7 +1495,6 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
     assert ctx.mac_assigned_identities == {
         "SPR1-EC01": [
             {"id": "91", "serial": "OLD-91", "portalObjectId": "123"},
-            {"id": "92", "serial": "1234"},
         ],
         "SPR1-EC02": [],
     }
@@ -1504,6 +1504,30 @@ def test_verified_cold_assignment_captures_pre_assignment_rows(
                 for tag in ("SPR1-EC01", "SPR1-EC02")]
     assert [call["path"] for call in io.calls if call["provider"] == "orch"] == [
         "/appliance", "/appliance/discovered"]
+
+
+@pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])
+def test_ambiguous_discovery_refuses_before_any_console_or_journal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str) -> None:
+    import test_ecv_register_execute as registration
+
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    rows = [registration._owned_row(91, tag, 1797552663),
+            registration._owned_row(92, tag, 1797552663)]
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
+    assert tag in result.summary and tag[-4:].lower() in result.summary.lower()
+    assert path.read_text() == original
+    assert "mac_assignment_recovery" not in json.loads(path.read_text())
+    assert not console.opens and not console.sessions and not ssh.calls
+    assert not any(call["method"] == "POST" for call in io.calls)
 
 
 @pytest.mark.parametrize("lowercase_manifest", [False, True])
