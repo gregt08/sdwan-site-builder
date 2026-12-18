@@ -1134,10 +1134,26 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
             if not _normalized_identity(merged.get(key)):
                 merged[key] = value
         devices[appliance] = merged
-    if devices == existing:
+    markers = dict(_unverified_mac_assignments(record))
+    cleared_tags = set()
+    for appliance in rows:
+        tag = ctx.expected_tags.get(appliance)
+        if tag is not None:
+            normalized = _normalized_tag(tag)
+            if markers.get(normalized) == "confirmed":
+                del markers[normalized]
+                cleared_tags.add(normalized)
+    if devices == existing and not cleared_tags:
         return
     record["instance_devices"] = devices
+    if cleared_tags:
+        if markers:
+            record["mac_assignment_unverified"] = markers
+        else:
+            record.pop("mac_assignment_unverified", None)
     _write_instance_record(ctx, path, record)
+    for tag in cleared_tags:
+        ctx.mac_assignment_unverified_tags.pop(tag, None)
 
 
 def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:

@@ -1637,6 +1637,24 @@ def test_saved_first_build_without_stale_rows_registers_both_appliances(
         for i, row in enumerate(rows, 1)}
     assert "mac_assignment_recovery" not in sidecar
     assert "mac_assignment_pending" not in sidecar
+    assert "mac_assignment_unverified" not in sidecar
+    assert ctx.mac_assignment_unverified_tags == {}
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok(rows), registration.ok(rows if approved else []))
+    ssh, register_console = registration.install_seams(monkeypatch)
+
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert not ssh.calls and not register_console.opens and not register_console.sessions
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
 
 
 @pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])

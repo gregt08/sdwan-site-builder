@@ -1466,6 +1466,99 @@ def test_changed_instance_sidecar_is_not_overwritten(tmp_path: Path) -> None:
     assert json.loads(path.read_text()) == record
 
 
+@pytest.mark.parametrize("already_pinned", [False, True])
+def test_pin_clears_only_confirmed_markers_for_pinned_appliances(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_pinned: bool) -> None:
+    rows = {
+        "ec01": _owned_row(91, "SPR1-EC01", 1797552663),
+        "ec02": _owned_row(92, "SPR1-EC02", 1797552663),
+    }
+    pins = {appliance: {"serial": row["applianceInfo"]["serial"]}
+            for appliance, row in rows.items()}
+    markers = {"SPR1-EC01": "pending", "SPR1-EC02": "confirmed",
+               "OTHER-TAG": "confirmed"}
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_unverified": markers,
+                       **({"instance_devices": pins} if already_pinned else {})})
+    ecv_register.load_mac_assignment_evidence(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    boundary = ecv_register._read_instance_boundary(ctx)
+    write = ecv_register._write_instance_record
+    writes = []
+
+    def track_write(*args: Any) -> None:
+        writes.append(args)
+        write(*args)
+
+    monkeypatch.setattr(ecv_register, "_write_instance_record", track_write)
+    ecv_register._pin_instance_devices(ctx, boundary, {"ec01": rows["ec01"]})
+    assert json.loads(path.read_text())["mac_assignment_unverified"] == markers
+    assert ctx.mac_assignment_unverified_tags == markers
+    assert len(writes) == (0 if already_pinned else 1)
+
+    ecv_register._pin_instance_devices(ctx, boundary, rows)
+
+    remaining = {"SPR1-EC01": "pending", "OTHER-TAG": "confirmed"}
+    record = json.loads(path.read_text())
+    assert record["instance_devices"] == pins
+    assert record["mac_assignment_unverified"] == remaining
+    assert ctx.mac_assignment_unverified_tags == remaining
+    assert len(writes) == (1 if already_pinned else 2)
+    ecv_register._pin_instance_devices(ctx, boundary, rows)
+    assert len(writes) == (1 if already_pinned else 2)
+
+    set_eve_env(monkeypatch)
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = FakeTransport().add(ok(portal_config()), ok([rows["ec01"]]), ok([]))
+    ssh, console = install_seams(monkeypatch)
+    result = ecv_register.run(fresh, make_io(tmp_path, fake))
+
+    assert not result.ok and "unconfirmed mac mutation" in result.summary.lower()
+    assert ssh.calls == [] and console.opens == [] and console.sessions == []
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert json.loads(path.read_text()) == record
+
+
+def test_pin_without_expected_tag_does_not_clear_marker(tmp_path: Path) -> None:
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"mac_assignment_unverified": {"SPR1-EC03": "confirmed"}})
+    ecv_register.load_mac_assignment_evidence(ctx)
+    boundary = ecv_register._read_instance_boundary(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+
+    ecv_register._pin_instance_devices(
+        ctx, boundary, {"ec03": _owned_row(93, "SPR1-EC03", 1797552663)})
+
+    record = json.loads(path.read_text())
+    assert record["instance_devices"]["ec03"]["serial"] == "1111222233330093"
+    assert record["mac_assignment_unverified"] == {"SPR1-EC03": "confirmed"}
+    assert ctx.mac_assignment_unverified_tags == {"SPR1-EC03": "confirmed"}
+
+
+def test_pin_does_not_clear_marker_if_write_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={"mac_assignment_unverified": {"SPR1-EC01": "confirmed"}})
+    ecv_register.load_mac_assignment_evidence(ctx)
+    boundary = ecv_register._read_instance_boundary(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+
+    def fail_write(*args: Any) -> None:
+        raise ValueError("write failed")
+
+    monkeypatch.setattr(ecv_register, "_write_instance_record", fail_write)
+    with pytest.raises(ValueError, match="write failed"):
+        ecv_register._pin_instance_devices(
+            ctx, boundary, {"ec01": _owned_row(91, "SPR1-EC01", 1797552663)})
+    assert path.read_text() == original
+    assert ctx.mac_assignment_unverified_tags == {"SPR1-EC01": "confirmed"}
+
+
 @pytest.mark.parametrize("serial", ["", "000000000000"])
 def test_missing_serial_cannot_be_pinned(
         tmp_path: Path, serial: str) -> None:
