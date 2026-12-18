@@ -678,7 +678,8 @@ def test_stale_code_live_launch_requires_complete_collision_free_inventory(
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1"])
 @pytest.mark.parametrize("failure", ["mist", "orchestrator", "identity",
-                                     "incomplete", "missing", "unavailable", "empty"])
+                                     "incomplete", "missing", "unreadable",
+                                     "unavailable", "empty"])
 def test_stale_code_live_launch_refuses_before_start(
         client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         code: str, failure: str) -> None:
@@ -700,6 +701,8 @@ def test_stale_code_live_launch_refuses_before_start(
         evidence["code_inventory_complete"] = False
     elif failure == "missing":
         del evidence["options"]["orchestrator_codes"]
+    elif failure == "unreadable":
+        evidence["options"]["orchestrator_codes"] = [None]
 
     def snapshot(root, *, validation=False, refresh_code_inventory=False):
         assert root == tmp_path and validation and refresh_code_inventory
@@ -719,6 +722,74 @@ def test_stale_code_live_launch_refuses_before_start(
     assert ("occupied" if failure in ("mist", "orchestrator") else "verify") in response.json()["detail"].lower()
     assert not builds._BUILDS and not list((tmp_path / "builds").iterdir())
     assert not loaded
+
+
+@pytest.mark.parametrize("identity", [
+    {"site": "SPR1"}, {}, {"site": ""}, {"site": "bad-code"}, {"site": None},
+])
+def test_stale_code_appliance_identity_without_lan_blocks_before_start(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        identity: dict[str, Any]) -> None:
+    from app import main
+    from app.options import OptionsService
+
+    save(client, site(code="SPR1"))
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE", "hostName": "Foreign", "serial": "123", **identity}]
+        if identity.get("site") != "SPR1":
+            return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+                {"ip": "192.168.41.2", "mask": 24}]}]}
+        return {"modeIfs": [{"ifName": "wan0", "applianceIPs": [
+            {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}]}
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                      "lans": lambda: read})
+    monkeypatch.setattr(main, "OPTIONS", service)
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert not evidence["code_inventory_complete"]
+    if identity.get("site") == "SPR1":
+        assert evidence["options"]["orchestrator_codes"] == ["SPR1"]
+        assert evidence["code_claims"][0]["site_code"] == "SPR1"
+        assert not any(e.get("source") == "orchestrator" for e in evidence["occupied"])
+
+    def no_start(*args, **kwargs):
+        pytest.fail("build started before inventory verification")
+
+    monkeypatch.setattr(builds, "start_build", no_start)
+    before = set((tmp_path / "builds").iterdir())
+    response = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert response.status_code == 409, response.text
+    assert set((tmp_path / "builds").iterdir()) == before
+    assert not builds._BUILDS and not loaded
+
+
+@pytest.mark.parametrize(("codes", "claims", "allowed"), [
+    (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], True),
+    (["SPR1"], [], False),
+    ([], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
+    (["SPR1"], [{"source": "orchestrator", "site_code": "SPR1"}], False),
+    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}], False),
+    (["SPR1", "SPR1"], [{"source": "orchestrator", "site_code": "SPR1", "owner_code": "SPR1"}] * 2, False),
+])
+def test_stale_code_requires_one_owned_appliance_evidence(
+        monkeypatch: pytest.MonkeyPatch, codes, claims, allowed) -> None:
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": [], "orchestrator_codes": codes},
+        "code_claims": claims,
+    })
+    if allowed:
+        main._execute_code_inventory_check("SPR1")
+    else:
+        with pytest.raises(HTTPException) as exc:
+            main._execute_code_inventory_check("SPR1")
+        assert exc.value.status_code == 409
 
 
 @pytest.mark.parametrize("change", ["mist", "lans", "mist_failure", "lans_failure"])
@@ -748,7 +819,7 @@ def test_stale_code_execute_refreshes_cached_inventory_before_start(
                 raise RuntimeError("Orchestrator unavailable")
             if upstream["change"] and change == "lans":
                 return [{"nePk": "1.NE", "applianceInfo": {"site": "SPR1"}}]
-            return [{"nePk": "1.NE"}]
+            return [{"nePk": "1.NE", "applianceInfo": {"site": "OTH1"}}]
         assert path == "/deployment?nePk=1.NE"
         return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
             {"ip": "192.168.41.2", "mask": 24}]}]}
@@ -765,7 +836,7 @@ def test_stale_code_execute_refreshes_cached_inventory_before_start(
     initial = service.snapshot(tmp_path, validation=True)
     assert initial["code_inventory_complete"]
     assert initial["options"]["mist_codes"] == []
-    assert initial["options"]["orchestrator_codes"] == []
+    assert initial["options"]["orchestrator_codes"] == ["OTH1"]
     assert calls == {"mist": 1, "lans": 1}
     upstream["change"] = True
 
@@ -905,7 +976,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
 
     def read(path):
         if path == "/appliance":
-            return [{"nePk": "1.NE"}]
+            return [{"nePk": "1.NE", "applianceInfo": {"site": "OTH1"}}]
         return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
             {"ip": "192.168.40.2", "mask": 24}]}]}
 

@@ -671,7 +671,9 @@ def _execute_code_inventory_check(code: str) -> None:
             or evidence.get("code_inventory_complete") is not True
             or not isinstance(options, dict)
             or not isinstance(options.get("mist_codes"), list)
-            or not isinstance(options.get("orchestrator_codes"), list)):
+            or not isinstance(options.get("orchestrator_codes"), list)
+            or any(not isinstance(value, str) or not CODE_RE.fullmatch(value.strip().upper())
+                   for value in options["orchestrator_codes"])):
         raise HTTPException(status_code=409, detail="Cannot verify site identity: code inventory incomplete")
 
     def matches(value: Any) -> bool:
@@ -686,11 +688,13 @@ def _execute_code_inventory_check(code: str) -> None:
                 or len(matching) != sum(matches(value) for value in options["mist_codes"])
                 or any(not site.get("id") or site["id"] not in owned_ids for site in matching)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Mist")
-    if any(matches(value) for value in options["orchestrator_codes"]):
-        occupied = evidence.get("occupied")
-        claims = [entry for entry in occupied if isinstance(entry, dict)
-                  and entry.get("source") == "orchestrator" and matches(entry.get("site_code"))] if isinstance(occupied, list) else []
-        if (len(claims) != sum(matches(value) for value in options["orchestrator_codes"])
+    code_count = sum(matches(value) for value in options["orchestrator_codes"])
+    code_claims = evidence.get("code_claims")
+    claims = [entry for entry in code_claims if isinstance(entry, dict)
+              and entry.get("source") == "orchestrator" and matches(entry.get("site_code"))] if isinstance(code_claims, list) else []
+    if code_count or claims:
+        if (len(claims) != 1
+                or len(claims) != code_count
                 or any(entry.get("owner_code") != code for entry in claims)):
             raise HTTPException(status_code=409, detail=f"Site code {code} is occupied in Orchestrator")
 

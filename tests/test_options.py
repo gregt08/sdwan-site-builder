@@ -644,7 +644,9 @@ def test_live_inventory_shapes(client, monkeypatch):
     body = {"modeIfs": [INTERFACE, wan], "mgmtIfData": {
         "mgmt0": {"dhcp": True, "ip": "", "mask": "", "nexthop": ""}}}
     result = fetch_lans({"/appliance": tree, "/deployment?nePk=19.NE": body}.__getitem__)
-    assert result == {"complete": True, "claims": [{
+    assert result == {"complete": True, "identity_complete": True, "codes": [{
+        "source": "orchestrator", "label": "Test-EC01", "site_code": "YOD1",
+        "registration": ["19.NE", "TEST001", "test-ec01"]}], "claims": [{
         "source": "orchestrator", "label": "Test-EC01", "cidr": "192.168.78.0/24",
         "site_code": "YOD1", "registration": ["19.NE", "TEST001", "test-ec01"]}]}
 
@@ -825,6 +827,60 @@ def test_fetch_lans_registration_tree():
     ]
 
 
+def test_fetch_lans_records_code_without_lan_claim():
+    from app.options import fetch_lans
+
+    responses = {
+        "/appliance": [{"nePk": "1.NE", "hostName": "Edge", "serial": "123",
+                        "site": "spr1"}],
+        "/deployment?nePk=1.NE": {"modeIfs": [{"ifName": "wan0", "applianceIPs": [
+            {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}]},
+    }
+    result = fetch_lans(responses.__getitem__)
+    assert result == {
+        "claims": [], "complete": False, "identity_complete": True,
+        "codes": [{"source": "orchestrator", "site_code": "SPR1", "label": "Edge",
+                   "registration": ["1.NE", "123", "edge"]}],
+    }
+
+
+@pytest.mark.parametrize("identity", [{}, {"site": ""}, {"site": "  "},
+                                      {"site": "bad-code"}, {"site": None}])
+def test_unreadable_appliance_identity_makes_code_inventory_incomplete(tmp_path, identity):
+    from app.options import OptionsService
+
+    def read(path):
+        return [{"nePk": "1.NE", **identity}] if path == "/appliance" else DEPLOYMENT
+
+    service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
+                                       "lans": lambda: read})
+    assert not service.snapshot(tmp_path, validation=True)["code_inventory_complete"]
+
+
+def test_code_ownership_requires_matching_pinned_registration(client, monkeypatch, tmp_path):
+    from app import instances
+
+    assert client.post("/api/sites", json={"sites": [site()]}).status_code == 200
+    instance = instances.read_instance(tmp_path, "RVB1")
+    instances.remember_devices(tmp_path, "RVB1", instance["instance_id"],
+                               [["19.NE", "123", "old-host"]])
+    tree = [
+        {"nePk": "19.NE", "hostName": "Renamed", "serial": "123", "site": "RVB1"},
+        {"nePk": "20.NE", "hostName": "Foreign", "serial": "456", "site": "RVB1"},
+        {"nePk": "21.NE", "hostName": "Unknown", "serial": "000", "site": "RVB1"},
+    ]
+
+    def read(path):
+        return tree if path == "/appliance" else {"modeIfs": []}
+
+    service = stub_service(monkeypatch, {"lans": lambda: read})
+    evidence = service.snapshot(tmp_path, validation=True)
+    assert [entry.get("owner_code") for entry in evidence["code_claims"]] == [
+        "RVB1", None, None]
+    assert not any(e.get("source") == "orchestrator" for e in evidence["occupied"])
+    assert not evidence["lan_complete"]
+
+
 def test_code_inventory_snapshot_requires_live_complete_sources(tmp_path):
     from app.options import OptionsService
 
@@ -846,7 +902,9 @@ def test_code_inventory_snapshot_requires_live_complete_sources(tmp_path):
     assert evidence["code_inventory_complete"]
     assert evidence["options"]["mist_codes"] == ["SPR1"]
     assert evidence["options"]["mist_sites"][0]["id"] == "m1"
-    assert evidence["options"]["orchestrator_codes"] == ["SUN1", "SUN1"]
+    assert evidence["options"]["orchestrator_codes"] == ["SUN1"]
+    assert evidence["code_claims"] == [{"source": "orchestrator", "label": "19.NE",
+                                       "site_code": "SUN1"}]
     assert all("owner_code" not in entry for entry in evidence["occupied"]
                if entry.get("source") == "orchestrator")
 
