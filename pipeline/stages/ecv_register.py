@@ -1134,10 +1134,24 @@ def _pin_instance_devices(ctx: BuildContext, boundary: InstanceBoundary | None,
             if not _normalized_identity(merged.get(key)):
                 merged[key] = value
         devices[appliance] = merged
-    if devices == existing:
+    markers = dict(_unverified_mac_assignments(record))
+    for appliance in rows:
+        tag = _normalized_tag(ctx.expected_tags[appliance])
+        if markers.get(tag) == "confirmed":
+            del markers[tag]
+    markers_changed = markers != _unverified_mac_assignments(record)
+    if devices == existing and not markers_changed:
         return
     record["instance_devices"] = devices
+    if markers_changed:
+        if markers:
+            record["mac_assignment_unverified"] = markers
+        else:
+            record.pop("mac_assignment_unverified", None)
     _write_instance_record(ctx, path, record)
+    if markers_changed:
+        ctx.mac_assignment_unverified_tags.clear()
+        ctx.mac_assignment_unverified_tags.update(markers)
 
 
 def _matches_captured_identity(row: dict[str, Any], captured: dict[str, Any]) -> bool:
@@ -2451,13 +2465,21 @@ def _execute(ctx: BuildContext, io: StageIO,
         for appliance in ctx.appliances
     }
 
-    def _check_unverified_rows(*groups: list[dict[str, Any]]) -> None:
+    def _check_unverified_rows(
+            *groups: list[dict[str, Any]],
+            console_hosts: dict[str, str | None] | None = None) -> None:
         for group in groups:
             for row in group:
                 row_tag = orch_group._tag_of(row)
                 if (row_tag in ctx.mac_assignment_unverified_tags
                         and row_tag in appliance_by_tag_norm):
                     confirmed = ctx.mac_assignment_unverified_tags[row_tag] == "confirmed"
+                    appliance = appliance_by_tag_norm[row_tag]
+                    console_host = (console_hosts or {}).get(appliance)
+                    row_host = _row_hostname(row).strip().lower()
+                    if (confirmed and console_host and row_host
+                            and row_host == console_host.strip().lower()):
+                        continue
                     event = ("a late pre-assignment row appeared after MAC mutation"
                              if confirmed else
                              "a pre-assignment row appeared after an unconfirmed "
@@ -2844,13 +2866,15 @@ def _execute(ctx: BuildContext, io: StageIO,
     matched_list: dict[str, str] = {}
     last_rows: list[dict[str, Any]] = rows
     last_approved: list[dict[str, Any]] = approved_rows
+    console_hosts = {appliance: entries[appliance].get("console_hostname")
+                     for appliance in pending}
     while still_pending:
         attempts += 1
         last_rows = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/discovered"))
         last_approved = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance/approved"))
-        _check_unverified_rows(last_rows, last_approved)
+        _check_unverified_rows(last_rows, last_approved, console_hosts=console_hosts)
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         poll_matches = _resolve_rows(list(still_pending), last_rows + last_approved)
         for appliance in list(still_pending):
@@ -3089,6 +3113,8 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
     seq = ledger.begin(STAGE, "eve", "telnet", f"{host}:{port}")
     _adopt(before)
     session: Any = None
+    observed_hosts: set[str] = set()
+    prompt_hosts = expected_prompt_hosts(ctx, appliance)
     try:
         def _pace() -> None:
             time.sleep(CONSOLE_PACE_S)
@@ -3112,7 +3138,11 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
                 raise _console_failure(exc, appliance, port,
                                        step=step, attempt=attempt,
                                        account=account, key=key) from exc
-            return redact_console_text(raw)
+            text = redact_console_text(raw)
+            hostname = _prompt_hostname(text, prompt_hosts)
+            if hostname is not None:
+                observed_hosts.add(hostname)
+            return text
 
         def _send(line: str, step: str) -> None:
             """One paced console write; a transport failure is redacted
@@ -3243,6 +3273,8 @@ def _register_on_console(ctx: BuildContext, io: StageIO,
             "console_port": port,
             "console_login_evidence": login_evidence,
             "console_prompt_evidence": shell_prompt,
+            "console_hostname": (next(iter(observed_hosts))
+                                 if len(observed_hosts) == 1 else None),
             "registered": False,
             "tag_matches": False,
             "cleared_previous_tag": cleared_previous_tag,
@@ -3327,6 +3359,14 @@ _TERMINAL_PROMPT_RE = re.compile(
 )
 #: Factory EC-V hostname (live: silverpeak-0b18dc, silverpeak-911816).
 _FACTORY_HOST_RE = re.compile(r"silverpeak-[0-9a-f]{6}", re.IGNORECASE)
+
+
+def _prompt_hostname(text: str, expected_hosts: Sequence[str]) -> str | None:
+    expected = {host.strip().lower() for host in expected_hosts if host}
+    candidates = (match.group("host").lower()
+                  for match in _TERMINAL_PROMPT_RE.finditer(text))
+    return next((host for host in reversed(list(candidates))
+                 if _FACTORY_HOST_RE.fullmatch(host) or host in expected), None)
 
 
 def expected_prompt_hosts(ctx: BuildContext, appliance: Appliance

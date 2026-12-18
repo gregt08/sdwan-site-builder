@@ -1580,8 +1580,79 @@ def test_saved_first_build_with_no_discovered_rows_completes_cold_assignment(
 
 
 @pytest.mark.parametrize("approved", [False, True])
-def test_first_build_row_after_registration_starts_stops_unverified_and_unpinned(
+def test_saved_first_build_without_stale_rows_registers_both_appliances(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    mac_io = make_io(tmp_path, discovered=[])
+    result = mac_assign.run(ctx, mac_io)
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert ctx.mac_assignment_unverified_tags == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    assert json.loads(path.read_text())["mac_assignment_unverified"] == \
+        ctx.mac_assignment_unverified_tags
+
+    rows = [registration._owned_row(101, "SPR1-EC01", 1797552665),
+            registration._owned_row(102, "SPR1-EC02", 1797552665)]
+    for row, appliance in zip(rows, ctx.appliances):
+        row["applianceInfo"]["hostname"] = f"Spring-Taylor-{appliance.upper()}"
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([]), registration.ok([]),
+        registration.ok([]), registration.ok([]),
+        registration.ok([] if approved else rows),
+        registration.ok(rows if approved else []))
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert ssh.calls and len(register_console.sessions) == 2
+    entries = registration.execute_detail(tmp_path)["appliances"]
+    assert all(entry["registered"] for entry in entries)
+    assert [entry["console_hostname"] for entry in entries] == [
+        "spring-taylor-ec01", "spring-taylor-ec02"]
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert not any(call["method"] == "POST" for call in mac_io.calls)
+    sidecar = json.loads(path.read_text())
+    assert sidecar["instance_devices"] == {
+        appliance: {"serial": row["applianceInfo"]["serial"]}
+        for appliance, row in zip(ctx.appliances, rows)}
+    assert "mac_assignment_unverified" not in sidecar
+    assert ctx.mac_assignment_unverified_tags == {}
+
+    original = path.read_bytes()
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([] if approved else rows),
+        registration.ok(rows if approved else []))
+    ssh, register_console = registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+    assert result.ok, result.summary
+    assert not ssh.calls and not register_console.opens and not register_console.sessions
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("hostname", [None, "different-host"])
+def test_first_build_row_without_matching_console_hostname_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool,
+        hostname: str | None) -> None:
     import test_ecv_register_execute as registration
 
     patch_sleep(monkeypatch)
@@ -1605,6 +1676,9 @@ def test_first_build_row_after_registration_starts_stops_unverified_and_unpinned
         "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
     rows = [registration._owned_row(101, "SPR1-EC01", 1797552665),
             registration._owned_row(102, "SPR1-EC02", 1797552665)]
+    if hostname is not None:
+        for row in rows:
+            row["applianceInfo"]["hostname"] = hostname
     original_rows = json.loads(json.dumps(rows))
     fake = registration.FakeTransport().add(
         registration.ok(registration.portal_config()),
@@ -1659,6 +1733,7 @@ def test_foreign_appliance_under_same_tag_after_registration_starts_never_accept
     # A tag and timestamp do not establish appliance identity.
     foreign = registration._owned_row(201, "SPR1-EC01", 1797552665)
     foreign["applianceInfo"]["serial"] = "9999888877776666"
+    foreign["applianceInfo"]["hostname"] = "silverpeak-999999"
     original_row = json.loads(json.dumps(foreign))
     fake = registration.FakeTransport().add(
         registration.ok(registration.portal_config()),

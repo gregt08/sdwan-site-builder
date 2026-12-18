@@ -886,6 +886,40 @@ def happy_console_scripts() -> dict[int, list[str]]:
     }
 
 
+@pytest.mark.parametrize(("text", "expected"), [
+    ("ordinary output", None),
+    ("unrelated-host #", None),
+    ("SILVERPEAK-EACA16 login:\nSpring-Taylor-EC01(config) #",
+     "spring-taylor-ec01"),
+    ("Spring-Taylor-ec01 #\nsilverpeak-eaca16 >",
+     "silverpeak-eaca16"),
+])
+def test_prompt_hostname_keeps_last_known_prompt(text: str, expected: str | None) -> None:
+    assert ecv_register._prompt_hostname(text, [" Spring-Taylor-ec01 "]) == expected
+
+
+@pytest.mark.parametrize("observed", ["absent", "ambiguous"])
+def test_console_hostname_requires_one_distinct_observed_host(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observed: str) -> None:
+    patch_sleep(monkeypatch)
+    script = fresh_console_script("ec01", "SPR1-EC01")
+    if observed == "absent":
+        for index in range(4, len(script)):
+            script[index] = script[index].replace("Spring-Taylor-ec01", "")
+    else:
+        script[8] = script[8].replace("Spring-Taylor-ec01", "silverpeak-eaca16")
+    console = FakeConsole({NODE_PORTS["Spring-Taylor-ecv01"]: script})
+    install_seams(monkeypatch, console=console)
+    ledger = CallLedger()
+    entry = ecv_register._register_on_console(
+        make_ctx(), make_io(tmp_path, FakeTransport()), ledger, lambda _: None,
+        "eve-host-fake-ecvreg", NODE_PORTS["Spring-Taylor-ecv01"],
+        "ec01", "SPR1-EC01", PORTAL_KEY, PORTAL_ACCOUNT, PORTAL_GROUP)
+
+    assert entry["registered"]
+    assert entry["console_hostname"] is None
+
+
 # ---------------------------------------------------------- happy path
 def test_execute_happy_path_console_sequence_and_poll3(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1479,6 +1513,40 @@ def test_missing_serial_cannot_be_pinned(
     with pytest.raises(ValueError, match="missing or zero serial"):
         ecv_register._pin_instance_devices(ctx, boundary, {"ec01": row})
     assert path.read_text() == original
+
+
+def test_pinning_clears_only_confirmed_markers_atomically(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z",
+        sidecar_extra={
+            "instance_devices": {"ec01": {"serial": "1111222233330091"}},
+            "mac_assignment_unverified": {
+                "SPR1-EC01": "confirmed", "SPR1-EC02": "pending",
+                "OTHER-EC01": "confirmed"},
+        })
+    ecv_register.load_mac_assignment_evidence(ctx)
+    boundary = ecv_register._read_instance_boundary(ctx)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    writes: list[dict[str, Any]] = []
+    write = ecv_register._write_instance_record
+
+    def record_write(ctx: BuildContext, path: Path, record: dict[str, Any]) -> None:
+        writes.append(json.loads(json.dumps(record)))
+        write(ctx, path, record)
+
+    monkeypatch.setattr(ecv_register, "_write_instance_record", record_write)
+    rows = {"ec01": _owned_row(91, "SPR1-EC01", 1797552663),
+            "ec02": _owned_row(92, "SPR1-EC02", 1797552663)}
+    ecv_register._pin_instance_devices(ctx, boundary, rows)
+    record = json.loads(path.read_text())
+    assert len(writes) == 1 and writes[0] == record
+    assert record["instance_devices"]["ec02"]["serial"] == "1111222233330092"
+    assert record["mac_assignment_unverified"] == {
+        "SPR1-EC02": "pending", "OTHER-EC01": "confirmed"}
+    assert ctx.mac_assignment_unverified_tags == record["mac_assignment_unverified"]
+    ecv_register._pin_instance_devices(ctx, boundary, rows)
+    assert len(writes) == 1
 
 
 @pytest.mark.parametrize("record", [
@@ -2217,6 +2285,53 @@ def test_unverified_row_blocks_other_tag_cleanup_before_any_deny(
     assert not any(call["method"] == "POST" for call in fake.seen)
     assert path.read_text() == original
     assert ssh.calls and len(console.sessions) == 2
+
+
+@pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("scenario", ["pending", "preexisting", "predates"])
+def test_unverified_matching_hostname_preserves_other_refusals(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool,
+        scenario: str) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    marker = "pending" if scenario == "pending" else "confirmed"
+    ctx = make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_unverified": {"SPR1-EC01": marker}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_bytes()
+    row = _owned_row(91, "SPR1-EC01",
+                     1797552663 if scenario == "predates" else 1797552665)
+    row["applianceInfo"]["hostname"] = "Spring-Taylor-EC01"
+    discovered = [] if approved else [row]
+    approved_rows = [row] if approved else []
+    outcomes = [ok(portal_config())]
+    if scenario == "preexisting":
+        outcomes.extend([ok(discovered), ok(approved_rows)])
+    else:
+        outcomes.extend([ok([]), ok([]), ok([]), ok([]),
+                         ok(discovered), ok(approved_rows)])
+    fake = FakeTransport().add(*outcomes)
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+
+    assert not result.ok
+    message = result.summary.lower()
+    if scenario == "pending":
+        assert "unconfirmed mac mutation" in message
+    elif scenario == "preexisting":
+        assert "late pre-assignment row" in message
+        assert not ssh.calls and not console.opens and not console.sessions
+    else:
+        assert "predates" in message and "registration attempt" in message
+    if scenario != "preexisting":
+        assert ssh.calls and len(console.sessions) == 2
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_bytes() == original
+    assert ctx.mac_assignment_unverified_tags == {"SPR1-EC01": marker}
 
 
 @pytest.mark.parametrize("old_state", ["confirmed-identity", "confirmed-unverified"])
