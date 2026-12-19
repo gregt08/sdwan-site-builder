@@ -105,12 +105,41 @@ discovery needs registration. Authoritative spec: `ecv-activation-spec.md` §1.2
 | R3-R4 | console port via ssh `ps -eo args \| grep qemu_wrapper` (re-read every run — ports change per start, probe 16); telnet console via the shared IAC client; factory `admin`/`admin`, 2 attempts max then a LOUD refusal (pitfalls #21 — no guessing) | **[V]** ps/console shapes; factory credential per pitfalls #21. |
 | R5-R7 | `configure terminal` → `system registration <KEY> "<Account Name>" <group> <TAG>` (key FIRST, quoted account second, tag LAST — pitfalls #21) → `write memory` | **[U]** exact ECOS reply shapes; echo suppression MANDATORY: every echoed line containing `system registration` is dropped (whitespace-normalized, pitfalls #18) and >=16-char alnum tokens redacted before anything is logged. Empty-string args are rejected by ECOS — trailing empty tokens are omitted, and an empty portal group refuses loudly (the tag rides positionally after it). |
 | R8 | `show system registration` verify | echoes the KEY — redacted on capture, booleans only. **[U]** exact output shape; first live run calibrates. |
+| R9a | pre-assignment discovery check after fresh MAC assignment | If a discovery row has a freshly assigned tag and a discovery time before this stage's check (including missing or invalid times), the builder persists a manual-review hold and stops, reporting the appliance role, tag and safe row ID, or that the ID is unavailable. The row is left untouched by the builder. Tag and time do not establish appliance identity. No builder-issued deny is performed by this check. |
 | R9 | poll `GET {base}/appliance/discovered` (15 s, 10 min shared budget) until `applianceInfo.site == TAG` | **[V]** the tag carrier: `applianceInfo.site` (probes 4+5; approved rows carry `Pittsgrove2`/`Orlando1`/`yoder`). NEVER a `000000000000` serial as success. **SIDE EFFECT: every GET triggers a server-side discovery refresh before returning** — a documented read with a side effect, acceptable at 15 s cadence. |
 | R10 | artifact `ecv-register-execute.json` | per appliance: console port, tag, `registered`, `tag_matches`, `discovery_id`, `serial`, `poll_attempts`, `elapsed_s`, `already_registered`. |
 
 Idempotency: discovery already shows the tag → ZERO console writes; the console pre-check
 (`show system registration`) already shows the tag → the registration line is never sent; a
 DIFFERENT tag on the console → `no system registration` then re-set (the documented clear path).
+The R9a refusal is not an adoption or retry fix and does not prevent Orchestrator-side autoApply.
+Execute admission refuses a pending hold before dispatch, including retries with selected stages;
+dry runs are unaffected. Holds live on the same local data volume as the site, in
+`<root>/.r9a-holds/<CODE>.json` and its `<CODE>.required` marker, independently of build artifacts. Preserve that volume across
+restarts. An unreadable or malformed hold file blocks execution, not clearance. If persistence
+fails, the build explicitly reports that the hold could not be saved: stop retries and repair
+the storage problem before reconciliation. Legacy or unknown instance identities are treated
+conservatively as potentially matching a later instance of the same code.
+
+**Local operator clearance, only after reconciliation:** inspect the hold file for the exact
+`instance_id`, `appliance`, `tag`, `row_id`, and `pending` status. Independently reconcile the
+discovery row and the appliance using authoritative evidence; the recorded tag, time and row ID
+are not identity proof. When it is safe to retry, with no build or decommission running for
+that site, execute locally from the application checkout:
+
+```sh
+python -m app.r9a_holds --root /path/to/data --site CODE \
+  --instance 'exact-instance-id-from-hold' --appliance ec01
+```
+
+Use the exact role (`ec01` or `ec02`); for a JSON `null` instance ID use
+`--unknown-instance` instead of `--instance`.
+For standalone manifests, `<root>` is the configured `DATA_DIR` (or `/data` when present);
+without either, it is the per-source-directory root selected by `storage.site_root`. Do not
+delete or hand-edit hold files to clear them. The command clears only pending entries for the
+specified site, exact recorded instance and role, retains cleared evidence, and fails on
+malformed evidence or an unmatched scope. Investigate and restore damaged evidence rather
+than treating it as cleared. Clearing does not change any Orchestrator resource or autoApply.
 
 **Calibration caveat (the first live run):** the tag mechanism — the registration Site argument
 becoming `applianceInfo.site` — is the operator-confirmed hypothesis (Greg 2026-12-07: "The tag

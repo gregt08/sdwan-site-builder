@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import builds, geocode, geocode
-from . import decommission, storage
+from . import decommission, r9a_holds, storage
 from . import instances as site_instances
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
@@ -906,6 +906,10 @@ def api_start_build(payload: BuildRequest) -> Any:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
         with storage.guard(data_dir(), code):
             expected.validate()
+            from pipeline.ctx import BuildContext
+            ctx = BuildContext.from_manifest(manifest)
+            r9a_holds.check(data_dir(), code, r9a_holds.instance_id(expected, manifest),
+                            ctx.appliances)
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
             owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
             expected = storage.Snapshot.read(path, code)

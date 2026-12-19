@@ -1002,6 +1002,24 @@ def test_unassigned_appliance_allows_execute_admission(
     assert loaded == ZTP_STAGES
 
 
+def test_r9a_hold_blocks_web_admission_before_ownership_reads(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, main, r9a_holds, storage
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    identity = instances.read_instance(tmp_path, "RVB1")["instance_id"]
+    snapshot = storage.Snapshot.read(tmp_path / "sites" / "RVB1.json", "RVB1")
+    r9a_holds.record(snapshot, identity, [(["ec01"], "RVB1-EC01", 91)])
+    def no_admission(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("ownership admission must not run while a hold is pending")
+    monkeypatch.setattr(main, "_execute_code_admission", no_admission)
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert response.status_code == 409
+    assert all(value in response.json()["detail"] for value in ("ec01", "RVB1-EC01", "91"))
+    assert not builds._BUILDS
+
+
 @pytest.mark.parametrize("change", [
     "unchanged", "reordered", "foreign_added", "foreign_replaced", "removed",
     "owned_added", "relabeled", "registration_changed", "duplicate", "invalid_row",
