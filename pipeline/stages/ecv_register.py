@@ -101,6 +101,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -497,6 +498,8 @@ def _cleanup_build_identity(ctx: BuildContext, instance_id: str,
                             appliance: Appliance
                             ) -> tuple[dict[str, Any] | None, str]:
     """Recover an appliance identity only from successful builds of this instance."""
+    from ..manifest import CODE_RE
+
     manifest_path = getattr(ctx, "manifest_path", None)
     if (manifest_path is None or manifest_path.parent.name != "sites"
             or manifest_path.stem != ctx.code):
@@ -568,6 +571,10 @@ def _cleanup_build_identity(ctx: BuildContext, instance_id: str,
                 return None, "recorded EC-V execute artifact is unreadable"
             if not isinstance(artifact, dict):
                 return None, "recorded EC-V execute artifact is invalid"
+            site = artifact.get("code")
+            if (not isinstance(site, str) or not CODE_RE.fullmatch(site)
+                    or site != ctx.code):
+                return None, "recorded EC-V execute artifact has no matching site code"
             artifact_identities.extend(
                 _recorded_appliance_identities(artifact, appliance))
         if not any(_valid_serial(identity.get("serial"))
@@ -888,17 +895,36 @@ def _update_pending_cleanup(ctx: BuildContext, path: Path, out_dir: Path,
                         or directory.resolve() != out_dir.resolve()
                         or any(key in record for key in
                                ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
-                        or scoped.exists() or scoped.is_symlink()):
+                        or scoped.is_symlink()):
                     raise ValueError("cleanup build record changed or is invalid")
-                record = {"schema_version": 1, "build_id": ctx.api_build_id,
-                          "code": ctx.code, "site_instance_id": ctx.site_instance_id,
-                          "dry_run": False, "out_dir": str(out_dir)}
+                if scoped.exists():
+                    record = cleanup_store.read(scoped, root, ctx.code, ctx.site_instance_id or "")
+                    if (record.get("out_dir") != str(out_dir)
+                            or "verified_cleanup" not in record
+                            or "pending_cleanup" in record
+                            or "cleanup_reconciliation" in record):
+                        raise ValueError("cleanup evidence changed")
+                    _validate_cleanup_marker(
+                        ctx, record, record["verified_cleanup"],
+                        (root / "builds").resolve(), root, historical=True)
+                else:
+                    record = {"schema_version": 1, "build_id": ctx.api_build_id,
+                              "code": ctx.code, "site_instance_id": ctx.site_instance_id,
+                              "dry_run": False, "out_dir": str(out_dir)}
             else:
                 record = cleanup_store.read(scoped, root, ctx.code, ctx.site_instance_id or "")
                 if record.get("pending_cleanup") != expected:
                     raise ValueError("cleanup evidence changed")
             if marker is None:
                 record.pop("pending_cleanup")
+                previous = record.get("verified_cleanup")
+                if previous is not None:
+                    _validate_cleanup_marker(ctx, record, previous,
+                                             (root / "builds").resolve(), root,
+                                             historical=True)
+                    if previous.get("kind") != expected.get("kind"):
+                        raise ValueError("incompatible cleanup evidence")
+                    expected = {**expected, "rows": previous["rows"] + expected["rows"]}
                 record["verified_cleanup"] = expected
             else:
                 record["pending_cleanup"] = marker
@@ -1132,11 +1158,25 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
             raise ValueError("Invalid legacy R9a build report; manual reconciliation required.")
         failed[evidence_path] = set()
         for call in report["calls"]:
-            if (not isinstance(call, dict) or call.get("stage") != STAGE
-                    or call.get("provider") != "orch"
-                    or call.get("method") != "POST"
-                    or call.get("path") != "/appliance/discovered/deny"
-                    or call.get("ok") is True):
+            if not isinstance(call, dict):
+                raise ValueError(
+                    "Invalid legacy R9a ledger entry; manual reconciliation required.")
+            method, path_value = call.get("method"), call.get("path")
+            if (not isinstance(method, str) or not method
+                    or method != method.strip() or method != method.upper()
+                    or not isinstance(path_value, str) or not path_value
+                    or path_value != path_value.strip()):
+                raise ValueError(
+                    "Invalid legacy R9a ledger entry; manual reconciliation required.")
+            if (call.get("method") != "POST"
+                    or call.get("path") != "/appliance/discovered/deny"):
+                continue
+            stage, provider = call.get("stage"), call.get("provider")
+            attributed = all(isinstance(value, str) and value
+                             and value == value.strip()
+                             for value in (stage, provider))
+            if attributed and (stage != STAGE or provider != "orch"
+                               or call.get("ok") is True):
                 continue
             params = call.get("params")
             row_id = params.get("id") if isinstance(params, dict) else None
@@ -2471,9 +2511,22 @@ def _execute(ctx: BuildContext, io: StageIO,
     fresh_after = time.time()
     rows: list[dict[str, Any]] | None = None
     approved_rows: list[dict[str, Any]] | None = None
-    retained_conflicts: list[str] = []
-
     def _registration_read(path: str) -> list[dict[str, Any]]:
+        if path == "/appliance/discovered" and stale_tags:
+            result = None
+            if not cleanup_pending:
+                result, _ = _stale_read(check_approved=False)
+            while cleanup_pending:
+                result = _cleanup_read_rows(io, "/appliance/discovered")
+                approved = _cleanup_read_rows(io, "/appliance/approved")
+                if retained_ids:
+                    _check_retained_cleanup_ids(result + approved, retained_ids)
+                _resolve_pending_cleanup(ctx, cleanup_pending, result + approved)
+                retained_ids.update(row["id"] for row in cleanup_pending[0][1]["rows"])
+                cleanup_pending.clear()
+                result, _ = _stale_read(result, approved, check_approved=False)
+            assert result is not None
+            return result
         result = (_cleanup_read_rows(io, path) if retained_ids
                   else orch_group._discovered_rows(io.call(STAGE, "orch", "GET", path)))
         if retained_ids:
@@ -2482,7 +2535,13 @@ def _execute(ctx: BuildContext, io: StageIO,
 
     stale_tags = [(tags[appliance], appliance) for appliance in ctx.appliances
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags]
-    if stale_tags:
+
+    def _stale_read(
+            rows: list[dict[str, Any]] | None = None,
+            approved_rows: list[dict[str, Any]] | None = None, *,
+            check_approved: bool = True
+            ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        nonlocal cleanup_pending
         def _refuse_ambiguous_read(exc: Exception) -> NoReturn:
             marker = {
                 "schema_version": 1, "kind": "refusal",
@@ -2502,10 +2561,12 @@ def _execute(ctx: BuildContext, io: StageIO,
                 f"Manual reconciliation is required: {exc}") from exc
 
         candidates: list[tuple[str, Appliance, dict[str, Any]]] = []
+        retained_conflicts: list[str] = []
         try:
-            rows = (_cleanup_read_rows(io, "/appliance/discovered") if retained_ids else
-                    _candidate_discovery_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered")))
-            if retained_ids:
+            if rows is None:
+                rows = (_cleanup_read_rows(io, "/appliance/discovered") if retained_ids else
+                        _candidate_discovery_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered")))
+            if retained_ids and check_approved and approved_rows is None:
                 approved_rows = _cleanup_read_rows(io, "/appliance/approved")
         except (HttpCallError, ValueError) as exc:
             _refuse_ambiguous_read(exc)
@@ -2525,6 +2586,8 @@ def _execute(ctx: BuildContext, io: StageIO,
             try:
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
+                discovered_at = 0.0
+            if not math.isfinite(discovered_at):
                 discovered_at = 0.0
             if not discovered_at < fresh_after:
                 continue  # registered after the reboot: this is the live box
@@ -2681,6 +2744,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                 retired_rows[tag] = {
                     "id": row_id, "serial": _row_serial(row)}
             rows = approved_rows = None
+        return rows, approved_rows
+
+    if stale_tags:
+        rows, approved_rows = _stale_read()
 
     # ---- R9 pre-check: discovery rows that already carry the tag ----
     # One GET up front (it triggers a server-side refresh — documented):
@@ -2704,6 +2771,13 @@ def _execute(ctx: BuildContext, io: StageIO,
             _check_retained_cleanup_ids(rows + approved_rows, retained_ids)
         _resolve_pending_cleanup(ctx, cleanup_pending, rows + approved_rows)
         retained_ids.update(row["id"] for row in cleanup_pending[0][1]["rows"])
+        cleanup_pending.clear()
+        rows, approved_rows = _stale_read(rows, approved_rows)
+        if cleanup_pending:
+            # Validate the readback and any further replacements before use.
+            rows = _registration_read("/appliance/discovered")
+            approved_rows = _registration_read("/appliance/approved")
+        assert rows is not None and approved_rows is not None
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     tree_cache: dict[str, Any] = {}
