@@ -1055,13 +1055,16 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
     builds = (manifest_path.parent.parent / "builds").resolve()
     failed: dict[Path, set[str]] = {}
     records = _cleanup_records(ctx)
-    scoped_ids = {path.stem for path in records if path.parent != builds}
+    scoped_paths = {path.stem: path for path in records if path.parent != builds}
     for path, record in records.items():
         if path.parent != builds:
             continue
-        if path.stem in scoped_ids and not any(
-                key in record for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
-            continue
+        evidence_path = path
+        if (path.stem in scoped_paths
+                and not any(key in record for key in
+                            ("pending_cleanup", "verified_cleanup",
+                             "cleanup_reconciliation"))):
+            evidence_path = scoped_paths[path.stem]
         try:
             raw_dir = record.get("out_dir")
             if not isinstance(raw_dir, str) or not raw_dir:
@@ -1088,6 +1091,10 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                     or any(key in record for key in ("pending_cleanup", "verified_cleanup"))
                     or (isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot))):
                 continue
+            if evidence_path != path:
+                # The scoped record remains authoritative when an old
+                # mirrored report is unavailable; never treat it as clean.
+                continue
             raise ValueError(
                 "Missing legacy R9a build report; its cleanup history cannot be "
                 "reconstructed, manual reconciliation is required.") from exc
@@ -1095,6 +1102,9 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
             ack = record.get("cleanup_reconciliation")
             snapshot = ack.get("evidence") if isinstance(ack, dict) else None
             if isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot):
+                continue
+            if evidence_path != path:
+                # A malformed mirror cannot erase or replace scoped evidence.
                 continue
             known = {key: record[key] for key in ("pending_cleanup", "verified_cleanup")
                      if key in record}
@@ -1105,7 +1115,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                 or report.get("dry_run") is not False
                 or not isinstance(report.get("calls"), list)):
             raise ValueError("Invalid legacy R9a build report; manual reconciliation required.")
-        failed[path] = set()
+        failed[evidence_path] = set()
         for call in report["calls"]:
             if (not isinstance(call, dict) or call.get("stage") != STAGE
                     or call.get("provider") != "orch"
@@ -1120,7 +1130,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                 raise ValueError(
                     "Invalid failed R9a deny ID; manual reconciliation of the "
                     "build report is required before retrying.")
-            failed[path].add(str(row_id))
+            failed[evidence_path].add(str(row_id))
     return failed
 
 

@@ -2107,6 +2107,63 @@ def test_execute_stop_on_failure_skips_later_stages(
     assert report["failed_calls"] == 0
 
 
+@pytest.mark.parametrize("damage", ["missing", "malformed", "unreadable"])
+def test_worker_releases_running_slot_when_registry_is_damaged(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        damage: str) -> None:
+    from pipeline.stages import StageResult
+
+    save(client, site())
+    damaged_path: Path | None = None
+    original_bytes: bytes | None = None
+    unreadable_paths: set[Path] = set()
+    original_read_text = Path.read_text
+
+    def damage_registry(ctx: Any, io: Any) -> StageResult:
+        nonlocal damaged_path, original_bytes
+        if damaged_path is None:
+            damaged_path = builds.builds_dir() / f"{ctx.api_build_id}.json"
+            original_bytes = damaged_path.read_bytes()
+            if damage == "missing":
+                damaged_path.unlink()
+            elif damage == "malformed":
+                damaged_path.write_bytes(b"{broken")
+                original_bytes = b"{broken"
+            else:
+                unreadable_paths.add(damaged_path)
+        return StageResult("preconfig_ztp", True, [], "finished stage")
+
+    def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path in unreadable_paths:
+            raise PermissionError("test registry read failure")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    install_stages(monkeypatch, {"preconfig_ztp": damage_registry})
+    first = client.post("/api/build", json={"code": "RVB1"})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["build_id"]
+    failed = wait_build(client, first_id)
+    assert failed["status"] == "failed"
+    assert "build registry could not be updated" in failed["error"]
+    assert builds._BUILDS[first_id]["status"] == "failed"
+    assert damaged_path is not None
+    if damage == "missing":
+        assert not damaged_path.exists()
+    else:
+        assert damaged_path.read_bytes() == original_bytes
+
+    second = client.post("/api/build", json={"code": "RVB1"})
+    assert second.status_code == 200, second.text
+    second_id = second.json()["build_id"]
+    assert second_id != first_id
+    assert wait_build(client, second_id)["status"] == "ok"
+    if damage == "missing":
+        assert not damaged_path.exists()
+    else:
+        assert damaged_path.read_bytes() == original_bytes
+
+
 def test_execute_missing_env_is_422_before_any_dispatch(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """{execute:true} with missing env -> legible 422 per provider, in the

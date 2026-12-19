@@ -1916,6 +1916,43 @@ def test_missing_legacy_report_stays_missing_on_reused_output_retry(
         assert json.loads(path.read_text()) == record
 
 
+def test_preflight_refusal_never_creates_legacy_report_for_missing_output(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(json.dumps({
+        "instance_id": "site-instance",
+    }))
+    path, out = active_cleanup_record(tmp_path, "legacy-missing-output")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    monkeypatch.setattr(
+        build_site, "load_stage",
+        lambda name: pytest.fail(f"dispatched {name}"))
+
+    for _ in range(2):
+        exit_code, report = build_site.run_build(
+            ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
+            stages="ecv_register", source_lab=SOURCE_LAB,
+            before_dispatch=lambda: pytest.fail("dispatch was invoked"))
+        assert exit_code == 1
+        assert "Missing legacy R9a build report" in report["stages"][0]["summary"]
+        assert not report["calls"] and not fake.seen
+        assert out.is_dir()
+        assert not (out / "report.json").exists()
+        assert json.loads(path.read_text()) == record
+
+
 @pytest.mark.parametrize("report_kind", ["unreadable", "symlink", "dangling-symlink"])
 def test_blocked_retry_preserves_existing_report_file(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report_kind: str) -> None:
@@ -2119,6 +2156,56 @@ def test_changed_legacy_failed_ids_require_new_acknowledgment(
     ecv_register.reconcile_cleanup(ctx, "active", ids=["701", "702"], tags=[], operator="test")
     ecv_register.refuse_unresolved_cleanup(ctx, None)
     assert ecv_register._retained_cleanup_ids(ctx) == {"701", "702"}
+
+
+def test_legacy_failed_deny_ids_join_scoped_evidence_for_reconciliation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path, "combined-evidence")
+    ctx.api_build_id = path.stem
+    out.mkdir()
+    legacy_report_id = "702"
+    scoped_marker_id = "701"
+    marker = {
+        "schema_version": 1, "kind": "refusal",
+        "site_instance_id": "site-instance",
+        "rows": [{"appliance": "ec01", "tag": "SPR1-EC01",
+                  "id": scoped_marker_id}],
+    }
+    ecv_register._update_pending_cleanup(ctx, path, out, None, marker)
+    report = {
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny",
+            "params": {"id": legacy_report_id}, "ok": False}],
+    }
+    (out / "report.json").write_text(json.dumps(report))
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+
+    scoped_path = scoped_cleanup_record(tmp_path, path.stem)
+    evidence = ecv_register._cleanup_evidence(ctx)
+    assert evidence[scoped_path] == {
+        "pending_cleanup": marker,
+        "failed_ids": [legacy_report_id],
+    }
+    with pytest.raises(ValueError, match="every exact row"):
+        ecv_register.reconcile_cleanup(
+            ctx, path.stem, ids=[scoped_marker_id], tags=[], operator="test")
+    ecv_register.reconcile_cleanup(
+        ctx, path.stem, ids=[scoped_marker_id, legacy_report_id],
+        tags=[], operator="test")
+    ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+    retained = ecv_register._retained_cleanup_ids(ctx)
+    assert retained == {scoped_marker_id, legacy_report_id}
+    for row_id in retained:
+        with pytest.raises(ValueError, match=row_id):
+            ecv_register._check_retained_cleanup_ids(
+                [cleanup_row("OTHER-EC01", row_id=row_id)], retained)
 
 
 @pytest.mark.parametrize("duplicate", ["newer-same-tag", "unrelated", "keyed-conflict"])

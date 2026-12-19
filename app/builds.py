@@ -279,6 +279,24 @@ def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
         _BUILDS[build_id] = record
 
 
+def _fail_in_memory(build_id: str, error: str) -> None:
+    """Release a worker slot when its durable registry cannot be updated."""
+    with _lock:
+        current = _BUILDS.get(build_id)
+        if current is None:
+            return
+        record = deepcopy(current)
+        record["status"] = "failed"
+        previous = record.get("error")
+        record["error"] = scrub(
+            f"{previous}; {error}" if previous else error)
+        record["finished_utc"] = _now()
+        for stage in record.get("stages") or []:
+            if stage.get("status") in ("pending", "running"):
+                stage["status"] = "skipped"
+        _BUILDS[build_id] = record
+
+
 def build_status(build_id: str) -> dict[str, Any] | None:
     """Public status view: memory first, then the persisted file.
 
@@ -629,7 +647,13 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         expected_orchestrator_claims = record.get("expected_orchestrator_claims")
         if record["stages"]:
             record["stages"][0]["status"] = "running"
-            _persist(record)
+    if record["stages"]:
+        try:
+            _update(build_id, lambda rec: rec["stages"][0].update(status="running"))
+        except ValueError as exc:
+            _fail_in_memory(
+                build_id, f"build registry could not be updated: {exc}")
+            return
 
     def on_stage(result: StageResult) -> None:
         """One stage finished: record it, arm the next, persist."""
@@ -714,4 +738,8 @@ def _run_build(build_id: str, expected: storage.Snapshot,
                     "build failed",
                 )
 
-    _update(build_id, finalize)
+    try:
+        _update(build_id, finalize)
+    except ValueError as exc:
+        _fail_in_memory(
+            build_id, f"build registry could not be updated: {exc}")

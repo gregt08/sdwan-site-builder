@@ -295,8 +295,7 @@ def run_build(
     skipped: list[str] = []
     stopped = False
 
-    def _write_report(*, create_only: bool = False,
-                      persist: bool = True) -> dict[str, Any]:
+    def _write_report(*, persist: bool = True) -> dict[str, Any]:
         """Snapshot the run so far as report.json (incremental, §4).
 
         Re-written after every completed stage. Calls made after the last
@@ -327,19 +326,8 @@ def run_build(
             report["failed_calls"] = sum(
                 1 for record in calls if record.get("ok") is False)
         if persist:
-            if create_only:
-                _write_refusal_artifact("report.json", report)
-            else:
-                io.write_json("report.json", report)
+            io.write_json("report.json", report)
         return report
-
-    def _write_refusal_artifact(name: str, payload: Any) -> None:
-        try:
-            with (out_path / name).open("x", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
-        except FileExistsError:
-            pass
 
     with ExitStack() as lease:
         with storage.guard(root, code):
@@ -371,8 +359,8 @@ def run_build(
                 if on_stage is not None:
                     on_stage(result)
                 if not reused_output:
-                    _write_refusal_artifact(plan_artifact, ctx.to_plan())
-                return 1, _write_report(create_only=True, persist=not reused_output)
+                    io.write_json(plan_artifact, ctx.to_plan())
+                return 1, _write_report(persist=False)
         if standalone_entry and not dry_run:
             try:
                 from fastapi import HTTPException
