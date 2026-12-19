@@ -99,10 +99,15 @@ caveat).  Execute writes the same plan plus
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, NoReturn, Sequence
 
 from ..ctx import (
     TRADITIONAL_HA_CLUSTER_PROFILE, Appliance, BuildContext,
@@ -376,6 +381,1029 @@ def _row_serial(row: dict[str, Any]) -> str:
     return str((info or {}).get("serial") or "").strip() if isinstance(info, dict) else ""
 
 
+def _registration_tag_key(tag: str) -> str:
+    return tag.strip().upper()
+
+
+def _normalized_identity(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _valid_serial(value: Any) -> bool:
+    serial = _normalized_identity(value)
+    return bool(serial and serial.strip("0"))
+
+
+def _recorded_appliance_identities(
+        payload: dict[str, Any], appliance: Appliance
+        ) -> list[dict[str, Any]]:
+    """Read only explicitly named per-appliance identity from build data."""
+    found: list[dict[str, Any]] = []
+    identity_keys = ("identity", "device_identity", "deviceIdentity",
+                     "applianceInfo")
+
+    def add(value: Any) -> None:
+        if not isinstance(value, dict):
+            return
+        identity = dict(value)
+        for key in identity_keys:
+            nested = value.get(key)
+            if isinstance(nested, dict):
+                identity = {**nested, **identity}
+                break
+        if any(key in identity for key in ("serial", "nePk", "portalObjectId")):
+            found.append(identity)
+
+    def add_named(value: Any) -> None:
+        if isinstance(value, list):
+            for entry in value:
+                if (isinstance(entry, dict)
+                        and str(entry.get("appliance", entry.get("name", "")))
+                        .casefold() == appliance.casefold()):
+                    add(entry)
+        elif isinstance(value, dict):
+            entry = value.get(appliance)
+            if entry is None:
+                entry = next((item for key, item in value.items()
+                              if str(key).casefold() == appliance.casefold()),
+                             None)
+            add(entry)
+
+    add_named(payload.get("appliances"))
+    for key in ("instance_devices", "appliance_identities",
+                "device_identities", "devices"):
+        add_named(payload.get(key))
+    for key in identity_keys:
+        value = payload.get(key)
+        if isinstance(value, dict) and any(
+                str(name).casefold() == appliance.casefold()
+                for name in value):
+            add_named(value)
+    return found
+
+
+def _ecv_execute_artifact_paths(record: dict[str, Any],
+                                out_dir: Path) -> list[Path]:
+    """Resolve the EC-V execute artifact paths actually recorded by a build."""
+    raw_paths: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    if Path(item).name == "ecv-register-execute.json":
+                        raw_paths.append(item)
+                elif isinstance(item, dict):
+                    collect(item.get("artifacts"))
+        elif isinstance(value, dict):
+            collect(value.get("artifacts"))
+
+    collect(record.get("artifacts"))
+    stages = record.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if (isinstance(stage, dict)
+                    and stage.get("name") == STAGE):
+                collect(stage.get("artifacts"))
+
+    paths: list[Path] = []
+    for raw in raw_paths:
+        path = Path(raw)
+        if ".." in path.parts:
+            raise ValueError("recorded EC-V artifact traverses a parent directory")
+        root = Path(os.path.abspath(out_dir))
+        if path.is_absolute():
+            resolved = path
+        else:
+            candidates = [Path(os.path.abspath(path)),
+                          Path(os.path.abspath(out_dir.parent.parent / path))]
+            resolved = next((candidate for candidate in candidates
+                             if candidate.is_relative_to(root)), out_dir / path)
+        resolved = Path(os.path.abspath(resolved))
+        try:
+            relative = resolved.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("recorded EC-V artifact escapes its build") from exc
+        current = root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("recorded EC-V artifact traverses a symlink")
+        if resolved not in paths:
+            paths.append(resolved)
+    return paths
+
+
+def _cleanup_build_identity(ctx: BuildContext, instance_id: str,
+                            appliance: Appliance
+                            ) -> tuple[dict[str, Any] | None, str]:
+    """Recover an appliance identity only from successful builds of this instance."""
+    from ..manifest import CODE_RE
+
+    manifest_path = getattr(ctx, "manifest_path", None)
+    if (manifest_path is None or manifest_path.parent.name != "sites"
+            or manifest_path.stem != ctx.code):
+        return None, "saved build directory is unavailable"
+    builds = Path(manifest_path).parent.parent / "builds"
+    if builds.is_symlink():
+        return None, "builds root is a symlink"
+    identities: list[dict[str, Any]] = []
+    found_record = False
+    for path in builds.glob("*.json"):
+        try:
+            if path.is_symlink():
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (not isinstance(record, dict) or record.get("code") != ctx.code
+                or record.get("site_instance_id") != instance_id
+                or record.get("status") != "ok"
+                or record.get("dry_run") is not False
+                or record.get("build_id") != path.stem):
+            continue
+        found_record = True
+        raw_out_dir = record.get("out_dir")
+        if not isinstance(raw_out_dir, str) or not raw_out_dir.strip():
+            return None, "successful build record has no recorded output directory"
+        from app.builds import resolve_recorded_output_dir
+        out_dir = resolve_recorded_output_dir(raw_out_dir, builds.parent)
+        try:
+            started = datetime.fromisoformat(record["started_utc"])
+            if started.tzinfo is None:
+                raise ValueError("missing timezone")
+            started = started.astimezone(timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            return None, "successful build has no valid start time"
+        stamps = {(started - timedelta(seconds=seconds)).strftime("%Y%m%dT%H%M%SZ")
+                  for seconds in (0, 1)}
+        names = {name for stamp in stamps for name in
+                 (f"{ctx.code}-{stamp}", f"{ctx.code}-{stamp}-{path.stem[:8]}")}
+        if (".." in Path(raw_out_dir).parts or out_dir.is_symlink()
+                or Path(os.path.abspath(out_dir)).parent != Path(os.path.abspath(builds))
+                or out_dir.resolve().parent != builds.resolve()
+                or out_dir.name not in names):
+            return None, "successful build output directory does not belong to its record"
+        for other in builds.glob("*.json"):
+            if other == path or other.is_symlink():
+                continue
+            try:
+                other_record = json.loads(other.read_text(encoding="utf-8"))
+                other_dir = other_record.get("out_dir")
+                if (isinstance(other_dir, str)
+                        and resolve_recorded_output_dir(other_dir, builds.parent).resolve()
+                        == out_dir.resolve()):
+                    return None, "build output directory is shared by multiple records"
+            except (OSError, ValueError, UnicodeError, AttributeError):
+                continue
+        try:
+            artifact_paths = _ecv_execute_artifact_paths(record, out_dir)
+        except ValueError as exc:
+            return None, str(exc)
+        if not artifact_paths:
+            return None, "successful build record has no recorded EC-V execute artifact"
+        artifact_identities: list[dict[str, Any]] = []
+        for artifact_path in artifact_paths:
+            try:
+                artifact = json.loads(
+                    artifact_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return None, "recorded EC-V execute artifact is unreadable"
+            if not isinstance(artifact, dict):
+                return None, "recorded EC-V execute artifact is invalid"
+            site = artifact.get("code")
+            if (not isinstance(site, str) or not CODE_RE.fullmatch(site)
+                    or site != ctx.code):
+                return None, "recorded EC-V execute artifact has no matching site code"
+            artifact_identities.extend(
+                _recorded_appliance_identities(artifact, appliance))
+        if not any(_valid_serial(identity.get("serial"))
+                   for identity in artifact_identities):
+            return None, f"build artifact has no valid identity for {appliance}"
+        identities.extend(artifact_identities)
+
+    if not found_record:
+        return None, "no successful build record exists for this site instance"
+    if not identities:
+        return None, f"build artifacts have no valid identity for {appliance}"
+
+    merged: dict[str, Any] = {}
+    for key in ("serial", "nePk", "portalObjectId"):
+        values = {_normalized_identity(identity.get(key))
+                  for identity in identities
+                  if _normalized_identity(identity.get(key))}
+        if len(values) > 1:
+            return None, "successful same-instance builds contain conflicting device identities"
+        if values:
+            merged[key] = next(iter(values))
+    if not _valid_serial(merged.get("serial")):
+        return None, f"build artifact has no valid non-zero serial for {appliance}"
+    return merged, ""
+
+
+def _matches_legacy_build_identity(row: dict[str, Any],
+                                   identity: dict[str, Any]) -> bool:
+    serial = _row_serial(row)
+    if (not _valid_serial(serial)
+            or _normalized_identity(serial)
+            != _normalized_identity(identity.get("serial"))):
+        return False
+    return all(
+        not _normalized_identity(identity.get(key))
+        or _normalized_identity(row.get(key))
+        == _normalized_identity(identity[key])
+        for key in ("nePk", "portalObjectId"))
+
+
+def _cleanup_records(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
+    """Read our scoped records and legacy records without guessing legacy ownership."""
+    from app import cleanup_store
+
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        return {}
+    root = manifest.parent.parent
+    scoped = cleanup_store.directory(root, ctx.code, ctx.site_instance_id)
+    records: dict[Path, dict[str, Any]] = {}
+    try:
+        if any(path.is_symlink() for path in (scoped, scoped.parent, scoped.parent.parent)):
+            raise ValueError("symlink in cleanup store")
+        try:
+            for path in scoped.iterdir():
+                if path.suffix == ".json":
+                    records[path] = cleanup_store.read(path, root, ctx.code, ctx.site_instance_id)
+        except FileNotFoundError:
+            pass
+    except (OSError, ValueError) as exc:
+        raise ValueError("Unreadable or invalid scoped R9a cleanup evidence; manual reconciliation required.") from exc
+
+    # A complete, independently validated scoped record proves that its
+    # corresponding build was created under the new storage contract.
+    certified: set[str] = set()
+    store = root / "edgeconnect-cleanup"
+    try:
+        for path in store.glob("*/*/*.json"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                code, instance = raw.get("code"), raw.get("site_instance_id")
+                if not isinstance(code, str) or not isinstance(instance, str) or not instance:
+                    continue
+                record = cleanup_store.read(path, root, code, instance)
+                from types import SimpleNamespace
+                scope = SimpleNamespace(code=code, site_instance_id=instance)
+                markers = [key for key in ("pending_cleanup", "verified_cleanup") if key in record]
+                if not markers:
+                    ack = record.get("cleanup_reconciliation")
+                    snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+                    if not isinstance(snapshot, dict) or not _valid_cleanup_ack(ack, snapshot):
+                        continue
+                    retained = snapshot.get("retained_markers", [])
+                    if not isinstance(retained, list):
+                        continue
+                    saved = [snapshot[key] for key in ("pending_cleanup", "verified_cleanup")
+                             if key in snapshot]
+                    saved += retained
+                    if not saved:
+                        continue
+                    for marker in saved:
+                        _validate_cleanup_marker(scope, record, marker,
+                                                 (root / "builds").resolve(), root)
+                for key in markers:
+                    _validate_cleanup_marker(scope, record, record[key],
+                                             (root / "builds").resolve(), root)
+                certified.add(path.stem)
+            except (OSError, ValueError, UnicodeError):
+                continue
+    except OSError:
+        # Without a certificate an unreadable legacy build remains unattributable.
+        pass
+
+    builds_dir = (root / "builds").resolve()
+    try:
+        paths = list(builds_dir.iterdir())
+    except FileNotFoundError:
+        paths = []
+    except OSError as exc:
+        raise ValueError(
+            "Unreadable legacy build directory has no provable site attribution; "
+            "manual reconciliation is required before EdgeConnect retry.") from exc
+    for path in paths:
+        if path.suffix != ".json":
+            continue
+        try:
+            if path.is_symlink():
+                raise ValueError("symlinked build record")
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("build_id") != path.stem:
+                raise ValueError("invalid build record")
+        except (OSError, ValueError, UnicodeError) as exc:
+            if path.stem in certified:
+                continue
+            raise ValueError(
+                "Unreadable legacy build evidence has no provable site attribution; "
+                "manual reconciliation is required before EdgeConnect retry.") from exc
+        if (any(key in record for key in
+                ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
+                and (not isinstance(record.get("site_instance_id"), str)
+                     or not record["site_instance_id"]
+                     or (any(key in record for key in ("pending_cleanup", "verified_cleanup"))
+                         and (not isinstance(record.get("code"), str) or not record["code"])))):
+            raise ValueError(
+                "Legacy cleanup evidence has no provable site instance attribution; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if record.get("dry_run") is True:
+            continue
+        from ..manifest import CODE_RE
+        code = record.get("code")
+        instance = record.get("site_instance_id")
+        valid_code = isinstance(code, str) and bool(CODE_RE.fullmatch(code))
+        valid_instance = (isinstance(instance, str) and bool(instance)
+                          and instance == instance.strip())
+        if valid_code and code != ctx.code:
+            continue
+        if valid_instance and instance != ctx.site_instance_id:
+            continue
+        if not valid_code:
+            # A report can establish the site, but only at a validated
+            # output path and with its execute ledger intact.
+            from app.builds import resolve_recorded_output_dir
+            try:
+                raw_dir = record.get("out_dir")
+                if not isinstance(raw_dir, str) or not raw_dir or ".." in Path(raw_dir).parts:
+                    raise ValueError("invalid output directory")
+                directory = resolve_recorded_output_dir(raw_dir, root)
+                if directory.is_symlink() or directory.resolve().parent != builds_dir:
+                    raise ValueError("invalid output directory")
+                for other in paths:
+                    if other == path or other.suffix != ".json" or other.is_symlink():
+                        continue
+                    try:
+                        other_record = json.loads(other.read_text(encoding="utf-8"))
+                        other_dir = (other_record.get("out_dir")
+                                     if isinstance(other_record, dict) else None)
+                        if (isinstance(other_dir, str) and other_dir
+                                and resolve_recorded_output_dir(other_dir, root).resolve()
+                                == directory.resolve()):
+                            raise ValueError("shared output directory")
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        continue
+                report_path = directory / "report.json"
+                if report_path.is_symlink():
+                    raise ValueError("symlinked report")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                if (not isinstance(report, dict)
+                        or not isinstance(report.get("site"), str)
+                        or not CODE_RE.fullmatch(report["site"])
+                        or not directory.name.startswith(f"{report['site']}-")
+                        or report.get("dry_run") is not False
+                        or not isinstance(report.get("calls"), list)):
+                    raise ValueError("invalid report")
+                code = report["site"]
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise ValueError(
+                    "Legacy build evidence has no provable site attribution; "
+                    "manual reconciliation is required before EdgeConnect retry.") from exc
+            if code != ctx.code:
+                continue
+            record = {**record, "code": code}
+        if not valid_instance:
+            raise ValueError(
+                "Legacy build evidence has no provable site instance attribution; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if record.get("dry_run") is not False:
+            raise ValueError(
+                "Legacy build evidence has no provable execution mode; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if (record.get("code") == ctx.code
+                and record.get("site_instance_id") == ctx.site_instance_id
+                and record.get("dry_run") is False):
+            records[path] = record
+    return records
+
+
+def _pending_cleanup_records(ctx: BuildContext
+                             ) -> list[tuple[Path, dict[str, Any], Path, bool]]:
+    """Read instance-bound markers independently of stage reports."""
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        return []
+    builds = (manifest.parent.parent / "builds").resolve()
+    pending = []
+    for path, record in _cleanup_records(ctx).items():
+        for key in ("pending_cleanup", "verified_cleanup"):
+            if key not in record:
+                continue
+            marker = record[key]
+            directory = _validate_cleanup_marker(
+                ctx, record, marker, builds, manifest.parent.parent,
+                historical=key == "verified_cleanup")
+            pending.append((path, marker, directory, key == "pending_cleanup"))
+    return pending
+
+
+def _validate_cleanup_marker(ctx: BuildContext, record: dict[str, Any],
+                             marker: Any, builds: Path, data_root: Path, *,
+                             historical: bool = False) -> Path:
+    from app.builds import resolve_recorded_output_dir
+
+    raw_dir = record.get("out_dir")
+    valid = (isinstance(marker, dict)
+             and type(marker.get("schema_version")) is int
+             and marker["schema_version"] == 1
+             and marker.get("site_instance_id") == ctx.site_instance_id
+             and isinstance(marker.get("rows"), list)
+             and bool(marker["rows"])
+             and isinstance(raw_dir, str) and bool(raw_dir))
+    if valid:
+        ids: set[str] = set()
+        refusal = marker.get("kind") == "refusal"
+        if marker.get("kind") not in (None, "refusal"):
+            valid = False
+        for row in marker["rows"]:
+            if (not isinstance(row, dict)
+                    or not isinstance(row.get("appliance"), str)
+                    or not row["appliance"].strip()
+                    or not isinstance(row.get("tag"), str)
+                    or not row["tag"].strip()
+                    or (not refusal and
+                        (not isinstance(row.get("id"), str)
+                         or not row["id"].strip()
+                         or row["id"] != row["id"].strip()
+                         or row["id"] in ids
+                         or not isinstance(row.get("serial"), str)
+                         or not _valid_serial(row.get("serial"))))
+                    or (refusal and
+                        ("id" not in row or
+                         (row["id"] is not None and
+                          (not isinstance(row["id"], str)
+                           or not row["id"].strip()
+                           or row["id"] != row["id"].strip()))))
+                    or any(key in row and
+                           (not isinstance(row[key], str) or not row[key].strip())
+                           for key in ("nePk", "portalObjectId"))):
+                valid = False
+                break
+            if row.get("id") is not None:
+                ids.add(row["id"])
+    if valid:
+        directory = resolve_recorded_output_dir(raw_dir, data_root)
+        valid = (not directory.is_symlink()
+                 and directory.resolve().parent == builds
+                 and directory.name.startswith(f"{ctx.code}-"))
+    if not valid:
+        raise ValueError(
+            "Invalid pending R9a cleanup evidence; manual reconciliation "
+            "of the build record is required before retrying.")
+    return directory
+
+
+def _update_pending_cleanup(ctx: BuildContext, path: Path, out_dir: Path,
+                            expected: Any,
+                            marker: dict[str, Any] | None) -> None:
+    from app import builds, cleanup_store
+
+    try:
+        root = ctx.manifest_path.parent.parent
+        scoped = cleanup_store.record_path(root, ctx.code, ctx.site_instance_id or "",
+                                           path.stem)
+        if path != scoped and expected is not None:
+            builds.update_cleanup_marker(path, build_id=ctx.api_build_id or "", code=ctx.code,
+                                         instance_id=ctx.site_instance_id or "",
+                                         out_dir=out_dir, expected=expected, marker=marker)
+            return
+        with builds._lock:
+            if expected is None:
+                # The build registry is authorization, not the evidence store.
+                if root.resolve() != builds.data_dir().resolve():
+                    raise ValueError("cleanup data root changed")
+                record = json.loads(path.read_text(encoding="utf-8"))
+                raw_dir = record.get("out_dir") if isinstance(record, dict) else None
+                directory = (builds.resolve_recorded_output_dir(raw_dir, root)
+                             if isinstance(raw_dir, str) else None)
+                if (not isinstance(record, dict)
+                        or path.is_symlink() or path.stem != ctx.api_build_id
+                        or record.get("build_id") != ctx.api_build_id
+                        or record.get("code") != ctx.code
+                        or record.get("site_instance_id") != ctx.site_instance_id
+                        or record.get("dry_run") is not False
+                        or record.get("status") != "running"
+                        or directory is None or directory.is_symlink()
+                        or directory.resolve() != out_dir.resolve()
+                        or any(key in record for key in
+                               ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
+                        or scoped.is_symlink()):
+                    raise ValueError("cleanup build record changed or is invalid")
+                if scoped.exists():
+                    record = cleanup_store.read(scoped, root, ctx.code, ctx.site_instance_id or "")
+                    if (record.get("out_dir") != str(out_dir)
+                            or "verified_cleanup" not in record
+                            or "pending_cleanup" in record
+                            or "cleanup_reconciliation" in record):
+                        raise ValueError("cleanup evidence changed")
+                    _validate_cleanup_marker(
+                        ctx, record, record["verified_cleanup"],
+                        (root / "builds").resolve(), root, historical=True)
+                else:
+                    record = {"schema_version": 1, "build_id": ctx.api_build_id,
+                              "code": ctx.code, "site_instance_id": ctx.site_instance_id,
+                              "dry_run": False, "out_dir": str(out_dir)}
+            else:
+                record = cleanup_store.read(scoped, root, ctx.code, ctx.site_instance_id or "")
+                if record.get("pending_cleanup") != expected:
+                    raise ValueError("cleanup evidence changed")
+            if marker is None:
+                record.pop("pending_cleanup")
+                previous = record.get("verified_cleanup")
+                if previous is not None:
+                    _validate_cleanup_marker(ctx, record, previous,
+                                             (root / "builds").resolve(), root,
+                                             historical=True)
+                    if previous.get("kind") != expected.get("kind"):
+                        raise ValueError("incompatible cleanup evidence")
+                    expected = {**expected, "rows": previous["rows"] + expected["rows"]}
+                record["verified_cleanup"] = expected
+            else:
+                record["pending_cleanup"] = marker
+            cleanup_store.write(scoped, record, root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "Cannot persist R9a cleanup evidence; manual reconciliation "
+            "is required before retrying.") from exc
+
+
+def _current_cleanup_record(ctx: BuildContext, out_dir: Path) -> Path:
+    """Select only the explicitly bound API record; the writer validates it."""
+    from app.builds import BUILD_ID_RE
+
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or not BUILD_ID_RE.fullmatch(ctx.api_build_id or "")
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        raise ValueError("R9a cleanup requires a saved site and build record")
+    builds = (manifest.parent.parent / "builds").resolve()
+    if (out_dir.is_symlink()
+            or out_dir.resolve().parent != builds.resolve()
+            or not out_dir.name.startswith(f"{ctx.code}-")):
+        raise ValueError("R9a cleanup requires a saved API build record")
+    return builds / f"{ctx.api_build_id}.json"
+
+
+def _resolve_pending_cleanup(ctx: BuildContext,
+                             pending: list[tuple[Path, dict[str, Any], Path, bool]],
+                             rows: list[dict[str, Any]]) -> None:
+    live_ids = {str(row["id"]).strip() for row in rows
+                if row.get("id") is not None}
+    for _path, marker, _directory, needs_clear in pending:
+        for row in marker["rows"]:
+            row_id = row.get("id")
+            if (row_id in live_ids or
+                    (needs_clear and row_id is None and any(
+                        _row_site(live).casefold() == row["tag"].casefold()
+                        for live in rows))):
+                raise ValueError(
+                    f"R9a pending cleanup remains unresolved for {row['appliance']} "
+                    f"(tag {row['tag']}), row {row_id or 'unknown'}; manual reconciliation "
+                    "in Orchestrator is required before retrying. No further cleanup "
+                    "or registration was attempted.")
+    for path, marker, directory, needs_clear in pending:
+        if needs_clear:
+            _update_pending_cleanup(ctx, path, directory, marker, None)
+
+
+def _cleanup_read_rows(io: StageIO, path: str) -> list[dict[str, Any]]:
+    """Require a complete, identifiable list before clearing evidence."""
+    from . import orch_group
+
+    payload = io.call(STAGE, "orch", "GET", path)
+    if isinstance(payload, list):
+        source = payload
+    elif isinstance(payload, dict):
+        envelope_keys = [key for key in
+                         ("appliances", "discovered", "data", "rows")
+                         if key in payload]
+        if len(envelope_keys) == 1:
+            source = payload[envelope_keys[0]]
+        elif envelope_keys:
+            source = None
+        elif all(isinstance(row, dict) for row in payload.values()):
+            source = []
+            seen_keys: set[str] = set()
+            for key, row in payload.items():
+                if (not isinstance(key, (str, int))
+                        or isinstance(key, bool)):
+                    raise ValueError(
+                        "Cannot verify pending R9a cleanup rows; manual "
+                        "reconciliation is required before retrying.")
+                key_id = str(key).strip()
+                has_explicit_id = "id" in row
+                explicit_id = row.get("id")
+                if (not key_id or key_id != str(key)
+                        or (has_explicit_id
+                            and (not isinstance(explicit_id, (str, int))
+                                 or isinstance(explicit_id, bool)
+                                 or not str(explicit_id).strip()
+                                 or str(explicit_id).strip() != key_id))
+                        or key_id in seen_keys):
+                    raise ValueError(
+                        "Cannot verify pending R9a cleanup rows; manual "
+                        "reconciliation is required before retrying.")
+                seen_keys.add(key_id)
+                source.append(dict(row) if has_explicit_id
+                              else dict(row, id=key))
+        else:
+            source = None
+    else:
+        source = None
+    if (not isinstance(source, list)
+            or any(not isinstance(row, dict)
+                   or not isinstance(row.get("id"), (str, int))
+                   or isinstance(row.get("id"), bool)
+                   or not str(row["id"]).strip()
+                   or str(row["id"]) != str(row["id"]).strip()
+                   for row in source)):
+        raise ValueError(
+            "Cannot verify pending R9a cleanup rows; manual reconciliation "
+            "is required before retrying.")
+    row_ids = [str(row["id"]).strip() for row in source]
+    if len(row_ids) != len(set(row_ids)):
+        raise ValueError(
+            "Cannot verify pending R9a cleanup rows; manual reconciliation "
+            "is required before retrying.")
+    return orch_group._discovered_rows(source)
+
+
+def _candidate_discovery_rows(payload: Any) -> list[dict[str, Any]]:
+    """Preserve IDs while requiring an unambiguous complete discovery response."""
+    if isinstance(payload, list):
+        source = payload
+    elif isinstance(payload, dict):
+        keys = [key for key in ("appliances", "discovered", "data", "rows")
+                if key in payload]
+        if len(keys) == 1:
+            source = payload[keys[0]]
+        elif not keys:
+            source = []
+            for key, row in payload.items():
+                if (not isinstance(key, (str, int)) or isinstance(key, bool)
+                        or not str(key).strip() or str(key) != str(key).strip()
+                        or not isinstance(row, dict)):
+                    raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+                if "id" in row:
+                    row_id = row["id"]
+                    if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                            or str(row_id) != str(key)):
+                        raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+                    source.append(dict(row))
+                else:
+                    source.append(dict(row, id=key))
+        else:
+            source = None
+    else:
+        source = None
+    if not isinstance(source, list) or any(not isinstance(row, dict) for row in source):
+        raise ValueError("Ambiguous discovery identities; no cleanup was attempted.")
+    return source
+
+
+def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
+    """Find persisted failed R9a denies in API builds of this saved instance."""
+    from app.builds import resolve_recorded_output_dir
+
+    manifest_path = ctx.manifest_path
+    if (not manifest_path or not ctx.site_instance_id
+            or manifest_path.parent.name != "sites"
+            or manifest_path.stem != ctx.code):
+        return {}
+    builds = (manifest_path.parent.parent / "builds").resolve()
+    failed: dict[Path, set[str]] = {}
+    records = _cleanup_records(ctx)
+    scoped_paths = {path.stem: path for path in records if path.parent != builds}
+    for path, record in records.items():
+        if path.parent != builds:
+            continue
+        evidence_path = path
+        if (path.stem in scoped_paths
+                and not any(key in record for key in
+                            ("pending_cleanup", "verified_cleanup",
+                             "cleanup_reconciliation"))):
+            evidence_path = scoped_paths[path.stem]
+        stopped_before_dispatch = False
+        try:
+            raw_dir = record.get("out_dir")
+            if not isinstance(raw_dir, str) or not raw_dir:
+                raise ValueError("missing report directory")
+            directory = resolve_recorded_output_dir(raw_dir, manifest_path.parent.parent)
+            if directory.is_symlink():
+                raise ValueError("symlinked report directory")
+            directory = directory.resolve()
+            if (directory.parent != builds.resolve()
+                    or not directory.name.startswith(f"{ctx.code}-")):
+                raise ValueError("invalid report directory")
+            stopped = record.get("cleanup_preflight_stopped_before_dispatch")
+            stopped_before_dispatch = (
+                record.get("dry_run") is False
+                and record.get("code") == ctx.code
+                and record.get("site_instance_id") == ctx.site_instance_id
+                and stopped == {
+                    "build_id": path.stem, "code": ctx.code,
+                    "site_instance_id": ctx.site_instance_id,
+                    "out_dir": str(directory),
+                }
+                and not any(key in record for key in
+                            ("pending_cleanup", "verified_cleanup",
+                             "cleanup_reconciliation")))
+            report_path = directory / "report.json"
+            if report_path.is_symlink():
+                raise ValueError("symlinked report")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            ack = record.get("cleanup_reconciliation")
+            snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+            if (stopped_before_dispatch
+                    or record.get("status") == "running"
+                    or (record.get("status") == "failed"
+                        and record.get("ownership_revalidation_rejected_before_dispatch") is True
+                        and not any(key in record for key in
+                                    ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")))
+                    or any(key in record for key in ("pending_cleanup", "verified_cleanup"))
+                    or (isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot))):
+                continue
+            if evidence_path != path:
+                # The scoped record remains authoritative when an old
+                # mirrored report is unavailable; never treat it as clean.
+                continue
+            raise ValueError(
+                "Missing legacy R9a build report; its cleanup history cannot be "
+                "reconstructed, manual reconciliation is required.") from exc
+        except (OSError, ValueError, UnicodeError) as exc:
+            ack = record.get("cleanup_reconciliation")
+            snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+            if isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot):
+                continue
+            if evidence_path != path:
+                # A malformed mirror cannot erase or replace scoped evidence.
+                continue
+            known = {key: record[key] for key in ("pending_cleanup", "verified_cleanup")
+                     if key in record}
+            raise ValueError(
+                f"Unreadable legacy R9a build report; known evidence {json.dumps(known, sort_keys=True)}; "
+                "manual reconciliation is required before retrying.") from exc
+        if (not isinstance(report, dict) or report.get("site") != ctx.code
+                or report.get("dry_run") is not False
+                or not isinstance(report.get("calls"), list)):
+            raise ValueError("Invalid legacy R9a build report; manual reconciliation required.")
+        failed[evidence_path] = set()
+        for call in report["calls"]:
+            if not isinstance(call, dict):
+                raise ValueError(
+                    "Invalid legacy R9a ledger entry; manual reconciliation required.")
+            method, path_value = call.get("method"), call.get("path")
+            if (not isinstance(method, str) or not method
+                    or method != method.strip() or method != method.upper()
+                    or not isinstance(path_value, str) or not path_value
+                    or path_value != path_value.strip()):
+                raise ValueError(
+                    "Invalid legacy R9a ledger entry; manual reconciliation required.")
+            if (call.get("method") != "POST"
+                    or call.get("path") != "/appliance/discovered/deny"):
+                continue
+            stage, provider = call.get("stage"), call.get("provider")
+            attributed = all(isinstance(value, str) and value
+                             and value == value.strip()
+                             for value in (stage, provider))
+            if attributed and (stage != STAGE or provider != "orch"
+                               or call.get("ok") is True):
+                continue
+            params = call.get("params")
+            row_id = params.get("id") if isinstance(params, dict) else None
+            if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                    or not str(row_id).strip() or str(row_id) != str(row_id).strip()):
+                raise ValueError(
+                    "Invalid failed R9a deny ID; manual reconciliation of the "
+                    "build report is required before retrying.")
+            failed[evidence_path].add(str(row_id))
+    return failed
+
+
+def _evidence_acknowledgments(evidence: dict[str, Any]) -> tuple[set[str], set[str]]:
+    ids = set(evidence.get("failed_ids", [])) | set(evidence.get("retained_ids", []))
+    tags: set[str] = set()
+    for key in ("pending_cleanup", "verified_cleanup"):
+        for row in evidence.get(key, {}).get("rows", []):
+            if row.get("id") is None:
+                tags.add(row["tag"])
+            else:
+                ids.add(row["id"])
+    for marker in evidence.get("retained_markers", []):
+        for row in marker["rows"]:
+            if row.get("id") is None:
+                tags.add(row["tag"])
+            else:
+                ids.add(row["id"])
+    return ids, tags
+
+
+def _valid_cleanup_ack(ack: Any, evidence: dict[str, Any]) -> bool:
+    if not isinstance(ack, dict):
+        return False
+    try:
+        expected_ids, expected_tags = _evidence_acknowledgments(evidence)
+    except (AttributeError, KeyError, TypeError):
+        return False
+    ids, tags = ack.get("ids"), ack.get("tags")
+    return (
+        isinstance(ids, list) and all(isinstance(value, str) and value
+                                     and value == value.strip() for value in ids)
+        and len(ids) == len(set(ids)) and set(ids) == expected_ids
+        and isinstance(tags, list) and all(isinstance(value, str) and value
+                                          and value == value.strip() for value in tags)
+        and len(tags) == len(set(tags)) and set(tags) == expected_tags
+        and isinstance(ack.get("operator"), str) and bool(ack["operator"].strip())
+        and isinstance(ack.get("timestamp_utc"), str) and bool(ack["timestamp_utc"].strip())
+        and ack.get("evidence_sha256") == _cleanup_digest(evidence)
+    )
+
+
+def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
+    evidence: dict[Path, dict[str, Any]] = {}
+    for path, marker, _directory, needs_clear in _pending_cleanup_records(ctx):
+        key = "pending_cleanup" if needs_clear else "verified_cleanup"
+        evidence.setdefault(path, {})[key] = marker
+    reported_ids = _failed_cleanup_row_ids(ctx)
+    for path, ids in reported_ids.items():
+        if ids:
+            evidence.setdefault(path, {})["failed_ids"] = sorted(ids)
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        return evidence
+    builds_dir = (manifest.parent.parent / "builds").resolve()
+    for path, record in _cleanup_records(ctx).items():
+        if "cleanup_reconciliation" not in record:
+            continue
+        ack = record["cleanup_reconciliation"]
+        if not isinstance(ack, dict):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        if "evidence" not in ack:
+            if path not in evidence:
+                raise ValueError("R9a reconciliation evidence is unavailable; manual reconciliation required.")
+            continue
+        from app.builds import resolve_recorded_output_dir
+        raw_dir = record.get("out_dir")
+        if not isinstance(raw_dir, str) or not raw_dir:
+            raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
+        directory = resolve_recorded_output_dir(raw_dir, manifest.parent.parent)
+        if (directory.is_symlink()
+                or directory.resolve().parent != builds_dir
+                or not directory.name.startswith(f"{ctx.code}-")):
+            raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
+        snapshot = ack["evidence"]
+        if (not isinstance(snapshot, dict)
+                or not set(snapshot).issubset({"failed_ids", "retained_ids", "pending_cleanup", "verified_cleanup", "retained_markers"})
+                or not isinstance(snapshot.get("retained_markers", []), list)
+                or any(not isinstance(snapshot.get(key, []), list)
+                       or any(not isinstance(value, str) or not value
+                              or value != value.strip() for value in snapshot.get(key, []))
+                       or len(snapshot.get(key, [])) != len(set(snapshot.get(key, [])))
+                       for key in ("failed_ids", "retained_ids"))):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        for key in ("pending_cleanup", "verified_cleanup"):
+            if key in snapshot:
+                _validate_cleanup_marker(ctx, record, snapshot[key], builds_dir,
+                                         manifest.parent.parent,
+                                         historical=key == "verified_cleanup")
+        for marker in snapshot.get("retained_markers", []):
+            _validate_cleanup_marker(ctx, record, marker, builds_dir,
+                                     manifest.parent.parent, historical=True)
+        if not _valid_cleanup_ack(ack, snapshot):
+            raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        current = evidence.setdefault(path, {})
+        retained_markers = list(snapshot.get("retained_markers", []))
+        for key in ("pending_cleanup", "verified_cleanup"):
+            marker = snapshot.get(key)
+            if marker is not None and current.get(key) != marker and marker not in retained_markers:
+                retained_markers.append(marker)
+        if retained_markers:
+            current["retained_markers"] = retained_markers
+        if snapshot.get("failed_ids"):
+            current["failed_ids"] = sorted(set(current.get("failed_ids", []))
+                                           | set(snapshot["failed_ids"]))
+        previous_ids, _ = _evidence_acknowledgments(snapshot)
+        current_ids, _ = _evidence_acknowledgments(current)
+        retained = previous_ids - current_ids
+        if retained:
+            current["retained_ids"] = sorted(retained)
+    return evidence
+
+
+def _cleanup_digest(evidence: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(
+        evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
+                      tags: list[str], operator: str) -> None:
+    """Record an explicit, evidence-bound local operator attestation."""
+    from app import storage
+
+    root = ctx.manifest_path.parent.parent
+    with storage.guard(root, ctx.code), storage.guard(root, ctx.code, lifecycle=True):
+        _reconcile_cleanup_locked(ctx, build_id, ids=ids, tags=tags, operator=operator)
+
+
+def _reconcile_cleanup_locked(ctx: BuildContext, build_id: str, *, ids: list[str],
+                              tags: list[str], operator: str) -> None:
+    from app import builds, cleanup_store
+
+    evidence = _cleanup_evidence(ctx)
+    matches = [(path, value) for path, value in evidence.items()
+               if path.stem == build_id]
+    if len(matches) != 1 or not operator.strip():
+        raise ValueError("one matching cleanup record and an operator are required")
+    path, value = matches[0]
+    expected_ids, expected_tags = _evidence_acknowledgments(value)
+    if (any(not isinstance(item, str) or not item or item != item.strip()
+            for item in ids + tags)
+            or len(ids) != len(set(ids)) or len(tags) != len(set(tags))
+            or set(ids) != expected_ids or set(tags) != expected_tags):
+        raise ValueError("acknowledge every exact row ID and tag-only refusal, without duplicates")
+    with builds._lock:
+        if _cleanup_evidence(ctx).get(path) != value:
+            raise ValueError("cleanup evidence changed; inspect it again")
+        root = ctx.manifest_path.parent.parent
+        is_scoped = path.parent == cleanup_store.directory(root, ctx.code, ctx.site_instance_id)
+        record = (cleanup_store.read(path, root, ctx.code, ctx.site_instance_id)
+                  if is_scoped else json.loads(path.read_text(encoding="utf-8")))
+        build_path = (root / "builds").resolve() / f"{build_id}.json"
+        if is_scoped:
+            try:
+                build = json.loads(build_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                # The lifecycle lease excludes a live worker even when its
+                # general registry record has been damaged.
+                build = None
+        else:
+            build = record
+        if ((isinstance(build, dict) and build.get("status") == "running")
+                or builds._BUILDS.get(build_id, {}).get("status") == "running"):
+            raise ValueError("cannot reconcile a running build")
+        record["cleanup_reconciliation"] = {
+            "evidence_sha256": _cleanup_digest(value),
+            "evidence": value,
+            "operator": operator.strip(), "timestamp_utc": builds._now(),
+            "ids": sorted(ids), "tags": sorted(tags),
+        }
+        if is_scoped:
+            cleanup_store.write(path, record, root)
+        else:
+            builds._persist_cleanup_record(path, record)
+        if not is_scoped and path.stem in builds._BUILDS:
+            builds._BUILDS[path.stem] = record
+
+
+def refuse_unresolved_cleanup(ctx: BuildContext, io: StageIO) -> None:
+    """Block locally until an operator attests to each retained evidence set."""
+    for path, evidence in _cleanup_evidence(ctx).items():
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("Cannot read cleanup evidence; manual reconciliation required") from exc
+        ack = record.get("cleanup_reconciliation")
+        if not _valid_cleanup_ack(ack, evidence):
+            raise ValueError(
+                f"R9a cleanup evidence in build {path.stem}: {json.dumps(evidence, sort_keys=True)}; "
+                "manual reconciliation is required before retrying. No cleanup or registration was attempted.")
+
+
+def _retained_cleanup_ids(ctx: BuildContext) -> set[str]:
+    ids: set[str] = set()
+    for evidence in _cleanup_evidence(ctx).values():
+        evidence_ids, _ = _evidence_acknowledgments(evidence)
+        ids.update(evidence_ids)
+    return ids
+
+
+def _retained_cleanup_conflict_message(conflicts: list[str]) -> str:
+    plural = len(conflicts) != 1
+    return (
+        f"R9a retained cleanup {'rows' if plural else 'row'} "
+        f"{', '.join(conflicts)} {'remain' if plural else 'remains'} present; "
+        "manual reconciliation in Orchestrator is required before registration. "
+        "No further cleanup or registration was attempted.")
+
+
+def _check_retained_cleanup_ids(rows: list[dict[str, Any]],
+                                retained_ids: set[str]) -> None:
+    conflicts = sorted({str(row["id"]) for row in rows
+                        if str(row["id"]) in retained_ids})
+    if conflicts:
+        raise ValueError(_retained_cleanup_conflict_message(conflicts))
+
+
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
     """The row whose ``applianceInfo.site`` equals *tag* (case-insensitive).
 
@@ -384,11 +1412,12 @@ def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any]
     one, and a hostname-matched row whose site differs is the CALIBRATION
     stop (reported, never matched — spec R9 + the calibration caveat).
     """
-    want = tag.strip().upper()
+    want = _registration_tag_key(tag)
     if not want:
         return None
     for row in rows:
-        if _row_site(row).upper() == want and _row_serial(row) != ZERO_SERIAL:
+        if (_registration_tag_key(_row_site(row)) == want
+                and _row_serial(row) != ZERO_SERIAL):
             return row
     return None
 
@@ -396,11 +1425,11 @@ def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any]
 def _zero_serial_row(rows: list[dict[str, Any]],
                      tag: str) -> dict[str, Any] | None:
     """A row carrying OUR tag whose portal serial is still ``000000000000``."""
-    want = tag.strip().upper()
+    want = _registration_tag_key(tag)
     if not want:
         return None
     for row in rows:
-        if _row_site(row).upper() == want and \
+        if _registration_tag_key(_row_site(row)) == want and \
                 _row_serial(row) == ZERO_SERIAL:
             return row
     return None
@@ -985,7 +2014,9 @@ def _ensure_traditional_ha_cluster_profile(
 
 
 def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
-                                tags: dict[str, str]) -> dict[str, Any]:
+                                tags: dict[str, str],
+                                registration_read: Callable[[str], list[dict[str, Any]]]
+                                ) -> dict[str, Any]:
     """[Greg 2026-12-11] wait for the staged preconfig to converge, then
     prove every box carries the manifest's identity.
 
@@ -1041,14 +2072,12 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
     while True:
         attempts += 1
         # 1) the nudge read (documented side effect: drains autoApply)
-        discovered_rows = orch_group._discovered_rows(
-            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
+        discovered_rows = registration_read("/appliance/discovered")
         # 2) the staged rows (whole list — id=N does NOT filter)
         staged = _staged_preconfig_rows(
             io.call(STAGE, "orch", "GET", "/gms/appliance/preconfiguration"))
         # 3) the approved list (the autoApply approves in one motion)
-        approved_rows = orch_group._discovered_rows(
-            io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        approved_rows = registration_read("/appliance/approved")
         # 4) the appliance tree (hostname / site / IP / version readbacks)
         tree = orch_group._discovered_rows(
             io.call(STAGE, "orch", "GET", "/appliance"))
@@ -1108,8 +2137,7 @@ def _preconfig_convergence_gate(ctx: BuildContext, io: StageIO,
                     io, appliance, tags[appliance], discovery_id, group_id,
                     site.get("lat"), site.get("lng"),
                     planned_hostname=ctx.hostnames[appliance],
-                    resolve=lambda: orch_group._discovered_rows(io.call(
-                        STAGE, "orch", "GET", "/appliance/discovered")))
+                    resolve=lambda: registration_read("/appliance/discovered"))
                 explicitly_approved.add(appliance)
 
         # Approval may have happened above, but nePk is deliberately never
@@ -1434,11 +2462,14 @@ def _execute(ctx: BuildContext, io: StageIO,
     refusal / loud failure diagnostics).  The account key and name
     live in locals only — never a record, artifact, or summary.
     """
-    from ..http import CallLedger, scrub
+    from ..http import CallLedger, HttpCallError, scrub
     from . import eve_lab, orch_group
 
     # ---- env gate: EVE ssh transport before ANY connection (E1 style)
     host, _user, _key_path = eve_lab._ssh_env()
+
+    refuse_unresolved_cleanup(ctx, io)
+    retained_ids = _retained_cleanup_ids(ctx)
 
     ledger = CallLedger()
 
@@ -1468,46 +2499,260 @@ def _execute(ctx: BuildContext, io: StageIO,
     # ---- R1: Cloud Portal account config (in-process only) -----------
     key, account, group = _portal_config(io)
 
-    # ---- R9a: retire PRE-ASSIGNMENT discovery rows (Greg 2026-12-12) ----
-    # A factory box phones home on its FIRST boot — before mac_assign wrote
-    # the ECOS MACs — carrying the site tag and the OLD serial.  The MAC
-    # write + reboot re-registers it under a NEW serial, so the old row can
-    # never be approved: the orch answers 500 / "Unable to Connect to the
-    # appliance null: null: null" and every poll burns its budget on a
-    # serial that no longer exists.  Retire exactly those rows: tag in this
-    # stage's set AND discovered BEFORE this stage began.  A warm box's row
-    # (mac_assign fast-pathed it, so its tag is not in the set) is never
-    # touched, and rows from other sites never match the tag.
+    # ---- R9a: retire PRE-ASSIGNMENT discovery rows --------------------
+    # Cleanup requires BOTH (a) durable-save proof: mac_assign tags a box
+    # only after it wrote MACs, write memory was acknowledged, the box
+    # rebooted, and post-reboot show interfaces verified the written values;
+    # and (b) ownership proof: this pre-assignment row matches the identity
+    # recorded by a prior successful build of the SAME site instance
+    # (ctx.site_instance_id). Never rely on tag + time alone.
     retired_rows: dict[str, Any] = {}
+    cleanup_pending: list[tuple[Path, dict[str, Any], Path, bool]] = []
     fresh_after = time.time()
-    stale_tags = {tags[appliance] for appliance in ctx.appliances
-                  if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
-    if stale_tags:
-        for row in orch_group._discovered_rows(
-                io.call(STAGE, "orch", "GET", "/appliance/discovered")):
-            tag = _row_site(row)
-            if tag not in stale_tags:
+    rows: list[dict[str, Any]] | None = None
+    approved_rows: list[dict[str, Any]] | None = None
+    def _registration_read(path: str) -> list[dict[str, Any]]:
+        if path == "/appliance/discovered" and stale_tags:
+            result = None
+            if not cleanup_pending:
+                result, _ = _stale_read(check_approved=False)
+            while cleanup_pending:
+                result = _cleanup_read_rows(io, "/appliance/discovered")
+                approved = _cleanup_read_rows(io, "/appliance/approved")
+                if retained_ids:
+                    _check_retained_cleanup_ids(result + approved, retained_ids)
+                _resolve_pending_cleanup(ctx, cleanup_pending, result + approved)
+                retained_ids.update(row["id"] for row in cleanup_pending[0][1]["rows"])
+                cleanup_pending.clear()
+                result, _ = _stale_read(result, approved, check_approved=False)
+            assert result is not None
+            return result
+        result = (_cleanup_read_rows(io, path) if retained_ids
+                  else orch_group._discovered_rows(io.call(STAGE, "orch", "GET", path)))
+        if retained_ids:
+            _check_retained_cleanup_ids(result, retained_ids)
+        return result
+
+    stale_tags = [(tags[appliance], appliance) for appliance in ctx.appliances
+                  if ctx.expected_tags[appliance] in ctx.mac_assigned_tags]
+
+    def _stale_read(
+            rows: list[dict[str, Any]] | None = None,
+            approved_rows: list[dict[str, Any]] | None = None, *,
+            check_approved: bool = True
+            ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        nonlocal cleanup_pending
+        def _refuse_ambiguous_read(exc: Exception) -> NoReturn:
+            marker = {
+                "schema_version": 1, "kind": "refusal",
+                "site_instance_id": ctx.site_instance_id,
+                "rows": [{"appliance": appliance, "tag": tag, "id": None}
+                         for tag, appliance in stale_tags],
+            }
+            try:
+                record_path = _current_cleanup_record(ctx, io.out_dir)
+                _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
+            except ValueError as persist_exc:
+                raise ValueError(
+                    f"Ambiguous R9a cleanup read; no deny was issued. "
+                    f"Refusal evidence could not be persisted: {persist_exc}") from exc
+            raise ValueError(
+                f"Ambiguous R9a cleanup read; no deny was issued. "
+                f"Manual reconciliation is required: {exc}") from exc
+
+        candidates: list[tuple[str, Appliance, dict[str, Any]]] = []
+        retained_conflicts: list[str] = []
+        try:
+            if rows is None:
+                rows = (_cleanup_read_rows(io, "/appliance/discovered") if retained_ids else
+                        _candidate_discovery_rows(io.call(STAGE, "orch", "GET", "/appliance/discovered")))
+            if retained_ids and check_approved and approved_rows is None:
+                approved_rows = _cleanup_read_rows(io, "/appliance/approved")
+        except (HttpCallError, ValueError) as exc:
+            _refuse_ambiguous_read(exc)
+        if retained_ids:
+            retained_conflicts = sorted({
+                str(row["id"])
+                for row in rows + (approved_rows or [])
+                if str(row["id"]) in retained_ids
+            })
+        for row in rows:
+            row_tag = _registration_tag_key(_row_site(row))
+            matching_tags = [(tag, appliance) for tag, appliance in stale_tags
+                             if row_tag and _registration_tag_key(tag) == row_tag]
+            if not matching_tags:
                 continue
             discovered_at = row.get("discoveredTime") or 0
             try:
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
                 discovered_at = 0.0
-            if discovered_at >= fresh_after:
+            if not math.isfinite(discovered_at):
+                discovered_at = 0.0
+            if not discovered_at < fresh_after:
                 continue  # registered after the reboot: this is the live box
-            row_id = row.get("id")
-            if row_id is None:
-                continue
-            io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
-                    params={"id": row_id})
-            retired_rows[tag] = {"id": row_id, "serial": _row_serial(row)}
+            candidates.extend((tag, appliance, row)
+                              for tag, appliance in matching_tags)
+
+        if not candidates:
+            row_ids = [str(row["id"]) for row in rows
+                       if isinstance(row.get("id"), (str, int))
+                       and not isinstance(row["id"], bool)
+                       and str(row["id"]).strip()
+                       and str(row["id"]) == str(row["id"]).strip()]
+            if len(row_ids) != len(rows) or len(row_ids) != len(set(row_ids)):
+                _refuse_ambiguous_read(ValueError("Ambiguous discovery identities."))
+            if retained_conflicts:
+                raise ValueError(
+                    _retained_cleanup_conflict_message(retained_conflicts))
+
+        if candidates:
+            candidate_counts: dict[str, int] = {}
+            discovery_ids: dict[str, int] = {}
+            ambiguous_discovery = False
+            for row in rows:
+                row_id = row.get("id")
+                if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+                        or not str(row_id).strip() or str(row_id) != str(row_id).strip()):
+                    if all(row is not candidate for _, _, candidate in candidates):
+                        ambiguous_discovery = True
+                    continue
+                row_id = str(row_id)
+                discovery_ids[row_id] = discovery_ids.get(row_id, 0) + 1
+            for tag, _appliance, _row in candidates:
+                tag_key = _registration_tag_key(tag)
+                candidate_counts[tag_key] = candidate_counts.get(tag_key, 0) + 1
+
+            def refusal_marker(
+                    selected: list[tuple[str, Appliance, dict[str, Any]]]
+                    ) -> dict[str, Any]:
+                return {
+                    "schema_version": 1,
+                    "kind": "refusal",
+                    "site_instance_id": ctx.site_instance_id,
+                    "rows": [
+                        {"appliance": appliance, "tag": tag,
+                         "id": (str(row["id"]).strip()
+                                if isinstance(row.get("id"), (str, int))
+                                and not isinstance(row["id"], bool)
+                                and str(row["id"]).strip()
+                                and str(row["id"]) == str(row["id"]).strip()
+                                and discovery_ids.get(str(row["id"])) == 1
+                                and not ambiguous_discovery
+                                else None)}
+                        for tag, appliance, row in selected
+                    ],
+                }
+
+            if retained_conflicts:
+                new_candidates = [
+                    (tag, appliance, row)
+                    for tag, appliance, row in candidates
+                    if not (isinstance(row.get("id"), (str, int))
+                            and not isinstance(row["id"], bool)
+                            and str(row["id"]) in retained_ids)
+                ]
+                persistence_error = ""
+                if new_candidates:
+                    marker = refusal_marker(new_candidates)
+                    try:
+                        record_path = _current_cleanup_record(ctx, io.out_dir)
+                        _update_pending_cleanup(
+                            ctx, record_path, io.out_dir, None, marker)
+                    except ValueError as exc:
+                        persistence_error = (
+                            f" Refusal evidence could not be persisted: {exc}.")
+                raise ValueError(
+                    _retained_cleanup_conflict_message(retained_conflicts)
+                    + " No deny was issued."
+                    + persistence_error)
+
+            identities: dict[Appliance, tuple[dict[str, Any] | None, str]] = {}
+            refusals: list[str] = []
+            for tag, appliance, row in candidates:
+                reason = ""
+                row_id = row.get("id")
+                if (not isinstance(row_id, (str, int))
+                        or isinstance(row_id, bool) or not str(row_id).strip()
+                        or str(row_id) != str(row_id).strip()):
+                    reason = "candidate row has no non-empty id"
+                elif (candidate_counts[_registration_tag_key(tag)] > 1
+                      or sum(_registration_tag_key(value) == _registration_tag_key(tag)
+                             for value in tags.values()) > 1):
+                    reason = "multiple candidate rows exist for this tag"
+                elif discovery_ids[str(row_id)] > 1:
+                    reason = "multiple discovery rows share an id"
+                elif ambiguous_discovery:
+                    reason = "discovery response contains an ambiguous row id"
+                elif not ctx.site_instance_id or not ctx.manifest_path:
+                    reason = "site instance identity or saved manifest path is unavailable"
+                else:
+                    if appliance not in identities:
+                        identities[appliance] = _cleanup_build_identity(
+                            ctx, ctx.site_instance_id, appliance)
+                    identity, identity_error = identities[appliance]
+                    if identity_error:
+                        reason = identity_error
+                    elif identity is None or not _matches_legacy_build_identity(
+                            row, identity):
+                        reason = "candidate row identity does not match the recorded build identity"
+                if reason:
+                    refusals.append(
+                        f"{appliance} (tag {tag}): {reason}")
+
+            if refusals:
+                marker = refusal_marker(candidates)
+                persistence_error = ""
+                try:
+                    record_path = _current_cleanup_record(ctx, io.out_dir)
+                    _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
+                except ValueError as exc:
+                    persistence_error = f" Refusal evidence could not be persisted: {exc}."
+                raise ValueError(
+                    "R9a cleanup ownership could not be proven for "
+                    + "; ".join(refusals)
+                    + "; candidate rows were left untouched and no deny "
+                    "was issued. Verify the row in the Orchestrator UI and "
+                    "deny it manually if it belongs to this box's "
+                    "pre-MAC-change registration." + persistence_error)
+
+            record_path = _current_cleanup_record(ctx, io.out_dir)
+            marker: dict[str, Any] = {
+                "schema_version": 1,
+                "site_instance_id": ctx.site_instance_id,
+                "rows": [],
+            }
+            for tag, appliance, row in candidates:
+                evidence = {"appliance": appliance, "tag": tag,
+                            "id": str(row["id"]).strip(),
+                            "serial": _row_serial(row)}
+                for field in ("nePk", "portalObjectId"):
+                    value = str(row.get(field) or "").strip()
+                    if value:
+                        evidence[field] = value
+                marker["rows"].append(evidence)
+            _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
+            from app import cleanup_store
+            scoped_path = cleanup_store.record_path(
+                ctx.manifest_path.parent.parent, ctx.code, ctx.site_instance_id, ctx.api_build_id)
+            cleanup_pending = [(scoped_path, marker, io.out_dir, True)]
+            for tag, _appliance, row in candidates:
+                row_id = row["id"]
+                io.call(STAGE, "orch", "POST",
+                        "/appliance/discovered/deny",
+                        params={"id": row_id})
+                retired_rows[tag] = {
+                    "id": row_id, "serial": _row_serial(row)}
+            rows = approved_rows = None
+        return rows, approved_rows
+
+    if stale_tags:
+        rows, approved_rows = _stale_read()
 
     # ---- R9 pre-check: discovery rows that already carry the tag ----
     # One GET up front (it triggers a server-side refresh — documented):
     # an appliance already discovered with its tag needs ZERO console
     # writes (spec §4 fast path).
-    rows = orch_group._discovered_rows(
-        io.call(STAGE, "orch", "GET", "/appliance/discovered"))
     # ---- [Live calibration 2026-12-08] ALSO check the APPROVED list:
     # an appliance that has graduated past discovery (approved into a
     # group by orch_group on an earlier run) NEVER returns to the
@@ -1515,8 +2760,24 @@ def _execute(ctx: BuildContext, io: StageIO,
     # burn its whole poll budget waiting for a row that cannot exist.
     # Approved rows carry the same applianceInfo.site tag carrier
     # (live-verified: ORO1-EC01/EC02 rows with approved: true).
-    approved_rows = orch_group._discovered_rows(
-        io.call(STAGE, "orch", "GET", "/appliance/approved"))
+    if rows is None or approved_rows is None:
+        rows = (_cleanup_read_rows(io, "/appliance/discovered") if cleanup_pending
+                else _registration_read("/appliance/discovered"))
+        approved_rows = (_cleanup_read_rows(io, "/appliance/approved") if cleanup_pending
+                         else _registration_read("/appliance/approved"))
+    assert rows is not None and approved_rows is not None
+    if cleanup_pending:
+        if retained_ids:
+            _check_retained_cleanup_ids(rows + approved_rows, retained_ids)
+        _resolve_pending_cleanup(ctx, cleanup_pending, rows + approved_rows)
+        retained_ids.update(row["id"] for row in cleanup_pending[0][1]["rows"])
+        cleanup_pending.clear()
+        rows, approved_rows = _stale_read(rows, approved_rows)
+        if cleanup_pending:
+            # Validate the readback and any further replacements before use.
+            rows = _registration_read("/appliance/discovered")
+            approved_rows = _registration_read("/appliance/approved")
+        assert rows is not None and approved_rows is not None
     entries: dict[str, dict[str, Any]] = {}
     pending: list[Appliance] = []
     tree_cache: dict[str, Any] = {}
@@ -1690,10 +2951,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     last_approved: list[dict[str, Any]] = approved_rows
     while still_pending:
         attempts += 1
-        last_rows = orch_group._discovered_rows(
-            io.call(STAGE, "orch", "GET", "/appliance/discovered"))
-        last_approved = orch_group._discovered_rows(
-            io.call(STAGE, "orch", "GET", "/appliance/approved"))
+        last_rows = _registration_read("/appliance/discovered")
+        last_approved = _registration_read("/appliance/approved")
         tree_probe: dict[str, Any] = {}  # one corroboration read per iteration
         for appliance in list(still_pending):
             tag = tags[appliance]
@@ -1751,7 +3010,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     gate: dict[str, Any] | None = None
     cluster_profile: dict[str, Any] | None = None
     if ctx.lane == "preconfig_ztp":
-        gate = _preconfig_convergence_gate(ctx, io, tags)
+        gate = _preconfig_convergence_gate(ctx, io, tags, _registration_read)
         if ctx.is_traditional_ha:
             cluster_profile = _ensure_traditional_ha_cluster_profile(ctx, io)
 

@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import threading
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -75,6 +77,10 @@ class BuildConflictError(RuntimeError):
     """A build for this site is already running (HTTP 409)."""
 
 
+class _OwnershipRevalidationRejected(ValueError):
+    """The API worker's ownership check failed before stage dispatch."""
+
+
 # ------------------------------------------------------------------ storage
 def data_dir() -> Path:
     """Same rule as ``app.main.data_dir`` (kept local: no import cycle)."""
@@ -86,6 +92,16 @@ def builds_dir() -> Path:
     path = data_dir() / "builds"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def resolve_recorded_output_dir(raw_dir: str, data_root: Path) -> Path:
+    """Resolve writer paths relative to cwd, or legacy paths relative to data."""
+    directory = Path(raw_dir)
+    if directory.is_absolute():
+        return directory
+    if directory.parent.resolve() == (data_root / "builds").resolve():
+        return directory
+    return data_root / directory
 
 
 def sites_dir() -> Path:
@@ -130,9 +146,100 @@ def _now() -> str:
 def _persist(record: dict[str, Any]) -> None:
     """Write-through the registry file (atomic-ish, same pattern as sites)."""
     path = builds_dir() / f"{record['build_id']}.json"
+    if any(key in record for key in
+           ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+            "cleanup_preflight_stopped_before_dispatch")):
+        _persist_cleanup_record(path, record)
+        return
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _persist_cleanup_record(path: Path, record: dict[str, Any]) -> None:
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}-",
+                                         suffix=".tmp", dir=path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def update_cleanup_marker(path: Path, *, build_id: str, code: str, instance_id: str,
+                          out_dir: Path, expected: Any,
+                          marker: dict[str, Any] | None,
+                          stopped_before_dispatch: bool = False) -> None:
+    """Compare and update only cleanup evidence in a durable build record."""
+    with _lock:
+        root = builds_dir().resolve()
+        if (not BUILD_ID_RE.fullmatch(build_id or "") or path.stem != build_id
+                or path.is_symlink() or path.parent.is_symlink()
+                or path.parent.resolve() != root):
+            raise ValueError("cleanup build record is not a regular record")
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("cleanup build record is unreadable") from exc
+        raw_dir = record.get("out_dir") if isinstance(record, dict) else None
+        directory = (resolve_recorded_output_dir(raw_dir, data_dir())
+                     if isinstance(raw_dir, str) else None)
+        if (not isinstance(record, dict)
+                or record.get("build_id") != build_id
+                or record.get("code") != code
+                or record.get("site_instance_id") != instance_id
+                or record.get("dry_run") is not False
+                or record.get("status") != "running"
+                or directory is None or directory.is_symlink()
+                or out_dir.is_symlink()
+                or directory.resolve().parent != root
+                or out_dir.resolve().parent != root
+                or directory.resolve() != out_dir.resolve()
+                or (("pending_cleanup" in record or "verified_cleanup" in record)
+                    if expected is None
+                    else record.get("pending_cleanup") != expected)):
+            raise ValueError("cleanup build record changed or is invalid")
+        if stopped_before_dispatch:
+            current = _BUILDS.get(build_id)
+            if (expected is not None or marker is not None
+                    or "cleanup_reconciliation" in record
+                    or not isinstance(instance_id, str) or not instance_id
+                    or instance_id != instance_id.strip()
+                    or not out_dir.name.startswith(f"{code}-")
+                    or current is None
+                    or any(current.get(key) != record.get(key) for key in
+                           ("build_id", "code", "site_instance_id", "out_dir",
+                            "dry_run", "status"))):
+                raise ValueError("stopped build is not the current running API worker")
+            record["cleanup_preflight_stopped_before_dispatch"] = {
+                "build_id": build_id, "code": code,
+                "site_instance_id": instance_id,
+                "out_dir": str(out_dir.resolve()),
+            }
+        elif marker is None:
+            record.pop("pending_cleanup", None)
+            # Retain row identities even if the directory fsync below fails.
+            record["verified_cleanup"] = expected
+        else:
+            record["pending_cleanup"] = marker
+        _persist_cleanup_record(path, record)
+        if path.stem in _BUILDS:
+            _BUILDS[path.stem] = record
 
 
 def _stage_view(stage: dict[str, Any]) -> dict[str, Any]:
@@ -171,11 +278,46 @@ def public_view(record: dict[str, Any]) -> dict[str, Any]:
 
 def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
     with _lock:
-        record = _BUILDS.get(build_id)
-        if record is None:
+        current = _BUILDS.get(build_id)
+        if current is None:
             return
+        record = deepcopy(current)
+        path = builds_dir() / f"{build_id}.json"
+        try:
+            disk = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("build record is unreadable during status update") from exc
+        if not isinstance(disk, dict):
+            raise ValueError("build record is invalid during status update")
+        for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+                    "cleanup_preflight_stopped_before_dispatch"):
+            record.pop(key, None)
+            if key in disk:
+                record[key] = disk[key]
         mutate(record)
         _persist(record)
+        _BUILDS[build_id] = record
+
+
+def _fail_in_memory(build_id: str, error: str, *,
+                    finalize: Callable[[dict[str, Any]], None] | None = None) -> None:
+    """Release a worker slot when its durable registry cannot be updated."""
+    with _lock:
+        current = _BUILDS.get(build_id)
+        if current is None:
+            return
+        record = deepcopy(current)
+        if finalize is not None:
+            finalize(record)
+        record["status"] = "failed"
+        previous = record.get("error")
+        record["error"] = scrub(
+            f"{previous}; {error}" if previous else error)
+        record["finished_utc"] = _now()
+        for stage in record.get("stages") or []:
+            if stage.get("status") in ("pending", "running"):
+                stage["status"] = "skipped"
+        _BUILDS[build_id] = record
 
 
 def build_status(build_id: str) -> dict[str, Any] | None:
@@ -296,10 +438,15 @@ def fail_interrupted_runs() -> int:
                 if isinstance(stage, dict) and stage.get("status") in (
                         "pending", "running"):
                     stage["status"] = "skipped"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(record, indent=2) + "\n",
-                           encoding="utf-8")
-            tmp.replace(path)
+            if any(key in record for key in
+                   ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+                    "cleanup_preflight_stopped_before_dispatch")):
+                _persist_cleanup_record(path, record)
+            else:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(record, indent=2) + "\n",
+                               encoding="utf-8")
+                tmp.replace(path)
             fixed += 1
     return fixed
 
@@ -337,6 +484,7 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
     root = data_dir() / "builds"
     if root.is_symlink():
         return set()
+    resolved_root = root.resolve()
     ids: set[str] = set()
     for path in root.glob("*.json"):
         try:
@@ -348,11 +496,12 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
                     or record.get("dry_run") is not False
                     or record.get("build_id") != path.stem):
                 continue
-            directory = Path(record["out_dir"])
+            directory = resolve_recorded_output_dir(record["out_dir"], data_dir())
             if directory.is_symlink():
                 continue
             directory = directory.resolve()
-            if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
+            if (directory.parent != resolved_root
+                    or not directory.name.startswith(f"{code}-")):
                 continue
             identity_path = directory / "mist-site-identity.json"
             if (not identity_path.is_symlink() and identity_path.is_file()
@@ -398,8 +547,10 @@ def direct_delete_ownership_reasons(code: str) -> list[str]:
         reasons.append("instance deployment evidence")
     instance_id = _site_instance_id(code)
     if instance_id:
-        for path in (data_dir() / "builds").glob("*.json"):
+        for path in builds_dir().glob("*.json"):
             try:
+                if path.is_symlink():
+                    continue
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
@@ -455,7 +606,8 @@ def _register(code: str, lane: str, execute: bool,
     still running (double-click protection, HTTP 409).
     """
     build_id = uuid.uuid4().hex
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    started = datetime.now(timezone.utc)
+    stamp = started.strftime("%Y%m%dT%H%M%SZ")
     out_dir = builds_dir() / f"{code}-{stamp}"
     if out_dir.exists():  # two builds in the same second must not collide
         out_dir = builds_dir() / f"{code}-{stamp}-{build_id[:8]}"
@@ -465,7 +617,7 @@ def _register(code: str, lane: str, execute: bool,
         "lane": lane,
         "status": "running",
         "dry_run": not execute,
-        "started_utc": _now(),
+        "started_utc": started.isoformat(),
         "finished_utc": None,
         "stages": [
             {"name": name, "status": "pending", "ok": None,
@@ -519,7 +671,13 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         expected_orchestrator_claims = record.get("expected_orchestrator_claims")
         if record["stages"]:
             record["stages"][0]["status"] = "running"
-            _persist(record)
+    if record["stages"]:
+        try:
+            _update(build_id, lambda rec: rec["stages"][0].update(status="running"))
+        except (OSError, ValueError) as exc:
+            _fail_in_memory(
+                build_id, f"build registry could not be updated: {exc}")
+            return
 
     def on_stage(result: StageResult) -> None:
         """One stage finished: record it, arm the next, persist."""
@@ -542,11 +700,22 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     status = "ok"
     error: str | None = None
     artifacts: list[str] = []
+    revalidation_rejected = False
 
     def before_dispatch() -> None:
-        if revalidate_ownership is None or expected_orchestrator_claims is None:
-            raise ValueError("Execution ownership revalidation failed: admission binding unavailable")
-        revalidate_ownership(code, admitted_mist_site_id, expected_orchestrator_claims)
+        try:
+            if revalidate_ownership is None or expected_orchestrator_claims is None:
+                raise ValueError("Execution ownership revalidation failed: admission binding unavailable")
+            revalidate_ownership(code, admitted_mist_site_id, expected_orchestrator_claims)
+        except Exception as exc:
+            raise _OwnershipRevalidationRejected(str(exc)) from exc
+
+    def on_cleanup_preflight_refusal() -> None:
+        update_cleanup_marker(
+            data_dir() / "builds" / f"{build_id}.json",
+            build_id=build_id, code=code,
+            instance_id=record.get("site_instance_id"), out_dir=out_dir,
+            expected=None, marker=None, stopped_before_dispatch=True)
 
     try:
         seed = data_dir() / "seed.json"
@@ -565,6 +734,9 @@ def _run_build(build_id: str, expected: storage.Snapshot,
             admitted_mist_site_id=admitted_mist_site_id,
             owned_mist_site_ids=owned_mist_site_ids,
             before_dispatch=before_dispatch if not dry_run else None,
+            api_build_id=build_id,
+            on_cleanup_preflight_refusal=(
+                on_cleanup_preflight_refusal if not dry_run else None),
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:
@@ -572,6 +744,10 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     except ManifestError as exc:
         status = "failed"
         error = scrub(f"manifest rejected: {exc}")
+    except _OwnershipRevalidationRejected as exc:
+        status = "failed"
+        error = scrub(f"ValueError: {exc}")
+        revalidation_rejected = True
     except BaseException as exc:  # noqa: BLE001 - a dead thread must report
         status = "failed"
         error = scrub(f"{type(exc).__name__}: {exc}")
@@ -581,6 +757,8 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         rec["artifacts"] = artifacts
         rec["error"] = error
         rec["finished_utc"] = _now()
+        if revalidation_rejected:
+            rec["ownership_revalidation_rejected_before_dispatch"] = True
         if status == "failed":
             for stage in rec["stages"]:
                 if stage.get("status") in ("pending", "running"):
@@ -593,4 +771,9 @@ def _run_build(build_id: str, expected: storage.Snapshot,
                     "build failed",
                 )
 
-    _update(build_id, finalize)
+    try:
+        _update(build_id, finalize)
+    except (OSError, ValueError) as exc:
+        _fail_in_memory(
+            build_id, f"build registry could not be updated: {exc}",
+            finalize=finalize)

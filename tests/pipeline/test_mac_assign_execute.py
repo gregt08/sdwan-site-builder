@@ -1282,7 +1282,8 @@ def test_execute_full_set_save_reboot_verify(
     })
     ssh, console = install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1354,9 +1355,11 @@ def test_execute_full_set_save_reboot_verify(
     assert [w["ifname"] for w in entry["writes"]] == TARGETS
     assert [w["mac"] for w in entry["writes"]] == POOL
     assert entry["reboot_required"] is True      # ECOS's own confirmation
+    assert entry["saved"] is True
     assert entry["rebooted"] is True and entry["verified"] is True
     assert entry["macs"] == {name: POOL[i]
                              for i, name in enumerate(TARGETS)}
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
 
     # ---- pacing: configure + 4 writes + save + reboot = 7 per box ---
     assert sleeps == [0.0] * 14
@@ -1366,6 +1369,105 @@ def test_execute_full_set_save_reboot_verify(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
+
+
+def test_first_build_unproven_preassignment_row_refuses_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful cold MAC assignment is not enough to prove ownership
+    of a stale same-tag discovery row on the first build."""
+    set_eve_env(monkeypatch)
+    sleeps = patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    monkeypatch.setenv(
+        "CLOUD_PORTAL_ACCOUNT_KEY",
+        os.environ.get("CLOUD_PORTAL_ACCOUNT_KEY", ""),
+    )
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": set_sessions(
+            "Spring-Taylor-ec02", before="unassigned", after="assigned"),
+    })
+    install_seams(monkeypatch, console=console)
+    ctx = make_ctx()
+    io1 = make_io(tmp_path)
+
+    assert ctx.site_instance_id is None
+    assert ctx.manifest_path is None
+    assert not (tmp_path / "builds").exists()
+    mac_result = mac_assign.run(ctx, io1)
+
+    assert mac_result.ok, mac_result.summary
+    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert ctx.site_instance_id is None
+    assert ctx.manifest_path is None
+    assert not (tmp_path / "builds").exists()
+    assert console.consumed()
+    assert sleeps == [0.0] * 14
+
+    stale = {
+        "id": 701,
+        "discoveredTime": 900.0,
+        "applianceInfo": {
+            "site": "SPR1-EC01",
+            "serial": "1111222233334444",
+            "hostname": "Spring-Taylor-EC01",
+        },
+    }
+
+    class CleanupTransport:
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, str]] = []
+
+        def __call__(self, request: Any, timeout: float) -> tuple[int, bytes]:
+            method = request.get_method()
+            url = request.full_url
+            self.seen.append((method, url))
+            if url.endswith("/spPortal/config"):
+                payload: Any = {
+                    "registration": {
+                        "key": "fake-portal-key",
+                        "account": "Fake Portal Account",
+                        "group": "fake-group",
+                    },
+                }
+            elif url.endswith("/appliance/discovered"):
+                payload = [stale]
+            else:
+                payload = []
+            return 200, json.dumps(payload).encode("utf-8")
+
+    cleanup_transport = CleanupTransport()
+    cleanup_ledger = CallLedger()
+    provider = Provider(
+        name="orch", base=ORCH_BASE,
+        headers={"X-Auth-Token": "fake-orch-key-macassign"},
+    )
+    io2 = StageIO(
+        dry_run=False, out_dir=tmp_path / "out",
+        http=ExecuteHttp({"orch": provider}, cleanup_ledger,
+                         transport=cleanup_transport),
+    )
+
+    result = ecv_register.run(ctx, io2)
+
+    assert not result.ok
+    summary = result.summary.lower()
+    assert "ec01" in summary and "spr1-ec01" in summary
+    assert "cleanup ownership could not be proven" in summary
+    assert "no deny was issued" in summary
+    assert cleanup_transport.seen == [
+        ("GET", ORCH_BASE + "/spPortal/config"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+    ]
+    assert not [call for call in io2.calls if call["method"] == "POST"]
+    assert not any(
+        call.get("params", {}).get("id") == "701"
+        for call in io2.calls
+    )
+    assert "instance_devices" not in ctx.manifest
+    assert getattr(ctx, "instance_devices", None) is None
+    assert not (tmp_path / "out" / "ecv-register-execute.json").exists()
 
 
 # ------------------------------------------------------- partial state
@@ -1387,7 +1489,8 @@ def test_execute_partial_state_writes_only_the_missing_three(
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1438,7 +1541,8 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
     })
     install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
@@ -1467,6 +1571,39 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         "(zero writes); ec02: fast path — all targets assigned "
         "(zero writes)"
     )
+    assert ctx.mac_assigned_tags == set()
+    assert all(not entry.get("saved")
+               for entry in detail["interface_macs"])
+
+
+@pytest.mark.parametrize("reply", [
+    "Error: save failed",
+    "write memory failed",
+    "Unrecognized command",
+])
+def test_write_memory_rejection_stops_before_reboot_and_tagging(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        reply: str) -> None:
+    set_eve_env(monkeypatch)
+    script = set_sessions("Spring-Taylor-ec01", before="unassigned",
+                          after="assigned")[0]
+    script[11] = f"{reply}\nSpring-Taylor-ec01(config)#"
+    console = make_console({
+        "Spring-Taylor-ec01": [script],
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path)
+    ctx = make_ctx()
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok is False
+    assert "mac_assign save phase failed" in result.summary
+    assert "console rejected `write memory`" in result.summary
+    assert console.sessions[0].sent[-1] == "write memory"
+    assert "reboot noconfirm" not in console.sessions[0].sent
+    assert ctx.mac_assigned_tags == set()
 
 
 def test_enrolled_boxes_verify_console_identity_before_fast_path(
@@ -1483,7 +1620,8 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
         {"nePk": "42.NE", "hostName": "Spring-Taylor-EC02"},
     ]
     io = make_io(tmp_path, tree=tree)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert len(ssh.calls) == 1
@@ -1492,6 +1630,9 @@ def test_enrolled_boxes_verify_console_identity_before_fast_path(
         ["GET", "GET", "GET", "SSH-EXEC", "TELNET", "TELNET"]
     assert "fast path — enrolled" in result.summary
     assert "identity verified" in result.summary
+    assert ctx.mac_assigned_tags == set()
+    assert all(not entry.get("saved")
+               for entry in mac_detail(tmp_path)["interface_macs"])
 
 
 @pytest.mark.parametrize("poll_error", [TimeoutError, RuntimeError])

@@ -30,7 +30,8 @@ chunks 2+): the provider registry is built once from env (missing
 credentials abort pre-flight with a named ``config-missing`` error),
 execute implies stop-on-failure, and every dispatched call is recorded
 in the per-stage call ledger, flattened into ``report.json`` after
-EVERY stage (so a hard crash still leaves an exact record).
+EVERY completed stage. Calls in a stage interrupted before its report is
+written are not durably recorded.
 ``run_build(dry_run=False)`` is the in-process core for that too; the
 app wires its Build button through it (execute flag lands in chunk 10).
 Dry-run safety additionally rests on stages staying pure, which the
@@ -183,6 +184,8 @@ def run_build(
     owned_mist_site_ids: list[str] | None = None,
     before_dispatch: Callable[[], None] | None = None,
     standalone_entry: bool = False,
+    api_build_id: str | None = None,
+    on_cleanup_preflight_refusal: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -206,6 +209,8 @@ def run_build(
     per-stage CLI lines (the server gets the status endpoint instead).
     ``before_dispatch()`` revalidates execute ownership after HTTP setup
     and before any stage is loaded; failures propagate as pre-flight errors.
+    Only the API worker supplies ``on_cleanup_preflight_refusal()`` to
+    persist its bound stop outcome; ``api_build_id`` alone is not proof.
 
     Execute mode (``dry_run=False``, issue #33 chunk 2):
 
@@ -218,8 +223,8 @@ def run_build(
     * Every dispatched call is recorded in the ledger and flattened into
       ``report["calls"]`` with ``landed_calls`` / ``failed_calls`` counts
       (execute-only keys; dry-run reports stay byte-identical).
-    * ``report.json`` is re-written after EVERY stage, so a hard crash
-      mid-site still leaves an exact record of the calls that landed.
+    * ``report.json`` is re-written after every completed stage; a crash
+      before that write can lose the current stage's calls.
     """
     path = Path(manifest_path).resolve()
     root = storage.site_root(path)
@@ -253,6 +258,7 @@ def run_build(
                                      admitted_mist_site_id=admitted_mist_site_id,
                                      owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
+    ctx.api_build_id = api_build_id
     from app.instances import legacy_instance_id
     if snapshot.instance is not None:
         try:
@@ -285,52 +291,19 @@ def run_build(
         # already passes stop_on_failure=True; the CLI gets it here).
         stop_on_failure = True
 
-    if standalone_entry and not dry_run:
-        try:
-            from fastapi import HTTPException
-            from app import builds, main
-        except Exception:
-            raise ValueError("Execution ownership admission unavailable") from None
-        try:
-            admitted, claims = main._execute_code_admission(code)
-            ctx.admitted_mist_site_id = admitted
-            ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
-        except HTTPException as exc:
-            raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
-        except Exception:
-            raise ValueError("Execution ownership admission unavailable") from None
-
-        prior_before_dispatch = before_dispatch
-
-        def revalidate_standalone_ownership() -> None:
-            try:
-                main._execute_code_revalidation(code, admitted, claims)
-            except ValueError:
-                raise
-            except Exception:
-                raise ValueError("Execution ownership revalidation unavailable") from None
-            if prior_before_dispatch is not None:
-                prior_before_dispatch()
-
-        before_dispatch = revalidate_standalone_ownership
-
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
-
-    plan_artifact = io.write_json("plan.json", ctx.to_plan())
+    plan_artifact = "plan.json"
 
     results: list[StageResult] = []
     skipped: list[str] = []
     stopped = False
 
-    def _write_report() -> dict[str, Any]:
+    def _write_report(*, persist: bool = True) -> dict[str, Any]:
         """Snapshot the run so far as report.json (incremental, §4).
 
-        Re-written after EVERY stage so a hard crash mid-site still leaves
-        an exact record of which calls landed.  Dry-run reports keep the
-        historical key set byte-identically; the flattened call ledger and
-        its counts are execute-only keys.
+        Re-written after every completed stage. Calls made after the last
+        write can be lost on a crash. Dry-run reports keep the historical
+        key set; the flattened call ledger and counts are execute-only.
         """
         report: dict[str, Any] = {
             "site": ctx.code,
@@ -355,13 +328,66 @@ def run_build(
                 1 for record in calls if record.get("ok") is True)
             report["failed_calls"] = sum(
                 1 for record in calls if record.get("ok") is False)
-        io.write_json("report.json", report)
+        if persist:
+            io.write_json("report.json", report)
         return report
 
     with ExitStack() as lease:
         with storage.guard(root, code):
             snapshot.validate()
             lease.enter_context(storage.guard(root, code, lifecycle=True))
+        if not dry_run:
+            from .http import HttpCallError
+            from .stages.ecv_register import refuse_unresolved_cleanup
+
+            try:
+                # The local gate does not use StageIO; do not create output
+                # or provide a transport before standalone admission.
+                refuse_unresolved_cleanup(ctx, None)  # type: ignore[arg-type]
+            except (HttpCallError, ValueError) as exc:
+                if on_cleanup_preflight_refusal is not None:
+                    on_cleanup_preflight_refusal()
+                try:
+                    out_path.mkdir(parents=True, exist_ok=False)
+                    reused_output = False
+                except FileExistsError:
+                    reused_output = True
+                io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
+                result = StageResult("ecv_register", False, [],
+                                     f"{type(exc).__name__}: {exc}",
+                                     calls=list(io.calls))
+                results.append(result)
+                skipped.extend(name for name in _select_stages(stages, ctx.lane)
+                               if name != "ecv_register")
+                if echo:
+                    print(f"[FAILED] {result.name}: {result.summary}")
+                if on_stage is not None:
+                    on_stage(result)
+                if not reused_output:
+                    io.write_json(plan_artifact, ctx.to_plan())
+                return 1, _write_report(persist=False)
+        if standalone_entry and not dry_run:
+            try:
+                from fastapi import HTTPException
+                from app import builds, main
+            except Exception:
+                raise ValueError("Execution ownership admission unavailable") from None
+            try:
+                admitted, claims = main._execute_code_admission(code)
+                ctx.admitted_mist_site_id = admitted
+                ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
+            except HTTPException as exc:
+                raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
+            except Exception:
+                raise ValueError("Execution ownership admission unavailable") from None
+            try:
+                main._execute_code_revalidation(code, admitted, claims)
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("Execution ownership revalidation unavailable") from None
+        io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
+        io.write_json(plan_artifact, ctx.to_plan())
         if not dry_run and before_dispatch is not None:
             before_dispatch()
         for name in _select_stages(stages, ctx.lane):

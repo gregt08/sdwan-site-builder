@@ -7,6 +7,107 @@ document; probes printed status codes and paths only.
 Legend: **[V]** verified live (GET/OPTIONS, 2026-12-06) · **[U]** UNVERIFIED (payload/provenance-derived
 best guess) · **[X]** provenance says the stage's current shape is wrong or the route is absent.
 
+### R9a failed-deny retry safety
+
+Before the first R9a deny, execute durably records all affected row IDs,
+tags and device identities in
+`$DATA_DIR/edgeconnect-cleanup/<CODE>/<sha256(instance_id)>/<BUILD_ID>.json`,
+separate from the general build registry.
+Under the registry lock the writer rechecks its exact build ID, running execute
+status, saved site instance and output directory, then atomically writes and
+fsyncs the scoped evidence and its directories. Cleanup is refused if that
+write fails. Standalone executions without that API binding cannot issue these
+denies. Clean first builds and unchanged reruns do not require a marker.
+When ownership cannot be proven, execute instead records a refusal for every
+candidate in the scoped record and issues no denies. Refusal
+evidence is only a retry barrier, never proof of ownership or permission to
+adopt a row. If it cannot be persisted, execution fails with an explicit
+manual-reconciliation warning. Before any deny, candidate IDs must also be
+unique across the entire discovery response, including newer and unrelated rows;
+ambiguous keyed identities are refused.
+The same ownership gate applies to every discovery read used by registration,
+including post-deny readbacks, polls and convergence retries. A newly appearing
+pre-assignment candidate is not adopted or used for a dependent write before
+that gate; an unproven candidate is recorded as a refusal.
+If discovery or the cleanup-decision readback is ambiguous or fails, no deny
+is issued and a non-authorizing, tag-only refusal is recorded for the affected
+configured tags. Conflicting keys are not used to guess an ID. A failure during
+post-deny readback instead leaves the original pending evidence intact.
+
+Before dispatch and registration, a **local-only** guard checks retained
+same-instance pending and verified markers, including when `report.json` or
+the general build JSON is damaged. It also checks legacy build records and
+prior execute reports for failed R9a deny IDs. Invalid scoped records stop
+only their own site instance; they do not participate in Mist admission.
+Malformed legacy ledger entries and deny calls with unproven stage or provider
+attribution are unresolved, not evidence that no deny needs reconciliation.
+An unreadable or malformed legacy build JSON cannot be attributed to any site
+or instance from its filename or UUID. Unless a valid independently scoped
+record certifies that build used the new contract, this uncertainty requires a
+conservative stop for **all saved-instance EdgeConnect retries**, not a
+site-specific accusation. Restore and inspect the legacy record before retrying.
+An unambiguous same-instance legacy record with a corrupt report, or a missing
+report for a non-running build without a marker or valid prior attestation, stops
+that instance. An in-progress build may not yet have a report. A valid marker
+or previously attested evidence remains retained if its legacy report is
+missing. Missing whole files cannot be detected or reconstructed from nothing;
+restore known lost evidence rather than assuming it was clean. There is no
+verified passive complete
+discovery read in this repository: `/appliance/discovered` triggers a refresh,
+and the approved list cannot prove discovery absence. The retry guard therefore
+does not call either endpoint or change remote configuration. In-run readback
+immediately after a deny remains separate and retains exact-ID and ambiguity
+checks. A pre-dispatch refusal creates its plan and report only if absent;
+existing files and symlinks in a reused output directory are left untouched.
+The failure details remain available in the returned report and stage status.
+
+An operator must inspect and reconcile the relevant discovered and approved
+state in Orchestrator, including exact IDs regardless of tag, and tag-only
+refusals when no ID was recorded. Do not retry until that inspection and any
+necessary manual cleanup are complete. With `DATA_DIR` set to the application's
+volume, inspect each blocked build locally:
+
+```
+python -m pipeline.reconcile_cleanup CODE BUILD_ID
+```
+
+Then explicitly attest to **every** listed ID and tag-only refusal, for example:
+
+```
+python -m pipeline.reconcile_cleanup CODE BUILD_ID --attest --operator NAME --id 701 --tag CODE-EC02
+```
+
+Repeat `--id` and `--tag` as needed. The command takes the site lifecycle
+lock, rejects running builds, never contacts Orchestrator, and records the
+operator, time and a digest of the exact evidence without deleting it. A
+changed marker or additional failed ID requires a new attestation; previously
+acknowledged markers, tag-only refusals and exact IDs from markers and
+failed-deny reports remain retained, even if the original marker changes or
+is removed before re-attestation. Malformed evidence
+requires administrator repair of the retained record; do not simply remove it.
+Reconciled legacy failed IDs are retained with their evidence in the same build
+record even if its report later disappears or becomes unreadable; they are
+blocking evidence, not ownership or deny authorization. Legacy failures absent
+from readable reports before reconciliation cannot be reconstructed and need
+manual investigation; neither an ID nor a filename establishes ownership.
+
+Even previously verified markers need an operator attestation. Attestation
+lifts only the local pre-dispatch stop: during registration, the existing
+discovered and approved reads are checked for every retained exact ID,
+regardless of tag, before cleanup or adoption and on subsequent registration
+reads. Ambiguous IDs fail closed. A reappearing ID requires manual
+reconciliation; a different ID with the same tag is not blocked by this check.
+Reconciled tag-only refusals likewise do not block same-tag replacements.
+Selected earlier stages may run after attestation, before registration performs
+this check. Runs that omit registration do not perform the exact-ID check.
+Successful same-instance build identity evidence must come from the recorded
+build's uniquely associated output directory under `builds`, with a matching
+registry filename/build ID and no symlink traversal. Relative registry and
+writer artifact paths remain supported. Every execute artifact used as identity
+evidence must itself embed the matching site code. For older records, the directory
+timestamp must match the recorded start second or the preceding second;
+unusual larger clock or scheduling gaps require manual reconciliation.
+
 ---
 
 ## 0. What exists today (facts from source)
