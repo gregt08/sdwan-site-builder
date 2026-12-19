@@ -700,12 +700,75 @@ def _cleanup_records(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
                 "manual reconciliation is required before EdgeConnect retry.") from exc
         if (any(key in record for key in
                 ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
-                and (not isinstance(record.get("code"), str)
-                     or not record["code"]
-                     or not isinstance(record.get("site_instance_id"), str)
-                     or not record["site_instance_id"])):
+                and (not isinstance(record.get("site_instance_id"), str)
+                     or not record["site_instance_id"]
+                     or (any(key in record for key in ("pending_cleanup", "verified_cleanup"))
+                         and (not isinstance(record.get("code"), str) or not record["code"])))):
             raise ValueError(
                 "Legacy cleanup evidence has no provable site instance attribution; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if record.get("dry_run") is True:
+            continue
+        from ..manifest import CODE_RE
+        code = record.get("code")
+        instance = record.get("site_instance_id")
+        valid_code = isinstance(code, str) and bool(CODE_RE.fullmatch(code))
+        valid_instance = (isinstance(instance, str) and bool(instance)
+                          and instance == instance.strip())
+        if valid_code and code != ctx.code:
+            continue
+        if valid_instance and instance != ctx.site_instance_id:
+            continue
+        if not valid_code:
+            # A report can establish the site, but only at a validated
+            # output path and with its execute ledger intact.
+            from app.builds import resolve_recorded_output_dir
+            try:
+                raw_dir = record.get("out_dir")
+                if not isinstance(raw_dir, str) or not raw_dir or ".." in Path(raw_dir).parts:
+                    raise ValueError("invalid output directory")
+                directory = resolve_recorded_output_dir(raw_dir, root)
+                if directory.is_symlink() or directory.resolve().parent != builds_dir:
+                    raise ValueError("invalid output directory")
+                for other in paths:
+                    if other == path or other.suffix != ".json" or other.is_symlink():
+                        continue
+                    try:
+                        other_record = json.loads(other.read_text(encoding="utf-8"))
+                        other_dir = (other_record.get("out_dir")
+                                     if isinstance(other_record, dict) else None)
+                        if (isinstance(other_dir, str) and other_dir
+                                and resolve_recorded_output_dir(other_dir, root).resolve()
+                                == directory.resolve()):
+                            raise ValueError("shared output directory")
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        continue
+                report_path = directory / "report.json"
+                if report_path.is_symlink():
+                    raise ValueError("symlinked report")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                if (not isinstance(report, dict)
+                        or not isinstance(report.get("site"), str)
+                        or not CODE_RE.fullmatch(report["site"])
+                        or not directory.name.startswith(f"{report['site']}-")
+                        or report.get("dry_run") is not False
+                        or not isinstance(report.get("calls"), list)):
+                    raise ValueError("invalid report")
+                code = report["site"]
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise ValueError(
+                    "Legacy build evidence has no provable site attribution; "
+                    "manual reconciliation is required before EdgeConnect retry.") from exc
+            if code != ctx.code:
+                continue
+            record = {**record, "code": code}
+        if not valid_instance:
+            raise ValueError(
+                "Legacy build evidence has no provable site instance attribution; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if record.get("dry_run") is not False:
+            raise ValueError(
+                "Legacy build evidence has no provable execution mode; "
                 "manual reconciliation is required before EdgeConnect retry.")
         if (record.get("code") == ctx.code
                 and record.get("site_instance_id") == ctx.site_instance_id
@@ -1018,6 +1081,10 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
             ack = record.get("cleanup_reconciliation")
             snapshot = ack.get("evidence") if isinstance(ack, dict) else None
             if (record.get("status") == "running"
+                    or (record.get("status") == "failed"
+                        and record.get("ownership_revalidation_rejected_before_dispatch") is True
+                        and not any(key in record for key in
+                                    ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")))
                     or any(key in record for key in ("pending_cleanup", "verified_cleanup"))
                     or (isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot))):
                 continue

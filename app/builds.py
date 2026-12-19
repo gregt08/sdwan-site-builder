@@ -77,6 +77,10 @@ class BuildConflictError(RuntimeError):
     """A build for this site is already running (HTTP 409)."""
 
 
+class _OwnershipRevalidationRejected(ValueError):
+    """The API worker's ownership check failed before stage dispatch."""
+
+
 # ------------------------------------------------------------------ storage
 def data_dir() -> Path:
     """Same rule as ``app.main.data_dir`` (kept local: no import cycle)."""
@@ -648,11 +652,15 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     status = "ok"
     error: str | None = None
     artifacts: list[str] = []
+    revalidation_rejected = False
 
     def before_dispatch() -> None:
-        if revalidate_ownership is None or expected_orchestrator_claims is None:
-            raise ValueError("Execution ownership revalidation failed: admission binding unavailable")
-        revalidate_ownership(code, admitted_mist_site_id, expected_orchestrator_claims)
+        try:
+            if revalidate_ownership is None or expected_orchestrator_claims is None:
+                raise ValueError("Execution ownership revalidation failed: admission binding unavailable")
+            revalidate_ownership(code, admitted_mist_site_id, expected_orchestrator_claims)
+        except Exception as exc:
+            raise _OwnershipRevalidationRejected(str(exc)) from exc
 
     try:
         seed = data_dir() / "seed.json"
@@ -679,6 +687,10 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     except ManifestError as exc:
         status = "failed"
         error = scrub(f"manifest rejected: {exc}")
+    except _OwnershipRevalidationRejected as exc:
+        status = "failed"
+        error = scrub(f"ValueError: {exc}")
+        revalidation_rejected = True
     except BaseException as exc:  # noqa: BLE001 - a dead thread must report
         status = "failed"
         error = scrub(f"{type(exc).__name__}: {exc}")
@@ -688,6 +700,8 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         rec["artifacts"] = artifacts
         rec["error"] = error
         rec["finished_utc"] = _now()
+        if revalidation_rejected:
+            rec["ownership_revalidation_rejected_before_dispatch"] = True
         if status == "failed":
             for stage in rec["stages"]:
                 if stage.get("status") in ("pending", "running"):

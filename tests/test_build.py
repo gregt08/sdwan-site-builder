@@ -1007,6 +1007,77 @@ def test_unassigned_appliance_allows_execute_admission(
     assert loaded == ZTP_STAGES
 
 
+def test_execute_retry_after_pre_dispatch_ownership_rejection(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main
+    from pipeline.http import ExecuteHttp
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    loaded = install_stages(monkeypatch)
+    calls = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: pytest.fail("unexpected remote call"))
+    revalidate = main._execute_code_revalidation
+
+    def reject_once(code, admitted, claims):
+        calls.append(code)
+        if len(calls) == 1:
+            raise ValueError("Execution ownership revalidation failed: changed")
+        revalidate(code, admitted, claims)
+
+    monkeypatch.setattr(main, "_execute_code_revalidation", reject_once)
+    first = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["build_id"]
+    result = wait_build(client, first_id)
+    assert result["status"] == "failed"
+    assert "ownership revalidation failed" in result["error"]
+    assert not loaded
+    record = json.loads((tmp_path / "builds" / f"{first_id}.json").read_text())
+    assert record["ownership_revalidation_rejected_before_dispatch"] is True
+    assert not (Path(record["out_dir"]) / "report.json").exists()
+
+    second = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert second.status_code == 200, second.text
+    result = wait_build(client, second.json()["build_id"])
+    assert result["status"] == "ok", result
+    assert loaded == ZTP_STAGES and calls == ["RVB1", "RVB1"]
+
+
+def test_interrupted_stage_without_report_still_blocks_retry(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline import build_site
+
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    loaded = []
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(name):
+        loaded.append(name)
+        raise Interrupted("stage dispatch interrupted")
+
+    monkeypatch.setattr(build_site, "load_stage", interrupt)
+    first = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["build_id"]
+    assert wait_build(client, first_id)["status"] == "failed"
+    record = json.loads((tmp_path / "builds" / f"{first_id}.json").read_text())
+    assert "ownership_revalidation_rejected_before_dispatch" not in record
+    assert not (Path(record["out_dir"]) / "report.json").exists()
+    assert loaded == [ZTP_STAGES[0]]
+
+    second = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert second.status_code == 200, second.text
+    result = wait_build(client, second.json()["build_id"])
+    assert result["status"] == "failed"
+    assert "Missing legacy R9a build report" in result["error"]
+    assert loaded == [ZTP_STAGES[0]]
+
+
 @pytest.mark.parametrize("change", [
     "unchanged", "reordered", "foreign_added", "foreign_replaced", "removed",
     "owned_added", "relabeled", "registration_changed", "duplicate", "invalid_row",

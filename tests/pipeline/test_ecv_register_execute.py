@@ -1880,6 +1880,42 @@ def test_blocked_retry_preserves_reused_legacy_report(
                 assert not target.exists()
 
 
+def test_missing_legacy_report_stays_missing_on_reused_output_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    instance_dir = tmp_path / "sites" / ".instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(json.dumps({"instance_id": "site-instance"}))
+    path, out = active_cleanup_record(tmp_path, "legacy-missing")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    (out / "plan.json").write_bytes(b"historical plan")
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    monkeypatch.setattr(build_site, "load_stage",
+                        lambda name: pytest.fail(f"dispatched {name}"))
+
+    for _ in range(2):
+        exit_code, report = build_site.run_build(
+            ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
+            stages="ecv_register", source_lab=SOURCE_LAB,
+            before_dispatch=lambda: pytest.fail("ownership check was invoked"))
+        assert exit_code == 1
+        assert "Missing legacy R9a build report" in report["stages"][0]["summary"]
+        assert not report["calls"] and not fake.seen
+        assert not (out / "report.json").exists()
+        assert (out / "plan.json").read_bytes() == b"historical plan"
+        assert json.loads(path.read_text()) == record
+
+
 @pytest.mark.parametrize("report_kind", ["unreadable", "symlink", "dangling-symlink"])
 def test_blocked_retry_preserves_existing_report_file(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report_kind: str) -> None:
@@ -3133,6 +3169,134 @@ def test_unattributable_legacy_damage_stops_edgeconnect_without_guessing_site(
     for candidate in (ctx, other):
         with pytest.raises(ValueError, match="no provable site.*attribution"):
             ecv_register.refuse_unresolved_cleanup(candidate, None)
+
+
+@pytest.mark.parametrize("missing", ["code", "site_instance_id", "both"])
+def test_legacy_report_only_failure_with_missing_attribution_blocks(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    from app import main
+
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path, "legacy-report")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    for key in (("code", "site_instance_id") if missing == "both" else (missing,)):
+        record.pop(key)
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    (out / "report.json").write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}))
+    with pytest.raises(ValueError, match="manual reconciliation") as error:
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    if missing == "code":
+        assert "701" in str(error.value)
+        ecv_register.reconcile_cleanup(ctx, "legacy-report", ids=["701"],
+                                       tags=[], operator="test")
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+        assert ecv_register._retained_cleanup_ids(ctx) == {"701"}
+    else:
+        assert "no provable site instance attribution" in str(error.value)
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": [], "orchestrator_codes": []}})
+    monkeypatch.setattr(main.builds, "instance_provisional_mist_site_ids", lambda code: set())
+    assert main._execute_code_admission("SPR1") == (None, [])
+
+
+@pytest.mark.parametrize("kind", ["code", "report", "instance"])
+def test_unrelated_unattributed_legacy_history_does_not_block(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    from app import main
+
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path, "unrelated")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    if kind == "code":
+        record["code"] = "OTHER"
+        record.pop("site_instance_id")
+    elif kind == "instance":
+        record["site_instance_id"] = "other-instance"
+        record.pop("code")
+    else:
+        record.pop("code")
+        record.pop("site_instance_id")
+        out = tmp_path / "builds" / "OTHER-unrelated"
+        record["out_dir"] = str(out)
+        out.mkdir()
+        (out / "report.json").write_text(json.dumps({
+            "site": "OTHER", "dry_run": False, "calls": []}))
+    path.write_text(json.dumps(record))
+    ecv_register.refuse_unresolved_cleanup(ctx, None)
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": [], "orchestrator_codes": []}})
+    monkeypatch.setattr(main.builds, "instance_provisional_mist_site_ids", lambda code: set())
+    assert main._execute_code_admission("SPR1") == (None, [])
+
+
+def test_unattributed_unreadable_report_fails_closed(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, _ = active_cleanup_record(tmp_path, "unknown")
+    record = json.loads(path.read_text())
+    record.pop("code")
+    record.pop("site_instance_id")
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="no provable site attribution"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+def test_legacy_history_with_unknown_execution_mode_fails_closed(tmp_path: Path) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, _ = active_cleanup_record(tmp_path, "unknown-mode")
+    record = json.loads(path.read_text())
+    record.pop("dry_run")
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="no provable execution mode"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("code", " bad-code "), ("site_instance_id", " "),
+])
+def test_malformed_legacy_attribution_is_not_proof_of_unrelated_history(
+        tmp_path: Path, field: str, value: str) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, _ = active_cleanup_record(tmp_path, "malformed")
+    record = json.loads(path.read_text())
+    record[field] = value
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="no provable site"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+def test_shared_report_cannot_attribute_legacy_history_to_another_site(
+        tmp_path: Path) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, _ = active_cleanup_record(tmp_path, "unattributed")
+    record = json.loads(path.read_text())
+    record.pop("code")
+    record.pop("site_instance_id")
+    out = tmp_path / "builds" / "OTHER-shared"
+    out.mkdir()
+    (out / "report.json").write_text(json.dumps({
+        "site": "OTHER", "dry_run": False, "calls": []}))
+    record["out_dir"] = str(out)
+    path.write_text(json.dumps(record))
+    (tmp_path / "builds" / "other.json").write_text(json.dumps({
+        "build_id": "other", "code": "OTHER", "site_instance_id": "other-instance",
+        "dry_run": False, "status": "failed", "out_dir": str(out)}))
+    with pytest.raises(ValueError, match="no provable site attribution"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
 
 
 def test_unreadable_legacy_build_directory_fails_closed(

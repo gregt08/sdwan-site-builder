@@ -295,7 +295,8 @@ def run_build(
     skipped: list[str] = []
     stopped = False
 
-    def _write_report(*, create_only: bool = False) -> dict[str, Any]:
+    def _write_report(*, create_only: bool = False,
+                      persist: bool = True) -> dict[str, Any]:
         """Snapshot the run so far as report.json (incremental, §4).
 
         Re-written after every completed stage. Calls made after the last
@@ -325,10 +326,11 @@ def run_build(
                 1 for record in calls if record.get("ok") is True)
             report["failed_calls"] = sum(
                 1 for record in calls if record.get("ok") is False)
-        if create_only:
-            _write_refusal_artifact("report.json", report)
-        else:
-            io.write_json("report.json", report)
+        if persist:
+            if create_only:
+                _write_refusal_artifact("report.json", report)
+            else:
+                io.write_json("report.json", report)
         return report
 
     def _write_refusal_artifact(name: str, payload: Any) -> None:
@@ -352,6 +354,11 @@ def run_build(
                 # or provide a transport before standalone admission.
                 refuse_unresolved_cleanup(ctx, None)  # type: ignore[arg-type]
             except (HttpCallError, ValueError) as exc:
+                try:
+                    out_path.mkdir(parents=True, exist_ok=False)
+                    reused_output = False
+                except FileExistsError:
+                    reused_output = True
                 io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
                 result = StageResult("ecv_register", False, [],
                                      f"{type(exc).__name__}: {exc}",
@@ -363,8 +370,9 @@ def run_build(
                     print(f"[FAILED] {result.name}: {result.summary}")
                 if on_stage is not None:
                     on_stage(result)
-                _write_refusal_artifact(plan_artifact, ctx.to_plan())
-                return 1, _write_report(create_only=True)
+                if not reused_output:
+                    _write_refusal_artifact(plan_artifact, ctx.to_plan())
+                return 1, _write_report(create_only=True, persist=not reused_output)
         if standalone_entry and not dry_run:
             try:
                 from fastapi import HTTPException
