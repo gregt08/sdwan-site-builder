@@ -2164,6 +2164,167 @@ def test_worker_releases_running_slot_when_registry_is_damaged(
         assert damaged_path.read_bytes() == original_bytes
 
 
+@pytest.mark.parametrize("existing_report", [False, True])
+def test_cleanup_refusal_then_api_retry_after_reconciliation(
+        client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        collision_free_inventory, existing_report: bool) -> None:
+    from pipeline import http
+    from pipeline.ctx import BuildContext
+    from pipeline.stages import ecv_register
+
+    _fake_execute_env(monkeypatch)
+    save(client, site(appliance_tags={"ec01": "RVB1-EC01", "ec02": "RVB1-EC02"}))
+    ctx = BuildContext.from_manifest(
+        json.loads((tmp_path / "sites/RVB1.json").read_text()),
+        manifest_path=tmp_path / "sites/RVB1.json")
+    ctx.site_instance_id = builds._site_instance_id("RVB1")
+    legacy_out = builds.builds_dir() / "RVB1-legacy"
+    legacy_out.mkdir()
+    legacy_report = legacy_out / "report.json"
+    legacy_report.write_text(json.dumps({
+        "site": "RVB1", "dry_run": False, "calls": [{
+            "stage": "ecv_register", "provider": "orch", "method": "POST",
+            "path": "/appliance/discovered/deny", "params": {"id": "701"},
+            "ok": False}]}))
+    legacy_bytes = legacy_report.read_bytes()
+    (builds.builds_dir() / "legacy.json").write_text(json.dumps({
+        "build_id": "legacy", "code": "RVB1",
+        "site_instance_id": ctx.site_instance_id, "status": "failed",
+        "dry_run": False, "out_dir": str(legacy_out),
+    }))
+    transport_calls = []
+
+    def fake_transport(request, timeout):
+        transport_calls.append(request)
+        pytest.fail("cleanup preflight or mocked stages dispatched HTTP")
+
+    monkeypatch.setattr(http, "urllib_transport", fake_transport)
+    loaded = install_stages(monkeypatch)
+    old_report: Path | None = None
+    old_bytes = b"existing report must not be overwritten"
+    if existing_report:
+        original_run_build = builds.build_site.run_build
+
+        def reused_output(manifest, out, **kwargs):
+            nonlocal old_report
+            Path(out).mkdir()
+            old_report = Path(out) / "report.json"
+            old_report.write_bytes(old_bytes)
+            return original_run_build(manifest, out, **kwargs)
+
+        monkeypatch.setattr(builds.build_site, "run_build", reused_output)
+    first = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["build_id"]
+    refused = wait_build(client, first_id)
+    assert refused["status"] == "failed"
+    assert "manual reconciliation" in refused["error"]
+    if not existing_report:
+        assert "701" in refused["error"]
+    record = json.loads((builds.builds_dir() / f"{first_id}.json").read_text())
+    assert not loaded
+    assert record["cleanup_preflight_stopped_before_dispatch"] == {
+        "build_id": first_id, "code": "RVB1",
+        "site_instance_id": ctx.site_instance_id,
+        "out_dir": str(Path(record["out_dir"]).resolve()),
+    }
+    if existing_report:
+        assert old_report is not None and old_report.read_bytes() == old_bytes
+        # Invalid historical evidence is still unresolved despite the marker.
+        with pytest.raises(ValueError, match="Unreadable legacy"):
+            ecv_register.reconcile_cleanup(ctx, "legacy", ids=["701"],
+                                           tags=[], operator="test")
+    else:
+        assert not (Path(record["out_dir"]) / "report.json").exists()
+        ecv_register.reconcile_cleanup(ctx, "legacy", ids=["701"],
+                                       tags=[], operator="test")
+        second = client.post("/api/build", json={"code": "RVB1", "execute": True})
+        assert second.status_code == 200, second.text
+        assert wait_build(client, second.json()["build_id"])["status"] == "ok"
+        assert loaded == ZTP_STAGES
+        assert not (Path(record["out_dir"]) / "report.json").exists()
+    assert legacy_report.read_bytes() == legacy_bytes
+    assert not transport_calls
+
+
+def test_terminal_status_oserror_releases_worker_without_registry_rewrite(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipeline.stages import StageResult
+
+    save(client, site())
+    install_stages(monkeypatch, {
+        "orch_group": lambda ctx, io: StageResult(
+            "orch_group", False, [], "stage diagnostic retained"),
+    })
+    persist = builds._persist
+    failed_id: str | None = None
+    original_bytes: bytes | None = None
+    terminal_attempts = []
+
+    def fail_terminal(record):
+        nonlocal failed_id, original_bytes
+        if record["status"] != "running":
+            if failed_id is None:
+                failed_id = record["build_id"]
+                original_bytes = (
+                    builds.builds_dir() / f"{failed_id}.json").read_bytes()
+            if record["build_id"] == failed_id:
+                terminal_attempts.append(record["build_id"])
+                raise OSError("terminal registry write failed")
+        persist(record)
+
+    monkeypatch.setattr(builds, "_persist", fail_terminal)
+    first = client.post("/api/build", json={"code": "RVB1"})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["build_id"]
+    final = wait_build(client, first_id)
+    assert final["status"] == "failed"
+    assert "stage diagnostic retained" in final["error"]
+    assert "build registry could not be updated" in final["error"]
+    assert "terminal registry write failed" in final["error"]
+    assert terminal_attempts == [first_id]
+    path = builds.builds_dir() / f"{first_id}.json"
+    assert path.read_bytes() == original_bytes
+    assert json.loads(path.read_text())["status"] == "running"
+    assert "cleanup_preflight_stopped_before_dispatch" not in builds._BUILDS[first_id]
+    second = client.post("/api/build", json={"code": "RVB1"})
+    assert second.status_code == 200, second.text
+    assert wait_build(client, second.json()["build_id"])["status"] == "failed"
+    assert path.read_bytes() == original_bytes
+    assert terminal_attempts == [first_id]
+
+
+@pytest.mark.parametrize("binding", ["absent", "instance", "output", "status"])
+def test_preflight_stop_requires_current_api_registry_binding(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch, binding: str) -> None:
+    save(client, site())
+    out = builds.builds_dir() / "RVB1-unbound"
+    record = {
+        "build_id": "unbound", "code": "RVB1", "status": "running",
+        "site_instance_id": builds._site_instance_id("RVB1"),
+        "dry_run": False, "out_dir": str(out),
+    }
+    path = builds.builds_dir() / "unbound.json"
+    path.write_text(json.dumps(record))
+    original_bytes = path.read_bytes()
+    if binding != "absent":
+        current = dict(record)
+        key, value = {
+            "instance": ("site_instance_id", "other"),
+            "output": ("out_dir", str(out.with_name("RVB1-other"))),
+            "status": ("status", "failed"),
+        }[binding]
+        current[key] = value
+        monkeypatch.setitem(builds._BUILDS, "unbound", current)
+    with pytest.raises(ValueError, match="current running API worker"):
+        builds.update_cleanup_marker(
+            path, build_id="unbound", code="RVB1",
+            instance_id=record["site_instance_id"], out_dir=out,
+            expected=None, marker=None, stopped_before_dispatch=True)
+    assert path.read_bytes() == original_bytes
+    assert not out.exists()
+
+
 def test_execute_missing_env_is_422_before_any_dispatch(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """{execute:true} with missing env -> legible 422 per provider, in the

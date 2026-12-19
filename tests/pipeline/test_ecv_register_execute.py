@@ -2118,19 +2118,71 @@ def test_legacy_reconciliation_rejects_invalid_acknowledgment(
 
 
 @pytest.mark.parametrize("bad_id", ["", " 701 ", True, None])
+@pytest.mark.parametrize("outcome", [False, None, "missing"])
 def test_legacy_failed_deny_requires_exact_id(
-        tmp_path: Path, bad_id: Any) -> None:
+        tmp_path: Path, bad_id: Any, outcome: Any) -> None:
     ctx = make_ctx()
     cleanup_build(ctx, tmp_path, include_record=False)
     _, out = active_cleanup_record(tmp_path)
     out.mkdir()
+    call = {
+        "stage": "ecv_register", "provider": "orch", "method": "POST",
+        "path": "/appliance/discovered/deny", "params": {"id": bad_id}}
+    if outcome != "missing":
+        call["ok"] = outcome
     (out / "report.json").write_text(json.dumps({
-        "site": "SPR1", "dry_run": False, "calls": [{
-            "stage": "ecv_register", "provider": "orch", "method": "POST",
-            "path": "/appliance/discovered/deny", "params": {"id": bad_id},
-            "ok": False}]}))
+        "site": "SPR1", "dry_run": False, "calls": [call]}))
     with pytest.raises(ValueError, match="Invalid failed R9a deny ID"):
         ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+@pytest.mark.parametrize("outcome", ["missing", None, False, 1, "true", True])
+def test_legacy_deny_unknown_outcome_is_unresolved_without_replay(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Any) -> None:
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    instance_dir = tmp_path / "sites/.instances"
+    instance_dir.mkdir()
+    (instance_dir / "SPR1.json").write_text(
+        json.dumps({"instance_id": "site-instance"}))
+    path, out = active_cleanup_record(tmp_path, "legacy")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    out.mkdir()
+    call = {
+        "stage": "ecv_register", "provider": "orch", "method": "POST",
+        "path": "/appliance/discovered/deny", "params": {"id": "00701"},
+        "status": "failed", "error": "not proof of dispatch",
+    }
+    if outcome != "missing":
+        call["ok"] = outcome
+    report_path = out / "report.json"
+    report_path.write_text(json.dumps({
+        "site": "SPR1", "dry_run": False, "calls": [call]}))
+    original_bytes = report_path.read_bytes()
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+    if outcome is True:
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    else:
+        with pytest.raises(ValueError, match="failed_ids.*00701"):
+            ecv_register.refuse_unresolved_cleanup(ctx, None)
+        monkeypatch.setattr(build_site, "load_stage",
+                            lambda name: pytest.fail(f"dispatched {name}"))
+        exit_code, report = build_site.run_build(
+            ctx.manifest_path, tmp_path / "retry", dry_run=False,
+            seed_path="none", stages="ecv_register", echo=False)
+        assert exit_code == 1 and "00701" in report["stages"][0]["summary"]
+        assert not report["calls"]
+        assert not (tmp_path / "retry/report.json").exists()
+    assert not fake.seen
+    assert report_path.read_bytes() == original_bytes
 
 
 def test_changed_legacy_failed_ids_require_new_acknowledgment(

@@ -147,7 +147,8 @@ def _persist(record: dict[str, Any]) -> None:
     """Write-through the registry file (atomic-ish, same pattern as sites)."""
     path = builds_dir() / f"{record['build_id']}.json"
     if any(key in record for key in
-           ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
+           ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+            "cleanup_preflight_stopped_before_dispatch")):
         _persist_cleanup_record(path, record)
         return
     tmp = path.with_suffix(".tmp")
@@ -182,7 +183,8 @@ def _persist_cleanup_record(path: Path, record: dict[str, Any]) -> None:
 
 def update_cleanup_marker(path: Path, *, build_id: str, code: str, instance_id: str,
                           out_dir: Path, expected: Any,
-                          marker: dict[str, Any] | None) -> None:
+                          marker: dict[str, Any] | None,
+                          stopped_before_dispatch: bool = False) -> None:
     """Compare and update only cleanup evidence in a durable build record."""
     with _lock:
         root = builds_dir().resolve()
@@ -212,7 +214,24 @@ def update_cleanup_marker(path: Path, *, build_id: str, code: str, instance_id: 
                     if expected is None
                     else record.get("pending_cleanup") != expected)):
             raise ValueError("cleanup build record changed or is invalid")
-        if marker is None:
+        if stopped_before_dispatch:
+            current = _BUILDS.get(build_id)
+            if (expected is not None or marker is not None
+                    or "cleanup_reconciliation" in record
+                    or not isinstance(instance_id, str) or not instance_id
+                    or instance_id != instance_id.strip()
+                    or not out_dir.name.startswith(f"{code}-")
+                    or current is None
+                    or any(current.get(key) != record.get(key) for key in
+                           ("build_id", "code", "site_instance_id", "out_dir",
+                            "dry_run", "status"))):
+                raise ValueError("stopped build is not the current running API worker")
+            record["cleanup_preflight_stopped_before_dispatch"] = {
+                "build_id": build_id, "code": code,
+                "site_instance_id": instance_id,
+                "out_dir": str(out_dir.resolve()),
+            }
+        elif marker is None:
             record.pop("pending_cleanup", None)
             # Retain row identities even if the directory fsync below fails.
             record["verified_cleanup"] = expected
@@ -270,7 +289,8 @@ def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
             raise ValueError("build record is unreadable during status update") from exc
         if not isinstance(disk, dict):
             raise ValueError("build record is invalid during status update")
-        for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"):
+        for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+                    "cleanup_preflight_stopped_before_dispatch"):
             record.pop(key, None)
             if key in disk:
                 record[key] = disk[key]
@@ -279,13 +299,16 @@ def _update(build_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
         _BUILDS[build_id] = record
 
 
-def _fail_in_memory(build_id: str, error: str) -> None:
+def _fail_in_memory(build_id: str, error: str, *,
+                    finalize: Callable[[dict[str, Any]], None] | None = None) -> None:
     """Release a worker slot when its durable registry cannot be updated."""
     with _lock:
         current = _BUILDS.get(build_id)
         if current is None:
             return
         record = deepcopy(current)
+        if finalize is not None:
+            finalize(record)
         record["status"] = "failed"
         previous = record.get("error")
         record["error"] = scrub(
@@ -416,7 +439,8 @@ def fail_interrupted_runs() -> int:
                         "pending", "running"):
                     stage["status"] = "skipped"
             if any(key in record for key in
-                   ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
+                   ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation",
+                    "cleanup_preflight_stopped_before_dispatch")):
                 _persist_cleanup_record(path, record)
             else:
                 tmp = path.with_suffix(".tmp")
@@ -650,7 +674,7 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     if record["stages"]:
         try:
             _update(build_id, lambda rec: rec["stages"][0].update(status="running"))
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             _fail_in_memory(
                 build_id, f"build registry could not be updated: {exc}")
             return
@@ -686,6 +710,13 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         except Exception as exc:
             raise _OwnershipRevalidationRejected(str(exc)) from exc
 
+    def on_cleanup_preflight_refusal() -> None:
+        update_cleanup_marker(
+            data_dir() / "builds" / f"{build_id}.json",
+            build_id=build_id, code=code,
+            instance_id=record.get("site_instance_id"), out_dir=out_dir,
+            expected=None, marker=None, stopped_before_dispatch=True)
+
     try:
         seed = data_dir() / "seed.json"
         exit_code, report = build_site.run_build(
@@ -704,6 +735,8 @@ def _run_build(build_id: str, expected: storage.Snapshot,
             owned_mist_site_ids=owned_mist_site_ids,
             before_dispatch=before_dispatch if not dry_run else None,
             api_build_id=build_id,
+            on_cleanup_preflight_refusal=(
+                on_cleanup_preflight_refusal if not dry_run else None),
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:
@@ -740,6 +773,7 @@ def _run_build(build_id: str, expected: storage.Snapshot,
 
     try:
         _update(build_id, finalize)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         _fail_in_memory(
-            build_id, f"build registry could not be updated: {exc}")
+            build_id, f"build registry could not be updated: {exc}",
+            finalize=finalize)

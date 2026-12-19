@@ -185,6 +185,7 @@ def run_build(
     before_dispatch: Callable[[], None] | None = None,
     standalone_entry: bool = False,
     api_build_id: str | None = None,
+    on_cleanup_preflight_refusal: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
 
@@ -208,6 +209,8 @@ def run_build(
     per-stage CLI lines (the server gets the status endpoint instead).
     ``before_dispatch()`` revalidates execute ownership after HTTP setup
     and before any stage is loaded; failures propagate as pre-flight errors.
+    Only the API worker supplies ``on_cleanup_preflight_refusal()`` to
+    persist its bound stop outcome; ``api_build_id`` alone is not proof.
 
     Execute mode (``dry_run=False``, issue #33 chunk 2):
 
@@ -342,6 +345,8 @@ def run_build(
                 # or provide a transport before standalone admission.
                 refuse_unresolved_cleanup(ctx, None)  # type: ignore[arg-type]
             except (HttpCallError, ValueError) as exc:
+                if on_cleanup_preflight_refusal is not None:
+                    on_cleanup_preflight_refusal()
                 try:
                     out_path.mkdir(parents=True, exist_ok=False)
                     reused_output = False

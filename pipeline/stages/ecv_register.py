@@ -1065,6 +1065,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                             ("pending_cleanup", "verified_cleanup",
                              "cleanup_reconciliation"))):
             evidence_path = scoped_paths[path.stem]
+        stopped_before_dispatch = False
         try:
             raw_dir = record.get("out_dir")
             if not isinstance(raw_dir, str) or not raw_dir:
@@ -1076,6 +1077,19 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
             if (directory.parent != builds.resolve()
                     or not directory.name.startswith(f"{ctx.code}-")):
                 raise ValueError("invalid report directory")
+            stopped = record.get("cleanup_preflight_stopped_before_dispatch")
+            stopped_before_dispatch = (
+                record.get("dry_run") is False
+                and record.get("code") == ctx.code
+                and record.get("site_instance_id") == ctx.site_instance_id
+                and stopped == {
+                    "build_id": path.stem, "code": ctx.code,
+                    "site_instance_id": ctx.site_instance_id,
+                    "out_dir": str(directory),
+                }
+                and not any(key in record for key in
+                            ("pending_cleanup", "verified_cleanup",
+                             "cleanup_reconciliation")))
             report_path = directory / "report.json"
             if report_path.is_symlink():
                 raise ValueError("symlinked report")
@@ -1083,7 +1097,8 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
         except FileNotFoundError as exc:
             ack = record.get("cleanup_reconciliation")
             snapshot = ack.get("evidence") if isinstance(ack, dict) else None
-            if (record.get("status") == "running"
+            if (stopped_before_dispatch
+                    or record.get("status") == "running"
                     or (record.get("status") == "failed"
                         and record.get("ownership_revalidation_rejected_before_dispatch") is True
                         and not any(key in record for key in
@@ -1121,7 +1136,7 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
                     or call.get("provider") != "orch"
                     or call.get("method") != "POST"
                     or call.get("path") != "/appliance/discovered/deny"
-                    or call.get("ok") is not False):
+                    or call.get("ok") is True):
                 continue
             params = call.get("params")
             row_id = params.get("id") if isinstance(params, dict) else None
