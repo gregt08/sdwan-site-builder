@@ -608,6 +608,112 @@ def _matches_legacy_build_identity(row: dict[str, Any],
         for key in ("nePk", "portalObjectId"))
 
 
+def _cleanup_records(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
+    """Read our scoped records and legacy records without guessing legacy ownership."""
+    from app import cleanup_store
+
+    manifest = ctx.manifest_path
+    if (not manifest or not ctx.site_instance_id
+            or manifest.parent.name != "sites" or manifest.stem != ctx.code):
+        return {}
+    root = manifest.parent.parent
+    scoped = cleanup_store.directory(root, ctx.code, ctx.site_instance_id)
+    records: dict[Path, dict[str, Any]] = {}
+    try:
+        if any(path.is_symlink() for path in (scoped, scoped.parent, scoped.parent.parent)):
+            raise ValueError("symlink in cleanup store")
+        try:
+            for path in scoped.iterdir():
+                if path.suffix == ".json":
+                    records[path] = cleanup_store.read(path, root, ctx.code, ctx.site_instance_id)
+        except FileNotFoundError:
+            pass
+    except (OSError, ValueError) as exc:
+        raise ValueError("Unreadable or invalid scoped R9a cleanup evidence; manual reconciliation required.") from exc
+
+    # A complete, independently validated scoped record proves that its
+    # corresponding build was created under the new storage contract.
+    certified: set[str] = set()
+    store = root / "edgeconnect-cleanup"
+    try:
+        for path in store.glob("*/*/*.json"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                code, instance = raw.get("code"), raw.get("site_instance_id")
+                if not isinstance(code, str) or not isinstance(instance, str) or not instance:
+                    continue
+                record = cleanup_store.read(path, root, code, instance)
+                from types import SimpleNamespace
+                scope = SimpleNamespace(code=code, site_instance_id=instance)
+                markers = [key for key in ("pending_cleanup", "verified_cleanup") if key in record]
+                if not markers:
+                    ack = record.get("cleanup_reconciliation")
+                    snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+                    if not isinstance(snapshot, dict) or not _valid_cleanup_ack(ack, snapshot):
+                        continue
+                    retained = snapshot.get("retained_markers", [])
+                    if not isinstance(retained, list):
+                        continue
+                    saved = [snapshot[key] for key in ("pending_cleanup", "verified_cleanup")
+                             if key in snapshot]
+                    saved += retained
+                    if not saved:
+                        continue
+                    for marker in saved:
+                        _validate_cleanup_marker(scope, record, marker,
+                                                 (root / "builds").resolve(), root)
+                for key in markers:
+                    _validate_cleanup_marker(scope, record, record[key],
+                                             (root / "builds").resolve(), root)
+                certified.add(path.stem)
+            except (OSError, ValueError, UnicodeError):
+                continue
+    except OSError:
+        # Without a certificate an unreadable legacy build remains unattributable.
+        pass
+
+    builds_dir = (root / "builds").resolve()
+    try:
+        paths = list(builds_dir.iterdir())
+    except FileNotFoundError:
+        paths = []
+    except OSError as exc:
+        raise ValueError(
+            "Unreadable legacy build directory has no provable site attribution; "
+            "manual reconciliation is required before EdgeConnect retry.") from exc
+    for path in paths:
+        if path.suffix != ".json":
+            continue
+        try:
+            if path.is_symlink():
+                raise ValueError("symlinked build record")
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("build_id") != path.stem:
+                raise ValueError("invalid build record")
+        except (OSError, ValueError, UnicodeError) as exc:
+            if path.stem in certified:
+                continue
+            raise ValueError(
+                "Unreadable legacy build evidence has no provable site attribution; "
+                "manual reconciliation is required before EdgeConnect retry.") from exc
+        if (any(key in record for key in
+                ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
+                and (not isinstance(record.get("code"), str)
+                     or not record["code"]
+                     or not isinstance(record.get("site_instance_id"), str)
+                     or not record["site_instance_id"])):
+            raise ValueError(
+                "Legacy cleanup evidence has no provable site instance attribution; "
+                "manual reconciliation is required before EdgeConnect retry.")
+        if (record.get("code") == ctx.code
+                and record.get("site_instance_id") == ctx.site_instance_id
+                and record.get("dry_run") is False):
+            records[path] = record
+    return records
+
+
 def _pending_cleanup_records(ctx: BuildContext
                              ) -> list[tuple[Path, dict[str, Any], Path, bool]]:
     """Read instance-bound markers independently of stage reports."""
@@ -617,18 +723,7 @@ def _pending_cleanup_records(ctx: BuildContext
         return []
     builds = (manifest.parent.parent / "builds").resolve()
     pending = []
-    for path in builds.glob("*.json"):
-        try:
-            if path.is_symlink():
-                continue
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (not isinstance(record, dict) or record.get("build_id") != path.stem
-                or record.get("code") != ctx.code
-                or record.get("site_instance_id") != ctx.site_instance_id
-                or record.get("dry_run") is not False):
-            continue
+    for path, record in _cleanup_records(ctx).items():
         for key in ("pending_cleanup", "verified_cleanup"):
             if key not in record:
                 continue
@@ -699,16 +794,56 @@ def _validate_cleanup_marker(ctx: BuildContext, record: dict[str, Any],
 def _update_pending_cleanup(ctx: BuildContext, path: Path, out_dir: Path,
                             expected: Any,
                             marker: dict[str, Any] | None) -> None:
-    from app.builds import update_cleanup_marker
+    from app import builds, cleanup_store
 
     try:
-        update_cleanup_marker(path, build_id=ctx.api_build_id or "", code=ctx.code,
-                              instance_id=ctx.site_instance_id or "",
-                              out_dir=out_dir, expected=expected, marker=marker)
+        root = ctx.manifest_path.parent.parent
+        scoped = cleanup_store.record_path(root, ctx.code, ctx.site_instance_id or "",
+                                           path.stem)
+        if path != scoped and expected is not None:
+            builds.update_cleanup_marker(path, build_id=ctx.api_build_id or "", code=ctx.code,
+                                         instance_id=ctx.site_instance_id or "",
+                                         out_dir=out_dir, expected=expected, marker=marker)
+            return
+        with builds._lock:
+            if expected is None:
+                # The build registry is authorization, not the evidence store.
+                if root.resolve() != builds.data_dir().resolve():
+                    raise ValueError("cleanup data root changed")
+                record = json.loads(path.read_text(encoding="utf-8"))
+                raw_dir = record.get("out_dir") if isinstance(record, dict) else None
+                directory = (builds.resolve_recorded_output_dir(raw_dir, root)
+                             if isinstance(raw_dir, str) else None)
+                if (not isinstance(record, dict)
+                        or path.is_symlink() or path.stem != ctx.api_build_id
+                        or record.get("build_id") != ctx.api_build_id
+                        or record.get("code") != ctx.code
+                        or record.get("site_instance_id") != ctx.site_instance_id
+                        or record.get("dry_run") is not False
+                        or record.get("status") != "running"
+                        or directory is None or directory.is_symlink()
+                        or directory.resolve() != out_dir.resolve()
+                        or any(key in record for key in
+                               ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation"))
+                        or scoped.exists() or scoped.is_symlink()):
+                    raise ValueError("cleanup build record changed or is invalid")
+                record = {"schema_version": 1, "build_id": ctx.api_build_id,
+                          "code": ctx.code, "site_instance_id": ctx.site_instance_id,
+                          "dry_run": False, "out_dir": str(out_dir)}
+            else:
+                record = cleanup_store.read(scoped, root, ctx.code, ctx.site_instance_id or "")
+                if record.get("pending_cleanup") != expected:
+                    raise ValueError("cleanup evidence changed")
+            if marker is None:
+                record.pop("pending_cleanup")
+                record["verified_cleanup"] = expected
+            else:
+                record["pending_cleanup"] = marker
+            cleanup_store.write(scoped, record, root)
     except (OSError, ValueError) as exc:
         raise ValueError(
             "Cannot persist R9a cleanup evidence; manual reconciliation "
-            "of the build record is required before retrying.") from exc
+            "is required before retrying.") from exc
 
 
 def _current_cleanup_record(ctx: BuildContext, out_dir: Path) -> Path:
@@ -856,37 +991,53 @@ def _failed_cleanup_row_ids(ctx: BuildContext) -> dict[Path, set[str]]:
         return {}
     builds = (manifest_path.parent.parent / "builds").resolve()
     failed: dict[Path, set[str]] = {}
-    for path in builds.glob("*.json"):
+    records = _cleanup_records(ctx)
+    scoped_ids = {path.stem for path in records if path.parent != builds}
+    for path, record in records.items():
+        if path.parent != builds:
+            continue
+        if path.stem in scoped_ids and not any(
+                key in record for key in ("pending_cleanup", "verified_cleanup", "cleanup_reconciliation")):
+            continue
         try:
-            if path.is_symlink():
-                continue
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if (not isinstance(record, dict)
-                    or record.get("build_id") != path.stem
-                    or record.get("code") != ctx.code
-                    or record.get("site_instance_id") != ctx.site_instance_id
-                    or record.get("dry_run") is not False):
-                continue
             raw_dir = record.get("out_dir")
             if not isinstance(raw_dir, str) or not raw_dir:
-                continue
+                raise ValueError("missing report directory")
             directory = resolve_recorded_output_dir(raw_dir, manifest_path.parent.parent)
             if directory.is_symlink():
-                continue
+                raise ValueError("symlinked report directory")
             directory = directory.resolve()
             if (directory.parent != builds.resolve()
                     or not directory.name.startswith(f"{ctx.code}-")):
-                continue
+                raise ValueError("invalid report directory")
             report_path = directory / "report.json"
             if report_path.is_symlink():
-                continue
+                raise ValueError("symlinked report")
             report = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
+        except FileNotFoundError as exc:
+            ack = record.get("cleanup_reconciliation")
+            snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+            if (record.get("status") == "running"
+                    or any(key in record for key in ("pending_cleanup", "verified_cleanup"))
+                    or (isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot))):
+                continue
+            raise ValueError(
+                "Missing legacy R9a build report; its cleanup history cannot be "
+                "reconstructed, manual reconciliation is required.") from exc
+        except (OSError, ValueError, UnicodeError) as exc:
+            ack = record.get("cleanup_reconciliation")
+            snapshot = ack.get("evidence") if isinstance(ack, dict) else None
+            if isinstance(snapshot, dict) and _valid_cleanup_ack(ack, snapshot):
+                continue
+            known = {key: record[key] for key in ("pending_cleanup", "verified_cleanup")
+                     if key in record}
+            raise ValueError(
+                f"Unreadable legacy R9a build report; known evidence {json.dumps(known, sort_keys=True)}; "
+                "manual reconciliation is required before retrying.") from exc
         if (not isinstance(report, dict) or report.get("site") != ctx.code
                 or report.get("dry_run") is not False
                 or not isinstance(report.get("calls"), list)):
-            continue
+            raise ValueError("Invalid legacy R9a build report; manual reconciliation required.")
         failed[path] = set()
         for call in report["calls"]:
             if (not isinstance(call, dict) or call.get("stage") != STAGE
@@ -915,13 +1066,22 @@ def _evidence_acknowledgments(evidence: dict[str, Any]) -> tuple[set[str], set[s
                 tags.add(row["tag"])
             else:
                 ids.add(row["id"])
+    for marker in evidence.get("retained_markers", []):
+        for row in marker["rows"]:
+            if row.get("id") is None:
+                tags.add(row["tag"])
+            else:
+                ids.add(row["id"])
     return ids, tags
 
 
 def _valid_cleanup_ack(ack: Any, evidence: dict[str, Any]) -> bool:
     if not isinstance(ack, dict):
         return False
-    expected_ids, expected_tags = _evidence_acknowledgments(evidence)
+    try:
+        expected_ids, expected_tags = _evidence_acknowledgments(evidence)
+    except (AttributeError, KeyError, TypeError):
+        return False
     ids, tags = ack.get("ids"), ack.get("tags")
     return (
         isinstance(ids, list) and all(isinstance(value, str) and value
@@ -949,18 +1109,8 @@ def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
     if (not manifest or not ctx.site_instance_id
             or manifest.parent.name != "sites" or manifest.stem != ctx.code):
         return evidence
-    for path in (manifest.parent.parent / "builds").resolve().glob("*.json"):
-        try:
-            if path.is_symlink():
-                continue
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (not isinstance(record, dict) or record.get("build_id") != path.stem
-                or record.get("code") != ctx.code
-                or record.get("site_instance_id") != ctx.site_instance_id
-                or record.get("dry_run") is not False):
-            continue
+    builds_dir = (manifest.parent.parent / "builds").resolve()
+    for path, record in _cleanup_records(ctx).items():
         if "cleanup_reconciliation" not in record:
             continue
         ack = record["cleanup_reconciliation"]
@@ -976,12 +1126,13 @@ def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
             raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
         directory = resolve_recorded_output_dir(raw_dir, manifest.parent.parent)
         if (directory.is_symlink()
-                or directory.resolve().parent != path.parent
+                or directory.resolve().parent != builds_dir
                 or not directory.name.startswith(f"{ctx.code}-")):
             raise ValueError("Invalid R9a reconciliation record; manual reconciliation required.")
         snapshot = ack["evidence"]
         if (not isinstance(snapshot, dict)
-                or not set(snapshot).issubset({"failed_ids", "retained_ids", "pending_cleanup", "verified_cleanup"})
+                or not set(snapshot).issubset({"failed_ids", "retained_ids", "pending_cleanup", "verified_cleanup", "retained_markers"})
+                or not isinstance(snapshot.get("retained_markers", []), list)
                 or any(not isinstance(snapshot.get(key, []), list)
                        or any(not isinstance(value, str) or not value
                               or value != value.strip() for value in snapshot.get(key, []))
@@ -990,16 +1141,25 @@ def _cleanup_evidence(ctx: BuildContext) -> dict[Path, dict[str, Any]]:
             raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
         for key in ("pending_cleanup", "verified_cleanup"):
             if key in snapshot:
-                _validate_cleanup_marker(ctx, record, snapshot[key], path.parent,
+                _validate_cleanup_marker(ctx, record, snapshot[key], builds_dir,
                                          manifest.parent.parent,
                                          historical=key == "verified_cleanup")
+        for marker in snapshot.get("retained_markers", []):
+            _validate_cleanup_marker(ctx, record, marker, builds_dir,
+                                     manifest.parent.parent, historical=True)
         if not _valid_cleanup_ack(ack, snapshot):
             raise ValueError("Invalid R9a reconciliation evidence; manual reconciliation required.")
+        current = evidence.setdefault(path, {})
+        retained_markers = list(snapshot.get("retained_markers", []))
+        for key in ("pending_cleanup", "verified_cleanup"):
+            marker = snapshot.get(key)
+            if marker is not None and current.get(key) != marker and marker not in retained_markers:
+                retained_markers.append(marker)
+        if retained_markers:
+            current["retained_markers"] = retained_markers
         if snapshot.get("failed_ids"):
-            current = evidence.setdefault(path, {})
             current["failed_ids"] = sorted(set(current.get("failed_ids", []))
                                            | set(snapshot["failed_ids"]))
-        current = evidence.setdefault(path, {})
         previous_ids, _ = _evidence_acknowledgments(snapshot)
         current_ids, _ = _evidence_acknowledgments(current)
         retained = previous_ids - current_ids
@@ -1016,7 +1176,16 @@ def _cleanup_digest(evidence: dict[str, Any]) -> str:
 def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
                       tags: list[str], operator: str) -> None:
     """Record an explicit, evidence-bound local operator attestation."""
-    from app import builds
+    from app import storage
+
+    root = ctx.manifest_path.parent.parent
+    with storage.guard(root, ctx.code), storage.guard(root, ctx.code, lifecycle=True):
+        _reconcile_cleanup_locked(ctx, build_id, ids=ids, tags=tags, operator=operator)
+
+
+def _reconcile_cleanup_locked(ctx: BuildContext, build_id: str, *, ids: list[str],
+                              tags: list[str], operator: str) -> None:
+    from app import builds, cleanup_store
 
     evidence = _cleanup_evidence(ctx)
     matches = [(path, value) for path, value in evidence.items()
@@ -1033,8 +1202,22 @@ def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
     with builds._lock:
         if _cleanup_evidence(ctx).get(path) != value:
             raise ValueError("cleanup evidence changed; inspect it again")
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if record.get("status") == "running":
+        root = ctx.manifest_path.parent.parent
+        is_scoped = path.parent == cleanup_store.directory(root, ctx.code, ctx.site_instance_id)
+        record = (cleanup_store.read(path, root, ctx.code, ctx.site_instance_id)
+                  if is_scoped else json.loads(path.read_text(encoding="utf-8")))
+        build_path = (root / "builds").resolve() / f"{build_id}.json"
+        if is_scoped:
+            try:
+                build = json.loads(build_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                # The lifecycle lease excludes a live worker even when its
+                # general registry record has been damaged.
+                build = None
+        else:
+            build = record
+        if ((isinstance(build, dict) and build.get("status") == "running")
+                or builds._BUILDS.get(build_id, {}).get("status") == "running"):
             raise ValueError("cannot reconcile a running build")
         record["cleanup_reconciliation"] = {
             "evidence_sha256": _cleanup_digest(value),
@@ -1042,8 +1225,11 @@ def reconcile_cleanup(ctx: BuildContext, build_id: str, *, ids: list[str],
             "operator": operator.strip(), "timestamp_utc": builds._now(),
             "ids": sorted(ids), "tags": sorted(tags),
         }
-        builds._persist_cleanup_record(path, record)
-        if path.stem in builds._BUILDS:
+        if is_scoped:
+            cleanup_store.write(path, record, root)
+        else:
+            builds._persist_cleanup_record(path, record)
+        if not is_scoped and path.stem in builds._BUILDS:
             builds._BUILDS[path.stem] = record
 
 
@@ -1064,11 +1250,8 @@ def refuse_unresolved_cleanup(ctx: BuildContext, io: StageIO) -> None:
 def _retained_cleanup_ids(ctx: BuildContext) -> set[str]:
     ids: set[str] = set()
     for evidence in _cleanup_evidence(ctx).values():
-        ids.update(evidence.get("failed_ids", []))
-        ids.update(evidence.get("retained_ids", []))
-        for key in ("pending_cleanup", "verified_cleanup"):
-            ids.update(row["id"] for row in evidence.get(key, {}).get("rows", [])
-                       if row.get("id") is not None)
+        evidence_ids, _ = _evidence_acknowledgments(evidence)
+        ids.update(evidence_ids)
     return ids
 
 
@@ -2394,7 +2577,10 @@ def _execute(ctx: BuildContext, io: StageIO,
                         evidence[field] = value
                 marker["rows"].append(evidence)
             _update_pending_cleanup(ctx, record_path, io.out_dir, None, marker)
-            cleanup_pending = [(record_path, marker, io.out_dir, True)]
+            from app import cleanup_store
+            scoped_path = cleanup_store.record_path(
+                ctx.manifest_path.parent.parent, ctx.code, ctx.site_instance_id, ctx.api_build_id)
+            cleanup_pending = [(scoped_path, marker, io.out_dir, True)]
             for tag, _appliance, row in candidates:
                 row_id = row["id"]
                 io.call(STAGE, "orch", "POST",

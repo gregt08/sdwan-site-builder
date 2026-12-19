@@ -10,13 +10,16 @@ best guess) · **[X]** provenance says the stage's current shape is wrong or the
 ### R9a failed-deny retry safety
 
 Before the first R9a deny, execute durably records all affected row IDs,
-tags and device identities in the explicitly bound current API build record.
+tags and device identities in
+`$DATA_DIR/edgeconnect-cleanup/<CODE>/<sha256(instance_id)>/<BUILD_ID>.json`,
+separate from the general build registry.
 Under the registry lock the writer rechecks its exact build ID, running execute
-status, saved site instance and output directory. Cleanup is refused if that
-record cannot be persisted. Standalone executions without that API binding cannot issue these
+status, saved site instance and output directory, then atomically writes and
+fsyncs the scoped evidence and its directories. Cleanup is refused if that
+write fails. Standalone executions without that API binding cannot issue these
 denies. Clean first builds and unchanged reruns do not require a marker.
 When ownership cannot be proven, execute instead records a refusal for every
-candidate in the current API build record and issues no denies. Refusal
+candidate in the scoped record and issues no denies. Refusal
 evidence is only a retry barrier, never proof of ownership or permission to
 adopt a row. If it cannot be persisted, execution fails with an explicit
 manual-reconciliation warning. Before any deny, candidate IDs must also be
@@ -28,9 +31,22 @@ configured tags. Conflicting keys are not used to guess an ID. A failure during
 post-deny readback instead leaves the original pending evidence intact.
 
 Before dispatch and registration, a **local-only** guard checks retained
-same-instance pending and verified markers, including when `report.json` is
-missing. It also checks readable prior execute reports for failed R9a deny
-IDs. Invalid markers fail closed. There is no verified passive complete
+same-instance pending and verified markers, including when `report.json` or
+the general build JSON is damaged. It also checks legacy build records and
+prior execute reports for failed R9a deny IDs. Invalid scoped records stop
+only their own site instance; they do not participate in Mist admission.
+An unreadable or malformed legacy build JSON cannot be attributed to any site
+or instance from its filename or UUID. Unless a valid independently scoped
+record certifies that build used the new contract, this uncertainty requires a
+conservative stop for **all saved-instance EdgeConnect retries**, not a
+site-specific accusation. Restore and inspect the legacy record before retrying.
+An unambiguous same-instance legacy record with a corrupt report, or a missing
+report for a non-running build without a marker or valid prior attestation, stops
+that instance. An in-progress build may not yet have a report. A valid marker
+or previously attested evidence remains retained if its legacy report is
+missing. Missing whole files cannot be detected or reconstructed from nothing;
+restore known lost evidence rather than assuming it was clean. There is no
+verified passive complete
 discovery read in this repository: `/appliance/discovered` triggers a refresh,
 and the approved list cannot prove discovery absence. The retry guard therefore
 does not call either endpoint or change remote configuration. In-run readback
@@ -59,13 +75,15 @@ Repeat `--id` and `--tag` as needed. The command takes the site lifecycle
 lock, rejects running builds, never contacts Orchestrator, and records the
 operator, time and a digest of the exact evidence without deleting it. A
 changed marker or additional failed ID requires a new attestation; previously
-acknowledged exact IDs from markers and failed-deny reports remain retained,
-even if the original marker changes or is removed before re-attestation. Malformed evidence
+acknowledged markers, tag-only refusals and exact IDs from markers and
+failed-deny reports remain retained, even if the original marker changes or
+is removed before re-attestation. Malformed evidence
 requires administrator repair of the retained record; do not simply remove it.
 Reconciled legacy failed IDs are retained with their evidence in the same build
 record even if its report later disappears or becomes unreadable; they are
 blocking evidence, not ownership or deny authorization. Legacy failures absent
-from readable reports before reconciliation cannot be reconstructed.
+from readable reports before reconciliation cannot be reconstructed and need
+manual investigation; neither an ID nor a filename establishes ownership.
 
 Even previously verified markers need an operator attestation. Attestation
 lifts only the local pre-dispatch stop: during registration, the existing

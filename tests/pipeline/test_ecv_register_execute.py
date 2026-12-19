@@ -534,6 +534,8 @@ def cleanup_build(ctx: BuildContext, tmp_path: Path, *,
         ]
     artifact_path.write_text(json.dumps({"appliances": identities}),
                              encoding="utf-8")
+    (out_dir / "report.json").write_text(json.dumps({
+        "site": ctx.code, "dry_run": False, "calls": []}), encoding="utf-8")
     if include_record:
         record = {
             "build_id": "build-1",
@@ -559,6 +561,11 @@ def active_cleanup_record(tmp_path: Path, build_id: str = "active") -> tuple[Pat
         "unrelated": {"preserve": [1, 2]},
     }), encoding="utf-8")
     return path, out
+
+
+def scoped_cleanup_record(tmp_path: Path, build_id: str = "active") -> Path:
+    from app import cleanup_store
+    return cleanup_store.record_path(tmp_path, "SPR1", "site-instance", build_id)
 
 
 def complete_cleanup_readback(ctx: BuildContext, io: StageIO) -> None:
@@ -1129,8 +1136,8 @@ def test_preassignment_cleanup_requires_recorded_identity_and_denies_once(
         "SPR1-EC01": {"id": 701, "serial": "1111222233334444"},
     }
     record = json.loads(record_path.read_text())
-    assert "pending_cleanup" not in record
-    assert record["verified_cleanup"]["rows"] == [{
+    assert "pending_cleanup" not in record and "verified_cleanup" not in record
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["verified_cleanup"]["rows"] == [{
         "appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
         "serial": "1111222233334444", "portalObjectId": "portal-ec01",
     }]
@@ -1215,7 +1222,7 @@ def test_mixed_case_preassignment_refusal_persists_canonical_tag(
         in result.summary
     assert len(io.calls) == 2 and all(call["method"] == "GET" for call in io.calls)
     assert not ssh.calls and not console.opens
-    marker = json.loads(record_path.read_text())["pending_cleanup"]
+    marker = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
     assert marker["kind"] == "refusal"
     assert marker["rows"] == [
         {"appliance": "ec01", "tag": "SPR1-EC01", "id": str(row["id"])}
@@ -1230,7 +1237,7 @@ def test_mixed_case_preassignment_refusal_persists_canonical_tag(
     retry = ecv_register.run(fresh, retry_io)
     assert not retry.ok and "manual reconciliation" in retry.summary
     assert all(call["method"] == "GET" for call in retry_io.calls)
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
 
 def test_case_variant_configured_tags_are_ambiguous_for_cleanup(
@@ -1252,7 +1259,7 @@ def test_case_variant_configured_tags_are_ambiguous_for_cleanup(
     assert not result.ok and "multiple candidate rows" in result.summary
     assert not any(call["method"] == "POST" for call in io.calls)
     assert not ssh.calls and not console.opens
-    assert json.loads(path.read_text())["pending_cleanup"]["rows"][0]["tag"] == "SPR1-EC01"
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]["rows"][0]["tag"] == "SPR1-EC01"
 
 
 def _write_successful_preview_cleanup_record(tmp_path: Path) -> None:
@@ -1434,7 +1441,7 @@ def test_ownership_refusal_blocks_fresh_registration_retry(
     result = ecv_register.run(ctx, io)
 
     assert not result.ok and "ownership" in result.summary
-    marker = json.loads(record_path.read_text())["pending_cleanup"]
+    marker = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
     assert marker["kind"] == "refusal"
     assert not any(call["method"] == "POST" for call in io.calls)
     assert ecv_register._cleanup_build_identity(ctx, "site-instance", "ec01")[0] is None
@@ -1447,7 +1454,7 @@ def test_ownership_refusal_blocks_fresh_registration_retry(
     result = ecv_register.run(fresh, retry_io)
     assert not result.ok and "manual reconciliation" in result.summary
     assert all(call["method"] == "GET" for call in retry_io.calls)
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
 
 def test_tag_only_refusal_recovers_after_complete_readback(
@@ -1485,7 +1492,7 @@ def test_tag_only_refusal_recovers_after_complete_readback(
         ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
         source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
     assert exit_code == 1 and "ownership" in report["stages"][-1]["summary"]
-    marker = json.loads(record_path.read_text())["pending_cleanup"]
+    marker = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
     assert marker["kind"] == "refusal" and marker["rows"][0]["id"] is None
     assert all(call["path"] != "/appliance/discovered/deny" for call in report["calls"])
 
@@ -1499,16 +1506,16 @@ def test_tag_only_refusal_recovers_after_complete_readback(
     assert exit_code == 1
     assert "manual reconciliation" in retry_report["stages"][0]["summary"]
     assert not retry_report["calls"] and not retry_fake.seen
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
     incomplete_io = make_io(tmp_path, FakeTransport().add(ok([]), ok({"rows": None})))
     with pytest.raises(ValueError, match="manual reconciliation"):
         complete_cleanup_readback(ctx, incomplete_io)
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
     clear_io = make_io(tmp_path, FakeTransport().add(ok([]), ok([])))
     complete_cleanup_readback(ctx, clear_io)
-    record = json.loads(record_path.read_text())
+    record = json.loads(scoped_cleanup_record(tmp_path).read_text())
     assert "pending_cleanup" not in record and record["verified_cleanup"] == marker
     assert all(call["method"] == "GET" for call in incomplete_io.calls + clear_io.calls)
 
@@ -2104,7 +2111,7 @@ def test_candidate_id_must_be_unique_across_discovery(
     assert not result.ok and ("share an id" in result.summary or "Ambiguous" in result.summary)
     assert not any(call["method"] == "POST" for call in io.calls)
     assert not ssh.calls and not console.opens
-    assert json.loads(record_path.read_text())["pending_cleanup"]["rows"][0]["id"] is None
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]["rows"][0]["id"] is None
 
 
 def test_keyed_candidate_preserves_explicit_id(
@@ -2146,7 +2153,7 @@ def test_invalid_candidate_id_persists_tag_only_refusal(
     io = make_io(tmp_path, fake, out_dir=out)
     result = ecv_register.run(ctx, io)
     assert not result.ok
-    assert json.loads(path.read_text())["pending_cleanup"]["rows"][0]["id"] is None
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]["rows"][0]["id"] is None
     assert not any(call["method"] == "POST" for call in io.calls)
 
 
@@ -2190,7 +2197,7 @@ def test_interrupted_cleanup_blocks_before_dispatch_without_report(
     def interrupt_after_deny(io: StageIO, stage: str, provider: str,
                              method: str, path: str, **kwargs: Any) -> Any:
         if path == "/appliance/discovered/deny":
-            before = json.loads(record_path.read_text())["pending_cleanup"]
+            before = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
             assert [row["id"] for row in before["rows"]] == ["701", "702"]
         result = original_call(io, stage, provider, method, path, **kwargs)
         if path == "/appliance/discovered/deny":
@@ -2202,7 +2209,7 @@ def test_interrupted_cleanup_blocks_before_dispatch_without_report(
         build_site.run_build(
             ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
             source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
-    marker = json.loads(record_path.read_text())["pending_cleanup"]
+    marker = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
     assert marker == {"schema_version": 1, "site_instance_id": "site-instance",
                       "rows": [
                           {"appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
@@ -2218,7 +2225,7 @@ def test_interrupted_cleanup_blocks_before_dispatch_without_report(
         report_path.write_text("{invalid")
 
     assert builds.fail_interrupted_runs() == 1
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
     monkeypatch.setattr(StageIO, "call", original_call)
     monkeypatch.setattr(build_site, "load_stage",
                         lambda name: pytest.fail(f"dispatched {name}"))
@@ -2233,7 +2240,7 @@ def test_interrupted_cleanup_blocks_before_dispatch_without_report(
     assert "manual reconciliation" in report["stages"][0]["summary"]
     assert "701" in report["stages"][0]["summary"]
     assert all(call["method"] == "GET" for call in report["calls"])
-    assert json.loads(record_path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
 
 def test_pending_cleanup_marker_blocks_registration_with_symlinked_builds_root(
@@ -2287,7 +2294,7 @@ def test_pending_cleanup_marker_blocks_registration_with_symlinked_builds_root(
 @pytest.mark.parametrize("failure", ["no-record", "persist", "wrong-root"])
 def test_cleanup_marker_must_persist_before_deny(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    from app import builds
+    from app import cleanup_store
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     set_eve_env(monkeypatch)
@@ -2301,7 +2308,7 @@ def test_cleanup_marker_must_persist_before_deny(
     if failure == "persist":
         def fail_persist(*args: Any, **kwargs: Any) -> None:
             raise OSError("disk failure")
-        monkeypatch.setattr(builds, "update_cleanup_marker", fail_persist)
+        monkeypatch.setattr(cleanup_store, "write", fail_persist)
     elif failure == "wrong-root":
         monkeypatch.setenv("DATA_DIR", str(tmp_path / "other-root"))
     fake = FakeTransport().add(ok(portal_config()),
@@ -2315,7 +2322,7 @@ def test_cleanup_marker_must_persist_before_deny(
             (tmp_path / "builds" / "active.json").read_text())
 
 
-@pytest.mark.parametrize("failure_at", [1, 2])
+@pytest.mark.parametrize("failure_at", [1, 4, 5])
 def test_marker_persistence_failure_survives_registry_update(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int) -> None:
     from app import builds
@@ -2328,6 +2335,8 @@ def test_marker_persistence_failure_survives_registry_update(
     record_path, out = active_cleanup_record(tmp_path)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setitem(builds._BUILDS, "active", json.loads(record_path.read_text()))
+    scoped_path = scoped_cleanup_record(tmp_path)
+    scoped_path.parent.mkdir(parents=True)
 
     fsync = builds.os.fsync
     calls = 0
@@ -2348,10 +2357,11 @@ def test_marker_persistence_failure_survives_registry_update(
     assert "pending_cleanup" not in builds._BUILDS["active"]
     builds._update("active", lambda rec: rec.update(status="failed"))
     record = json.loads(record_path.read_text())
-    if failure_at == 1:
-        assert "pending_cleanup" not in record
+    assert "pending_cleanup" not in record
+    if failure_at in (1, 4):
+        assert not scoped_path.exists()
     else:
-        assert record["pending_cleanup"]["rows"][0]["id"] == "701"
+        assert json.loads(scoped_path.read_text())["pending_cleanup"]["rows"][0]["id"] == "701"
     assert record["unrelated"] == {"preserve": [1, 2]}
 
 
@@ -2371,7 +2381,7 @@ def test_successful_deny_remains_pending_if_row_is_approved(
     result = ecv_register.run(ctx, io)
     assert not result.ok
     assert "manual reconciliation" in result.summary
-    assert json.loads(record_path.read_text())["pending_cleanup"]["rows"][0]["id"] == "701"
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]["rows"][0]["id"] == "701"
     assert [call["path"] for call in io.calls if call["method"] == "POST"] == [
         "/appliance/discovered/deny"]
 
@@ -2787,7 +2797,7 @@ def test_retained_id_conflict_records_new_stale_candidate_refusal(
     assert not result.ok and "701" in result.summary
     assert not any(call["method"] == "POST" for call in io.calls)
     if record_exists:
-        refusal = json.loads(path.read_text())["pending_cleanup"]
+        refusal = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
         assert refusal == {
             "schema_version": 1, "kind": "refusal",
             "site_instance_id": "site-instance",
@@ -2837,7 +2847,7 @@ def test_retained_id_conflict_warm_retry_when_old_id_is_gone(
     install_seams(monkeypatch, console=FakeConsole({}))
     first = ecv_register.run(ctx, make_io(tmp_path, fake, out_dir=out))
     assert not first.ok and "701" in first.summary
-    assert json.loads(path.read_text())["pending_cleanup"]["rows"][0]["id"] == "801"
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]["rows"][0]["id"] == "801"
 
     record = json.loads(path.read_text())
     record["status"] = "failed"
@@ -2951,7 +2961,7 @@ def test_acknowledged_retry_reuses_reads_then_preserves_post_deny_readback(
     assert [call["path"] for call in io.calls[:6]] == [
         "/spPortal/config", "/appliance/discovered", "/appliance/approved",
         "/appliance/discovered/deny", "/appliance/discovered", "/appliance/approved"]
-    assert json.loads(current.read_text())["verified_cleanup"]["rows"][0]["id"] == "801"
+    assert json.loads(scoped_cleanup_record(tmp_path, "current").read_text())["verified_cleanup"]["rows"][0]["id"] == "801"
     assert not fake.outcomes
 
 
@@ -3005,7 +3015,7 @@ def test_cleanup_evidence_requires_explicit_running_build(
     if binding == "running":
         assert result.ok == (ownership == "proven"), result.summary
         assert bool(denies) == (ownership == "proven")
-        record = json.loads(path.read_text())
+        record = json.loads(scoped_cleanup_record(tmp_path).read_text())
         assert ("verified_cleanup" if ownership == "proven" else "pending_cleanup") in record
     else:
         assert not result.ok and not denies
@@ -3053,6 +3063,169 @@ def test_rereconciliation_retains_old_marker_ids(
         assert not result.ok and "701" in result.summary
     assert not any(call["method"] == "POST" for call in io.calls)
     assert not ssh.calls and not console.opens
+
+
+@pytest.mark.parametrize("damage", ["invalid-json", "unreadable", "invalid-marker"])
+def test_scoped_cleanup_damage_is_isolated_from_other_instances_and_mist(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    from app import main
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    build_path, out = active_cleanup_record(tmp_path)
+    marker = {"schema_version": 1, "site_instance_id": "site-instance",
+              "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
+                        "serial": "1111222233334444"}]}
+    ecv_register._update_pending_cleanup(ctx, build_path, out, None, marker)
+    scoped = scoped_cleanup_record(tmp_path)
+    if damage == "invalid-json":
+        scoped.write_text("{broken")
+    elif damage == "invalid-marker":
+        record = json.loads(scoped.read_text())
+        record["pending_cleanup"] = None
+        scoped.write_text(json.dumps(record))
+    else:
+        original_read = Path.read_text
+
+        def unreadable(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path == scoped:
+                raise PermissionError("test")
+            return original_read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    other_instance = make_ctx()
+    other_instance.manifest_path = ctx.manifest_path
+    other_instance.site_instance_id = "another-instance"
+    ecv_register.refuse_unresolved_cleanup(other_instance, None)
+    other_site = make_ctx()
+    other_site.code = "OTHER"
+    other_site.manifest_path = tmp_path / "sites" / "OTHER.json"
+    other_site.site_instance_id = "other-instance"
+    ecv_register.refuse_unresolved_cleanup(other_site, None)
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "identity_complete": True, "code_inventory_complete": True,
+        "options": {"mist_codes": [], "orchestrator_codes": []}})
+    monkeypatch.setattr(main.builds, "instance_provisional_mist_site_ids", lambda code: set())
+    assert main._execute_code_admission("SPR1") == (None, [])
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "missing-instance"])
+def test_unattributable_legacy_damage_stops_edgeconnect_without_guessing_site(
+        tmp_path: Path, damage: str) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    damaged = tmp_path / "builds" / "e23a8d87d20444c5bfde4bf1cc93467d.json"
+    if damage == "unreadable":
+        damaged.write_text("{broken")
+    else:
+        damaged.write_text(json.dumps({
+            "build_id": damaged.stem, "code": "SPR1", "dry_run": False,
+            "pending_cleanup": {"rows": []}}))
+    other = make_ctx()
+    other.code = "OTHER"
+    other.manifest_path = tmp_path / "sites" / "OTHER.json"
+    other.site_instance_id = "other-instance"
+    for candidate in (ctx, other):
+        with pytest.raises(ValueError, match="no provable site.*attribution"):
+            ecv_register.refuse_unresolved_cleanup(candidate, None)
+
+
+def test_unreadable_legacy_build_directory_fails_closed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    original_iterdir = Path.iterdir
+
+    def unreadable(path: Path) -> Any:
+        if path == tmp_path / "builds":
+            raise PermissionError("test")
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable)
+    with pytest.raises(ValueError, match="no provable site attribution"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "missing-directory"])
+def test_unreadable_legacy_report_is_not_treated_as_clean(
+        tmp_path: Path, damage: str) -> None:
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    path, out = active_cleanup_record(tmp_path)
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    if damage == "missing-directory":
+        record.pop("out_dir")
+    else:
+        out.mkdir()
+        if damage == "corrupt":
+            (out / "report.json").write_text("{broken")
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+
+
+def test_scoped_evidence_survives_corrupt_build_record_and_reconciliation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    build_path, out = active_cleanup_record(tmp_path)
+    marker = {"schema_version": 1, "site_instance_id": "site-instance",
+              "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701",
+                        "serial": "1111222233334444"}]}
+    ecv_register._update_pending_cleanup(ctx, build_path, out, None, marker)
+    build_path.write_text("{broken")
+    with pytest.raises(ValueError, match="701.*manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    other = make_ctx()
+    other.code = "OTHER"
+    other.manifest_path = tmp_path / "sites" / "OTHER.json"
+    other.site_instance_id = "other-instance"
+    ecv_register.refuse_unresolved_cleanup(other, None)
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=[], operator="test")
+    ecv_register.refuse_unresolved_cleanup(ctx, None)
+    assert ecv_register._retained_cleanup_ids(ctx) == {"701"}
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_rereconciliation_retains_marker_and_tag_only_refusal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scoped: bool) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    build_path, out = active_cleanup_record(tmp_path)
+    marker = {"schema_version": 1, "kind": "refusal", "site_instance_id": "site-instance",
+              "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "701"},
+                       {"appliance": "ec02", "tag": "SPR1-EC02", "id": None}]}
+    if scoped:
+        ecv_register._update_pending_cleanup(ctx, build_path, out, None, marker)
+        path = scoped_cleanup_record(tmp_path)
+    else:
+        path = build_path
+        record = json.loads(path.read_text())
+        record["pending_cleanup"] = marker
+        path.write_text(json.dumps(record))
+    build = json.loads(build_path.read_text())
+    build["status"] = "failed"
+    build_path.write_text(json.dumps(build))
+    ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=["SPR1-EC02"], operator="test")
+    record = json.loads(path.read_text())
+    record.pop("pending_cleanup")
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="manual reconciliation"):
+        ecv_register.refuse_unresolved_cleanup(ctx, None)
+    for _ in range(2):
+        ecv_register.reconcile_cleanup(ctx, "active", ids=["701"], tags=["SPR1-EC02"], operator="test")
+    evidence = ecv_register._cleanup_evidence(ctx)[path]
+    assert evidence["retained_markers"] == [marker]
+    assert ecv_register._retained_cleanup_ids(ctx) == {"701"}
+    ecv_register.refuse_unresolved_cleanup(ctx, None)
 
 
 @pytest.mark.parametrize("failure", ["key-conflict", "missing-id", "http", "approved", "post-deny"])
@@ -3108,7 +3281,7 @@ def test_ambiguous_cleanup_read_blocks_fresh_retry(
         ctx.manifest_path, out, dry_run=False, seed_path="none", echo=False,
         source_lab=SOURCE_LAB, stages="mac_assign,ecv_register", api_build_id="active")
     assert code == 1
-    marker = json.loads(path.read_text())["pending_cleanup"]
+    marker = json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"]
     denies = [call for call in report["calls"] if call["path"] == "/appliance/discovered/deny"]
     if failure == "post-deny":
         assert len(denies) == 1 and marker["rows"][0]["id"] == "701"
@@ -3132,7 +3305,7 @@ def test_ambiguous_cleanup_read_blocks_fresh_retry(
         before_dispatch=lambda: pytest.fail("dispatch was invoked"))
     assert code == 1 and "manual reconciliation" in retry["stages"][0]["summary"]
     assert not retry["calls"] and not retry_fake.seen
-    assert json.loads(path.read_text())["pending_cleanup"] == marker
+    assert json.loads(scoped_cleanup_record(tmp_path).read_text())["pending_cleanup"] == marker
 
 
 @pytest.mark.parametrize("phase", ["poll", "gate"])

@@ -7,7 +7,7 @@ import json
 from app import builds, instances, storage
 from app.validate import CODE_RE
 from pipeline.ctx import BuildContext
-from pipeline.stages.ecv_register import _cleanup_evidence, reconcile_cleanup
+from pipeline.stages.ecv_register import _cleanup_evidence, _reconcile_cleanup_locked
 
 
 def main() -> None:
@@ -40,8 +40,8 @@ def main() -> None:
                     raise ValueError("no matching cleanup evidence for this site instance")
                 print(json.dumps(matches[0], indent=2, sort_keys=True))
                 if args.attest:
-                    reconcile_cleanup(ctx, args.build_id, ids=args.id,
-                                      tags=args.tag, operator=args.operator)
+                    _reconcile_cleanup_locked(ctx, args.build_id, ids=args.id,
+                                              tags=args.tag, operator=args.operator)
                     print("Operator reconciliation recorded.")
                 elif args.operator or args.id or args.tag:
                     raise ValueError("--operator, --id and --tag require --attest")

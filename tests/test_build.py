@@ -159,6 +159,11 @@ def install_stages(monkeypatch: pytest.MonkeyPatch,
     return loaded
 
 
+def _clean_legacy_report(directory: Path, code: str) -> None:
+    (directory / "report.json").write_text(json.dumps({
+        "site": code, "dry_run": False, "calls": []}))
+
+
 # ----------------------------------------------------- happy path, real run
 def test_build_runs_real_pipeline_dry_run(client: TestClient,
                                           tmp_path: Path) -> None:
@@ -1289,6 +1294,7 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
     assert instance
     directory = tmp_path / "builds" / "SPR1-20260101T000000Z"
     directory.mkdir()
+    _clean_legacy_report(directory, "SPR1")
     (directory / "mist-site-execute.json").write_text(json.dumps({
         "site": {"site_id": "own-site"}}))
     (tmp_path / "builds" / "old.json").write_text(json.dumps({
@@ -1371,6 +1377,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
     for index, site_id in enumerate(("old-site", "replacement-site")):
         directory = tmp_path / "builds" / f"SPR1-20261218T00000{index}Z"
         directory.mkdir(parents=True)
+        _clean_legacy_report(directory, "SPR1")
         (directory / "mist-site-identity.json").write_text(json.dumps({
             "schema_version": 1, "code": "SPR1",
             "name": "Riverbend", "site_id": site_id,
@@ -1478,6 +1485,7 @@ def test_mist_admission_requires_current_instance_artifact(
 
     directory = tmp_path / "builds/SPR1-failed"
     directory.mkdir(parents=True)
+    _clean_legacy_report(directory, "SPR1")
     (directory / "mist-site-identity.json").write_text(json.dumps({
         "schema_version": 1, "code": "SPR1", "name": saved["name"],
         "site_id": "recovered-site", "provisional": True,
@@ -1517,6 +1525,7 @@ def test_absent_provisional_mist_identity_safe_stops_before_launch(
     for index, (site_id, provisional) in enumerate(identities):
         directory = tmp_path / "builds" / f"RVB1-previous-{index}"
         directory.mkdir(parents=True)
+        _clean_legacy_report(directory, "RVB1")
         (directory / "mist-site-identity.json").write_text(json.dumps({
             "schema_version": 1, "code": "RVB1", "name": "Riverbend",
             "site_id": site_id, "provisional": provisional,
@@ -1598,6 +1607,7 @@ def test_provisional_mist_disappearing_before_dispatch_safe_stops(
     instance = instances.read_instance(tmp_path, "RVB1")
     directory = tmp_path / "builds/RVB1-failed"
     directory.mkdir(parents=True)
+    _clean_legacy_report(directory, "RVB1")
     (directory / "mist-site-identity.json").write_text(json.dumps({
         "schema_version": 1, "code": "RVB1", "name": "Riverbend",
         "site_id": "posted-site", "provisional": True,
@@ -1658,6 +1668,7 @@ def test_mist_diagnostic_intent_never_authorizes_or_blocks_admission(
         rows = [{"id": "unowned-site", "name": ctx.name}]
     directory = tmp_path / "builds/SPR1-failed"
     directory.mkdir(parents=True)
+    _clean_legacy_report(directory, "SPR1")
     if intent_state == "old":
         intent["site_instance_id"] = "old-instance"
     elif intent_state == "malformed":
@@ -1861,6 +1872,7 @@ def test_ignored_provisional_mist_artifacts_do_not_block_new_create(
     root = tmp_path / "builds"
     directory = root / "SPR1-failed"
     directory.mkdir(parents=True)
+    _clean_legacy_report(directory, "SPR1")
     identity_path = directory / "mist-site-identity.json"
     identity = {
         "schema_version": 1, "code": "SPR1", "name": "Riverbend",
@@ -1930,8 +1942,16 @@ def test_ignored_provisional_mist_artifacts_do_not_block_new_create(
     loaded = install_stages(monkeypatch)
     response = client.post("/api/build", json={"code": "SPR1", "execute": True})
     assert response.status_code == 200, response.text
-    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
-    assert loaded == ZTP_STAGES
+    result = wait_build(client, response.json()["build_id"])
+    damaged = ignored in {"mismatched_build_id", "malformed_record", "record_symlink",
+                          "directory_symlink", "foreign_directory"}
+    assert result["status"] == ("failed" if damaged else "ok")
+    if damaged:
+        assert any("manual reconciliation" in stage["summary"]
+                   for stage in result["stages"])
+        assert not loaded
+    else:
+        assert loaded == ZTP_STAGES
     assert builds._BUILDS[response.json()["build_id"]]["admitted_mist_site_id"] is None
 
 
@@ -2721,6 +2741,7 @@ def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
                                [["1.NE", "123", "edge"]])
     directory = tmp_path / "builds" / "RVB1-previous"
     directory.mkdir()
+    _clean_legacy_report(directory, "RVB1")
     (directory / "mist-site-execute.json").write_text(json.dumps({
         "site": {"site_id": "own-site"}}))
     (tmp_path / "builds" / "old.json").write_text(json.dumps({
