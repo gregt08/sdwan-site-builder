@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from app import storage
+from app import r9a_holds, storage
 
 from .ctx import BuildContext
 from .manifest import LANES, ManifestError, load_manifest
@@ -253,16 +253,12 @@ def run_build(
                                      admitted_mist_site_id=admitted_mist_site_id,
                                      owned_mist_site_ids=owned_mist_site_ids)
     ctx.writeback_snapshot = snapshot
-    from app.instances import legacy_instance_id
-    if snapshot.instance is not None:
-        try:
-            instance = json.loads(snapshot.instance)
-        except (ValueError, UnicodeDecodeError):
-            instance = None
-        if isinstance(instance, dict) and isinstance(instance.get("instance_id"), str):
-            ctx.site_instance_id = instance["instance_id"] or None
-    else:
-        ctx.site_instance_id = legacy_instance_id(manifest.get("generated_utc"))
+    ctx.site_instance_id = r9a_holds.instance_id(snapshot, manifest)
+
+    if not dry_run:
+        with storage.guard(root, code):
+            snapshot.validate()
+            r9a_holds.check(root, code, ctx.site_instance_id, ctx.appliances)
 
     if standalone_entry and not dry_run and ctx.code.upper() in {"SPR1", "SUN1"}:
         raise ValueError(
@@ -362,6 +358,8 @@ def run_build(
         with storage.guard(root, code):
             snapshot.validate()
             lease.enter_context(storage.guard(root, code, lifecycle=True))
+            if not dry_run:
+                r9a_holds.check(root, code, ctx.site_instance_id, ctx.appliances)
         if not dry_run and before_dispatch is not None:
             before_dispatch()
         for name in _select_stages(stages, ctx.lane):

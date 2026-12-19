@@ -1434,6 +1434,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     refusal / loud failure diagnostics).  The account key and name
     live in locals only — never a record, artifact, or summary.
     """
+    import math
+    from app import r9a_holds
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
@@ -1476,6 +1478,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     stale_tags = {tags[appliance] for appliance in ctx.appliances
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
     if stale_tags:
+        candidates = []
+        labels = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):
             tag = _row_site(row)
@@ -1486,18 +1490,33 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
                 discovered_at = 0.0
-            if discovered_at >= fresh_after:
+            if math.isfinite(discovered_at) and discovered_at >= fresh_after:
                 continue
-            row_id = row.get("id")
-            if (isinstance(row_id, (str, int)) and not isinstance(row_id, bool)
-                    and row_id != ""):
+            row_id = r9a_holds.safe_row_id(row.get("id"))
+            appliances = [appliance for appliance in ctx.appliances
+                          if tags[appliance] == tag]
+            if row_id is not None:
                 row_label = f"discovery row ID {row_id}"
             else:
                 row_label = "discovery row ID unavailable"
+            candidates.append((appliances, tag, row_id))
+            labels.append(f"{', '.join(appliances)}, tag {tag}, {row_label}")
+        if candidates:
+            details = "; ".join(labels)
+            try:
+                r9a_holds.record(ctx.writeback_snapshot, ctx.site_instance_id,
+                                 candidates)
+            except ValueError as exc:
+                raise ValueError(
+                    f"pre-assignment discovery candidate(s): {details}: {exc}; "
+                    "stop retries and repair "
+                    "storage before manual reconciliation"
+                ) from exc
             raise ValueError(
-                f"pre-assignment discovery candidate for tag {tag}, "
-                f"{row_label}: the row was left untouched by the builder; "
-                "manual review is required"
+                f"pre-assignment discovery candidate(s): {details}: "
+                "the row was left untouched by the builder; "
+                "manual review is required; reconcile and explicitly clear the "
+                "local hold as described in docs/execute-plan.md"
             )
 
     # ---- R9 pre-check: discovery rows that already carry the tag ----
