@@ -862,6 +862,80 @@ def happy_console_scripts() -> dict[int, list[str]]:
     }
 
 
+@pytest.mark.parametrize(
+    ("id_fields", "discovered_time", "expected"),
+    [
+        ({"id": 91}, 1, "discovery row ID 91"),
+        ({}, None, "discovery row ID unavailable"),
+        ({"id": None}, "invalid", "discovery row ID unavailable"),
+        ({"id": {"unsafe": "raw-id-payload"}}, 1,
+         "discovery row ID unavailable"),
+    ],
+)
+def test_r9a_refuses_matching_candidate_without_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        id_fields: dict[str, Any], discovered_time: Any,
+        expected: str) -> None:
+    set_eve_env(monkeypatch)
+    ssh, console = install_seams(monkeypatch)
+    row = {
+        **id_fields,
+        "applianceInfo": {"site": "SPR1-EC01"},
+        "discoveredTime": discovered_time,
+        "unrelated": "raw-row-payload",
+    }
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert not result.ok
+    assert "tag SPR1-EC01" in result.summary
+    assert expected in result.summary
+    assert "left untouched by the builder" in result.summary
+    assert "manual review" in result.summary
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", ORCH_BASE + "/spPortal/config"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+    ]
+    assert not ssh.calls and not console.opens
+    assert result.artifacts == ["ecv-register-plan.json"]
+    report = json.dumps(result.as_dict()) + json.dumps(io.calls)
+    assert "raw-row-payload" not in report
+    assert "raw-id-payload" not in report
+
+
+def test_r9a_no_conflict_first_build_continues(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+    non_candidates = [
+        {"id": 1, "applianceInfo": {"site": "SPR1-EC02"},
+         "discoveredTime": 1},
+        {"id": 2, "applianceInfo": {"site": "SPR1-EC01"},
+         "discoveredTime": 99999999999},
+        {"id": 3, "applianceInfo": {"site": "OTHER"},
+         "discoveredTime": 1},
+    ]
+    outcomes = happy_outcomes()
+    fake = FakeTransport().add(outcomes[0], ok(non_candidates), *outcomes[1:])
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert ssh.calls and len(console.opens) == 2
+    assert all(call["method"] != "POST" for call in fake.seen)
+    assert "stale_rows_retired" not in execute_detail(tmp_path)
+
+
 # ---------------------------------------------------------- happy path
 def test_execute_happy_path_console_sequence_and_poll3(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
