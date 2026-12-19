@@ -1072,15 +1072,21 @@ def _retained_cleanup_ids(ctx: BuildContext) -> set[str]:
     return ids
 
 
+def _retained_cleanup_conflict_message(conflicts: list[str]) -> str:
+    plural = len(conflicts) != 1
+    return (
+        f"R9a retained cleanup {'rows' if plural else 'row'} "
+        f"{', '.join(conflicts)} {'remain' if plural else 'remains'} present; "
+        "manual reconciliation in Orchestrator is required before registration. "
+        "No further cleanup or registration was attempted.")
+
+
 def _check_retained_cleanup_ids(rows: list[dict[str, Any]],
                                 retained_ids: set[str]) -> None:
-    for row in rows:
-        row_id = str(row["id"])
-        if row_id in retained_ids:
-            raise ValueError(
-                f"R9a retained cleanup row {row_id} remains present; manual "
-                "reconciliation in Orchestrator is required before registration. "
-                "No further cleanup or registration was attempted.")
+    conflicts = sorted({str(row["id"]) for row in rows
+                        if str(row["id"]) in retained_ids})
+    if conflicts:
+        raise ValueError(_retained_cleanup_conflict_message(conflicts))
 
 
 def match_discovered_row(rows: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
@@ -2190,6 +2196,7 @@ def _execute(ctx: BuildContext, io: StageIO,
     fresh_after = time.time()
     rows: list[dict[str, Any]] | None = None
     approved_rows: list[dict[str, Any]] | None = None
+    retained_conflicts: list[str] = []
 
     def _registration_read(path: str) -> list[dict[str, Any]]:
         result = (_cleanup_read_rows(io, path) if retained_ids
@@ -2228,7 +2235,11 @@ def _execute(ctx: BuildContext, io: StageIO,
         except (HttpCallError, ValueError) as exc:
             _refuse_ambiguous_read(exc)
         if retained_ids:
-            _check_retained_cleanup_ids(rows + (approved_rows or []), retained_ids)
+            retained_conflicts = sorted({
+                str(row["id"])
+                for row in rows + (approved_rows or [])
+                if str(row["id"]) in retained_ids
+            })
         for row in rows:
             row_tag = _registration_tag_key(_row_site(row))
             matching_tags = [(tag, appliance) for tag, appliance in stale_tags
@@ -2253,6 +2264,9 @@ def _execute(ctx: BuildContext, io: StageIO,
                        and str(row["id"]) == str(row["id"]).strip()]
             if len(row_ids) != len(rows) or len(row_ids) != len(set(row_ids)):
                 _refuse_ambiguous_read(ValueError("Ambiguous discovery identities."))
+            if retained_conflicts:
+                raise ValueError(
+                    _retained_cleanup_conflict_message(retained_conflicts))
 
         if candidates:
             candidate_counts: dict[str, int] = {}
@@ -2270,6 +2284,51 @@ def _execute(ctx: BuildContext, io: StageIO,
             for tag, _appliance, _row in candidates:
                 tag_key = _registration_tag_key(tag)
                 candidate_counts[tag_key] = candidate_counts.get(tag_key, 0) + 1
+
+            def refusal_marker(
+                    selected: list[tuple[str, Appliance, dict[str, Any]]]
+                    ) -> dict[str, Any]:
+                return {
+                    "schema_version": 1,
+                    "kind": "refusal",
+                    "site_instance_id": ctx.site_instance_id,
+                    "rows": [
+                        {"appliance": appliance, "tag": tag,
+                         "id": (str(row["id"]).strip()
+                                if isinstance(row.get("id"), (str, int))
+                                and not isinstance(row["id"], bool)
+                                and str(row["id"]).strip()
+                                and str(row["id"]) == str(row["id"]).strip()
+                                and discovery_ids.get(str(row["id"])) == 1
+                                and not ambiguous_discovery
+                                else None)}
+                        for tag, appliance, row in selected
+                    ],
+                }
+
+            if retained_conflicts:
+                new_candidates = [
+                    (tag, appliance, row)
+                    for tag, appliance, row in candidates
+                    if not (isinstance(row.get("id"), (str, int))
+                            and not isinstance(row["id"], bool)
+                            and str(row["id"]) in retained_ids)
+                ]
+                persistence_error = ""
+                if new_candidates:
+                    marker = refusal_marker(new_candidates)
+                    try:
+                        record_path = _current_cleanup_record(ctx, io.out_dir)
+                        _update_pending_cleanup(
+                            ctx, record_path, io.out_dir, None, marker)
+                    except ValueError as exc:
+                        persistence_error = (
+                            f" Refusal evidence could not be persisted: {exc}.")
+                raise ValueError(
+                    _retained_cleanup_conflict_message(retained_conflicts)
+                    + " No deny was issued."
+                    + persistence_error)
+
             identities: dict[Appliance, tuple[dict[str, Any] | None, str]] = {}
             refusals: list[str] = []
             for tag, appliance, row in candidates:
@@ -2304,23 +2363,7 @@ def _execute(ctx: BuildContext, io: StageIO,
                         f"{appliance} (tag {tag}): {reason}")
 
             if refusals:
-                marker = {
-                    "schema_version": 1,
-                    "kind": "refusal",
-                    "site_instance_id": ctx.site_instance_id,
-                    "rows": [
-                        {"appliance": appliance, "tag": tag,
-                         "id": (str(row["id"]).strip()
-                                if isinstance(row.get("id"), (str, int))
-                                and not isinstance(row["id"], bool)
-                                and str(row["id"]).strip()
-                                and str(row["id"]) == str(row["id"]).strip()
-                                and discovery_ids.get(str(row["id"])) == 1
-                                and not ambiguous_discovery
-                                else None)}
-                        for tag, appliance, row in candidates
-                    ],
-                }
+                marker = refusal_marker(candidates)
                 persistence_error = ""
                 try:
                     record_path = _current_cleanup_record(ctx, io.out_dir)

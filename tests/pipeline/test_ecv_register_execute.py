@@ -2740,6 +2740,124 @@ def test_acknowledged_exact_id_cannot_be_denied_or_adopted(
     assert json.loads(path.read_text()) == reconciled
 
 
+def _retain_reconciled_cleanup_id(ctx: BuildContext, tmp_path: Path,
+                                  row_id: str = "701") -> None:
+    history, out = active_cleanup_record(tmp_path, "history")
+    out.mkdir()
+    record = json.loads(history.read_text())
+    record.update(status="failed", verified_cleanup={
+        "schema_version": 1, "kind": "refusal",
+        "site_instance_id": "site-instance",
+        "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": row_id}],
+    })
+    history.write_text(json.dumps(record))
+    ecv_register.reconcile_cleanup(
+        ctx, "history", ids=[row_id], tags=[], operator="test")
+
+
+@pytest.mark.parametrize("location", ["discovered", "approved"])
+@pytest.mark.parametrize("record_exists", [True, False])
+def test_retained_id_conflict_records_new_stale_candidate_refusal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        location: str, record_exists: bool) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    _retain_reconciled_cleanup_id(ctx, tmp_path)
+    path, out = active_cleanup_record(tmp_path)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    conflict = cleanup_row("OTHER-EC01", row_id=701)
+    candidate = cleanup_row("SPR1-EC01", row_id=801)
+    discovered = [candidate]
+    approved = []
+    if location == "discovered":
+        discovered.insert(0, conflict)
+    else:
+        approved.append(conflict)
+    fake = FakeTransport().add(ok(portal_config()), ok(discovered), ok(approved))
+    install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake, out_dir=out)
+    if not record_exists:
+        path.unlink()
+
+    result = ecv_register.run(ctx, io)
+
+    assert not result.ok and "701" in result.summary
+    assert not any(call["method"] == "POST" for call in io.calls)
+    if record_exists:
+        refusal = json.loads(path.read_text())["pending_cleanup"]
+        assert refusal == {
+            "schema_version": 1, "kind": "refusal",
+            "site_instance_id": "site-instance",
+            "rows": [{"appliance": "ec01", "tag": "SPR1-EC01", "id": "801"}],
+        }
+    else:
+        assert "could not be persisted" in result.summary
+
+
+def test_retained_id_conflict_with_only_protected_stale_candidate_keeps_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    _retain_reconciled_cleanup_id(ctx, tmp_path)
+    path, out = active_cleanup_record(tmp_path)
+    original = path.read_bytes()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    row = cleanup_row("SPR1-EC01", row_id=701)
+    fake = FakeTransport().add(ok(portal_config()), ok([row]), ok([]))
+    install_seams(monkeypatch, console=FakeConsole({}))
+    io = make_io(tmp_path, fake, out_dir=out)
+
+    result = ecv_register.run(ctx, io)
+
+    assert not result.ok and "701" in result.summary
+    assert path.read_bytes() == original
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+def test_retained_id_conflict_warm_retry_when_old_id_is_gone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    set_eve_env(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1000.0)
+    ctx = make_ctx()
+    cleanup_build(ctx, tmp_path, include_record=False)
+    _retain_reconciled_cleanup_id(ctx, tmp_path)
+    path, out = active_cleanup_record(tmp_path)
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    fake = FakeTransport().add(
+        ok(portal_config()),
+        ok([cleanup_row("OTHER-EC01", row_id=701),
+            cleanup_row("SPR1-EC01", row_id=801)]),
+        ok([]))
+    install_seams(monkeypatch, console=FakeConsole({}))
+    first = ecv_register.run(ctx, make_io(tmp_path, fake, out_dir=out))
+    assert not first.ok and "701" in first.summary
+    assert json.loads(path.read_text())["pending_cleanup"]["rows"][0]["id"] == "801"
+
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    ecv_register.reconcile_cleanup(
+        ctx, "active", ids=["801"], tags=[], operator="test")
+    _, retry_out = active_cleanup_record(tmp_path, "retry")
+    ctx.api_build_id = "retry"
+    fresh_rows = [dict(row, discoveredTime=10**15) for row in DISCOVERED_ROWS]
+    retry_fake = FakeTransport().add(
+        ok(portal_config()), ok(fresh_rows), ok([]), *gate_outcomes())
+    retry_io = make_io(tmp_path, retry_fake, out_dir=retry_out)
+
+    retry = ecv_register.run(ctx, retry_io)
+
+    assert retry.ok, retry.summary
+    assert not any(call["method"] == "POST" for call in retry_io.calls)
+    assert not retry_fake.outcomes
+
+
 @pytest.mark.parametrize("location", ["discovered", "approved"])
 @pytest.mark.parametrize("stale", [False, True])
 def test_acknowledged_id_allows_different_id_same_tag(
