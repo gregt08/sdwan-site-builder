@@ -759,9 +759,11 @@ def _execute_code_inventory_check(code: str) -> str | None:
 
 
 def _rebuild_resource_admission(code: str, manifest: dict[str, Any]) -> None:
-    """Reclaim released LAN/VLANs only if fresh inventory still permits it."""
-    evidence = OPTIONS.lan_evidence(data_dir())
+    """Admit this exact manifest only against a fresh, complete inventory."""
+    evidence = OPTIONS.lan_evidence(data_dir(), refresh=True)
     if evidence.get("lan_complete") is not True:
+        raise HTTPException(status_code=409, detail=LAN_UNKNOWN)
+    if not isinstance(evidence.get("occupied"), list):
         raise HTTPException(status_code=409, detail=LAN_UNKNOWN)
     occupied = [row for row in evidence["occupied"]
                 if not (row.get("source") == "saved" and row.get("label") == code)
@@ -770,8 +772,11 @@ def _rebuild_resource_admission(code: str, manifest: dict[str, Any]) -> None:
     saved = [row for row in validate_mod.load_saved_index(data_dir())
              if row.get("code") != code]
     interfaces = manifest.get("interfaces")
-    lans = ([row for row in interfaces if isinstance(row, dict) and row.get("role") == "lan"]
-            if isinstance(interfaces, list) else [manifest.get("lan") or {}])
+    lans = ([row for row in interfaces
+             if isinstance(row, dict) and row.get("role") == "lan"]
+            if isinstance(interfaces, list) else [])
+    if not lans:
+        lans = [manifest.get("lan") or {}]
     for lan in lans:
         net, error = parse_lan(str(lan.get("cidr") or ""))
         if error or net is None:
@@ -786,18 +791,25 @@ def _rebuild_resource_admission(code: str, manifest: dict[str, Any]) -> None:
 
 def _execute_code_revalidation(
         code: str, expected_mist_site_id: str | None,
-        expected_orchestrator_claims: list[dict[str, Any]],
-        rebuild_manifest: dict[str, Any] | None = None) -> None:
+        expected_orchestrator_claims: list[dict[str, Any]]) -> None:
     try:
         admitted_id, claims = _execute_code_admission(code)
-        if rebuild_manifest is not None:
-            _rebuild_resource_admission(code, rebuild_manifest)
     except HTTPException as exc:
         raise ValueError(f"Execution ownership revalidation failed: {exc.detail}") from None
     if admitted_id != expected_mist_site_id:
         raise ValueError("Execution ownership revalidation failed: Mist ownership changed")
     if claims != expected_orchestrator_claims:
         raise ValueError("Execution ownership revalidation failed: Orchestrator ownership changed")
+
+
+def _execute_resource_revalidation(code: str,
+                                   dispatched_manifest: dict[str, Any]) -> None:
+    try:
+        _rebuild_resource_admission(code, dispatched_manifest)
+    except HTTPException as exc:
+        raise ValueError(
+            f"Execution resource revalidation failed: {exc.detail}"
+        ) from None
 
 
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
@@ -919,7 +931,6 @@ def api_start_build(payload: BuildRequest) -> Any:
     admitted_mist_site_id = None
     owned_mist_site_ids = None
     expected_orchestrator_claims = None
-    rebuild_manifest = None
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
@@ -929,10 +940,7 @@ def api_start_build(payload: BuildRequest) -> Any:
         with storage.guard(data_dir(), code):
             expected.validate()
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
-            instance = site_instances.read_instance(data_dir(), code) or {}
-            if instance.get("retired_by"):
-                _rebuild_resource_admission(code, manifest)
-                rebuild_manifest = manifest
+            _rebuild_resource_admission(code, manifest)
             owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
             expected = storage.Snapshot.read(path, code)
     try:
@@ -943,7 +951,12 @@ def api_start_build(payload: BuildRequest) -> Any:
                                   expected_orchestrator_claims=expected_orchestrator_claims,
                                   revalidate_ownership=(
                                       (lambda c, mist, claims: _execute_code_revalidation(
-                                          c, mist, claims, rebuild_manifest))
+                                          c, mist, claims))
+                                      if payload.execute else None),
+                                  revalidate_resources=(
+                                      (lambda c, dispatched_manifest:
+                                       _execute_resource_revalidation(
+                                           c, dispatched_manifest))
                                       if payload.execute else None))
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None

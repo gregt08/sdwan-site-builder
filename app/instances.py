@@ -108,6 +108,20 @@ def remember_devices(data_root: Path | str, code: str, instance_id: str,
         _write_instance(data_root, code, {**current, "deployed_devices": devices})
 
 
+def remember_replacement_devices(data_root: Path | str, code: str,
+                                 instance_id: str, build_id: str,
+                                 devices: list[list[str]]) -> None:
+    """Pin only a verified registration from a successful replacement build."""
+    current = read_instance(data_root, code)
+    if (current and current["instance_id"] == instance_id
+            and current.get("retired_by") and build_id and devices):
+        _write_instance(data_root, code, {
+            **current,
+            "deployed_devices": devices,
+            "replacement_build_id": build_id,
+        }, durable=True)
+
+
 def is_decommissioned(data_root: Path | str, code: str) -> bool:
     """A completed retirement releases resources until the next execute build."""
     root = Path(data_root)

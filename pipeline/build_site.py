@@ -182,6 +182,7 @@ def run_build(
     admitted_mist_site_id: str | None = None,
     owned_mist_site_ids: list[str] | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    revalidate_resources: Callable[[dict[str, Any]], None] | None = None,
     standalone_entry: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
@@ -293,10 +294,11 @@ def run_build(
             raise ValueError("Execution ownership admission unavailable") from None
         try:
             admitted, claims = main._execute_code_admission(code)
+            main._rebuild_resource_admission(code, manifest)
             ctx.admitted_mist_site_id = admitted
             ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
         except HTTPException as exc:
-            raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
+            raise ValueError(f"Execution admission failed: {exc.detail}") from None
         except Exception:
             raise ValueError("Execution ownership admission unavailable") from None
 
@@ -313,6 +315,15 @@ def run_build(
                 prior_before_dispatch()
 
         before_dispatch = revalidate_standalone_ownership
+        prior_resource_check = revalidate_resources
+
+        def revalidate_standalone_resources(
+                dispatched_manifest: dict[str, Any]) -> None:
+            main._execute_resource_revalidation(code, dispatched_manifest)
+            if prior_resource_check is not None:
+                prior_resource_check(dispatched_manifest)
+
+        revalidate_resources = revalidate_standalone_resources
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -364,6 +375,8 @@ def run_build(
             lease.enter_context(storage.guard(root, code, lifecycle=True))
         if not dry_run and before_dispatch is not None:
             before_dispatch()
+        if not dry_run and revalidate_resources is not None:
+            revalidate_resources(manifest)
         for name in _select_stages(stages, ctx.lane):
             if stopped:
                 # stop_on_failure: remaining stages are reported, never executed

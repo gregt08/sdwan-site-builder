@@ -650,6 +650,19 @@ def _clear_execute_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+def _clean_unifi():
+    return [{"ip_subnet": "10.1.0.1/24"}]
+
+
+def _unowned_lans():
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE", "site": "OTH1"}]
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "10.2.0.2", "mask": 24}]}]}
+    return read
+
+
 @pytest.fixture
 def collision_free_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
     from app import main
@@ -855,19 +868,10 @@ def test_stale_code_live_launch_with_incomplete_lan_inventory(
     evidence = service.snapshot(tmp_path, validation=True)
     assert evidence["code_inventory_complete"] and not evidence["lan_complete"]
     assert evidence["options"]["orchestrator_codes"] == ["OTH1"]
-    start_build = builds.start_build
-    calls = []
-
-    def record_start(*args, **kwargs):
-        calls.append((args, kwargs))
-        return start_build(*args, **kwargs)
-
-    monkeypatch.setattr(builds, "start_build", record_start)
     response = client.post("/api/build", json={"code": code, "execute": True})
-    assert response.status_code == 200, response.text
-    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
-    assert len(calls) == 1
-    assert loaded == ZTP_STAGES
+    assert response.status_code == 409, response.text
+    assert "inventory is incomplete" in response.json()["detail"]
+    assert not builds._BUILDS and not loaded
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
@@ -947,7 +951,8 @@ def test_stale_code_appliance_identity_without_lan_blocks_before_start(
             {"ip": "", "mask": "", "dhcp": True, "intf_mode": "dhcpv4"}]}]}
 
     service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
-                                      "lans": lambda: read})
+                                      "lans": lambda: read,
+                                      "unifi": _clean_unifi})
     monkeypatch.setattr(main, "OPTIONS", service)
     evidence = service.snapshot(tmp_path, validation=True)
     if identity == {"site": "SPR1"}:
@@ -989,7 +994,8 @@ def test_unassigned_appliance_allows_execute_admission(
             {"ip": "192.168.41.2", "mask": 24}]}]}
 
     service = OptionsService(fetchers={"mist": lambda: [{"name": "Other"}],
-                                      "lans": lambda: read})
+                                      "lans": lambda: read,
+                                      "unifi": _clean_unifi})
     monkeypatch.setattr(main, "OPTIONS", service)
     evidence = service.snapshot(tmp_path, validation=True)
     assert evidence["code_inventory_complete"]
@@ -1040,7 +1046,8 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
             if changed and change == "orch_offline":
                 raise RuntimeError("offline")
             return tree
-        return {"modeIfs": []}
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "10.2.0.2", "mask": 24}]}]}
 
     def mist():
         reads["mist"] += 1
@@ -1048,7 +1055,8 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
             raise RuntimeError("offline")
         return mist_sites
 
-    service = OptionsService(fetchers={"mist": mist, "lans": lambda: read},
+    service = OptionsService(fetchers={"mist": mist, "lans": lambda: read,
+                                      "unifi": _clean_unifi},
                              clock=lambda: 100.0)
     monkeypatch.setattr(main, "OPTIONS", service)
     loaded = install_stages(monkeypatch)
@@ -1102,7 +1110,10 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
     assert response.status_code == 200, response.text
     build_id = response.json()["build_id"]
     final = wait_build(client, build_id)
-    assert reads == {"mist": 2, "lans": 2}
+    assert reads == {
+        "mist": 2,
+        "lans": 4 if change in ("unchanged", "reordered") else 3,
+    }
     assert not live_calls
     if change in ("unchanged", "reordered"):
         assert final["status"] == "ok", final
@@ -1302,7 +1313,8 @@ def test_stale_code_rerun_excludes_only_verified_instance_owners(
             {"ip": "192.168.40.2", "mask": 24}]}]}
 
     def service():
-        return OptionsService(fetchers={"mist": lambda: mist, "lans": lambda: read})
+        return OptionsService(fetchers={"mist": lambda: mist, "lans": lambda: read,
+                                        "unifi": _clean_unifi})
 
     monkeypatch.setattr(main, "OPTIONS", service())
     contexts = []
@@ -1394,7 +1406,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         if path == "/appliance":
             return [{"nePk": "1.NE", "applianceInfo": {"site": "OTH1"}}]
         return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
-            {"ip": "192.168.40.2", "mask": 24}]}]}
+            {"ip": "10.2.0.2", "mask": 24}]}]}
 
     def lans():
         calls["lans"] += 1
@@ -1421,7 +1433,8 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         assert response.status_code == 409, response.text
         assert "Mist" in response.json()["detail"]
         assert not builds._BUILDS and not loaded
-    assert calls == {"mist": 3 if admitted else 2, "lans": 3 if admitted else 2}
+    assert calls == {"mist": 3 if admitted else 2,
+                     "lans": 5 if admitted else 2}
 
 
 def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
@@ -1461,7 +1474,8 @@ def test_mist_admission_requires_current_instance_artifact(
                    latlng={key: saved[key] for key in ("lat", "lng")})
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
         "mist": lambda: [row],
-        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
+        "lans": lambda: _unowned_lans(),
+        "unifi": _clean_unifi,
     }))
     instance_path = tmp_path / "sites/.instances/SPR1.json"
     before = instance_path.read_bytes()
@@ -1536,7 +1550,8 @@ def test_absent_provisional_mist_identity_safe_stops_before_launch(
 
     service = OptionsService(fetchers={
         "mist": mist,
-        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+        "lans": lambda: _unowned_lans(),
+        "unifi": _clean_unifi,
     }, clock=lambda: 100.0)
     monkeypatch.setattr(main, "OPTIONS", service)
     service.snapshot(tmp_path, validation=True)
@@ -1613,7 +1628,8 @@ def test_provisional_mist_disappearing_before_dispatch_safe_stops(
 
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
         "mist": mist,
-        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+        "lans": lambda: _unowned_lans(),
+        "unifi": _clean_unifi,
     }, clock=lambda: 100.0))
     loaded = install_stages(monkeypatch)
     if entrypoint == "web":
@@ -1668,7 +1684,8 @@ def test_mist_diagnostic_intent_never_authorizes_or_blocks_admission(
     record_path.write_text(json.dumps(record))
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
         "mist": lambda: rows,
-        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTH1"}],
+        "lans": lambda: _unowned_lans(),
+        "unifi": _clean_unifi,
     }))
     loaded = install_stages(monkeypatch)
     identity_path = directory / "mist-site-identity.json"
@@ -1734,7 +1751,8 @@ def test_mist_admission_rejects_unlinked_or_conflicting_evidence(
         }))
     monkeypatch.setattr(main, "OPTIONS", OptionsService(fetchers={
         "mist": lambda: rows,
-        "lans": lambda: lambda path: [{"nePk": "1.NE", "site": "OTHER"}],
+        "lans": lambda: _unowned_lans(),
+        "unifi": _clean_unifi,
     }))
     before = instance_path.read_bytes()
     with pytest.raises(HTTPException) as exc:
@@ -2708,10 +2726,12 @@ def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
                 return [None]
             return [{"nePk": "1.NE", "site": "RVB1",
                      "hostName": "Edge", "serial": "123"}]
-        return {"modeIfs": []}
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "192.168.40.2", "mask": 24}]}]}
 
     monkeypatch.setattr(main, "OPTIONS", OptionsService(
-        fetchers={"mist": mist, "lans": lambda: read}))
+        fetchers={"mist": mist, "lans": lambda: read,
+                  "unifi": _clean_unifi}))
     return calls
 
 
@@ -2762,7 +2782,7 @@ def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
     result = build_site.main(_cli_args(tmp_path) + ["--execute"])
     if condition == "healthy":
         assert result == 0
-        assert calls == {"mist": 2, "orchestrator": 2}
+        assert calls == {"mist": 2, "orchestrator": 4}
         assert loaded == ["eve_lab"] and contexts == [("own-site", ("own-site",))]
         assert revalidations == [("RVB1", "own-site", [{
             "site_code": "RVB1", "owner_code": "RVB1", "label": "Edge",
@@ -2776,6 +2796,210 @@ def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
         assert not (tmp_path / "cli").exists()
     assert not builds._BUILDS
     assert set((tmp_path / "builds").iterdir()) == before
+
+
+@pytest.mark.parametrize("condition", [
+    "clean", "conflict", "vlan_conflict", "incomplete",
+])
+def test_standalone_execute_lan_admission_is_fail_closed(
+        client, tmp_path, monkeypatch, capsys, condition):
+    from app import main
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp
+
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    service = main.OPTIONS
+    if condition == "conflict":
+        service.fetchers["unifi"] = lambda: [{"ip_subnet": "192.168.40.1/24"}]
+    elif condition == "vlan_conflict":
+        service.fetchers["unifi"] = lambda: [{
+            "name": "occupied VLAN", "ip_subnet": "10.1.0.1/24",
+            "vlan_id": 40,
+        }]
+    elif condition == "incomplete":
+        service.fetchers["unifi"] = lambda: None
+    live_calls = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: live_calls.append((args, kwargs)))
+    loaded = install_stages(monkeypatch)
+
+    result = build_site.main(_cli_args(tmp_path) + ["--execute"])
+    assert not live_calls
+    if condition == "clean":
+        assert result == 0
+        assert loaded == ["eve_lab"]
+    else:
+        assert result == 2
+        error = capsys.readouterr().err
+        assert ("incomplete" if condition == "incomplete" else "occupied") in error
+        assert not loaded
+        assert not (tmp_path / "cli").exists()
+
+
+def test_standalone_execute_rechecks_lan_before_dispatch(
+        client, tmp_path, monkeypatch, capsys):
+    from app import main
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp
+
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    service = main.OPTIONS
+    reads = 0
+
+    def unifi():
+        nonlocal reads
+        reads += 1
+        subnet = "10.1.0.1/24" if reads < 3 else "192.168.40.1/24"
+        return [{"ip_subnet": subnet}]
+
+    service.fetchers["unifi"] = unifi
+    live_calls = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: live_calls.append((args, kwargs)))
+    loaded = install_stages(monkeypatch)
+
+    assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
+    assert "resource revalidation failed" in capsys.readouterr().err
+    assert reads >= 3
+    assert not live_calls and not loaded
+
+
+def test_web_execute_rechecks_lan_before_dispatch(
+        client, tmp_path, monkeypatch):
+    from app import main
+    from pipeline.http import ExecuteHttp
+
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    service = main.OPTIONS
+    reads = 0
+
+    def unifi():
+        nonlocal reads
+        reads += 1
+        subnet = "10.1.0.1/24" if reads < 3 else "192.168.40.1/24"
+        return [{"ip_subnet": subnet}]
+
+    service.fetchers["unifi"] = unifi
+    live_calls = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: live_calls.append((args, kwargs)))
+    loaded = install_stages(monkeypatch)
+
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert response.status_code == 200, response.text
+    final = wait_build(client, response.json()["build_id"])
+    assert final["status"] == "failed", final
+    assert "resource revalidation failed" in final["error"]
+    assert reads >= 3
+    assert not live_calls and not loaded
+
+
+def test_successful_replacement_registration_allows_execute_and_edit(
+        client, tmp_path, monkeypatch):
+    from app import instances, main
+    from app.options import OptionsService
+    from pipeline.stages import StageResult
+
+    save(client, site(code="SPR1"))
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    instance["retired_by"] = "SPR1-retirement"
+    instances._write_instance(tmp_path, "SPR1", instance)
+    _fake_execute_env(monkeypatch)
+    tree = [{"nePk": "9.NE", "site": "OTH1", "hostName": "Other-EC01",
+             "serial": "900"}]
+
+    def read(path):
+        if path == "/appliance":
+            return tree
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "10.2.0.2", "mask": 24}]}]}
+
+    service = OptionsService(fetchers={
+        "mist": lambda: [{"id": "other-site", "name": "Other"}],
+        "lans": lambda: read,
+        "unifi": _clean_unifi,
+    })
+    monkeypatch.setattr(main, "OPTIONS", service)
+
+    def replacement_registration(ctx, io):
+        if not any(row.get("site") == "SPR1" for row in tree):
+            tree.append({"nePk": "1.NE", "site": "SPR1",
+                         "hostName": "Riverbend-EC01", "serial": "123"})
+        artifact = io.write_json("ecv-register-execute.json", {
+            "code": "SPR1",
+            "appliances": [{
+                "appliance": "ec01", "hostname": "Riverbend-EC01",
+                "nePk": "1.NE", "serial": "123",
+                "registered": True, "tag_matches": True,
+            }],
+        })
+        return StageResult("ecv_register", True, [artifact], "registered")
+
+    install_stages(monkeypatch, {"ecv_register": replacement_registration})
+    first = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert first.status_code == 200, first.text
+    first_final = wait_build(client, first.json()["build_id"])
+    assert first_final["status"] == "ok", first_final
+    pinned = instances.read_instance(tmp_path, "SPR1")
+    assert pinned
+    assert pinned["retired_by"] == "SPR1-retirement"
+    assert pinned["replacement_build_id"] == first.json()["build_id"]
+    assert pinned["deployed_devices"] == [["1.NE", "123", "riverbend-ec01"]]
+
+    rerun = client.post("/api/build", json={"code": "SPR1", "execute": True})
+    assert rerun.status_code == 200, rerun.text
+    assert wait_build(client, rerun.json()["build_id"])["status"] == "ok"
+    edited = client.put("/api/sites/SPR1", json={"sites": [site(code="SPR1")]})
+    assert edited.status_code == 200, edited.text
+    after_edit = instances.read_instance(tmp_path, "SPR1")
+    assert after_edit["retired_by"] == "SPR1-retirement"
+    assert after_edit["deployed_devices"] == pinned["deployed_devices"]
+
+
+@pytest.mark.parametrize("failure", [
+    "stale_instance", "foreign_code", "failed_build", "incomplete_stage",
+])
+def test_replacement_registration_requires_current_successful_evidence(
+        client, tmp_path, monkeypatch, failure):
+    from app import instances
+
+    save(client, site(code="SPR1"))
+    instance = instances.read_instance(tmp_path, "SPR1")
+    assert instance
+    instance["retired_by"] = "SPR1-retirement"
+    instances._write_instance(tmp_path, "SPR1", instance)
+    directory = tmp_path / "builds/SPR1-replacement"
+    directory.mkdir()
+    (directory / "ecv-register-execute.json").write_text(json.dumps({
+        "code": "OTHER" if failure == "foreign_code" else "SPR1",
+        "appliances": [{
+            "appliance": "ec01", "hostname": "Riverbend-EC01",
+            "nePk": "1.NE", "serial": "123",
+            "registered": True, "tag_matches": True,
+        }],
+    }))
+    record = {
+        "build_id": "replacement", "code": "SPR1",
+        "site_instance_id": ("previous-instance" if failure == "stale_instance"
+                             else instance["instance_id"]),
+        "dry_run": False, "out_dir": str(directory),
+        "stages": [{
+            "name": "ecv_register",
+            "status": "failed" if failure == "incomplete_stage" else "ok",
+            "ok": failure != "incomplete_stage",
+            "artifacts": ["ecv-register-execute.json"],
+        }],
+    }
+    report = {
+        "ok": failure != "failed_build",
+        "stages": [{
+            "name": "ecv_register", "ok": True,
+            "artifacts": ["ecv-register-execute.json"],
+        }],
+    }
+    assert builds._replacement_build_devices(record, report) == []
+    assert "deployed_devices" not in instances.read_instance(tmp_path, "SPR1")
 
 
 @pytest.mark.parametrize("change", ["mist", "orchestrator"])
@@ -2851,7 +3075,7 @@ def test_standalone_chains_before_dispatch(client, tmp_path, monkeypatch):
         dry_run=False, seed_path="none", echo=False, standalone_entry=True,
         before_dispatch=lambda: callbacks.append((calls.copy(), list(loaded))))
     assert result == 0
-    assert callbacks == [({"mist": 2, "orchestrator": 2}, [])]
+    assert callbacks == [({"mist": 2, "orchestrator": 3}, [])]
     assert loaded == ["eve_lab"]
 
 

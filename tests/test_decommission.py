@@ -3865,7 +3865,8 @@ def test_rebuild_uses_fresh_admission_and_old_evidence_cannot_authorize_delete(
     assert captured["owned_mist_site_ids"] == []
     inventory.occupied = [{"source": "unifi", "cidr": "192.168.40.0/24"}]
     with pytest.raises(ValueError, match="revalidation failed"):
-        captured["revalidate_ownership"]("TST1", None, [])
+        captured["revalidate_resources"](
+            "TST1", json.loads(path.read_text()))
     new = instances.read_instance(tmp_path, "TST1")
     (tmp_path / "builds/new.json").write_text(json.dumps({
         "build_id": "new", "code": "TST1", "site_instance_id": new["instance_id"],
