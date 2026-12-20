@@ -1730,7 +1730,7 @@ async function doBuild(code, execute){
         : "could not start a build (" + status + ")";
       showBody(buildTitle(code, execute), `<div class="run-pending">${esc(detail)}</div>`);
       setGlobal(status === 409
-        ? "Build already running for " + code
+        ? "Build refused for " + code
         : (execute ? "Execute build failed to start for " + code
                     : "Build failed to start for " + code), "bad");
       return;
@@ -2025,7 +2025,7 @@ function renderDecommissionJob(job){
     return `<tr><td>${labels[key]}</td><td>${esc(planeDetails(key, (job.preview.planes || {})[key] || {}))}</td><td class="${klass}">${esc(p.state || "pending")}</td><td>${esc(p.error || "")}</td></tr>`;
   }).join("");
   const final = job.status === "done"
-    ? `<div class="run-summary st-pass">Final verification passed: all four resources were re-read and observed absent.</div>`
+    ? `<div class="run-summary st-pass">Final verification passed. Remote resources are absent and the saved definition is retained.</div>`
     : (job.status === "failed" ? `<div class="decom-refusals">Stopped on failed post-condition. Re-preview and confirm to resume safely.</div>` : `<div class="run-summary st-live">Teardown running…</div>`);
   showBody("Decommission " + job.code, `<table class="decom-table"><thead><tr><th>Plane</th><th>Target</th><th>State</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>${final}
     <div class="check-details">Job <code>${esc(job.job_id)}</code><br>Audit path: <code>${esc(job.audit_path || "")}</code></div>`);
@@ -2088,7 +2088,7 @@ async function refreshSaved(){
   }
   body.innerHTML = rows.map(r => `
     <tr>
-      <td data-label="Code"><code>${esc(r.code)}</code>${savedTagLine(r)}</td>
+      <td data-label="Code"><code>${esc(r.code)}</code>${r.status === "decommissioned" ? ` ${pill("Decommissioned", false)}` : ""}${savedTagLine(r)}</td>
       <td data-label="Name">${esc(r.name)}</td>
       <td data-label="LAN">${esc(r.lan)}</td>
       <td data-label="VLAN">${esc(r.vlan)}</td>

@@ -222,11 +222,14 @@ def latest_build(code: str) -> dict[str, Any] | None:
     Same response discipline as :func:`build_status`: a fixed five-key
     view, never env values, raw API payloads or paths.
     """
+    instance = site_instances.read_instance(data_dir(), code) or {}
+    current_id = instance.get("instance_id") if instance.get("retired_by") else None
     with _lock:
         running = [
             record for record in _BUILDS.values()
             if record.get("code") == code
             and record.get("status") == "running"
+            and (not current_id or record.get("site_instance_id") == current_id)
         ]
         if running:
             # the 409 guard means at most one; newest wins regardless
@@ -246,6 +249,8 @@ def latest_build(code: str) -> dict[str, Any] | None:
         if record.get("build_id") != path.stem:
             continue  # foreign/mismatched file: not ours to serve
         if record.get("code") != code:
+            continue
+        if current_id and record.get("site_instance_id") != current_id:
             continue
         if (newest is None
                 or str(record.get("started_utc") or "")

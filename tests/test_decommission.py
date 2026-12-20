@@ -560,7 +560,8 @@ def test_verified_order_and_record_last(tmp_path):
     assert log.index("orch.delete-group") < log.index("mist.unassign")
     assert log.index("mist.unassign") < log.index("mist.delete-inventory")
     assert log.index("mist.delete-inventory") < log.index("mist.delete-site")
-    assert log.index("mist.delete-site") < log.index("app.delete")
+    assert log.index("mist.delete-site") < len(log) - 1 - log[::-1].index("app.read")
+    assert "app.delete" not in log
     between = log[log.index("orch.delete-appliance") + 1:log.index("orch.delete-group")]
     assert between.count("orch.read-appliances") >= 2
 
@@ -1709,7 +1710,8 @@ def test_recorded_portal_identity_makes_preview_readable_and_decommission_run(tm
     final = service.view(job["job_id"])
     assert final["status"] == "done"
     assert log.count("orch.delete-appliance") == 1
-    assert "app.delete" in log
+    assert "app.delete" not in log
+    assert (tmp_path / "sites/TST1.json").is_file()
 
 
 @pytest.mark.parametrize("vex_artifact", [
@@ -3635,11 +3637,12 @@ def test_resume_after_record_unlink(tmp_path, fresh, legacy):
             raise RuntimeError("interrupted after unlink")
 
     service.adapters.app = InterruptedDelete(tmp_path / "sites")
+    service.preview("TST1")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    job.pop("retain_definition")
     if legacy:
-        service.preview("TST1")
-        job = service.start("TST1", "TST1", actor="tester", background=False)
         digest = job.pop("instance_digest")
-        service._save(job)
+    service._save(job)
     first = run_confirmed(service)
     assert not (tmp_path / "sites/TST1.json").exists()
     assert instances.read_instance(tmp_path, "TST1") is not None
@@ -3679,3 +3682,195 @@ def test_deleted_manifest_cannot_authorize_new_teardown(tmp_path):
     with pytest.raises(LookupError):
         service.preview("TST1")
     assert not service.list()
+
+
+def test_verified_teardown_keeps_saved_definition_and_rotates_instance(tmp_path, monkeypatch):
+    from app import instances
+    from app.decommission import FileAppAdapter
+
+    service, log, *_ = make(tmp_path, evidence=ownership())
+    service.adapters.app = FileAppAdapter(tmp_path / "sites")
+    old = instances.create_instance(tmp_path, "TST1")
+    path = tmp_path / "sites" / "TST1.json"
+    manifest = json.loads(path.read_text())
+    manifest["appliance_macs"] = {"ec01": "aabbccddee01"}
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert path.is_file()
+    saved = json.loads(path.read_text())
+    assert saved["site"] == manifest["site"]
+    assert "appliance_macs" not in saved
+    assert "decommission_ownership" not in saved
+    assert instances.read_instance(tmp_path, "TST1")["instance_id"] != old["instance_id"]
+    assert "app.delete" not in log
+    client = TestClient(main.app)
+    assert client.get("/api/sites").json()["sites"][0]["status"] == "decommissioned"
+    assert client.delete("/api/sites/TST1").status_code == 200
+    assert service.view(job["job_id"])["status"] == "done"
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_retirement_recovers_interrupted_local_transition(tmp_path, monkeypatch, after_write):
+    from app import instances, storage, validate
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    instances.create_instance(tmp_path, "TST1")
+    path = tmp_path / "sites/TST1.json"
+    manifest = json.loads(path.read_text())
+    manifest["lan"] = {"cidr": "192.168.40.0/24", "vlan": 40}
+    path.write_text(json.dumps(manifest))
+    write = instances._write_instance
+
+    def interrupted(*args, **kwargs):
+        if after_write:
+            write(*args, **kwargs)
+        raise OSError("interrupted local transition")
+
+    monkeypatch.setattr(instances, "_write_instance", interrupted)
+    failed = run_confirmed(service)
+    assert failed["status"] == "failed"
+    assert not instances.is_decommissioned(tmp_path, "TST1")
+    assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
+    with pytest.raises(storage.SiteConflict, match="decommission active"):
+        with storage.guard(tmp_path, "TST1"):
+            pass
+    monkeypatch.setattr(instances, "_write_instance", write)
+    service._previews.clear()
+    assert service.preview("TST1")["resume_id"] == failed["job_id"]
+    resumed = service.start("TST1", "TST1", actor="tester", background=False)
+    service.run(resumed["job_id"])
+    assert service.view(resumed["job_id"])["status"] == "done"
+    assert instances.is_decommissioned(tmp_path, "TST1")
+    assert validate.load_saved_index(tmp_path)[0]["cidr"] is None
+
+
+def test_failed_teardown_preserves_definition_and_reservations(tmp_path):
+    from app import instances, validate
+
+    service, *_ = make(tmp_path, evidence=ownership(), eve=Eve([], sticky=True))
+    path = tmp_path / "sites/TST1.json"
+    manifest = json.loads(path.read_text())
+    manifest["lan"] = {"cidr": "192.168.40.0/24", "vlan": 40}
+    path.write_text(json.dumps(manifest))
+    before = path.read_bytes()
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    assert path.read_bytes() == before
+    assert not instances.is_decommissioned(tmp_path, "TST1")
+    assert validate.load_saved_index(tmp_path)[0]["vlan"] == 40
+
+
+def test_interrupted_retirement_never_restores_deleted_manifest(tmp_path, monkeypatch):
+    from app import instances
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    instances.create_instance(tmp_path, "TST1")
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+    monkeypatch.setattr(instances, "_write_instance", interrupted)
+    job = run_confirmed(service)
+    assert job["status"] == "failed"
+    path = tmp_path / "sites/TST1.json"
+    path.unlink()
+    service.run(job["job_id"])
+    assert service.view(job["job_id"])["status"] == "failed"
+    assert not path.exists()
+
+
+def test_retired_instance_does_not_bootstrap_old_orchestrator_registration(tmp_path):
+    from app.options import OptionsService
+    from app import instances
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    instances.create_instance(tmp_path, "TST1")
+    path = tmp_path / "sites/TST1.json"
+    manifest = json.loads(path.read_text())
+    manifest["lan"] = {"cidr": "192.168.40.0/24", "vlan": 40}
+    path.write_text(json.dumps(manifest))
+    assert run_confirmed(service)["status"] == "done"
+    claim = {"source": "orchestrator", "site_code": "TST1",
+             "label": "Test-Taylor-EC01", "cidr": "192.168.40.0/24",
+             "registration": ["22.NE", "old-serial", "test-taylor-ec01"]}
+    states = {"unifi": {"status": "live", "data": {"networks": []}},
+              "lans": {"status": "live", "data": {
+                  "claims": [claim], "codes": [claim], "complete": True}}}
+    evidence = OptionsService().lan_evidence(tmp_path, states, include_code_registration=True)
+    assert "owner_code" not in evidence["code_claims"][0]
+    assert not evidence["verified"]
+
+
+def test_rebuild_uses_fresh_admission_and_old_evidence_cannot_authorize_delete(
+        tmp_path, monkeypatch):
+    from app import builds, instances, validate
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    old = instances.create_instance(tmp_path, "TST1")
+    path = tmp_path / "sites/TST1.json"
+    manifest = json.loads(path.read_text())
+    manifest["lan"] = {"cidr": "192.168.40.0/24", "vlan": 40}
+    path.write_text(json.dumps(manifest))
+    directory = tmp_path / "builds/TST1-20260101T000001Z"
+    directory.mkdir(parents=True)
+    (directory / "mist-site-execute.json").write_text(json.dumps(
+        {"site": {"site_id": "mist-site"}}))
+    (tmp_path / "builds/old.json").write_text(json.dumps({
+        "build_id": "old", "code": "TST1", "site_instance_id": old["instance_id"],
+        "dry_run": False, "status": "ok", "started_utc": "2026-01-01T00:00:01Z",
+        "out_dir": str(directory)}))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+    job = run_confirmed(service)
+    assert job["status"] == "done"
+    assert validate.load_saved_index(tmp_path)[0]["cidr"] is None
+    assert builds.instance_mist_site_ids("TST1") == set()
+    assert builds.latest_build("TST1") is None
+    assert builds.build_status("old") is not None
+    assert service._evidence("TST1", json.loads(path.read_text())).get("eve") is None
+
+    class Inventory:
+        collision = False
+        occupied = []
+
+        def snapshot(self, *args, **kwargs):
+            return {"identity_complete": True, "code_inventory_complete": True,
+                    "options": {"mist_codes": ["TST1"] if self.collision else [],
+                                "orchestrator_codes": [],
+                                "mist_sites": [{"code": "TST1", "id": "mist-site"}]}}
+
+        def lan_evidence(self, *args, **kwargs):
+            return {"lan_complete": True, "occupied": self.occupied}
+
+    inventory = Inventory()
+    monkeypatch.setattr(main, "OPTIONS", inventory)
+    monkeypatch.setattr(main, "_execute_env_check", lambda: None)
+    captured = {}
+    def start_build(**kwargs):
+        captured.update(kwargs)
+        return {"build_id": "new", "status": "running"}
+    monkeypatch.setattr(builds, "start_build", start_build)
+    client = TestClient(main.app)
+    inventory.collision = True
+    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 409
+    inventory.collision = False
+    inventory.occupied = [{"source": "saved", "label": "OTHER", "cidr": "192.168.40.0/24"}]
+    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 409
+    inventory.occupied = []
+    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 200
+    assert captured["admitted_mist_site_id"] is None
+    assert captured["owned_mist_site_ids"] == []
+    inventory.occupied = [{"source": "unifi", "cidr": "192.168.40.0/24"}]
+    with pytest.raises(ValueError, match="revalidation failed"):
+        captured["revalidate_ownership"]("TST1", None, [])
+    new = instances.read_instance(tmp_path, "TST1")
+    (tmp_path / "builds/new.json").write_text(json.dumps({
+        "build_id": "new", "code": "TST1", "site_instance_id": new["instance_id"],
+        "dry_run": False, "status": "failed", "started_utc": "2026-12-20T00:00:00Z"}))
+    assert not instances.is_decommissioned(tmp_path, "TST1")
+    assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
+    assert client.delete("/api/sites/TST1").status_code == 409
+    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 409

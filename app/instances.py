@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from . import storage
 
 LEGACY_PREFIX = "legacy-utc:"
 
@@ -43,12 +44,17 @@ def read_instance(data_root: Path | str, code: str) -> dict[str, Any] | None:
     return value
 
 
-def _write_instance(data_root: Path | str, code: str, record: dict[str, Any]) -> dict[str, Any]:
+def _write_instance(data_root: Path | str, code: str, record: dict[str, Any], *,
+                    durable: bool = False) -> dict[str, Any]:
     path = _instance_path(data_root, code)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    content = json.dumps(record, indent=2, sort_keys=True) + "\n"
+    if durable:
+        storage.durable_replace(path, content)
+    else:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
     return record
 
 
@@ -100,3 +106,35 @@ def remember_devices(data_root: Path | str, code: str, instance_id: str,
     current = read_instance(data_root, code)
     if current and current["instance_id"] == instance_id and "deployed_devices" not in current:
         _write_instance(data_root, code, {**current, "deployed_devices": devices})
+
+
+def is_decommissioned(data_root: Path | str, code: str) -> bool:
+    """A completed retirement releases resources until the next execute build."""
+    root = Path(data_root)
+    instance = read_instance(root, code)
+    if not instance:
+        return False
+    job_id = instance.get("retired_by")
+    if not isinstance(job_id, str) or not job_id.startswith(f"{code}-") or "/" in job_id:
+        return False
+    try:
+        job = json.loads((root / "decommissions" / job_id / "teardown.json").read_text())
+    except (OSError, ValueError):
+        return False
+    retired_instance = (job.get("retirement") or {}).get("instance") if isinstance(job, dict) else None
+    if (not isinstance(job, dict) or job.get("status") != "done"
+            or job.get("final_verification") is not True
+            or not isinstance(retired_instance, dict)
+            or retired_instance.get("instance_id") != instance["instance_id"]
+            or retired_instance.get("retired_by") != job_id):
+        return False
+    for path in (root / "builds").glob("*.json"):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if (isinstance(record, dict) and record.get("build_id") == path.stem
+                and record.get("code") == code and record.get("dry_run") is False
+                and record.get("site_instance_id") == instance["instance_id"]):
+            return False
+    return True

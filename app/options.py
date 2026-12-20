@@ -563,7 +563,7 @@ class OptionsService:
                 # Bootstrap only from registration plus the saved deployment's
                 # hostname and LAN. Once pinned, edits cannot add new owners.
                 devices = instance.get("deployed_devices")
-                if devices is None:
+                if devices is None and not instance.get("retired_by"):
                     devices = [c["registration"] for c in claims
                                if c.get("registration") and c.get("site_code") == code and c["label"].lower() in row["hosts"]
                                and c["cidr"] == row["cidr"]]

@@ -934,8 +934,8 @@ def test_delete_owned_record_requires_completed_decommission(client, tmp_path, e
                                "final_verification": True,
                                "instance_digest": digest}))
     response = client.delete("/api/sites/RVB1")
-    assert response.status_code == 200, response.text
-    assert not manifest.exists() and not instance_path.exists()
+    assert response.status_code == 409, response.text
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
 
 
 @pytest.mark.parametrize("evidence", [
@@ -982,8 +982,8 @@ def test_delete_owned_recreated_site_requires_current_decommission_digest(
                                "final_verification": True,
                                "instance_digest": digest}))
     response = client.delete("/api/sites/RVB1")
-    assert response.status_code == 200, response.text
-    assert not manifest.exists() and not instance_path.exists()
+    assert response.status_code == 409, response.text
+    assert (manifest.read_bytes(), instance_path.read_bytes()) == before
 
 
 @pytest.mark.parametrize("record_type", ["dry_run", "previous_instance"])
