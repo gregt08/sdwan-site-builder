@@ -1594,7 +1594,7 @@ def test_absent_provisional_mist_identity_safe_stops_before_launch(
                    ("provisional", "safe stop", "fresh mist inventory", "reconcile", "rerun admission"))
         assert not starts and not loaded and not contexts and not builds._BUILDS
         assert set((tmp_path / "builds").iterdir()) == before
-        assert not (tmp_path / "cli").exists()
+        assert not _cli_out(tmp_path).exists()
         assert len(reads) == 2
 
 
@@ -2686,9 +2686,238 @@ def test_index_served_no_cache(client: TestClient) -> None:
     assert res.headers["cache-control"] == "no-cache"
 
 
+def _cli_out(root):
+    return root / "builds/RVB1-cli"
+
+
 def _cli_args(root):
     return ["--manifest", str(root / "sites/RVB1.json"), "--seed", "none",
-            "--out", str(root / "cli"), "--stages", "eve_lab"]
+            "--out", str(_cli_out(root)), "--stages", "eve_lab"]
+
+
+def _retired_cli_site(client, root):
+    from app import instances
+
+    save(client, site())
+    old = instances.read_instance(root, "RVB1")
+    old_dir = root / "builds/RVB1-old"
+    old_dir.mkdir(parents=True, exist_ok=True)
+    (old_dir / "mist-site-execute.json").write_text(json.dumps({
+        "site": {"site_id": "old-site"}}))
+    (old_dir.parent / "old.json").write_text(json.dumps({
+        "build_id": "old", "code": "RVB1", "dry_run": False,
+        "site_instance_id": old["instance_id"], "out_dir": str(old_dir),
+        "started_utc": "2020-01-01T00:00:00+00:00",
+    }))
+    current = instances.create_instance(root, "RVB1")
+    current["retired_by"] = "RVB1-retirement"
+    instances._write_instance(root, "RVB1", current)
+    job = root / "decommissions/RVB1-retirement/teardown.json"
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps({
+        "status": "done", "final_verification": True,
+        "retirement": {"instance": current},
+    }))
+    assert instances.is_decommissioned(root, "RVB1")
+    return old, current
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_standalone_retired_build_registers_before_dispatch_and_preserves_evidence(
+        client, tmp_path, monkeypatch, partial):
+    from app import instances, storage, validate
+    from app.decommission import DecommissionService
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    old, current = _retired_cli_site(client, tmp_path)
+    dispatches = []
+    durable_writes = []
+    durable_replace = storage.durable_replace
+
+    def persist(path, content):
+        durable_replace(path, content)
+        if path.parent == tmp_path / "builds":
+            durable_writes.append(path)
+
+    monkeypatch.setattr(storage, "durable_replace", persist)
+
+    def transport(request, timeout):
+        records = [json.loads(p.read_text()) for p in (tmp_path / "builds").glob("*.json")
+                   if p.stem != "old"]
+        assert len(records) == 1
+        record = records[0]
+        assert durable_writes == [tmp_path / "builds" / f"{record['build_id']}.json"]
+        assert record["site_instance_id"] == current["instance_id"] != old["instance_id"]
+        assert record["dry_run"] is False and record["status"] == "running"
+        assert Path(record["out_dir"]) == _cli_out(tmp_path).resolve()
+        assert not instances.is_decommissioned(tmp_path, "RVB1")
+        saved = validate.load_saved_index(tmp_path)[0]
+        assert saved["cidr"] == "192.168.40.0/24" and saved["vlan"] == 40
+        assert client.get("/api/sites").json()["sites"][0]["status"] == "saved"
+        dispatches.append(request.get_method())
+        return 200, b'{}'
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls({"orch": Provider("orch", "https://fake.invalid", {})},
+                                ledger, transport=transport)))
+
+    def register(ctx, io):
+        io.call("ecv_register", "orch", "POST", "/fake", json={})
+        artifact = io.write_json("ecv-register-execute.json", {
+            "code": "RVB1", "appliances": [{
+                "appliance": "ec01", "hostname": "Riverbend-EC01",
+                "nePk": "1.NE", "serial": "123",
+                "registered": True, "tag_matches": True,
+            }]})
+        io.write_json("group-execute.json", {"group": {"id": "42.Network"}})
+        io.write_json("mist-site-execute.json", {"site": {"site_id": "new-site"}})
+        return StageResult("ecv_register", True, [artifact], "registered")
+
+    def finish(ctx, io):
+        return StageResult("swg_enable", not partial, [], "partial" if partial else "ok")
+
+    install_stages(monkeypatch, {"ecv_register": register, "swg_enable": finish})
+    args = _cli_args(tmp_path)
+    args[args.index("eve_lab")] = "ecv_register,swg_enable"
+    assert build_site.main(args + ["--execute"]) == (1 if partial else 0)
+    assert dispatches == ["POST"]
+    records = [json.loads(p.read_text()) for p in (tmp_path / "builds").glob("*.json")
+               if p.stem != "old"]
+    assert len(records) == 1
+    record = records[0]
+    assert builds.build_status(record["build_id"])["status"] == ("failed" if partial else "ok")
+    assert record["finished_utc"] and record["stages"][0]["status"] == "ok"
+    assert builds.instance_mist_site_ids("RVB1") == {"new-site"}
+    manifest = json.loads((tmp_path / "sites/RVB1.json").read_text())
+    service = DecommissionService(tmp_path, None)
+    directories, error = service._instance_build_dirs("RVB1", manifest)
+    assert error is None and directories == [_cli_out(tmp_path)]
+    evidence = service._evidence("RVB1", manifest)
+    assert evidence["mist"]["site_id"] == "new-site"
+    assert evidence["orchestrator"]["appliances"][0]["nePk"] == "1.NE"
+    assert client.delete("/api/sites/RVB1").status_code == 409
+    pinned = instances.read_instance(tmp_path, "RVB1")
+    if partial:
+        assert "replacement_build_id" not in pinned
+    else:
+        assert pinned["replacement_build_id"] == record["build_id"]
+        assert pinned["deployed_devices"] == [["1.NE", "123", "riverbend-ec01"]]
+
+
+@pytest.mark.parametrize("failure", [
+    "dry_run", "admission", "revalidation", "changed_instance", "persistence", "outside",
+    "existing", "registered_output", "symlink",
+])
+def test_standalone_retired_build_fails_closed_before_mutation(
+        client, tmp_path, monkeypatch, capsys, failure):
+    from app import instances, main, storage
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    _retired_cli_site(client, tmp_path)
+    dispatches = []
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls({"orch": Provider("orch", "https://fake.invalid", {})},
+                                ledger, transport=lambda *args: dispatches.append(args))))
+
+    def stage(ctx, io):
+        io.call("eve_lab", "orch", "POST", "/fake")
+        return StageResult("eve_lab", True, [], "ok")
+
+    install_stages(monkeypatch, {"eve_lab": stage})
+    if failure == "admission":
+        monkeypatch.setattr(main, "_execute_code_admission", lambda code: (_ for _ in ()).throw(
+            HTTPException(status_code=409, detail="occupied")))
+    elif failure == "revalidation":
+        monkeypatch.setattr(main, "_execute_code_revalidation", lambda *args: (_ for _ in ()).throw(
+            ValueError("ownership revalidation failed")))
+    elif failure == "changed_instance":
+        monkeypatch.setattr(main, "_execute_code_revalidation", lambda *args:
+                            instances.create_instance(tmp_path, "RVB1"))
+    elif failure == "persistence":
+        monkeypatch.setattr(storage, "durable_replace", lambda *args, **kwargs: (_ for _ in ()).throw(
+            OSError("disk unavailable")))
+    elif failure == "existing":
+        _cli_out(tmp_path).mkdir()
+        (_cli_out(tmp_path) / "old-evidence.json").write_text("{}")
+    elif failure == "registered_output":
+        (tmp_path / "builds/stale.json").write_text(json.dumps({
+            "out_dir": str(_cli_out(tmp_path))}))
+    elif failure == "symlink":
+        target = tmp_path / "other"
+        target.mkdir()
+        _cli_out(tmp_path).symlink_to(target, target_is_directory=True)
+    before = {p.name: p.read_bytes() for p in (tmp_path / "builds").glob("*.json")}
+    args = _cli_args(tmp_path)
+    if failure == "outside":
+        args[args.index(str(_cli_out(tmp_path)))] = str(tmp_path / "outside")
+    if failure == "dry_run":
+        install_stages(monkeypatch)
+    assert build_site.main(args + ([] if failure == "dry_run" else ["--execute"])) == (
+        0 if failure == "dry_run" else 2)
+    assert not dispatches
+    assert {p.name: p.read_bytes() for p in (tmp_path / "builds").glob("*.json")} == before
+    if failure != "changed_instance":
+        assert instances.is_decommissioned(tmp_path, "RVB1")
+    if failure in {"outside", "existing", "registered_output", "symlink"}:
+        assert "DATA_DIR/builds" in capsys.readouterr().err
+    if failure == "existing":
+        assert (_cli_out(tmp_path) / "old-evidence.json").read_text() == "{}"
+
+
+def test_web_execute_registers_once_with_standalone_support(client, tmp_path, monkeypatch):
+    save(client, site())
+    _fake_execute_env(monkeypatch)
+    install_stages(monkeypatch)
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert response.status_code == 200
+    assert wait_build(client, response.json()["build_id"])["status"] == "ok"
+    assert [path.stem for path in (tmp_path / "builds").glob("*.json")] == [
+        response.json()["build_id"]]
+
+
+def test_standalone_callback_failure_preserves_completed_stage_evidence(
+        client, tmp_path, monkeypatch):
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    _retired_cli_site(client, tmp_path)
+    calls = []
+
+    def transport(*args):
+        calls.append(True)
+        return 200, b'{}'
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls({"orch": Provider("orch", "https://fake.invalid", {})},
+                                ledger, transport=transport)))
+
+    def stage(ctx, io):
+        io.call("eve_lab", "orch", "POST", "/fake")
+        artifact = io.write_json("eve-lab-execute.json", {"created": True})
+        return StageResult("eve_lab", True, [artifact], "created")
+
+    install_stages(monkeypatch, {"eve_lab": stage})
+
+    def failed_callback(result):
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        build_site.run_build(
+            tmp_path / "sites/RVB1.json", _cli_out(tmp_path),
+            dry_run=False, stages="eve_lab,eve_start", seed_path="none",
+            standalone_entry=True, on_stage=failed_callback, echo=False)
+    assert calls == [True]
+    record = next(json.loads(p.read_text()) for p in (tmp_path / "builds").glob("*.json")
+                  if p.stem != "old")
+    assert record["status"] == "failed" and record["finished_utc"]
+    assert [stage["status"] for stage in record["stages"]] == ["ok", "skipped"]
+    assert "eve-lab-execute.json" in record["artifacts"]
+    assert (_cli_out(tmp_path) / "eve-lab-execute.json").is_file()
 
 
 def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
@@ -2793,9 +3022,12 @@ def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
         error = capsys.readouterr().err
         assert ("Mist" if condition == "identity mismatch" else "verify") in error
         assert not loaded and not contexts and not revalidations
-        assert not (tmp_path / "cli").exists()
+        assert not _cli_out(tmp_path).exists()
     assert not builds._BUILDS
-    assert set((tmp_path / "builds").iterdir()) == before
+    if condition == "healthy":
+        assert len(set((tmp_path / "builds").iterdir()) - before) == 2
+    else:
+        assert set((tmp_path / "builds").iterdir()) == before
 
 
 @pytest.mark.parametrize("condition", [
@@ -2833,7 +3065,7 @@ def test_standalone_execute_lan_admission_is_fail_closed(
         error = capsys.readouterr().err
         assert ("incomplete" if condition == "incomplete" else "occupied") in error
         assert not loaded
-        assert not (tmp_path / "cli").exists()
+        assert not _cli_out(tmp_path).exists()
 
 
 def test_standalone_execute_rechecks_lan_before_dispatch(
@@ -3061,7 +3293,7 @@ def test_standalone_unexpected_admission_error_refuses_before_output(
     monkeypatch.setattr(main, "_execute_code_admission", broken)
     assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
     assert "ownership admission unavailable" in capsys.readouterr().err
-    assert not loaded and not (tmp_path / "cli").exists()
+    assert not loaded and not _cli_out(tmp_path).exists()
 
 
 def test_standalone_chains_before_dispatch(client, tmp_path, monkeypatch):
@@ -3071,7 +3303,7 @@ def test_standalone_chains_before_dispatch(client, tmp_path, monkeypatch):
     loaded = install_stages(monkeypatch)
     callbacks = []
     result, _ = build_site.run_build(
-        tmp_path / "sites/RVB1.json", tmp_path / "cli", stages="eve_lab",
+        tmp_path / "sites/RVB1.json", _cli_out(tmp_path), stages="eve_lab",
         dry_run=False, seed_path="none", echo=False, standalone_entry=True,
         before_dispatch=lambda: callbacks.append((calls.copy(), list(loaded))))
     assert result == 0
@@ -3117,7 +3349,7 @@ def test_unfinished_decommission_blocks_builds_and_delete(
     assert client.delete("/api/sites/RVB1").status_code == 409
     assert build_site.main(_cli_args(tmp_path) + ["--execute"]) == 2
     assert not loaded and not builds._BUILDS
-    assert not (tmp_path / "cli").exists()
+    assert not _cli_out(tmp_path).exists()
 
 
 def test_delete_blocked_until_cli_build_releases_lease(client, tmp_path, monkeypatch):
