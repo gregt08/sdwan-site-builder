@@ -1951,6 +1951,7 @@ class DecommissionService:
         self._save(job, durable=event == "final_verification")
 
     def _save(self, job: dict[str, Any], *, durable: bool = False) -> None:
+        job["updated_at"] = utcnow()
         path = Path(job["job_dir"]) / "teardown.json"
         content = json.dumps(job, indent=2, sort_keys=True) + "\n"
         if durable or job.get("retirement"):
@@ -1963,14 +1964,26 @@ class DecommissionService:
     def start(self, code: str, confirm_code: str, *, actor: str,
               background: bool = True) -> dict[str, Any]:
         try:
-            with storage.guard(self.data_root, code, lifecycle=True), \
-                    storage.guard(self.data_root, code, teardown=True):
-                job = self._reserve(code, confirm_code, actor)
+            with ExitStack() as lease:
+                lease.enter_context(storage.guard(self.data_root, code, lifecycle=True))
+                with storage.guard(self.data_root, code, teardown=True):
+                    job = self._reserve(code, confirm_code, actor)
+                if background:
+                    worker_lease = lease.pop_all()
+                    try:
+                        threading.Thread(target=self._run_reserved,
+                                         args=(job["job_id"], worker_lease),
+                                         daemon=True).start()
+                    except Exception:
+                        worker_lease.close()
+                        raise
+                return self.view(job["job_id"]) or job
         except storage.SiteConflict as exc:
             raise PermissionError(str(exc)) from None
-        if background:
-            threading.Thread(target=self.run, args=(job["job_id"],), daemon=True).start()
-        return self.view(job["job_id"]) or job
+
+    def _run_reserved(self, job_id: str, lease: ExitStack) -> None:
+        with lease:
+            self._run(job_id)
 
     def _reserve(self, code: str, confirm_code: str, actor: str) -> dict[str, Any]:
         if confirm_code != code:
@@ -2038,6 +2051,9 @@ class DecommissionService:
         self._append(job, "preview", actor=cached.get("actor", "unknown"),
                      preview=preview)
         self._append(job, "confirmation", actor=actor, confirm_code=confirm_code)
+        job["status"] = "running"
+        job["current_stage"] = "resuming" if job is existing else "reserved"
+        self._save(job, durable=True)
         return job
 
     def _check_retirement(self, job: dict[str, Any], snapshot: storage.Snapshot) -> None:
@@ -2096,8 +2112,27 @@ class DecommissionService:
         jobs = [self._load(p) for p in self.root.glob("*/teardown.json")]
         return sorted((j for j in jobs if j), key=lambda j: str(j.get("created_at")), reverse=True)
 
+    def site_job(self, code: str) -> dict[str, Any] | None:
+        """Discover a decommission, never infer one from a busy build alone."""
+        try:
+            with storage.guard(self.data_root, code, lifecycle=True), \
+                    storage.guard(self.data_root, code, teardown=True):
+                job = self._latest_job(code)
+                if job and job.get("status") == "running":
+                    job["status"] = "failed"
+                    job["current_stage"] = "interrupted"
+                    self._append(job, "interrupted",
+                                 error="Worker interrupted; re-preview and confirm to resume safely")
+                    self._save(job, durable=True)
+                return {**job, "active": False} if job else None
+        except storage.SiteConflict:
+            job = self._latest_job(code)
+            return {**job, "active": job.get("status") == "running"} if job else None
+
     def _call(self, job: dict[str, Any], plane: str, operation: str,
               fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        job["current_stage"] = f"{plane}: {operation}"
+        self._save(job)
         started = utcnow()
         try:
             response = fn(*args, **kwargs)
@@ -2197,11 +2232,17 @@ class DecommissionService:
                     self.data_root, current["code"], lifecycle=True))
             except storage.SiteConflict:
                 return
-            job = self.view(job_id)
-            if not job or job["status"] == "done":
-                return
-            for plane in PLANE_ORDER:
-                state = job["planes"][plane]
+            self._run(job_id)
+
+    def _run(self, job_id: str) -> None:
+        job = self.view(job_id)
+        if not job or job["status"] == "done":
+            return
+        job["status"], job["current_stage"] = "running", "resuming"
+        self._save(job, durable=True)
+        for plane in PLANE_ORDER:
+            state = job["planes"][plane]
+            try:
                 # Done is not trusted blindly: verify it again on resume.
                 if state["state"] == "done" and self._verify(job, plane):
                     self._append(job, "reverify", plane=plane, satisfied=True)
@@ -2209,51 +2250,48 @@ class DecommissionService:
                 state["state"], state["attempts"] = "running", state["attempts"] + 1
                 state["started_at"] = utcnow()
                 self._save(job)
-                try:
-                    self._execute_plane(job, plane)
-                    if not self._verify(job, plane):
-                        if plane == "eve":
-                            remaining = state["verification_readback"].get("processes")
-                            if isinstance(remaining, list) and remaining:
-                                raise RuntimeError(
-                                    "leftover EVE processes still alive after TERM/KILL: " +
-                                    ", ".join(str(r.get("name") or r.get("pid"))
-                                              for r in remaining))
-                        raise RuntimeError(f"{plane} post-condition was not observed")
-                    for step in job.get("teardown_steps", []):
-                        if step.get("plane") == plane and (
-                                step.get("outcome") == "pending"
-                                or str(step.get("outcome") or "").startswith("failed:")):
-                            # A plane (or one of its strands) whose target was
-                            # proven absent never ran its steps: report that
-                            # honestly instead of claiming work the code did not do.
-                            target = job["preview"]["planes"][plane]
-                            absent = (target.get("absence") == ABSENT_VERIFIED or
-                                      target.get(STEP_ABSENCE_FLAGS.get(
-                                          str(step["id"]), "")) == ABSENT_VERIFIED)
-                            self._step(job, str(step["id"]),
-                                       "skipped: absent (verified live)" if absent
-                                       else "done")
-                except Exception as exc:  # noqa: BLE001 - persist and stop
-                    state["state"], state["error"] = "failed", scrub(str(exc))
-                    pending_step = next((step for step in job.get("teardown_steps", [])
-                                         if step.get("plane") == plane
-                                         and step.get("outcome") == "pending"), None)
-                    if pending_step:
-                        self._step(job, str(pending_step["id"]),
-                                   f"failed: {state['error']}")
-                    state["finished_at"] = utcnow()
-                    job["status"], job["updated_at"] = "failed", utcnow()
-                    self._append(job, "plane_failed", plane=plane, error=state["error"])
-                    return
-                state["state"], state["finished_at"] = "done", utcnow()
-                state.pop("error", None)
-                self._append(job, "plane_done", plane=plane,
-                             before_count=state.get("before_count"),
-                             after_count=state.get("after_count"))
-            job["status"], job["updated_at"], job["final_verification"] = "done", utcnow(), True
-            self._append(job, "final_verification", ok=True,
-                         planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
+                self._execute_plane(job, plane)
+                if not self._verify(job, plane):
+                    if plane == "eve":
+                        remaining = state["verification_readback"].get("processes")
+                        if isinstance(remaining, list) and remaining:
+                            raise RuntimeError(
+                                "leftover EVE processes still alive after TERM/KILL: " +
+                                ", ".join(str(r.get("name") or r.get("pid"))
+                                          for r in remaining))
+                    raise RuntimeError(f"{plane} post-condition was not observed")
+                for step in job.get("teardown_steps", []):
+                    if step.get("plane") == plane and (
+                            step.get("outcome") == "pending"
+                            or str(step.get("outcome") or "").startswith("failed:")):
+                        # Proven-absent strands did not execute their steps.
+                        target = job["preview"]["planes"][plane]
+                        absent = (target.get("absence") == ABSENT_VERIFIED or
+                                  target.get(STEP_ABSENCE_FLAGS.get(
+                                      str(step["id"]), "")) == ABSENT_VERIFIED)
+                        self._step(job, str(step["id"]),
+                                   "skipped: absent (verified live)" if absent
+                                   else "done")
+            except Exception as exc:  # noqa: BLE001 - persist and stop
+                state["state"], state["error"] = "failed", scrub(str(exc))
+                pending_step = next((step for step in job.get("teardown_steps", [])
+                                     if step.get("plane") == plane
+                                     and step.get("outcome") == "pending"), None)
+                if pending_step:
+                    self._step(job, str(pending_step["id"]),
+                               f"failed: {state['error']}")
+                state["finished_at"] = utcnow()
+                job["status"], job["current_stage"] = "failed", f"{plane}: failed"
+                self._append(job, "plane_failed", plane=plane, error=state["error"])
+                return
+            state["state"], state["finished_at"] = "done", utcnow()
+            state.pop("error", None)
+            self._append(job, "plane_done", plane=plane,
+                         before_count=state.get("before_count"),
+                         after_count=state.get("after_count"))
+        job["status"], job["current_stage"], job["final_verification"] = "done", "done", True
+        self._append(job, "final_verification", ok=True,
+                     planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
 
     def _execute_plane(self, job: dict[str, Any], plane: str) -> None:
         preview, state = job["preview"], job["planes"][plane]

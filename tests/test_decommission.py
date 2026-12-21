@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import base64
 import ipaddress
+import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -1315,6 +1317,349 @@ def test_resume_after_crash_reverifies_done_and_does_not_redelete(tmp_path):
             if str(s.get("outcome") or "").startswith("failed:")] == []
     assert "error" not in final["planes"]["eve"]
     assert final["planes"]["eve"]["state"] == "done"
+
+
+def test_same_job_resume_is_persisted_running_before_provider_work(tmp_path, monkeypatch):
+    service, log, eve, mist, *_ = make(tmp_path, evidence=ownership())
+    original_unassign = mist.unassign
+
+    def fail_unassign(*args):
+        raise RuntimeError("inventory temporarily unavailable")
+
+    monkeypatch.setattr(mist, "unassign", fail_unassign)
+    failed = run_confirmed(service)
+    assert failed["status"] == "failed"
+    assert failed["planes"]["eve"]["state"] == "done"
+    checkpoints = failed["planes"]
+    audit = Path(failed["audit_path"]).read_bytes()
+    monkeypatch.setattr(mist, "unassign", original_unassign)
+    service.preview("TST1")
+    resumed = service.start("TST1", "TST1", actor="resume-tester", background=False)
+    assert resumed["job_id"] == failed["job_id"]
+    assert resumed["status"] == "running"
+    assert resumed["updated_at"] > failed["updated_at"]
+    assert resumed["resumed_at"] > failed["updated_at"]
+    assert resumed["planes"] == checkpoints
+    assert resumed["retain_definition"] is True
+    assert resumed["events"][:len(failed["events"])] == failed["events"]
+    assert Path(resumed["audit_path"]).read_bytes().startswith(audit)
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+    client = TestClient(main.app)
+    original_inspect = eve.inspect
+    observed = []
+
+    def inspect_running(*args):
+        persisted = json.loads((Path(resumed["job_dir"]) / "teardown.json").read_text())
+        assert persisted["status"] == "running"
+        assert persisted["updated_at"] >= resumed["updated_at"]
+        assert persisted["current_stage"].startswith("eve:")
+        assert client.get(f"/api/decommission/{resumed['job_id']}").json()["status"] == "running"
+        current = client.get("/api/sites/TST1/decommission").json()["job"]
+        assert current["active"] is True
+        assert current["job_id"] == failed["job_id"]
+        observed.append(True)
+        return original_inspect(*args)
+
+    monkeypatch.setattr(eve, "inspect", inspect_running)
+    service.run(resumed["job_id"])
+    assert observed
+    assert service.view(resumed["job_id"])["status"] == "done"
+    assert log.count("eve.remove") == 1
+    assert (tmp_path / "sites/TST1.json").exists()
+
+
+def test_resume_reverification_failure_is_terminal_and_recoverable(tmp_path, monkeypatch):
+    from app import storage
+
+    service, _, eve, mist, *_ = make(tmp_path, evidence=ownership())
+    original_unassign = mist.unassign
+    def unavailable(*args):
+        raise RuntimeError("Mist unavailable")
+
+    monkeypatch.setattr(mist, "unassign", unavailable)
+    first = run_confirmed(service)
+    assert first["planes"]["eve"]["state"] == "done"
+    monkeypatch.setattr(mist, "unassign", original_unassign)
+    service.preview("TST1")
+    resumed = service.start("TST1", "TST1", actor="tester", background=False)
+    original_inspect = eve.inspect
+
+    def unreadable(*args):
+        raise RuntimeError("EVE readback unavailable")
+
+    monkeypatch.setattr(eve, "inspect", unreadable)
+    service.run(resumed["job_id"])
+    failed = service.view(first["job_id"])
+    assert failed["status"] == "failed"
+    assert failed["current_stage"] == "eve: failed"
+    assert "readback unavailable" in failed["planes"]["eve"]["error"]
+    with storage.guard(tmp_path, "TST1", lifecycle=True):
+        pass
+    with pytest.raises(storage.SiteConflict, match="decommission active"):
+        with storage.guard(tmp_path, "TST1"):
+            pytest.fail("failed teardown lost its reservation")
+    monkeypatch.setattr(eve, "inspect", original_inspect)
+    final = run_confirmed(service)
+    assert final["job_id"] == first["job_id"]
+    assert final["status"] == "done"
+
+
+def test_active_job_conflict_and_reload_do_not_execute_twice(tmp_path, monkeypatch):
+    service, log, eve, *_ = make(tmp_path, evidence=ownership())
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+    client = TestClient(main.app)
+    assert client.get("/api/sites/TST1/decommission/preview").status_code == 200
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original_inspect = eve.inspect
+    original_worker = service._run_reserved
+
+    def blocked_inspect(*args):
+        entered.set()
+        assert release.wait(10), "test did not release provider"
+        return original_inspect(*args)
+
+    def worker(*args):
+        try:
+            original_worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(eve, "inspect", blocked_inspect)
+    monkeypatch.setattr(service, "_run_reserved", worker)
+    try:
+        started = client.post("/api/sites/TST1/decommission", json={"confirm_code": "TST1"})
+        assert started.status_code == 202
+        job_id = started.json()["job_id"]
+        assert entered.wait(5)
+        for _ in range(2):
+            conflict = client.post("/api/sites/TST1/decommission", json={"confirm_code": "TST1"})
+            assert conflict.status_code == 409
+            assert "already running" in conflict.json()["detail"]
+            reloaded = TestClient(main.app)
+            job = reloaded.get("/api/sites/TST1/decommission").json()["job"]
+            assert job["job_id"] == job_id
+            assert job["active"] is True
+            assert job["status"] == "running"
+            row = reloaded.get("/api/sites").json()["sites"][0]["decommission_job"]
+            assert row == {key: job[key] for key in
+                           ("job_id", "status", "active", "current_stage", "updated_at")}
+            assert "eve:" in row["current_stage"]
+        assert len(service.list()) == 1
+    finally:
+        release.set()
+        assert finished.wait(10)
+    final = client.get(f"/api/decommission/{job_id}").json()
+    assert final["status"] == "done"
+    assert log.count("eve.remove") == 1
+    assert log.count("orch.delete-appliance") == 1
+    assert (tmp_path / "sites/TST1.json").exists()
+
+
+def test_reserved_worker_keeps_lifecycle_lease_before_execution(tmp_path, monkeypatch):
+    service, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original_worker = service._run_reserved
+
+    def delayed_worker(*args):
+        entered.set()
+        try:
+            assert release.wait(10)
+            original_worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(service, "_run_reserved", delayed_worker)
+    try:
+        job = service.start("TST1", "TST1", actor="tester")
+        assert entered.wait(5)
+        assert service.site_job("TST1")["active"] is True
+        with pytest.raises(PermissionError, match="already running"):
+            service.start("TST1", "TST1", actor="duplicate")
+        assert len(service.list()) == 1
+    finally:
+        release.set()
+        assert finished.wait(10)
+    assert service.view(job["job_id"])["status"] == "done"
+
+
+def test_abandoned_running_job_is_failed_not_polled_forever(tmp_path, monkeypatch):
+    service, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    abandoned = service.start("TST1", "TST1", actor="tester", background=False)
+    restarted = DecommissionService(tmp_path, service.adapters,
+                                   discovery_quiet_seconds=0)
+    monkeypatch.setattr(main, "_decommission_service", lambda: restarted)
+    client = TestClient(main.app)
+    failed = client.get(f"/api/decommission/{abandoned['job_id']}").json()
+    assert failed["status"] == "failed"
+    assert failed["current_stage"] == "interrupted"
+    assert failed["events"][-1]["event"] == "interrupted"
+    assert failed["planes"] == abandoned["planes"]
+    assert restarted.site_job("TST1")["active"] is False
+    assert run_confirmed(restarted)["job_id"] == abandoned["job_id"]
+    assert restarted.view(abandoned["job_id"])["status"] == "done"
+
+
+def test_busy_build_does_not_turn_old_failed_teardown_into_active_job(tmp_path, monkeypatch):
+    from app import storage
+
+    service, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    old = service.start("TST1", "TST1", actor="tester", background=False)
+    old["status"] = "failed"
+    service._save(old)
+    monkeypatch.setattr(main, "_decommission_service", lambda: service)
+    with storage.guard(tmp_path, "TST1", lifecycle=True):
+        job = TestClient(main.app).get("/api/sites/TST1/decommission").json()["job"]
+        assert job["active"] is False
+        assert job["status"] == "failed"
+
+
+def test_decommission_ui_reconnect_reload_conflict_and_terminal_states():
+    if shutil.which("node") is None:
+        pytest.skip("node not available for the JS logic test")
+    html = (Path(__file__).resolve().parents[1] / "app/static/index.html").read_text()
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    syntax = subprocess.run(["node", "--check"], input=script, text=True,
+                            capture_output=True, timeout=60)
+    assert syntax.returncode == 0, syntax.stderr
+    esc = html[html.index("function esc(v){"):html.index("function opts(")]
+    post = html[html.index("async function postJSON("):html.index("function downloadBlob(")]
+    decom = html[html.index("let decommissionTimer = null;"):
+                  html.index("/* ----------------------------------------------------------- saved-sites UI */")]
+    action = html[html.index("function decommissionAction("):html.index("async function refreshSaved(")]
+    harness = """
+const assert = require("node:assert/strict");
+let panel = "", refreshes = 0, nextTimer = 0, posts = 0, previews = 0;
+const timers = new Map(), calls = [];
+const setTimeout = fn => { timers.set(++nextTimer, fn); return nextTimer; };
+const clearTimeout = id => timers.delete(id);
+const stopBuildPolling = () => {};
+const showBody = (title, body) => { panel = body; };
+const refreshSaved = () => { refreshes++; };
+const window = {location:{hash:"", pathname:"/", search:""}, history:{
+  replaceState(state, title, url) { window.location.hash = url.startsWith("#") ? url : ""; }
+}};
+const elements = {
+  decomCode: {value:"TST1", disabled:false, addEventListener(){}},
+  decomConfirm: {disabled:false, addEventListener(){}},
+  decomMessage: {textContent:"", className:""}
+};
+const document = {getElementById: id => elements[id]};
+const running = {code:"TST1", job_id:"TST1-existing", active:true, status:"running",
+  current_stage:"orchestrator: poll-discovered-quiet <unsafe>",
+  updated_at:"2026-12-21T13:34:37Z", planes:{}, preview:{planes:{}}, retain_definition:true};
+let lookup = running, read = running, postMode = "conflict", readMode = "ok", lookupLost = false;
+const reply = (data, status=200) => ({ok:status<400, status, json:async () => data});
+const fetch = async (url, opts={}) => {
+  calls.push(url);
+  if (opts.method === "POST") {
+    posts++;
+    lookup = running;
+    if (postMode === "lost") throw Error("Connection lost");
+    if (postMode === "build") {
+      lookup = {...running, status:"failed", active:false};
+      return reply({detail:"a build or decommission is already running"}, 409);
+    }
+    return reply({detail:"a build or decommission is already running"}, 409);
+  }
+  if (url === "/api/sites/TST1/decommission") {
+    if (lookupLost) throw Error("Disconnected");
+    return reply({job:lookup});
+  }
+  if (url === "/api/sites/TST1/decommission/preview") {
+    previews++; return reply({planes:{}, refusals:[]});
+  }
+  if (url === "/api/decommission/TST1-existing") {
+    if (readMode === "lost") throw Error("Disconnected");
+    if (readMode === "503") return reply({detail:"Unavailable"}, 503);
+    if (readMode === "404") return reply({detail:"Not found"}, 404);
+    return reply(read);
+  }
+  throw Error("Unexpected request: " + url);
+};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const tick = async () => {
+  assert.equal(timers.size, 1);
+  const [id, fn] = timers.entries().next().value;
+  timers.delete(id); await fn(); await settle();
+};
+"""
+    scenarios = """
+(async () => {
+  // Duplicate click discovers the actual job, without preview or POST.
+  await openDecommission("TST1"); await settle();
+  assert.equal(posts, 0); assert.equal(previews, 0); assert.equal(timers.size, 1);
+  assert.match(panel, /TST1-existing/);
+  assert.match(panel, /orchestrator: poll-discovered-quiet &lt;unsafe&gt;/);
+  assert.match(panel, /Last activity: 2026-12-21T13:34:37Z/);
+  assert.equal(window.location.hash, "#decommission=TST1");
+  const row = decommissionAction({code:"TST1", decommission_job:running});
+  assert.match(row, /View decommission status \\(running\\)/);
+  assert.match(row, /TST1-existing/); assert.match(row, /Last activity/);
+  assert(!row.includes('data-act="decommission"'));
+
+  // Reload restores the watched site even if initially disconnected.
+  lookupLost = true;
+  await restoreDecommissionProgress(); await settle();
+  assert.equal(timers.size, 1); assert.match(panel, /reconnecting/);
+  lookupLost = false; await tick();
+  assert.match(panel, /TST1-existing/);
+  assert.equal(posts, 0); assert.equal(timers.size, 1);
+  readMode = "lost"; await tick(); assert.equal(timers.size, 1);
+  readMode = "503"; await tick(); assert.equal(timers.size, 1);
+  readMode = "ok"; read = {...running, status:"done", active:false};
+  await tick(); assert.equal(timers.size, 0); assert.equal(refreshes, 1);
+  assert.match(panel, /<strong>done<\\/strong>/);
+  assert.match(panel, /saved definition is retained/);
+  assert.equal(window.location.hash, "");
+  const readsBeforeIdleReload = calls.length;
+  await restoreDecommissionProgress();
+  assert.equal(calls.length, readsBeforeIdleReload);
+
+  // Another request wins the lifecycle lease after this preview.
+  lookup = null; read = running;
+  await openDecommission("TST1"); assert.equal(previews, 1);
+  await confirmDecommission("TST1", "TST1", elements.decomConfirm); await settle();
+  assert.equal(posts, 1); assert.equal(timers.size, 1);
+  assert.match(panel, /TST1-existing/);
+
+  // A lost POST response also reconnects without reposting.
+  stopDecommissionPolling(); postMode = "lost";
+  await confirmDecommission("TST1", "TST1", elements.decomConfirm); await settle();
+  assert.equal(posts, 2); assert.equal(timers.size, 1);
+
+  // An old failed row and a busy build are NOT an active teardown.
+  stopDecommissionPolling(); postMode = "build";
+  lookup = {...running, status:"failed", active:false};
+  await openDecommission("TST1"); assert.equal(previews, 2);
+  await confirmDecommission("TST1", "TST1", elements.decomConfirm); await settle();
+  assert.equal(posts, 3); assert.equal(timers.size, 0);
+  assert.match(elements.decomMessage.textContent, /already running/);
+  assert(!calls.some(url => url.includes("/api/build")));
+
+  // Genuine failure and not-found stop; closed in-flight reads cannot repaint.
+  read = {...running, status:"failed", active:false};
+  await pollDecommission(running.job_id); assert.equal(timers.size, 0);
+  assert.match(panel, /<strong>failed<\\/strong>/);
+  assert.match(panel, /Re-preview and confirm/);
+  readMode = "404"; await pollDecommission(running.job_id);
+  assert.equal(timers.size, 0); assert.match(panel, /not found \\(404\\)/);
+  readMode = "ok"; read = running;
+  const before = panel;
+  const pending = pollDecommission(running.job_id);
+  stopDecommissionPolling(); await pending;
+  assert.equal(panel, before); assert.equal(timers.size, 0);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", harness + esc + post + decom + action + scenarios],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert 'act === "decommission-status"' in script
+    assert "viewDecommissionStatus(code)" in script
+    assert "restoreDecommissionProgress();" in script
 
 
 def test_resume_refuses_changed_mist_authorization_without_mutating_job(tmp_path):
