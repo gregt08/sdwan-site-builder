@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -90,14 +91,71 @@ def test_health(client: TestClient):
     assert resp.json() == {"status": "ok"}
 
 
-def test_seed_endpoint(client: TestClient):
+@pytest.mark.parametrize("with_seed_file", [False, True], ids=["default", "tracked-file"])
+def test_seed_endpoint(client: TestClient, tmp_path: Path, with_seed_file: bool):
+    if not with_seed_file:
+        (tmp_path / "seed.json").unlink()
     resp = client.get("/api/seed")
     assert resp.status_code == 200
     seed = resp.json()
-    cidrs = {s["cidr"] for s in seed["subnets"]}
-    assert "192.168.248.0/24" in cidrs and "169.254.0.0/16" in cidrs
-    assert len(seed["subnets"]) == 7
+    assert seed["subnets"] == [
+        {"cidr": "192.168.3.0/24", "label": "Pittsgrove"},
+        {"cidr": "192.168.253.0/24", "label": "Yoder"},
+        {"cidr": "192.168.92.0/24", "label": "lab WAN INET segment"},
+        {"cidr": "192.168.254.0/24", "label": "lab mgmt"},
+        {"cidr": "169.254.0.0/16", "label": "HA links"},
+    ]
     assert set(seed["taken_codes"]) == {"YOD1", "PITT1"}
+
+
+def test_seed_file_can_add_retired_holds(client: TestClient, tmp_path: Path):
+    additions = {
+        "subnets": [
+            {"cidr": "192.168.248.0/24", "label": "Local Spring"},
+            {"cidr": "192.168.249.0/24", "label": "Local Sunnyvale"},
+            {"cidr": "192.168.3.0/24", "label": "Duplicate"},
+        ],
+        "taken_codes": ["SPR1", "SUN1", "YOD1"],
+    }
+    (tmp_path / "seed.json").write_text(json.dumps(additions), encoding="utf-8")
+    seed = client.get("/api/seed").json()
+    assert seed["subnets"][-2:] == additions["subnets"][:2]
+    assert seed["subnets"][0]["label"] == "Pittsgrove"
+    assert seed["taken_codes"] == ["YOD1", "PITT1", "SPR1", "SUN1"]
+    for code, octet in [("SPR1", 248), ("SUN1", 249)]:
+        candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+        errors = client.post("/api/validate", json={"sites": [candidate]}).json()["errors"]["0"]
+        assert any("already taken" in message for message in errors["code"])
+        assert any("reserved subnet" in message for message in errors["lan_cidr"])
+
+
+def test_seed_display_uses_api_response(client: TestClient):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available for the JS logic test")
+    html = client.get("/").text
+    assert 'id="seedList"' in html
+    assert "loadSeed();" in html
+    esc = html[html.index("function esc(v){"):html.index("function opts(", html.index("function esc(v){"))]
+    loader = html[html.index("async function loadSeed(){"):html.index("/* -------------------------------------------------------------------- init */")]
+    seed = client.get("/api/seed").json()
+    harness = (
+        "const el = {};\n"
+        "const document = {getElementById: id => {"
+        "if (id !== 'seedList') throw Error(id); return el;}};\n"
+        f"const seed = {json.dumps(seed)};\n"
+        "const fetch = async url => {"
+        "if (url !== '/api/seed') throw Error(url);"
+        "return {json: async () => seed};};\n"
+        + esc + loader
+        + "\nloadSeed().then(() => console.log(el.innerHTML));"
+    )
+    proc = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    for text in ("192.168.3.0/24", "Pittsgrove", "169.254.0.0/16", "YOD1", "PITT1"):
+        assert text in proc.stdout
+    for text in ("192.168.248.0/24", "192.168.249.0/24", "Spring", "Sunnyvale", "SPR1", "SUN1"):
+        assert text not in proc.stdout
 
 
 def test_index_serves_single_page_app(client: TestClient):
@@ -227,14 +285,14 @@ def test_ecos_version_survives_edit_resave(client: TestClient, tmp_path: Path):
 
 # ----------------------------------------------------------- collision checks
 def test_lan_collision_with_seed(client: TestClient, tmp_path: Path):
-    body = {"sites": [site(lan_cidr="192.168.248.0/24", vlan=248, code="COL1")]}
+    body = {"sites": [site(lan_cidr="192.168.253.0/24", vlan=253, code="COL1")]}
     validated = client.post("/api/validate", json=body).json()
     assert validated["valid"] is False
     msgs = validated["errors"]["0"]["lan_cidr"]
-    assert any("reserved subnet 192.168.248.0/24" in m for m in msgs)
+    assert any("reserved subnet 192.168.253.0/24" in m for m in msgs)
 
     # Save refuses the batch too (no partial write)
-    resp = save(client, site(lan_cidr="192.168.248.0/24", vlan=248, code="COL1"))
+    resp = save(client, site(lan_cidr="192.168.253.0/24", vlan=253, code="COL1"))
     assert resp.status_code == 400
     assert "0" in resp.json()["errors"]
     assert list((tmp_path / "sites").glob("*.json")) == []  # nothing persisted
@@ -273,6 +331,83 @@ def test_lan_collision_with_saved_site(client: TestClient):
     assert "overlaps saved site RVB1" in validated["errors"]["0"]["lan_cidr"][0]
 
 
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
+@pytest.mark.parametrize("source", ["unifi", "orchestrator"])
+def test_retired_subnet_live_claim_blocks_reuse(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int, source: str,
+):
+    from app import main
+
+    cidr = f"192.168.{octet}.0/24"
+    occupied = [{"cidr": cidr, "source": source, "label": "Live claim"}]
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": []},
+        "code_claims": [], "code_inventory_complete": True,
+        "occupied": occupied, "lan_complete": True, "identity_complete": True,
+        "verified": {},
+    })
+    monkeypatch.setattr(main.OPTIONS, "lan_evidence", lambda *args, **kwargs: {
+        "occupied": occupied, "lan_complete": True,
+    })
+    picker = client.get("/api/validate/lan", params={"cidr": cidr}).json()
+    assert picker["verdict"] == "OCCUPIED"
+    assert picker["conflicts"][0]["source"] == source
+    candidate = site(code=code, lan_cidr=cidr, vlan=octet)
+    for response in (client.post("/api/validate", json={"sites": [candidate]}),
+                     save(client, candidate)):
+        body = response.json()
+        assert not body["valid"]
+        assert any("Live claim" in message for message in body["errors"]["0"]["lan_cidr"])
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
+def test_retired_subnet_incomplete_inventory_blocks_reuse(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": []},
+        "code_claims": [], "code_inventory_complete": True,
+        "occupied": [], "lan_complete": False, "identity_complete": True,
+        "verified": {},
+    })
+    monkeypatch.setattr(main.OPTIONS, "lan_evidence", lambda *args, **kwargs: {
+        "occupied": [], "lan_complete": False,
+    })
+    cidr = f"192.168.{octet}.0/24"
+    assert client.get("/api/validate/lan", params={"cidr": cidr}).json()["verdict"] == "UNKNOWN"
+    candidate = site(code=code, lan_cidr=cidr, vlan=octet)
+    for response in (client.post("/api/validate", json={"sites": [candidate]}),
+                     save(client, candidate)):
+        assert main.LAN_UNKNOWN in response.json()["errors"]["0"]["lan_cidr"]
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
+def test_retired_code_orchestrator_claim_blocks_reuse(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    code: str, octet: int,
+):
+    from app import main
+
+    monkeypatch.setattr(main.OPTIONS, "snapshot", lambda *args, **kwargs: {
+        "options": {"mist_codes": [], "orchestrator_codes": [code]},
+        "code_claims": [{"source": "orchestrator", "site_code": code, "owner_code": code}],
+        "code_inventory_complete": True, "occupied": [], "lan_complete": True,
+        "identity_complete": True, "verified": {},
+    })
+    candidate = site(code=code, lan_cidr=f"192.168.{octet}.0/24", vlan=octet)
+    for response in (client.post("/api/validate", json={"sites": [candidate]}),
+                     save(client, candidate)):
+        assert any("already exists on an Orchestrator appliance" in message
+                   for message in response.json()["errors"]["0"]["code"])
+    assert not (tmp_path / "sites" / f"{code}.json").exists()
+
+
 # ---------------------------------------------------------------- code rules
 def test_duplicate_code_within_submission(client: TestClient):
     body = {"sites": [
@@ -302,7 +437,7 @@ def test_code_format_and_reserved_codes(client: TestClient):
         assert any(expect in m for m in validated["errors"]["0"]["code"]), bad_code
 
 
-@pytest.mark.parametrize(("code", "octet"), [("SPR1", 42), ("SUN1", 43)])
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
 def test_stale_code_reuse_requires_complete_mist_inventory(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     code: str, octet: int,
@@ -355,7 +490,7 @@ def test_stale_code_reuse_requires_complete_mist_inventory(
     ]
 
 
-@pytest.mark.parametrize(("code", "octet"), [("SPR1", 44), ("SUN1", 45)])
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
 def test_stale_code_inventory_collision_blocks_validate_and_save(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     code: str, octet: int,
@@ -387,7 +522,7 @@ def test_stale_code_inventory_collision_blocks_validate_and_save(
     assert not (tmp_path / "sites" / f"{code}.json").exists()
 
 
-@pytest.mark.parametrize(("code", "octet"), [("SPR1", 46), ("SUN1", 47)])
+@pytest.mark.parametrize(("code", "octet"), [("SPR1", 248), ("SUN1", 249)])
 def test_stale_code_without_complete_inventory_is_unverified(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     code: str, octet: int,
