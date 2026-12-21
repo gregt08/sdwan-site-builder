@@ -107,7 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="path to a schema-v2 manifest JSON")
     parser.add_argument("--source-lab", default=None,
                         help="source EVE .unl (default: template for deployment type)")
-    parser.add_argument("--out", required=True, help="output directory")
+    parser.add_argument("--out", required=True,
+                        help="output directory; saved-site execute requires a new "
+                             "DATA_DIR/builds/CODE-<name> directory")
     parser.add_argument("--stages", default=None,
                         help=f"comma-list of stages to run (default: the "
                              f"lane's set; wizard: "
@@ -182,6 +184,7 @@ def run_build(
     admitted_mist_site_id: str | None = None,
     owned_mist_site_ids: list[str] | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    revalidate_resources: Callable[[dict[str, Any]], None] | None = None,
     standalone_entry: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pipeline in-process; returns ``(exit_code, report)``.
@@ -227,6 +230,7 @@ def run_build(
     # read to discover their code before taking the corresponding lock.
     code = (path.stem if path.parent.name == "sites"
             else load_manifest(path)["site"]["code"])
+    resource_admission_required = False
     with storage.guard(root, code):
         manifest = load_manifest(path)
         if manifest["site"]["code"] != code:
@@ -247,6 +251,19 @@ def run_build(
     if effective_lane not in LANES:
         raise ValueError(f"deployment_lane: must be one of: {', '.join(LANES)}")
     manifest["deployment_lane"] = effective_lane
+
+    if standalone_entry and not dry_run:
+        with storage.guard(root, code):
+            snapshot.validate()
+            with storage.guard(root, code, lifecycle=True):
+                from app import instances
+                resource_admission_required = (
+                    instances.requires_rebuild_resource_admission(root, code))
+                if resource_admission_required and effective_lane == "wizard":
+                    raise ValueError(
+                        "Retained-site execute only supports preconfig/ZTP; "
+                        "use --lane preconfig_ztp."
+                    )
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
                                      manifest_path=path,
@@ -293,10 +310,12 @@ def run_build(
             raise ValueError("Execution ownership admission unavailable") from None
         try:
             admitted, claims = main._execute_code_admission(code)
+            if resource_admission_required:
+                main._rebuild_resource_admission(code, manifest)
             ctx.admitted_mist_site_id = admitted
             ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
         except HTTPException as exc:
-            raise ValueError(f"Execution ownership admission failed: {exc.detail}") from None
+            raise ValueError(f"Execution admission failed: {exc.detail}") from None
         except Exception:
             raise ValueError("Execution ownership admission unavailable") from None
 
@@ -313,12 +332,26 @@ def run_build(
                 prior_before_dispatch()
 
         before_dispatch = revalidate_standalone_ownership
+        prior_resource_check = revalidate_resources
 
+        if resource_admission_required:
+            def revalidate_standalone_resources(
+                    dispatched_manifest: dict[str, Any]) -> None:
+                main._execute_resource_revalidation(code, dispatched_manifest)
+                if prior_resource_check is not None:
+                    prior_resource_check(dispatched_manifest)
+
+            revalidate_resources = revalidate_standalone_resources
+
+    saved_standalone = (
+        standalone_entry and not dry_run
+        and path == (builds.data_dir() / "sites" / f"{code}.json").resolve()
+    )
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
-
-    plan_artifact = io.write_json("plan.json", ctx.to_plan())
+    if not saved_standalone:
+        out_path.mkdir(parents=True, exist_ok=True)
+        io = StageIO(dry_run=dry_run, out_dir=out_path, http=execute_http)
+        plan_artifact = io.write_json("plan.json", ctx.to_plan())
 
     results: list[StageResult] = []
     skipped: list[str] = []
@@ -364,33 +397,70 @@ def run_build(
             lease.enter_context(storage.guard(root, code, lifecycle=True))
         if not dry_run and before_dispatch is not None:
             before_dispatch()
-        for name in _select_stages(stages, ctx.lane):
-            if stopped:
-                # stop_on_failure: remaining stages are reported, never executed
-                skipped.append(name)
-            else:
-                calls_before = len(io.calls)
-                try:
-                    module = load_stage(name)
-                    result = module.run(ctx, io)
-                except Exception as exc:  # stage bugs must not abort the report
-                    result = StageResult(name, False, [],
-                                         f"{type(exc).__name__}: {exc}")
-                if not result.calls:
-                    # Attribute this stage's calls to its result (execute mode;
-                    # in dry-run io.calls never grows, so this is always []).
-                    result.calls = io.calls[calls_before:]
-                results.append(result)
-                if echo:
-                    status = "ok" if result.ok else "FAILED"
-                    print(f"[{status}] {result.name}: {result.summary}")
-                if on_stage is not None:
-                    on_stage(result)
-                if not result.ok and stop_on_failure:
-                    stopped = True
-            _write_report()
+        if not dry_run and revalidate_resources is not None:
+            revalidate_resources(manifest)
+        selected_stages = _select_stages(stages, ctx.lane)
+        record = None
+        if saved_standalone:
+            with storage.guard(root, code):
+                snapshot.validate()
+                record = builds.register_standalone(
+                    code, ctx.lane, out_path, ctx.site_instance_id, selected_stages)
+            out_path = Path(record["out_dir"])
+        try:
+            if saved_standalone:
+                io = StageIO(dry_run=False, out_dir=out_path, http=execute_http)
+                plan_artifact = io.write_json("plan.json", ctx.to_plan())
+            for name in selected_stages:
+                if stopped:
+                    skipped.append(name)
+                else:
+                    calls_before = len(io.calls)
+                    try:
+                        module = load_stage(name)
+                        result = module.run(ctx, io)
+                    except Exception as exc:  # stage bugs must not abort the report
+                        result = StageResult(name, False, [],
+                                             f"{type(exc).__name__}: {exc}")
+                    if not result.calls:
+                        result.calls = io.calls[calls_before:]
+                    results.append(result)
+                    if echo:
+                        status = "ok" if result.ok else "FAILED"
+                        print(f"[{status}] {result.name}: {result.summary}")
+                    if on_stage is not None:
+                        on_stage(result)
+                    if not result.ok and stop_on_failure:
+                        stopped = True
+                report = _write_report()
+                if record is not None and name not in skipped:
+                    builds.record_stage(record, result)
+                    builds._persist(record, durable=True)
+            report = _write_report()
+            if record is not None:
+                if report["ok"]:
+                    from app import instances
+                    devices = builds._replacement_build_devices(record, report)
+                    if devices:
+                        with storage.guard(root, code):
+                            instances.remember_replacement_devices(
+                                root, code, str(record["site_instance_id"]),
+                                record["build_id"], devices)
+                builds.finish_record(record, "ok" if report["ok"] else "failed",
+                                     list(report["artifacts"]), None)
+                builds._persist(record, durable=True)
+        except BaseException as exc:
+            if record is not None:
+                if results:
+                    builds.record_stage(record, results[-1])
+                artifacts = (["plan.json"] if (out_path / "plan.json").is_file() else [])
+                artifacts.extend(artifact for result in results
+                                 for artifact in result.artifacts)
+                builds.finish_record(record, "failed", artifacts, builds.scrub(
+                    f"{type(exc).__name__}: {exc}"))
+                builds._persist(record, durable=True)
+            raise
 
-    report = _write_report()
     return (0 if report["ok"] else 1), report
 
 

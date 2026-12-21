@@ -532,11 +532,15 @@ class OptionsService:
 
     # ---------------------------------------------------- occupied union
     def lan_evidence(self, data_dir: Path | str, states: dict | None = None, *,
-                     include_code_registration: bool = False) -> dict[str, Any]:
+                     include_code_registration: bool = False,
+                     refresh: bool = False) -> dict[str, Any]:
         """Only fresh, successfully parsed sources can establish absence."""
         entries = [dict(e) for e in reserved_entries(Path(data_dir))]
         if states is None:
-            states = {key: self._state_for(key) for key in ("unifi", "lans")}
+            states = {
+                key: self._state_for(key, force_refresh=refresh)
+                for key in ("unifi", "lans")
+            }
         unifi, lans = states["unifi"], states["lans"]
         needs_cidr = False
         if unifi["status"] == "live":
@@ -563,7 +567,7 @@ class OptionsService:
                 # Bootstrap only from registration plus the saved deployment's
                 # hostname and LAN. Once pinned, edits cannot add new owners.
                 devices = instance.get("deployed_devices")
-                if devices is None:
+                if devices is None and not instance.get("retired_by"):
                     devices = [c["registration"] for c in claims
                                if c.get("registration") and c.get("site_code") == code and c["label"].lower() in row["hosts"]
                                and c["cidr"] == row["cidr"]]

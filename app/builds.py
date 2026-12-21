@@ -69,6 +69,7 @@ _lock = threading.Lock()
 _BUILDS: dict[str, dict[str, Any]] = {}
 
 OwnershipCheck = Callable[[str, str | None, list[dict[str, Any]]], None]
+ResourceCheck = Callable[[str, dict[str, Any]], None]
 
 
 class BuildConflictError(RuntimeError):
@@ -127,12 +128,105 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _persist(record: dict[str, Any]) -> None:
+def _persist(record: dict[str, Any], *, durable: bool = False) -> None:
     """Write-through the registry file (atomic-ish, same pattern as sites)."""
     path = builds_dir() / f"{record['build_id']}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    content = json.dumps(record, indent=2) + "\n"
+    if durable:
+        storage.durable_replace(path, content)
+    else:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
+
+
+def new_record(code: str, lane: str, out_dir: Path, instance_id: str | None,
+               stages: list[str], *, execute: bool) -> dict[str, Any]:
+    return {
+        "build_id": uuid.uuid4().hex, "code": code, "lane": lane,
+        "status": "running", "dry_run": not execute, "started_utc": _now(),
+        "finished_utc": None,
+        "stages": [{"name": name, "status": "pending", "ok": None,
+                    "summary": "", "artifacts": []} for name in stages],
+        "artifacts": [], "error": None, "out_dir": str(out_dir),
+        "site_instance_id": instance_id,
+    }
+
+
+def register_standalone(code: str, lane: str, out_dir: Path, instance_id: str | None,
+                        stages: list[str]) -> dict[str, Any]:
+    """Register under the caller's existing lifecycle and mutation locks."""
+    root = data_dir() / "builds"
+    guidance = (f"Standalone execute needs a new, unused {code}-<name> directory "
+                "directly inside DATA_DIR/builds; choose a different --out "
+                "or use web execute")
+    if not instance_id:
+        raise ValueError("Cannot establish the saved site instance; use web execute")
+    if root.is_symlink() or out_dir.is_symlink():
+        raise ValueError(guidance)
+    directory = out_dir.resolve()
+    if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
+        raise ValueError(guidance)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"Cannot prepare build registry: {exc}") from exc
+    for path in root.glob("*.json"):
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ValueError("Cannot inspect build registry; repair it before executing") from None
+        if isinstance(existing, dict) and isinstance(existing.get("out_dir"), str):
+            old = Path(existing["out_dir"])
+            if (old.resolve() == directory
+                    or (old.name == directory.name and old.parent.name == root.name)):
+                raise ValueError(guidance)
+    try:
+        directory.mkdir()
+    except FileExistsError:
+        raise ValueError(guidance) from None
+    except OSError as exc:
+        raise ValueError(f"Cannot prepare build output directory: {exc}") from exc
+    record = new_record(code, lane, directory, instance_id, stages, execute=True)
+    while (root / f"{record['build_id']}.json").exists():
+        record["build_id"] = uuid.uuid4().hex
+    try:
+        _persist(record, durable=True)
+    except OSError as exc:
+        raise ValueError(f"Cannot persist build registration; no stages dispatched: {exc}") from exc
+    return record
+
+
+def record_stage(record: dict[str, Any], result: StageResult) -> None:
+    for index, stage in enumerate(record["stages"]):
+        if stage.get("name") != result.name:
+            continue
+        stage["status"] = "ok" if result.ok else "failed"
+        stage["ok"] = bool(result.ok)
+        stage["summary"] = scrub(result.summary)
+        stage["artifacts"] = list(result.artifacts)
+        if not result.ok:
+            for later in record["stages"][index + 1:]:
+                later["status"] = "skipped"
+        elif index + 1 < len(record["stages"]):
+            record["stages"][index + 1]["status"] = "running"
+        break
+
+
+def finish_record(record: dict[str, Any], status: str, artifacts: list[str],
+                  error: str | None) -> None:
+    record["status"] = status
+    record["artifacts"] = artifacts
+    record["error"] = error
+    record["finished_utc"] = _now()
+    if status == "failed":
+        for stage in record["stages"]:
+            if stage.get("status") in ("pending", "running"):
+                stage["status"] = "skipped"
+        if record["error"] is None:
+            record["error"] = next(
+                (stage["summary"] for stage in record["stages"]
+                 if stage.get("status") == "failed"), "build failed")
 
 
 def _stage_view(stage: dict[str, Any]) -> dict[str, Any]:
@@ -222,11 +316,14 @@ def latest_build(code: str) -> dict[str, Any] | None:
     Same response discipline as :func:`build_status`: a fixed five-key
     view, never env values, raw API payloads or paths.
     """
+    instance = site_instances.read_instance(data_dir(), code) or {}
+    current_id = instance.get("instance_id") if instance.get("retired_by") else None
     with _lock:
         running = [
             record for record in _BUILDS.values()
             if record.get("code") == code
             and record.get("status") == "running"
+            and (not current_id or record.get("site_instance_id") == current_id)
         ]
         if running:
             # the 409 guard means at most one; newest wins regardless
@@ -246,6 +343,8 @@ def latest_build(code: str) -> dict[str, Any] | None:
         if record.get("build_id") != path.stem:
             continue  # foreign/mismatched file: not ours to serve
         if record.get("code") != code:
+            continue
+        if current_id and record.get("site_instance_id") != current_id:
             continue
         if (newest is None
                 or str(record.get("started_utc") or "")
@@ -387,6 +486,85 @@ def _instance_mist_site_ids(code: str, *, provisional_only: bool) -> set[str]:
     return ids
 
 
+def _replacement_build_devices(record: dict[str, Any],
+                               report: dict[str, Any]) -> list[list[str]]:
+    """Extract registrations only from this successful current-instance build."""
+    code = record.get("code")
+    build_id = record.get("build_id")
+    instance_id = record.get("site_instance_id")
+    if (not isinstance(code, str) or not isinstance(build_id, str)
+            or not BUILD_ID_RE.fullmatch(build_id)
+            or record.get("dry_run") is not False
+            or report.get("ok") is not True):
+        return []
+    current = site_instances.read_instance(data_dir(), code) or {}
+    if (current.get("instance_id") != instance_id
+            or not current.get("retired_by")):
+        return []
+
+    registry_stages = record.get("stages")
+    report_stages = report.get("stages")
+    if not isinstance(registry_stages, list) or not isinstance(report_stages, list):
+        return []
+    registered_stages = [
+        stage for stage in registry_stages
+        if isinstance(stage, dict) and stage.get("name") == "ecv_register"
+    ]
+    report_registered_stages = [
+        stage for stage in report_stages
+        if isinstance(stage, dict) and stage.get("name") == "ecv_register"
+    ]
+    artifact_name = "ecv-register-execute.json"
+    if (len(registered_stages) != 1 or len(report_registered_stages) != 1
+            or registered_stages[0].get("status") != "ok"
+            or registered_stages[0].get("ok") is not True
+            or artifact_name not in (registered_stages[0].get("artifacts") or [])
+            or report_registered_stages[0].get("ok") is not True
+            or artifact_name not in (report_registered_stages[0].get("artifacts") or [])):
+        return []
+
+    root = data_dir() / "builds"
+    raw_out_dir = record.get("out_dir")
+    if not isinstance(raw_out_dir, str):
+        return []
+    directory = Path(raw_out_dir)
+    if directory.is_symlink() or root.is_symlink():
+        return []
+    try:
+        directory = directory.resolve()
+        if directory.parent != root.resolve() or not directory.name.startswith(f"{code}-"):
+            return []
+        artifact = directory / artifact_name
+        if artifact.is_symlink() or not artifact.is_file() or artifact.resolve().parent != directory:
+            return []
+        detail = json.loads(artifact.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(detail, dict) or detail.get("code") != code:
+        return []
+    appliances = detail.get("appliances")
+    if not isinstance(appliances, list) or not appliances:
+        return []
+
+    devices: list[list[str]] = []
+    seen: set[str] = set()
+    for appliance in appliances:
+        if not isinstance(appliance, dict) or appliance.get("registered") is not True \
+                or appliance.get("tag_matches") is not True:
+            return []
+        nepk = appliance.get("nePk")
+        serial = appliance.get("serial")
+        hostname = appliance.get("hostname")
+        if (not isinstance(nepk, str) or not re.fullmatch(r"[0-9]+[.]NE", nepk)
+                or nepk in seen
+                or not isinstance(serial, str) or not serial.strip("0:-")
+                or not isinstance(hostname, str) or not hostname.strip()):
+            return []
+        seen.add(nepk)
+        devices.append([nepk, serial.strip(), hostname.strip().lower()])
+    return devices
+
+
 def direct_delete_ownership_reasons(code: str) -> list[str]:
     """Evidence that this instance needs resumable, verified decommissioning."""
     reasons = []
@@ -417,7 +595,8 @@ def start_build(code: str, lane: str, *, execute: bool = False,
                 admitted_mist_site_id: str | None = None,
                 owned_mist_site_ids: list[str] | None = None,
                 expected_orchestrator_claims: list[dict[str, Any]] | None = None,
-                revalidate_ownership: OwnershipCheck | None = None) -> dict[str, Any]:
+                revalidate_ownership: OwnershipCheck | None = None,
+                revalidate_resources: ResourceCheck | None = None) -> dict[str, Any]:
     root = data_dir()
     # The worker takes the mutation lock first too, so cannot race the
     # release of this admission lease. It revalidates before dispatch.
@@ -428,7 +607,8 @@ def start_build(code: str, lane: str, *, execute: bool = False,
                          admitted_mist_site_id=admitted_mist_site_id,
                          owned_mist_site_ids=owned_mist_site_ids,
                          expected_orchestrator_claims=expected_orchestrator_claims,
-                         revalidate_ownership=revalidate_ownership)
+                         revalidate_ownership=revalidate_ownership,
+                         revalidate_resources=revalidate_resources)
 
 
 def _register(code: str, lane: str, execute: bool,
@@ -436,7 +616,8 @@ def _register(code: str, lane: str, execute: bool,
               admitted_mist_site_id: str | None = None,
               owned_mist_site_ids: list[str] | None = None,
               expected_orchestrator_claims: list[dict[str, Any]] | None = None,
-              revalidate_ownership: OwnershipCheck | None = None) -> dict[str, Any]:
+              revalidate_ownership: OwnershipCheck | None = None,
+              revalidate_resources: ResourceCheck | None = None) -> dict[str, Any]:
     """Register a build for the saved site ``code`` and launch it.
 
     ``execute=False`` (the default) is the dry run — artifacts only, no
@@ -454,30 +635,14 @@ def _register(code: str, lane: str, execute: bool,
     Raises :class:`BuildConflictError` when a build for the same site is
     still running (double-click protection, HTTP 409).
     """
-    build_id = uuid.uuid4().hex
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = builds_dir() / f"{code}-{stamp}"
+    record = new_record(code, lane, out_dir, _site_instance_id(code),
+                        list(stages_for_lane(lane)), execute=execute)
+    build_id = record["build_id"]
     if out_dir.exists():  # two builds in the same second must not collide
         out_dir = builds_dir() / f"{code}-{stamp}-{build_id[:8]}"
-    record: dict[str, Any] = {
-        "build_id": build_id,
-        "code": code,
-        "lane": lane,
-        "status": "running",
-        "dry_run": not execute,
-        "started_utc": _now(),
-        "finished_utc": None,
-        "stages": [
-            {"name": name, "status": "pending", "ok": None,
-             "summary": "", "artifacts": []}
-            for name in stages_for_lane(lane)
-        ],
-        "artifacts": [],
-        "error": None,
-        # internal only — public_view() never projects this key
-        "out_dir": str(out_dir),
-        "site_instance_id": _site_instance_id(code),
-    }
+        record["out_dir"] = str(out_dir)
     if execute:
         record["admitted_mist_site_id"] = admitted_mist_site_id
         record["owned_mist_site_ids"] = list(owned_mist_site_ids or [])
@@ -493,7 +658,7 @@ def _register(code: str, lane: str, execute: bool,
         snapshot = public_view(record)
     threading.Thread(
         target=_run_build,
-        args=(build_id, expected, revalidate_ownership),
+        args=(build_id, expected, revalidate_ownership, revalidate_resources),
         daemon=True,
         name=f"site-build-{code}-{build_id[:8]}",
     ).start()
@@ -502,7 +667,8 @@ def _register(code: str, lane: str, execute: bool,
 
 # --------------------------------------------------------------- running
 def _run_build(build_id: str, expected: storage.Snapshot,
-               revalidate_ownership: OwnershipCheck | None = None) -> None:
+               revalidate_ownership: OwnershipCheck | None = None,
+               revalidate_resources: ResourceCheck | None = None) -> None:
     """Thread target: run the pipeline in-process, recording every stage."""
     with _lock:
         record = _BUILDS.get(build_id)
@@ -524,19 +690,7 @@ def _run_build(build_id: str, expected: storage.Snapshot,
     def on_stage(result: StageResult) -> None:
         """One stage finished: record it, arm the next, persist."""
         def mutate(rec: dict[str, Any]) -> None:
-            for index, stage in enumerate(rec["stages"]):
-                if stage.get("name") != result.name:
-                    continue
-                stage["status"] = "ok" if result.ok else "failed"
-                stage["ok"] = bool(result.ok)
-                stage["summary"] = scrub(result.summary)
-                stage["artifacts"] = list(result.artifacts)
-                if not result.ok:
-                    for later in rec["stages"][index + 1:]:
-                        later["status"] = "skipped"
-                elif index + 1 < len(rec["stages"]):
-                    rec["stages"][index + 1]["status"] = "running"
-                break
+            record_stage(rec, result)
         _update(build_id, mutate)
 
     status = "ok"
@@ -565,10 +719,20 @@ def _run_build(build_id: str, expected: storage.Snapshot,
             admitted_mist_site_id=admitted_mist_site_id,
             owned_mist_site_ids=owned_mist_site_ids,
             before_dispatch=before_dispatch if not dry_run else None,
+            revalidate_resources=(
+                (lambda manifest: revalidate_resources(code, manifest))
+                if not dry_run and revalidate_resources is not None else None
+            ),
         )
         artifacts = list(report.get("artifacts") or [])
         if exit_code != 0:
             status = "failed"
+        elif not dry_run:
+            devices = _replacement_build_devices(record, report)
+            if devices:
+                site_instances.remember_replacement_devices(
+                    data_dir(), code, str(record.get("site_instance_id") or ""),
+                    build_id, devices)
     except ManifestError as exc:
         status = "failed"
         error = scrub(f"manifest rejected: {exc}")
@@ -577,20 +741,6 @@ def _run_build(build_id: str, expected: storage.Snapshot,
         error = scrub(f"{type(exc).__name__}: {exc}")
 
     def finalize(rec: dict[str, Any]) -> None:
-        rec["status"] = status
-        rec["artifacts"] = artifacts
-        rec["error"] = error
-        rec["finished_utc"] = _now()
-        if status == "failed":
-            for stage in rec["stages"]:
-                if stage.get("status") in ("pending", "running"):
-                    stage["status"] = "skipped"
-            # pre-flight failures carry no failed stage: fall back to one
-            if rec["error"] is None:
-                rec["error"] = next(
-                    (s["summary"] for s in rec["stages"]
-                     if s.get("status") == "failed"),
-                    "build failed",
-                )
+        finish_record(rec, status, artifacts, error)
 
     _update(build_id, finalize)

@@ -5,7 +5,6 @@ manifests under ``$DATA_DIR`` (``/data`` in the container, ``./data`` locally).
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import threading
@@ -487,6 +486,8 @@ def api_list_sites() -> dict[str, Any]:
         code = str(row.get("code") or "")
         row["decommission_protection"] = (
             _decommission_service().protection_rules(code, manifest))
+        row["status"] = ("decommissioned" if site_instances.is_decommissioned(data_dir(), code)
+                         else "saved")
         rows.append(row)
     rows.sort(key=lambda r: str(r.get("code") or ""))
     return {"sites": rows}
@@ -521,16 +522,7 @@ def api_delete_site(code: str) -> dict[str, Any]:
             raise HTTPException(
                 status_code=409,
                 detail="Protected site cannot be deleted directly; use the decommission workflow")
-        snapshot = storage.Snapshot.read(path, code)
-        digest = hashlib.sha256(snapshot.instance or snapshot.manifest).hexdigest()
-        if (builds.direct_delete_ownership_reasons(code)
-                and not any(
-                    job.get("code") == code and job.get("status") == "done"
-                    and job.get("final_verification") is True
-                    and isinstance(job.get("instance_digest"), str)
-                    and job["instance_digest"]
-                    and job["instance_digest"] == digest
-                    for job in service.list())):
+        if manifest.get("decommission_ownership") or builds.direct_delete_ownership_reasons(code):
             raise HTTPException(
                 status_code=409,
                 detail="Site has deployment ownership evidence; use the resumable decommission workflow")
@@ -766,6 +758,37 @@ def _execute_code_inventory_check(code: str) -> str | None:
     return _execute_code_admission(code)[0]
 
 
+def _rebuild_resource_admission(code: str, manifest: dict[str, Any]) -> None:
+    """Admit this exact manifest only against a fresh, complete inventory."""
+    evidence = OPTIONS.lan_evidence(data_dir(), refresh=True)
+    if evidence.get("lan_complete") is not True:
+        raise HTTPException(status_code=409, detail=LAN_UNKNOWN)
+    if not isinstance(evidence.get("occupied"), list):
+        raise HTTPException(status_code=409, detail=LAN_UNKNOWN)
+    occupied = [row for row in evidence["occupied"]
+                if not (row.get("source") == "saved" and row.get("label") == code)
+                and not (row.get("source") == "orchestrator"
+                         and row.get("owner_code") == code)]
+    saved = [row for row in validate_mod.load_saved_index(data_dir())
+             if row.get("code") != code]
+    interfaces = manifest.get("interfaces")
+    lans = ([row for row in interfaces
+             if isinstance(row, dict) and row.get("role") == "lan"]
+            if isinstance(interfaces, list) else [])
+    if not lans:
+        lans = [manifest.get("lan") or {}]
+    for lan in lans:
+        net, error = parse_lan(str(lan.get("cidr") or ""))
+        if error or net is None:
+            raise HTTPException(status_code=409, detail="Saved LAN is invalid")
+        if find_conflicts(net, occupied):
+            raise HTTPException(status_code=409, detail=f"Saved LAN {net} is occupied")
+        vlan = lan.get("vlan")
+        if vlan is not None and (any(row.get("vlan") == vlan for row in occupied)
+                                 or any(row.get("vlan") == vlan for row in saved)):
+            raise HTTPException(status_code=409, detail=f"Saved VLAN {vlan} is occupied")
+
+
 def _execute_code_revalidation(
         code: str, expected_mist_site_id: str | None,
         expected_orchestrator_claims: list[dict[str, Any]]) -> None:
@@ -777,6 +800,16 @@ def _execute_code_revalidation(
         raise ValueError("Execution ownership revalidation failed: Mist ownership changed")
     if claims != expected_orchestrator_claims:
         raise ValueError("Execution ownership revalidation failed: Orchestrator ownership changed")
+
+
+def _execute_resource_revalidation(code: str,
+                                   dispatched_manifest: dict[str, Any]) -> None:
+    try:
+        _rebuild_resource_admission(code, dispatched_manifest)
+    except HTTPException as exc:
+        raise ValueError(
+            f"Execution resource revalidation failed: {exc.detail}"
+        ) from None
 
 
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
@@ -890,6 +923,22 @@ def api_start_build(payload: BuildRequest) -> Any:
     # same lane": the zero-touch lane is the default everywhere; the
     # ALP1 run silently built wizard-lane and staged no preconfig).
     lane = payload.lane or str(manifest.get("deployment_lane") or "preconfig_ztp")
+    resource_admission_required = False
+    if payload.execute:
+        with storage.guard(data_dir(), code):
+            expected.validate()
+            with storage.guard(data_dir(), code, lifecycle=True):
+                resource_admission_required = (
+                    site_instances.requires_rebuild_resource_admission(
+                        data_dir(), code))
+                if resource_admission_required and lane == "wizard":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Retained-site Execute only supports preconfig/ZTP; "
+                            "select lane 'preconfig_ztp' and execute again."
+                        ),
+                    )
     # Execute pre-flight: AFTER the site resolves (a bad code is a 404
     # whatever the mode) and BEFORE a thread is spawned, so a missing
     # credential or a missing appliance tag never reaches run_build (env
@@ -906,7 +955,20 @@ def api_start_build(payload: BuildRequest) -> Any:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
         with storage.guard(data_dir(), code):
             expected.validate()
+            with storage.guard(data_dir(), code, lifecycle=True):
+                resource_admission_required = site_instances.requires_rebuild_resource_admission(
+                    data_dir(), code)
+                if resource_admission_required and lane == "wizard":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Retained-site Execute only supports preconfig/ZTP; "
+                            "select lane 'preconfig_ztp' and execute again."
+                        ),
+                    )
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
+            if resource_admission_required:
+                _rebuild_resource_admission(code, manifest)
             owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
             expected = storage.Snapshot.read(path, code)
     try:
@@ -915,7 +977,16 @@ def api_start_build(payload: BuildRequest) -> Any:
                                   admitted_mist_site_id=admitted_mist_site_id,
                                   owned_mist_site_ids=owned_mist_site_ids,
                                   expected_orchestrator_claims=expected_orchestrator_claims,
-                                  revalidate_ownership=_execute_code_revalidation if payload.execute else None)
+                                  revalidate_ownership=(
+                                      (lambda c, mist, claims: _execute_code_revalidation(
+                                          c, mist, claims))
+                                      if payload.execute else None),
+                                  revalidate_resources=(
+                                      (lambda c, dispatched_manifest:
+                                       _execute_resource_revalidation(
+                                           c, dispatched_manifest))
+                                      if payload.execute and resource_admission_required
+                                      else None))
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
