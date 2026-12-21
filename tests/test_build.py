@@ -869,9 +869,10 @@ def test_stale_code_live_launch_with_incomplete_lan_inventory(
     assert evidence["code_inventory_complete"] and not evidence["lan_complete"]
     assert evidence["options"]["orchestrator_codes"] == ["OTH1"]
     response = client.post("/api/build", json={"code": code, "execute": True})
-    assert response.status_code == 409, response.text
-    assert "inventory is incomplete" in response.json()["detail"]
-    assert not builds._BUILDS and not loaded
+    assert response.status_code == 200, response.text
+    final = wait_build(client, response.json()["build_id"])
+    assert final["status"] == "ok", final
+    assert loaded == ZTP_STAGES
 
 
 @pytest.mark.parametrize("code", ["SPR1", "SUN1", "RVB1"])
@@ -1110,10 +1111,7 @@ def test_execute_worker_revalidates_bound_ownership_before_dispatch(
     assert response.status_code == 200, response.text
     build_id = response.json()["build_id"]
     final = wait_build(client, build_id)
-    assert reads == {
-        "mist": 2,
-        "lans": 4 if change in ("unchanged", "reordered") else 3,
-    }
+    assert reads == {"mist": 2, "lans": 2}
     assert not live_calls
     if change in ("unchanged", "reordered"):
         assert final["status"] == "ok", final
@@ -1434,7 +1432,7 @@ def test_stale_code_retry_accepts_durable_mist_identity(
         assert "Mist" in response.json()["detail"]
         assert not builds._BUILDS and not loaded
     assert calls == {"mist": 3 if admitted else 2,
-                     "lans": 5 if admitted else 2}
+                     "lans": 3 if admitted else 2}
 
 
 def test_stale_code_retry_rejects_multiple_matching_mist_code_entries(
@@ -2955,6 +2953,8 @@ def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
                 return [None]
             return [{"nePk": "1.NE", "site": "RVB1",
                      "hostName": "Edge", "serial": "123"}]
+        if condition == "lan incomplete":
+            raise RuntimeError("deployment unavailable")
         return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
             {"ip": "192.168.40.2", "mask": 24}]}]}
 
@@ -3011,7 +3011,7 @@ def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
     result = build_site.main(_cli_args(tmp_path) + ["--execute"])
     if condition == "healthy":
         assert result == 0
-        assert calls == {"mist": 2, "orchestrator": 4}
+        assert calls == {"mist": 2, "orchestrator": 2}
         assert loaded == ["eve_lab"] and contexts == [("own-site", ("own-site",))]
         assert revalidations == [("RVB1", "own-site", [{
             "site_code": "RVB1", "owner_code": "RVB1", "label": "Edge",
@@ -3030,17 +3030,63 @@ def test_ordinary_existing_site_standalone_rerun_requires_verified_ownership(
         assert set((tmp_path / "builds").iterdir()) == before
 
 
+def test_ordinary_standalone_execute_ignores_unrelated_incomplete_lan(
+        client, tmp_path, monkeypatch):
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "lan incomplete")
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls(
+            {"orch": Provider("orch", "https://fake.invalid", {})},
+            ledger, transport=lambda *args: (200, b"{}"))))
+    callbacks = []
+    loaded = install_stages(monkeypatch)
+
+    exit_code, report = build_site.run_build(
+        tmp_path / "sites/RVB1.json", _cli_out(tmp_path),
+        stages="eve_lab", dry_run=False, seed_path="none",
+        standalone_entry=True,
+        revalidate_resources=lambda manifest: callbacks.append(manifest["site"]["code"]),
+    )
+    assert exit_code == 0 and report["ok"]
+    assert loaded == ["eve_lab"]
+    assert callbacks == ["RVB1"]
+
+
+def _retired_execute_inventory(client, tmp_path, monkeypatch):
+    from app import main
+    from app.options import OptionsService
+
+    _retired_cli_site(client, tmp_path)
+    _fake_execute_env(monkeypatch)
+
+    def read(path):
+        if path == "/appliance":
+            return [{"nePk": "1.NE", "site": "OTH1",
+                     "hostName": "Other", "serial": "999"}]
+        assert path == "/deployment?nePk=1.NE"
+        return {"modeIfs": [{"ifName": "lan0", "applianceIPs": [
+            {"ip": "10.2.0.2", "mask": 24}]}]}
+
+    service = OptionsService(fetchers={
+        "mist": lambda: [{"name": "Other"}],
+        "lans": lambda: read,
+        "unifi": _clean_unifi,
+    })
+    monkeypatch.setattr(main, "OPTIONS", service)
+    return service
+
+
 @pytest.mark.parametrize("condition", [
     "clean", "conflict", "vlan_conflict", "incomplete",
 ])
 def test_standalone_execute_lan_admission_is_fail_closed(
         client, tmp_path, monkeypatch, capsys, condition):
-    from app import main
     from pipeline import build_site
     from pipeline.http import ExecuteHttp
 
-    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
-    service = main.OPTIONS
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
     if condition == "conflict":
         service.fetchers["unifi"] = lambda: [{"ip_subnet": "192.168.40.1/24"}]
     elif condition == "vlan_conflict":
@@ -3068,14 +3114,40 @@ def test_standalone_execute_lan_admission_is_fail_closed(
         assert not _cli_out(tmp_path).exists()
 
 
+@pytest.mark.parametrize("condition", ["conflict", "vlan_conflict", "incomplete"])
+def test_web_retained_execute_lan_admission_fails_before_dispatch(
+        client, tmp_path, monkeypatch, condition):
+    from pipeline.http import ExecuteHttp
+
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
+    if condition == "conflict":
+        service.fetchers["unifi"] = lambda: [{"ip_subnet": "192.168.40.1/24"}]
+    elif condition == "vlan_conflict":
+        service.fetchers["unifi"] = lambda: [{
+            "name": "occupied VLAN", "ip_subnet": "10.1.0.1/24",
+            "vlan_id": 40,
+        }]
+    else:
+        service.fetchers["unifi"] = lambda: None
+    live_calls = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: live_calls.append((args, kwargs)))
+    loaded = install_stages(monkeypatch)
+
+    response = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert response.status_code == 409, response.text
+    assert (
+        "incomplete" if condition == "incomplete" else "occupied"
+    ) in response.json()["detail"]
+    assert not builds._BUILDS and not live_calls and not loaded
+
+
 def test_standalone_execute_rechecks_lan_before_dispatch(
         client, tmp_path, monkeypatch, capsys):
-    from app import main
     from pipeline import build_site
     from pipeline.http import ExecuteHttp
 
-    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
-    service = main.OPTIONS
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
     reads = 0
 
     def unifi():
@@ -3098,11 +3170,9 @@ def test_standalone_execute_rechecks_lan_before_dispatch(
 
 def test_web_execute_rechecks_lan_before_dispatch(
         client, tmp_path, monkeypatch):
-    from app import main
     from pipeline.http import ExecuteHttp
 
-    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
-    service = main.OPTIONS
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
     reads = 0
 
     def unifi():
@@ -3307,7 +3377,7 @@ def test_standalone_chains_before_dispatch(client, tmp_path, monkeypatch):
         dry_run=False, seed_path="none", echo=False, standalone_entry=True,
         before_dispatch=lambda: callbacks.append((calls.copy(), list(loaded))))
     assert result == 0
-    assert callbacks == [({"mist": 2, "orchestrator": 3}, [])]
+    assert callbacks == [({"mist": 2, "orchestrator": 2}, [])]
     assert loaded == ["eve_lab"]
 
 

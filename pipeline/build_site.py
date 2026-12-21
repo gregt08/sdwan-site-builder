@@ -230,6 +230,7 @@ def run_build(
     # read to discover their code before taking the corresponding lock.
     code = (path.stem if path.parent.name == "sites"
             else load_manifest(path)["site"]["code"])
+    resource_admission_required = False
     with storage.guard(root, code):
         manifest = load_manifest(path)
         if manifest["site"]["code"] != code:
@@ -237,6 +238,10 @@ def run_build(
         snapshot = storage.Snapshot.read(path, code)
         if expected is not None and expected != snapshot:
             raise storage.SiteConflict(f"site {code} changed before build")
+        if standalone_entry and not dry_run:
+            snapshot.validate()
+            from app import instances
+            resource_admission_required = instances.is_decommissioned(root, code)
 
     seed_problems = _seed_errors(manifest, seed_path)
     if seed_problems:
@@ -296,7 +301,8 @@ def run_build(
             raise ValueError("Execution ownership admission unavailable") from None
         try:
             admitted, claims = main._execute_code_admission(code)
-            main._rebuild_resource_admission(code, manifest)
+            if resource_admission_required:
+                main._rebuild_resource_admission(code, manifest)
             ctx.admitted_mist_site_id = admitted
             ctx.owned_mist_site_ids = tuple(sorted(builds.instance_mist_site_ids(code)))
         except HTTPException as exc:
@@ -319,13 +325,14 @@ def run_build(
         before_dispatch = revalidate_standalone_ownership
         prior_resource_check = revalidate_resources
 
-        def revalidate_standalone_resources(
-                dispatched_manifest: dict[str, Any]) -> None:
-            main._execute_resource_revalidation(code, dispatched_manifest)
-            if prior_resource_check is not None:
-                prior_resource_check(dispatched_manifest)
+        if resource_admission_required:
+            def revalidate_standalone_resources(
+                    dispatched_manifest: dict[str, Any]) -> None:
+                main._execute_resource_revalidation(code, dispatched_manifest)
+                if prior_resource_check is not None:
+                    prior_resource_check(dispatched_manifest)
 
-        revalidate_resources = revalidate_standalone_resources
+            revalidate_resources = revalidate_standalone_resources
 
     saved_standalone = (
         standalone_entry and not dry_run

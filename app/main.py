@@ -931,6 +931,7 @@ def api_start_build(payload: BuildRequest) -> Any:
     admitted_mist_site_id = None
     owned_mist_site_ids = None
     expected_orchestrator_claims = None
+    resource_admission_required = False
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
@@ -939,8 +940,12 @@ def api_start_build(payload: BuildRequest) -> Any:
             raise HTTPException(status_code=409, detail="Saved site filename does not match site identity")
         with storage.guard(data_dir(), code):
             expected.validate()
+            with storage.guard(data_dir(), code, lifecycle=True):
+                resource_admission_required = site_instances.is_decommissioned(
+                    data_dir(), code)
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
-            _rebuild_resource_admission(code, manifest)
+            if resource_admission_required:
+                _rebuild_resource_admission(code, manifest)
             owned_mist_site_ids = sorted(builds.instance_mist_site_ids(manifest_code))
             expected = storage.Snapshot.read(path, code)
     try:
@@ -957,7 +962,8 @@ def api_start_build(payload: BuildRequest) -> Any:
                                       (lambda c, dispatched_manifest:
                                        _execute_resource_revalidation(
                                            c, dispatched_manifest))
-                                      if payload.execute else None))
+                                      if payload.execute and resource_admission_required
+                                      else None))
     except builds.BuildConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 

@@ -3874,4 +3874,5 @@ def test_rebuild_uses_fresh_admission_and_old_evidence_cannot_authorize_delete(
     assert not instances.is_decommissioned(tmp_path, "TST1")
     assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
     assert client.delete("/api/sites/TST1").status_code == 409
-    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 409
+    assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 200
+    assert captured["revalidate_resources"] is None
