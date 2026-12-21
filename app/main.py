@@ -488,6 +488,10 @@ def api_list_sites() -> dict[str, Any]:
             _decommission_service().protection_rules(code, manifest))
         row["status"] = ("decommissioned" if site_instances.is_decommissioned(data_dir(), code)
                          else "saved")
+        job = _decommission_service().site_job(code)
+        row["decommission_job"] = ({key: job.get(key) for key in
+                                    ("job_id", "status", "active", "current_stage", "updated_at")}
+                                   if job else None)
         rows.append(row)
     rows.sort(key=lambda r: str(r.get("code") or ""))
     return {"sites": rows}
@@ -579,6 +583,17 @@ def api_decommission_start(code: str, payload: DecommissionRequest,
                             detail=builds.scrub(str(exc))) from None
 
 
+@app.get("/api/sites/{code}/decommission")
+def api_site_decommission(code: str) -> dict[str, Any]:
+    """Find the site's job without provider access or starting another worker."""
+    if not CODE_RE.fullmatch(code or ""):
+        raise HTTPException(status_code=404, detail=f"site '{code}' not found")
+    try:
+        return {"job": _decommission_service().site_job(code)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=builds.scrub(str(exc))) from None
+
+
 @app.get("/api/decommissions")
 def api_decommission_list() -> dict[str, Any]:
     """Retained, read-only audit job index (newest first)."""
@@ -593,7 +608,11 @@ def api_decommission_list() -> dict[str, Any]:
 def api_decommission_status(job_id: str) -> Any:
     """Read-only resumable job state, events and final verification."""
     try:
-        view = _decommission_service().view(job_id)
+        service = _decommission_service()
+        view = service.view(job_id)
+        if view and view.get("status") == "running":
+            service.site_job(view["code"])
+            view = service.view(job_id)
     except Exception as exc:
         raise HTTPException(status_code=503,
                             detail=builds.scrub(str(exc))) from None

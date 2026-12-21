@@ -1703,6 +1703,7 @@ async function pollBuild(code, buildId, tries, execute, maxTries){
  * live changes land on real systems.
  */
 async function doBuild(code, execute){
+  stopDecommissionPolling();
   if (execute){
     const sure = window.confirm(
       "EXECUTE build for " + code + " — this performs REAL changes:\n\n"
@@ -1755,6 +1756,7 @@ async function doBuild(code, execute){
  * token semantics included — no second polling system), a finished one
  * renders the final panel straight from GET /api/build/{id}. */
 async function viewBuildStatus(code, btn){
+  stopDecommissionPolling();
   stopBuildPolling();  // a superseded panel must never paint over this one
   let latest = null, status = 0;
   try {
@@ -1960,9 +1962,52 @@ async function doEdit(code){
 
 /* ------------------------------------------------ safe site decommission */
 let decommissionTimer = null;
+let decommissionPollGen = 0;
 function stopDecommissionPolling(){
+  decommissionPollGen++;
   if (decommissionTimer !== null) clearTimeout(decommissionTimer);
   decommissionTimer = null;
+  if (window.location.hash.startsWith("#decommission="))
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+}
+function restoreDecommissionProgress(){
+  const match = /^#decommission=([A-Za-z0-9_-]+)$/.exec(window.location.hash);
+  if (match) return viewDecommissionStatus(match[1]);
+}
+async function siteDecommission(code){
+  const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/decommission");
+  const data = await res.json();
+  if (!res.ok) throw Error(data.detail || "Could not load decommission status");
+  return data.job;
+}
+async function reopenActiveDecommission(code, gen){
+  const job = await siteDecommission(code);
+  if (gen !== decommissionPollGen) return true;
+  if (!job || !job.active || job.status !== "running") return false;
+  renderDecommissionJob(job);
+  pollDecommission(String(job.job_id), gen);
+  return true;
+}
+async function viewDecommissionStatus(code){
+  stopBuildPolling(); stopDecommissionPolling();
+  const gen = decommissionPollGen;
+  try {
+    const job = await siteDecommission(code);
+    if (gen !== decommissionPollGen) return;
+    if (!job){
+      showBody("Decommission " + code, `<div class="decom-refusals">No decommission job found.</div>`);
+      return;
+    }
+    renderDecommissionJob(job);
+    if (job.active) pollDecommission(String(job.job_id), gen);
+  } catch (e) {
+    if (gen !== decommissionPollGen) return;
+    window.history.replaceState(null, "", "#decommission=" + encodeURIComponent(code));
+    showBody("Decommission " + code, `<div class="decom-refusals">${esc(e.message)}; reconnecting…</div>`);
+    decommissionTimer = setTimeout(() => {
+      if (gen === decommissionPollGen) return viewDecommissionStatus(code);
+    }, 1500);
+  }
 }
 function planeDetails(name, p){
   if (name === "eve") return `${p.lab_file || ""}; ${(p.nodes || []).length} node(s); uuid ${p.lab_uuid || "missing"}${p.absence ? " (verified absent)" : ""}`;
@@ -1988,14 +2033,18 @@ function decommissionPreviewHTML(code, preview){
 }
 async function openDecommission(code){
   stopBuildPolling(); stopDecommissionPolling();
+  const gen = decommissionPollGen;
   showBody("Decommission " + code, `<div class="run-pending">Loading read-only dependency preview…</div>`);
   let res, preview;
   try {
+    if (await reopenActiveDecommission(code, gen)) return;
     res = await fetch("/api/sites/" + encodeURIComponent(code) + "/decommission/preview");
     preview = await res.json();
   } catch (e) {
+    if (gen !== decommissionPollGen) return;
     showBody("Decommission " + code, `<div class="decom-refusals">Preview could not be loaded.</div>`); return;
   }
+  if (gen !== decommissionPollGen) return;
   if (!res.ok){
     showBody("Decommission " + code, `<div class="decom-refusals">${esc(preview.detail || "Preview failed")}</div>`); return;
   }
@@ -2007,36 +2056,60 @@ async function openDecommission(code){
 }
 async function confirmDecommission(code, typed, button){
   button.disabled = true;
+  const gen = decommissionPollGen;
   const message = document.getElementById("decomMessage");
   message.textContent = "Starting verified teardown…";
-  const result = await postJSON("/api/sites/" + encodeURIComponent(code) + "/decommission", {confirm_code: typed});
-  if (!result.ok){
-    message.textContent = String(result.data.detail || "Decommission refused");
-    message.className = "decom-refusals"; return;
+  try {
+    const result = await postJSON("/api/sites/" + encodeURIComponent(code) + "/decommission", {confirm_code: typed});
+    if (gen !== decommissionPollGen) return;
+    if (!result.ok){
+      if (result.status === 409 && await reopenActiveDecommission(code, gen)) return;
+      throw Error(result.data.detail || "Decommission refused");
+    }
+    renderDecommissionJob(result.data);
+    pollDecommission(String(result.data.job_id), gen);
+  } catch (e) {
+    try { if (await reopenActiveDecommission(code, gen)) return; }
+    catch (lookupError) { /* Keep the original request error visible. */ }
+    if (gen !== decommissionPollGen) return;
+    message.textContent = String(e.message || "Decommission request failed; reopen to reconnect");
+    message.className = "decom-refusals";
+    button.disabled = false;
   }
-  renderDecommissionJob(result.data);
-  pollDecommission(String(result.data.job_id));
 }
 function renderDecommissionJob(job){
+  if (job.status === "running")
+    window.history.replaceState(null, "", "#decommission=" + encodeURIComponent(job.code));
   const labels = {eve:"EVE",mist:"Mist",orchestrator:"Orchestrator",site_builder:"Site Builder"};
   const rows = ["eve","mist","orchestrator","site_builder"].map(key => {
     const p = (job.planes || {})[key] || {};
     const klass = p.state === "done" ? "st-pass" : (p.state === "failed" ? "st-fail" : "st-live");
-    return `<tr><td>${labels[key]}</td><td>${esc(planeDetails(key, (job.preview.planes || {})[key] || {}))}</td><td class="${klass}">${esc(p.state || "pending")}</td><td>${esc(p.error || "")}</td></tr>`;
+    return `<tr><td>${labels[key]}</td><td>${esc(planeDetails(key, ((job.preview || {}).planes || {})[key] || {}))}</td><td class="${klass}">${esc(p.state || "pending")}</td><td>${esc(p.error || "")}</td></tr>`;
   }).join("");
   const final = job.status === "done"
-    ? `<div class="run-summary st-pass">Final verification passed. Remote resources are absent and the saved definition is retained.</div>`
-    : (job.status === "failed" ? `<div class="decom-refusals">Stopped on failed post-condition. Re-preview and confirm to resume safely.</div>` : `<div class="run-summary st-live">Teardown running…</div>`);
+    ? `<div class="run-summary st-pass">Final verification passed. Remote resources are absent${job.retain_definition ? " and the saved definition is retained" : ""}.</div>`
+    : (job.status === "failed" ? `<div class="decom-refusals">Teardown failed or was interrupted. Re-preview and confirm to resume safely.</div>` : `<div class="run-summary st-live">Teardown running…</div>`);
   showBody("Decommission " + job.code, `<table class="decom-table"><thead><tr><th>Plane</th><th>Target</th><th>State</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>${final}
-    <div class="check-details">Job <code>${esc(job.job_id)}</code><br>Audit path: <code>${esc(job.audit_path || "")}</code></div>`);
+    <div class="check-details">Status: <strong>${esc(job.status)}</strong><br>Job <code>${esc(job.job_id)}</code><br>Stage: ${esc(job.current_stage || "pending")}<br>Last activity: ${esc(job.updated_at || "")}<br>Audit path: <code>${esc(job.audit_path || "")}</code></div>`);
 }
-async function pollDecommission(jobId){
+async function pollDecommission(jobId, gen = decommissionPollGen){
+  if (gen !== decommissionPollGen) return;
   let res, job;
+  const retry = () => {
+    if (gen === decommissionPollGen)
+      decommissionTimer = setTimeout(() => pollDecommission(jobId, gen), 1500);
+  };
   try { res = await fetch("/api/decommission/" + encodeURIComponent(jobId)); job = await res.json(); }
-  catch (e) { decommissionTimer = setTimeout(() => pollDecommission(jobId), 1500); return; }
-  if (!res.ok) return;
+  catch (e) { retry(); return; }
+  if (gen !== decommissionPollGen) return;
+  if (!res.ok){
+    if (res.status !== 404) { retry(); return; }
+    stopDecommissionPolling();
+    showBody("Decommission", `<div class="decom-refusals">Job <code>${esc(jobId)}</code> not found (404).</div>`);
+    return;
+  }
   renderDecommissionJob(job);
-  if (job.status === "running") decommissionTimer = setTimeout(() => pollDecommission(jobId), 1500);
+  if (job.status === "running") retry();
   else { stopDecommissionPolling(); refreshSaved(); }
 }
 
@@ -2060,12 +2133,18 @@ function savedTagLine(r){
   return `<div style="font-size:11px;color:var(--muted)">portal tags — ${parts.join(" &middot; ")}</div>`;
 }
 function decommissionAction(r){
+  const job = r.decommission_job;
+  const progress = job
+    ? `<button type="button" data-act="decommission-status" data-code="${esc(r.code)}">View decommission status (${esc(job.status)})</button>
+       <div class="check-details">Job <code>${esc(job.job_id)}</code><br>Stage: ${esc(job.current_stage || "pending")}<br>Last activity: ${esc(job.updated_at || "")}</div>`
+    : "";
+  if (job && job.active) return progress;
   const rules = Array.isArray(r.decommission_protection) ? r.decommission_protection : [];
   if (rules.length){
-    return `<button type="button" class="danger" disabled>Decommission Site</button>` +
+    return progress + `<button type="button" class="danger" disabled>Decommission Site</button>` +
       `<div class="decom-rule">${rules.map(esc).join("<br>")}</div>`;
   }
-  return `<button type="button" data-act="decommission" data-code="${esc(r.code)}" class="danger">Decommission Site</button>`;
+  return progress + `<button type="button" data-act="decommission" data-code="${esc(r.code)}" class="danger">Decommission Site</button>`;
 }
 async function refreshSaved(){
   const body = document.getElementById("savedBody");
@@ -2113,6 +2192,7 @@ document.getElementById("savedBody").addEventListener("click", async e => {
   if (!btn) return;
   const code = btn.dataset.code;
   const act = btn.dataset.act;
+  stopDecommissionPolling();
   if (act === "view"){
     const res = await fetch("/api/sites/" + encodeURIComponent(code) + "/manifest");
     if (!res.ok){ setGlobal("Could not load manifest for " + code, "bad"); return; }
@@ -2132,6 +2212,8 @@ document.getElementById("savedBody").addEventListener("click", async e => {
     downloadBlob(await res.blob(), code + "_manifest.json");
   } else if (act === "decommission"){
     openDecommission(code);
+  } else if (act === "decommission-status"){
+    viewDecommissionStatus(code);
   } else if (act === "del"){
     if (!window.confirm("Delete saved site " + code + "?")) return;
     const res = await fetch("/api/sites/" + encodeURIComponent(code), { method: "DELETE" });
@@ -2230,6 +2312,7 @@ document.getElementById("btnExport").addEventListener("click", doExport);
 fillBar();
 setCount(1);
 refreshSaved();
+restoreDecommissionProgress();
 loadSeed();
 // Live option sources (issues #16-#18): fetched AFTER first paint so the
 // page never waits on an upstream; badges + dropdowns fill in when it lands.

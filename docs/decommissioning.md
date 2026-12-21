@@ -169,5 +169,25 @@ execute remains deployment evidence and requires the normal teardown checks.
 Historical builds and teardown jobs remain available for audit. Delete is a
 separate action and cannot use an old teardown to authorize a newer deployment.
 Failed or interrupted teardowns retain their reservations until safely resumed.
+After confirmation and instance/ownership checks, a resume durably marks the
+same job `running` before provider work, preserving checkpoints and audit history.
+The lifecycle lease is held continuously from reservation through the worker.
+Saved-site rows show the job id, stage, and last activity; **View decommission
+status** reconnects to the existing job. An open running panel records the site
+in the URL fragment so reload restores it through the job API, retrying after
+connection loss; closing the panel or reaching a terminal state clears it.
+A duplicate Decommission
+click, including a lifecycle conflict, reopens the active teardown instead of
+starting another worker. Build status remains a separate action.
+
+`GET /api/sites/{code}/decommission` discovers the site's retained job without
+provider access; `active` requires both a running record and a held lifecycle
+lease. No-job and non-running site status reads take no lifecycle or write locks.
+Only a running record triggers reconciliation: acquire lifecycle then teardown
+guards and re-read the latest job before marking it interrupted. On lifecycle
+contention, re-read without mutation and report a still-running job as active.
+Job reads and site discovery mark an abandoned running record `failed`
+when the lease is free, without clearing its reservation or restarting work.
+Re-preview and typed confirmation are still required to resume it.
 Jobs started by older versions retain their original deletion behavior on resume;
 a missing manifest is never recreated.
