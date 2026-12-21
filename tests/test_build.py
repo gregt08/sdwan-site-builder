@@ -2989,6 +2989,36 @@ def test_ordinary_existing_site_web_rerun_requires_both_sources(
         assert set((tmp_path / "builds").iterdir()) == before
 
 
+@pytest.mark.parametrize("entry", ["web", "cli"])
+def test_ordinary_site_wizard_execute_remains_supported(
+        client, tmp_path, monkeypatch, capsys, entry):
+    _ordinary_rerun_inventory(client, tmp_path, monkeypatch, "healthy")
+    loaded = install_stages(monkeypatch)
+    if entry == "web":
+        response = client.post("/api/build", json={
+            "code": "RVB1", "lane": "wizard", "execute": True,
+        })
+        assert response.status_code == 200, response.text
+        final = wait_build(client, response.json()["build_id"])
+        assert final["status"] == "ok" and final["lane"] == "wizard"
+        assert [stage["name"] for stage in final["stages"]] == WIZARD_STAGES
+        assert loaded == WIZARD_STAGES
+    else:
+        from pipeline import build_site
+
+        assert build_site.main(
+            _cli_args(tmp_path) + ["--lane", "wizard", "--execute"]) == 0
+        assert "FAILED" not in capsys.readouterr().out
+        records = [
+            json.loads(path.read_text())
+            for path in (tmp_path / "builds").glob("*.json")
+            if path.stem != "old"
+        ]
+        assert len(records) == 1
+        assert records[0]["status"] == "ok" and records[0]["lane"] == "wizard"
+        assert loaded == ["eve_lab"]
+
+
 @pytest.mark.parametrize("condition", [
     "healthy", "mist unavailable", "orchestrator unavailable", "incomplete", "identity mismatch",
 ])
@@ -3084,6 +3114,91 @@ def _retired_execute_inventory(client, tmp_path, monkeypatch):
     return service
 
 
+def test_standalone_retained_wizard_execute_refuses_before_mutation(
+        client, tmp_path, monkeypatch, capsys):
+    from app import instances
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp
+
+    _retired_execute_inventory(client, tmp_path, monkeypatch)
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    instance_before = instance_path.read_bytes()
+    registry_before = {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    }
+    loaded = install_stages(monkeypatch)
+    provider_writes = []
+    provider_setup = []
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: provider_setup.append(True)))
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: provider_writes.append(True))
+
+    assert build_site.main(
+        _cli_args(tmp_path) + ["--lane", "wizard", "--execute"]) == 2
+    error = capsys.readouterr().err
+    assert "preconfig/ZTP" in error and "--lane preconfig_ztp" in error
+    assert not loaded and not provider_setup and not provider_writes
+    assert instance_path.read_bytes() == instance_before
+    assert {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    } == registry_before
+    assert not _cli_out(tmp_path).exists()
+    assert instances.is_decommissioned(tmp_path, "RVB1")
+
+
+def test_standalone_failed_retained_attempt_cannot_retry_with_wizard(
+        client, tmp_path, monkeypatch, capsys):
+    from app import instances
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    _retired_execute_inventory(client, tmp_path, monkeypatch)
+    provider_writes = []
+
+    def transport(request, timeout):
+        provider_writes.append(request.get_method())
+        return 200, b"{}"
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls(
+            {"orch": Provider("orch", "https://fake.invalid", {})},
+            ledger, transport=transport)))
+
+    def failed_stage(ctx, io):
+        io.call("eve_lab", "orch", "POST", "/fake", json={})
+        return StageResult("eve_lab", False, [], "failed safely")
+
+    loaded = install_stages(monkeypatch, {"eve_lab": failed_stage})
+    args = _cli_args(tmp_path) + ["--lane", "preconfig_ztp", "--execute"]
+    assert build_site.main(args) == 1
+    assert loaded == ["eve_lab"] and provider_writes == ["POST"]
+    assert not instances.is_decommissioned(tmp_path, "RVB1")
+    assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
+
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    instance_before = instance_path.read_bytes()
+    registry_before = {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    }
+    loaded.clear()
+    provider_writes.clear()
+    assert build_site.main(
+        _cli_args(tmp_path) + ["--lane", "wizard", "--execute"]) == 2
+    error = capsys.readouterr().err
+    assert "preconfig/ZTP" in error and "--lane preconfig_ztp" in error
+    assert not loaded and not provider_writes
+    assert instance_path.read_bytes() == instance_before
+    assert {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    } == registry_before
+
+
 @pytest.mark.parametrize("condition", [
     "clean", "conflict", "vlan_conflict", "incomplete",
 ])
@@ -3146,6 +3261,36 @@ def test_web_retained_execute_lan_admission_fails_before_dispatch(
         "incomplete" if condition == "incomplete" else "occupied"
     ) in response.json()["detail"]
     assert not builds._BUILDS and not live_calls and not loaded
+
+
+def test_web_retained_wizard_execute_refuses_before_mutation(
+        client, tmp_path, monkeypatch):
+    from pipeline.http import ExecuteHttp
+
+    _retired_execute_inventory(client, tmp_path, monkeypatch)
+    instance_path = tmp_path / "sites/.instances/RVB1.json"
+    instance_before = instance_path.read_bytes()
+    registry_before = {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    }
+    loaded = install_stages(monkeypatch)
+    provider_writes = []
+    monkeypatch.setattr(ExecuteHttp, "call",
+                        lambda *args, **kwargs: provider_writes.append(True))
+
+    response = client.post("/api/build", json={
+        "code": "RVB1", "lane": "wizard", "execute": True,
+    })
+    assert response.status_code == 422, response.text
+    assert "preconfig/ZTP" in response.json()["detail"]
+    assert "preconfig_ztp" in response.json()["detail"]
+    assert not builds._BUILDS and not loaded and not provider_writes
+    assert instance_path.read_bytes() == instance_before
+    assert {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    } == registry_before
 
 
 def test_standalone_execute_rechecks_lan_before_dispatch(
@@ -3262,6 +3407,26 @@ def test_web_retained_execute_retry_rechecks_resources_until_replacement(
     assert not instances.is_decommissioned(tmp_path, "RVB1")
     assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
 
+    # A failed execute record changes the lifecycle display but cannot
+    # authorize the legacy lane for this still-retained instance.
+    before_wizard_registry = {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    }
+    before_wizard_instance = (
+        tmp_path / "sites/.instances/RVB1.json").read_bytes()
+    refused = client.post("/api/build", json={
+        "code": "RVB1", "lane": "wizard", "execute": True,
+    })
+    assert refused.status_code == 422, refused.text
+    assert "preconfig/ZTP" in refused.json()["detail"]
+    assert not loaded and not transports
+    assert {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    } == before_wizard_registry
+    assert (tmp_path / "sites/.instances/RVB1.json").read_bytes() == before_wizard_instance
+
     # Registry persistence and a worker restart must not release the guard.
     builds._BUILDS.clear()
     assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
@@ -3274,11 +3439,11 @@ def test_web_retained_execute_retry_rechecks_resources_until_replacement(
     # provider transport rather than being blocked by the retained guard.
     state["conflict"] = False
     continued = client.post("/api/build", json={
-        "code": "RVB1", "execute": True, "lane": "wizard",
+        "code": "RVB1", "execute": True, "lane": "preconfig_ztp",
     })
     assert continued.status_code == 200, continued.text
     assert wait_build(client, continued.json()["build_id"])["status"] == "ok"
-    assert loaded[0] == "eve_lab"
+    assert loaded == ZTP_STAGES
     assert transports and transports[0][0] == "POST"
 
 

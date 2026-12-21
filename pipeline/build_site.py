@@ -238,11 +238,6 @@ def run_build(
         snapshot = storage.Snapshot.read(path, code)
         if expected is not None and expected != snapshot:
             raise storage.SiteConflict(f"site {code} changed before build")
-        if standalone_entry and not dry_run:
-            snapshot.validate()
-            from app import instances
-            resource_admission_required = instances.requires_rebuild_resource_admission(
-                root, code)
 
     seed_problems = _seed_errors(manifest, seed_path)
     if seed_problems:
@@ -256,6 +251,19 @@ def run_build(
     if effective_lane not in LANES:
         raise ValueError(f"deployment_lane: must be one of: {', '.join(LANES)}")
     manifest["deployment_lane"] = effective_lane
+
+    if standalone_entry and not dry_run:
+        with storage.guard(root, code):
+            snapshot.validate()
+            with storage.guard(root, code, lifecycle=True):
+                from app import instances
+                resource_admission_required = (
+                    instances.requires_rebuild_resource_admission(root, code))
+                if resource_admission_required and effective_lane == "wizard":
+                    raise ValueError(
+                        "Retained-site execute only supports preconfig/ZTP; "
+                        "use --lane preconfig_ztp."
+                    )
 
     ctx = BuildContext.from_manifest(manifest, source_lab=source_lab,
                                      manifest_path=path,

@@ -923,6 +923,22 @@ def api_start_build(payload: BuildRequest) -> Any:
     # same lane": the zero-touch lane is the default everywhere; the
     # ALP1 run silently built wizard-lane and staged no preconfig).
     lane = payload.lane or str(manifest.get("deployment_lane") or "preconfig_ztp")
+    resource_admission_required = False
+    if payload.execute:
+        with storage.guard(data_dir(), code):
+            expected.validate()
+            with storage.guard(data_dir(), code, lifecycle=True):
+                resource_admission_required = (
+                    site_instances.requires_rebuild_resource_admission(
+                        data_dir(), code))
+                if resource_admission_required and lane == "wizard":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Retained-site Execute only supports preconfig/ZTP; "
+                            "select lane 'preconfig_ztp' and execute again."
+                        ),
+                    )
     # Execute pre-flight: AFTER the site resolves (a bad code is a 404
     # whatever the mode) and BEFORE a thread is spawned, so a missing
     # credential or a missing appliance tag never reaches run_build (env
@@ -931,7 +947,6 @@ def api_start_build(payload: BuildRequest) -> Any:
     admitted_mist_site_id = None
     owned_mist_site_ids = None
     expected_orchestrator_claims = None
-    resource_admission_required = False
     if payload.execute:
         _execute_env_check()
         _execute_tags_check(manifest)
@@ -943,6 +958,14 @@ def api_start_build(payload: BuildRequest) -> Any:
             with storage.guard(data_dir(), code, lifecycle=True):
                 resource_admission_required = site_instances.requires_rebuild_resource_admission(
                     data_dir(), code)
+                if resource_admission_required and lane == "wizard":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Retained-site Execute only supports preconfig/ZTP; "
+                            "select lane 'preconfig_ztp' and execute again."
+                        ),
+                    )
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
             if resource_admission_required:
                 _rebuild_resource_admission(code, manifest)

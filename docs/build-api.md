@@ -15,6 +15,14 @@ Body: `{"code": "RVB1"}` **or** `{"index": 0}` (index follows the same code-sort
 - `409` if a build for the same site is already running, whatever the mode (the first one wins; you can build again once it finishes).
 - `404` unknown site; `422` malformed body or unknown lane.
 
+**Retained-site Execute lane.** A saved site whose validated instance has a
+completed retirement and no verified replacement can be rebuilt only with
+`preconfig_ztp` (preconfig/ZTP). An Execute request selecting `wizard` is
+rejected before dispatch with guidance to use preconfig/ZTP. This check uses
+the saved instance and teardown evidence, not the site-list lifecycle label or
+failed build records; an incomplete retry does not make wizard Execute
+available. Dry runs and ordinary wizard builds are unchanged.
+
 **Execute mode (`"execute": true`)** runs `run_build(..., dry_run=False)`: every stage dispatches its live calls after its artifacts are written. Before a thread is spawned the endpoint pre-flights the env contract — a missing credential answers:
 
 ```json

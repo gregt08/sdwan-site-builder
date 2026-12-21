@@ -129,6 +129,7 @@ PITT1 runs traditional HA: no cross-connect; each appliance has its own WAN, and
 - `geocode_needed: true` → the pipeline must resolve lat/lng (Nominatim) before Orchestrator approval.
 - `template_groups` must match the reference site set exactly.
 - `deployment_lane`: `wizard` (default) | `preconfig_ztp`. Selects how EdgeConnect config is delivered. `wizard` emits the appliance-approval wizard payloads (`wizard-ec0N.json`). `preconfig_ztp` stages the same config on the Orchestrator as preconfig YAML **before** appliance approval (ZTP): `POST /gms/appliance/preconfiguration/validate` + `POST /gms/appliance/preconfiguration` (form data, `configData` = base64 of the YAML, `autoApply: false`). **[2026-12-09 ZTP lane redesign]** in the `preconfig_ztp` lane the stage runs immediately after discovery (`ecv_register`) and BEFORE approval (`orch_group`), so approval auto-applies the staged YAML — the ECOS image upgrade rides the YAML's `applianceInfo.softwareVersion` pin (manifest `ecos_version`); there is no separate upgrade stage in either default lane. VRRP, DHCP failover, and cluster-init remain post-approval steps in both lanes (documented in the YAML header). The CLI can override the manifest with `--lane`.
+  A retained saved instance (completed retirement without a verified replacement) may Execute only with `preconfig_ztp`; web and saved-manifest CLI wizard Execute refuse with guidance to use preconfig/ZTP. Dry runs and ordinary wizard builds remain supported.
 
 ## Interfaces mode (issue #15)
 
