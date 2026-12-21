@@ -3872,7 +3872,9 @@ def test_rebuild_uses_fresh_admission_and_old_evidence_cannot_authorize_delete(
         "build_id": "new", "code": "TST1", "site_instance_id": new["instance_id"],
         "dry_run": False, "status": "failed", "started_utc": "2026-12-20T00:00:00Z"}))
     assert not instances.is_decommissioned(tmp_path, "TST1")
+    assert instances.requires_rebuild_resource_admission(tmp_path, "TST1")
     assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
     assert client.delete("/api/sites/TST1").status_code == 409
+    inventory.occupied = []
     assert client.post("/api/build", json={"code": "TST1", "execute": True}).status_code == 200
-    assert captured["revalidate_resources"] is None
+    assert captured["revalidate_resources"] is not None

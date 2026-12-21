@@ -2799,9 +2799,13 @@ def test_standalone_retired_build_registers_before_dispatch_and_preserves_eviden
     pinned = instances.read_instance(tmp_path, "RVB1")
     if partial:
         assert "replacement_build_id" not in pinned
+        assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
+        assert not instances.is_decommissioned(tmp_path, "RVB1")
     else:
         assert pinned["replacement_build_id"] == record["build_id"]
         assert pinned["deployed_devices"] == [["1.NE", "123", "riverbend-ec01"]]
+        assert not instances.is_decommissioned(tmp_path, "RVB1")
+        assert not instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
 
 
 @pytest.mark.parametrize("failure", [
@@ -2964,7 +2968,9 @@ def _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition):
     return calls
 
 
-@pytest.mark.parametrize("condition", ["healthy", "mist unavailable", "orchestrator unavailable"])
+@pytest.mark.parametrize("condition", [
+    "healthy", "mist unavailable", "orchestrator unavailable", "lan incomplete",
+])
 def test_ordinary_existing_site_web_rerun_requires_both_sources(
         client, tmp_path, monkeypatch, condition):
     _ordinary_rerun_inventory(client, tmp_path, monkeypatch, condition)
@@ -2972,7 +2978,7 @@ def test_ordinary_existing_site_web_rerun_requires_both_sources(
     loaded = install_stages(monkeypatch)
 
     response = client.post("/api/build", json={"code": "RVB1", "execute": True})
-    if condition == "healthy":
+    if condition in {"healthy", "lan incomplete"}:
         assert response.status_code == 200, response.text
         assert wait_build(client, response.json()["build_id"])["status"] == "ok"
         assert loaded == ZTP_STAGES
@@ -3194,6 +3200,156 @@ def test_web_execute_rechecks_lan_before_dispatch(
     assert "resource revalidation failed" in final["error"]
     assert reads >= 3
     assert not live_calls and not loaded
+
+
+@pytest.mark.parametrize("condition", ["conflict", "vlan_conflict"])
+def test_web_retained_execute_retry_rechecks_resources_until_replacement(
+        client, tmp_path, monkeypatch, condition):
+    from app import instances, validate
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
+    conflict = (
+        [{"ip_subnet": "192.168.40.1/24"}]
+        if condition == "conflict" else [{
+            "name": "occupied VLAN", "ip_subnet": "10.1.0.1/24",
+            "vlan_id": 40,
+        }]
+    )
+    state = {"conflict": True, "reads": 0}
+
+    def unifi():
+        state["reads"] += 1
+        if state["conflict"] and state["reads"] >= 3:
+            return conflict
+        return _clean_unifi()
+
+    service.fetchers["unifi"] = unifi
+    transports = []
+
+    def transport(request, timeout):
+        transports.append((request.get_method(), request.full_url))
+        return 200, b"{}"
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls(
+            {"orch": Provider("orch", "https://fake.invalid", {})},
+            ledger, transport=transport)))
+
+    def dispatch(ctx, io):
+        io.call("eve_lab", "orch", "POST", "/fake", json={})
+        return StageResult("eve_lab", True, [], "dispatched")
+
+    loaded = install_stages(monkeypatch, {"eve_lab": dispatch})
+
+    first = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert first.status_code == 200, first.text
+    first_result = wait_build(client, first.json()["build_id"])
+    assert first_result["status"] == "failed"
+    assert "resource revalidation failed" in first_result["error"]
+    assert state["reads"] >= 3
+    assert not loaded and not transports
+
+    # A failed pre-dispatch registry row restores reservations but cannot
+    # release the retained-instance resource-admission guard.
+    failed_record = json.loads(
+        (tmp_path / "builds" / f"{first_result['build_id']}.json").read_text())
+    assert failed_record["dry_run"] is False
+    assert failed_record["status"] == "failed"
+    assert failed_record["site_instance_id"] == instances.read_instance(
+        tmp_path, "RVB1")["instance_id"]
+    assert not instances.is_decommissioned(tmp_path, "RVB1")
+    assert validate.load_saved_index(tmp_path)[0]["cidr"] == "192.168.40.0/24"
+
+    # Registry persistence and a worker restart must not release the guard.
+    builds._BUILDS.clear()
+    assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
+    retry = client.post("/api/build", json={"code": "RVB1", "execute": True})
+    assert retry.status_code == 409, retry.text
+    assert "occupied" in retry.json()["detail"]
+    assert not loaded and not transports
+
+    # Once the conflict clears, the retry continues through a real fake
+    # provider transport rather than being blocked by the retained guard.
+    state["conflict"] = False
+    continued = client.post("/api/build", json={
+        "code": "RVB1", "execute": True, "lane": "wizard",
+    })
+    assert continued.status_code == 200, continued.text
+    assert wait_build(client, continued.json()["build_id"])["status"] == "ok"
+    assert loaded[0] == "eve_lab"
+    assert transports and transports[0][0] == "POST"
+
+
+@pytest.mark.parametrize("condition", ["conflict", "vlan_conflict"])
+def test_standalone_retained_execute_retry_rechecks_resources_until_replacement(
+        client, tmp_path, monkeypatch, capsys, condition):
+    from app import instances
+    from pipeline import build_site
+    from pipeline.http import ExecuteHttp, Provider
+    from pipeline.stages import StageResult
+
+    service = _retired_execute_inventory(client, tmp_path, monkeypatch)
+    conflict = (
+        [{"ip_subnet": "192.168.40.1/24"}]
+        if condition == "conflict" else [{
+            "name": "occupied VLAN", "ip_subnet": "10.1.0.1/24",
+            "vlan_id": 40,
+        }]
+    )
+    state = {"conflict": True, "reads": 0}
+
+    def unifi():
+        state["reads"] += 1
+        if state["conflict"] and state["reads"] >= 2:
+            return conflict
+        return _clean_unifi()
+
+    service.fetchers["unifi"] = unifi
+    transports = []
+
+    def transport(request, timeout):
+        transports.append((request.get_method(), request.full_url))
+        return 200, b"{}"
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", classmethod(
+        lambda cls, ledger: cls(
+            {"orch": Provider("orch", "https://fake.invalid", {})},
+            ledger, transport=transport)))
+
+    def dispatch(ctx, io):
+        io.call("eve_lab", "orch", "POST", "/fake", json={})
+        return StageResult("eve_lab", True, [], "dispatched")
+
+    loaded = install_stages(monkeypatch, {"eve_lab": dispatch})
+    args = _cli_args(tmp_path) + ["--execute"]
+
+    assert build_site.main(args) == 2
+    assert "occupied" in capsys.readouterr().err
+    assert state["reads"] >= 2
+    assert not loaded and not transports
+    assert not _cli_out(tmp_path).exists()
+    assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
+
+    before_retry = {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    }
+    assert build_site.main(args) == 2
+    assert "occupied" in capsys.readouterr().err
+    assert not loaded and not transports
+    assert {
+        path.name: path.read_bytes()
+        for path in (tmp_path / "builds").glob("*.json")
+    } == before_retry
+    assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
+
+    state["conflict"] = False
+    assert build_site.main(args) == 0
+    assert loaded == ["eve_lab"]
+    assert transports and transports[0][0] == "POST"
+    assert instances.requires_rebuild_resource_admission(tmp_path, "RVB1")
 
 
 def test_successful_replacement_registration_allows_execute_and_edit(

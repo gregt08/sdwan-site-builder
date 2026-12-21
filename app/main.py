@@ -941,7 +941,7 @@ def api_start_build(payload: BuildRequest) -> Any:
         with storage.guard(data_dir(), code):
             expected.validate()
             with storage.guard(data_dir(), code, lifecycle=True):
-                resource_admission_required = site_instances.is_decommissioned(
+                resource_admission_required = site_instances.requires_rebuild_resource_admission(
                     data_dir(), code)
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
             if resource_admission_required:

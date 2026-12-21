@@ -241,7 +241,8 @@ def run_build(
         if standalone_entry and not dry_run:
             snapshot.validate()
             from app import instances
-            resource_admission_required = instances.is_decommissioned(root, code)
+            resource_admission_required = instances.requires_rebuild_resource_admission(
+                root, code)
 
     seed_problems = _seed_errors(manifest, seed_path)
     if seed_problems:

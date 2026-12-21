@@ -122,25 +122,45 @@ def remember_replacement_devices(data_root: Path | str, code: str,
         }, durable=True)
 
 
-def is_decommissioned(data_root: Path | str, code: str) -> bool:
-    """A completed retirement releases resources until the next execute build."""
-    root = Path(data_root)
+def _completed_retirement(root: Path, code: str) -> dict[str, Any] | None:
     instance = read_instance(root, code)
     if not instance:
-        return False
+        return None
     job_id = instance.get("retired_by")
     if not isinstance(job_id, str) or not job_id.startswith(f"{code}-") or "/" in job_id:
-        return False
+        return None
     try:
         job = json.loads((root / "decommissions" / job_id / "teardown.json").read_text())
     except (OSError, ValueError):
-        return False
+        return None
     retired_instance = (job.get("retirement") or {}).get("instance") if isinstance(job, dict) else None
     if (not isinstance(job, dict) or job.get("status") != "done"
             or job.get("final_verification") is not True
             or not isinstance(retired_instance, dict)
             or retired_instance.get("instance_id") != instance["instance_id"]
             or retired_instance.get("retired_by") != job_id):
+        return None
+    return instance
+
+
+def _has_verified_replacement(instance: dict[str, Any]) -> bool:
+    build_id = instance.get("replacement_build_id")
+    devices = instance.get("deployed_devices")
+    return (isinstance(build_id, str) and bool(build_id.strip())
+            and isinstance(devices, list) and bool(devices))
+
+
+def requires_rebuild_resource_admission(data_root: Path | str, code: str) -> bool:
+    """Keep rechecking resources until this instance has a verified replacement."""
+    instance = _completed_retirement(Path(data_root), code)
+    return instance is not None and not _has_verified_replacement(instance)
+
+
+def is_decommissioned(data_root: Path | str, code: str) -> bool:
+    """A completed retirement releases reservations until an execute build."""
+    root = Path(data_root)
+    instance = _completed_retirement(root, code)
+    if instance is None:
         return False
     for path in (root / "builds").glob("*.json"):
         try:
