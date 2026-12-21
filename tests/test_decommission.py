@@ -48,6 +48,11 @@ class Eve:
                           previously_owned=()):
         self.log.append("eve.read-processes")
         return list(self.survivors)
+    def process_identity(self, pid, starttime):
+        if not isinstance(starttime, str) or not starttime.isdigit():
+            raise ValueError("valid EVE process identity is required")
+        return "same"
+
     def stop_node_process(self, pid, evidence=None):
         self.log.append(f"eve.stop:{pid}")
         if not self.sticky:
@@ -109,6 +114,11 @@ class RuntimeProcessEve(Eve):
         self.signaled.append(pid)
         if not self.sticky:
             self.rows = [row for row in self.rows if row["pid"] != pid]
+
+    def process_identity(self, pid, starttime):
+        super().process_identity(pid, starttime)
+        row = next((row for row in self.rows if row["pid"] == pid), None)
+        return "same" if row and row.get("starttime") == starttime else "exited"
 
 
 class Mist:
@@ -1806,6 +1816,139 @@ def test_owned_wrapper_is_rechecked_and_foreign_wrapper_is_never_signaled(tmp_pa
     assert state["processes_after"] == []
 
 
+def test_wrapper_stop_cascade_confirms_six_original_exits(tmp_path):
+    class CascadeEve(RuntimeProcessEve):
+        def __init__(self):
+            super().__init__([])
+            root = "/opt/unetlab/tmp/2/lab-u/1"
+            self.rows = []
+            for pid in (201, 202, 211, 212, 213, 214, 221, 222):
+                child = pid in (214, 222)
+                self.rows.append({
+                    "pid": pid, "ppid": 201 if pid == 214 else 202 if child else 1,
+                    "starttime": str(pid * 10), "cwd": root,
+                    "name": "qemu-system-x86_64" if child else "qemu_wrapper",
+                    "argv": (["qemu-system-x86_64"] if child else
+                             ["qemu_wrapper", "-t", "Test-EC01"]),
+                })
+            self.identities = []
+
+        def stop_node_process(self, pid, evidence=None):
+            self.signaled.append(pid)
+            exited = {pid, *(range(211, 215) if pid == 201 else range(221, 223))}
+            self.rows = [row for row in self.rows if row["pid"] not in exited]
+
+        def process_identity(self, pid, starttime):
+            self.identities.append(pid)
+            return super().process_identity(pid, starttime)
+
+    eve = CascadeEve()
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+
+    assert job["status"] == "done"
+    assert eve.signaled == [201, 202]
+    assert eve.identities == [211, 212, 213, 214, 221, 222]
+    assert len(job["planes"]["eve"]["processes_before"]) == 8
+    assert job["planes"]["eve"]["ownership_unconfirmed"] == []
+    assert job["planes"]["eve"]["processes_after"] == []
+    assert json.loads((tmp_path / "sites" / "TST1.json").read_text())["site"]["code"] == "TST1"
+
+
+def test_owned_qemu_orphan_surviving_wrapper_stop_fails_final_sweep(tmp_path):
+    class OrphanEve(RuntimeProcessEve):
+        def stop_node_process(self, pid, evidence=None):
+            self.signaled.append(pid)
+            if pid == 201:
+                self.rows = [row for row in self.rows if row["pid"] != pid]
+
+    eve = OrphanEve([])
+    for row in eve.rows:
+        row["starttime"] = str(row["pid"] * 10)
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert eve.signaled == [201, 202]
+    assert [row["pid"] for row in job["planes"]["eve"]["processes_after"]] == [202]
+    assert "still alive" in job["planes"]["eve"]["error"]
+    assert "eve.remove" not in log and "orch.delete-appliance" not in log
+
+
+def test_unavailable_final_process_sweep_refuses_teardown(tmp_path):
+    class FailedSweepEve(RuntimeProcessEve):
+        def process_survivors(self, *args, **kwargs):
+            if kwargs.get("previously_owned"):
+                raise RuntimeError("final scan unavailable")
+            return super().process_survivors(*args, **kwargs)
+
+    eve = FailedSweepEve([])
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+
+    assert job["status"] == "failed"
+    assert job["planes"]["eve"]["verification_readback"]["processes"] == "unreadable"
+    assert "eve.remove" not in log and "orch.delete-appliance" not in log
+
+
+@pytest.mark.parametrize("failure", ["lost-ownership", "identity-unreadable", "scan-unreadable", "reused"])
+def test_missing_filtered_process_requires_identity_confirmation(tmp_path, failure):
+    class ChangingEve(RuntimeProcessEve):
+        def __init__(self):
+            super().__init__([])
+            self.rows = [self.rows[1]]
+            self.rows[0]["starttime"] = "2020"
+            self.identities = []
+
+        def process_survivors(self, *args, **kwargs):
+            if self.process_reads == 1:
+                if failure == "scan-unreadable":
+                    self.process_reads += 1
+                    raise RuntimeError("proc scan unavailable")
+                if failure == "reused":
+                    self.rows[0]["starttime"] = "9999"
+                self.rows[0]["cwd"] = "/foreign"
+            return super().process_survivors(*args, **kwargs)
+
+        def process_identity(self, pid, starttime):
+            self.identities.append((pid, starttime))
+            if failure == "identity-unreadable":
+                raise RuntimeError("proc identity unavailable")
+            return super().process_identity(pid, starttime)
+
+    eve = ChangingEve()
+    service, log, *_ = make(tmp_path, evidence=ownership(), eve=eve)
+    eve.log = log
+    job = run_confirmed(service)
+    state = job["planes"]["eve"]
+
+    assert eve.signaled == []
+    assert eve.rows[0]["pid"] == 202
+    if failure == "reused":
+        assert job["status"] == "done"
+        assert eve.rows[0]["starttime"] == "9999"
+        assert state["ownership_unconfirmed"] == []
+    else:
+        assert job["status"] == "failed"
+        assert state["verification_readback"]["ownership_unconfirmed"][0]["pid"] == 202
+        assert "eve.remove" not in log and "eve.remove-runtime" not in log
+        assert "orch.delete-appliance" not in log
+    assert bool(eve.identities) == (failure != "scan-unreadable")
+
+    if failure == "lost-ownership":
+        eve.rows[0]["cwd"] = "/opt/unetlab/tmp/2/lab-u/1"
+        service.preview("TST1")
+        resumed = service.start("TST1", "TST1", actor="tester", background=False)
+        assert resumed["job_id"] == job["job_id"]
+        service.run(resumed["job_id"])
+        assert service.view(job["job_id"])["status"] == "done"
+        assert eve.signaled == [202]
+        assert (tmp_path / "sites" / "TST1.json").is_file()
+
+
 @pytest.mark.parametrize("failure", ["disappeared", "unreadable"])
 def test_wrapper_without_fresh_owned_child_is_left_unconfirmed(tmp_path, failure):
     eve = RuntimeProcessEve([], recheck_failure=failure)
@@ -1862,8 +2005,7 @@ def test_wrapper_remains_after_owned_child_exits(tmp_path, child_exits_during_wr
     assert 201 in {row["pid"] for row in state["verification_readback"]["processes"]}
     assert "still alive" in state["error"]
     if child_exits_during_wrapper_stop:
-        assert "could not be confirmed" in state["error"]
-        assert "leftover" in state["error"]
+        assert state["ownership_unconfirmed"] == []
     assert not {203, 204}.intersection(eve.signaled)
 
 
@@ -2798,6 +2940,61 @@ def test_stem_only_survivor_sweep_omits_runtime_cwd_match():
     adapter._exec = lambda command: commands.append(command) or ""
     assert adapter.process_survivors("TST1", "") == []
     assert "readlink" not in commands[0]
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("same", "same"),
+    ("reused", "exited"),
+    ("absent", "exited"),
+    ("hidden", None),
+    ("pidfd-unavailable", None),
+    ("missing-stat", None),
+    ("malformed", None),
+    ("unavailable", None),
+])
+def test_process_identity_requires_definitive_proc_evidence(tmp_path, monkeypatch, scenario, expected):
+    class LocalClient:
+        def exec(self, command, timeout):
+            result = subprocess.run(command, shell=True, text=True,
+                                    capture_output=True, timeout=timeout)
+            return result.returncode, result.stdout, result.stderr
+
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "stat").write_text("available")
+    if scenario not in ("absent", "hidden", "pidfd-unavailable", "unavailable"):
+        (proc / "123").mkdir()
+    if scenario in ("same", "reused", "malformed"):
+        start = "456" if scenario == "same" else "789"
+        stat = "123 (name with ) parens) " + " ".join(["S"] + ["0"] * 18 + [start])
+        (proc / "123" / "stat").write_text("bad stat" if scenario == "malformed" else stat)
+    if scenario == "unavailable":
+        (proc / "self" / "stat").unlink()
+    script = SshEveAdapter._process_identity_script().replace("/proc/", str(proc) + "/")
+    if scenario == "absent":
+        script = script.replace("pidfd = os.pidfd_open(int(pid))", "raise ProcessLookupError()")
+    elif scenario == "hidden":
+        script = script.replace("os.pidfd_open(int(pid))", 'os.open(os.devnull, os.O_RDONLY)')
+    elif scenario == "pidfd-unavailable":
+        script = script.replace("pidfd = os.pidfd_open(int(pid))", "raise OSError('unavailable')")
+    monkeypatch.setattr(SshEveAdapter, "_process_identity_script", staticmethod(lambda: script))
+    adapter = object.__new__(SshEveAdapter)
+    adapter.client = LocalClient()
+
+    if expected is None:
+        with pytest.raises(RuntimeError):
+            adapter.process_identity(123, "456")
+    else:
+        assert adapter.process_identity(123, "456") == expected
+
+
+def test_process_identity_rejects_ambiguous_readback():
+    adapter = object.__new__(SshEveAdapter)
+    adapter._exec = lambda command: ""
+    with pytest.raises(RuntimeError, match="invalid EVE process identity readback"):
+        adapter.process_identity(123, "456")
+    with pytest.raises(ValueError, match="valid EVE process identity"):
+        adapter.process_identity(123, None)
 
 
 def test_stop_node_process_revalidates_starttime_and_terminates_only_match(tmp_path):

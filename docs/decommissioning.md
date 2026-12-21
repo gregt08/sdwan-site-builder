@@ -13,6 +13,13 @@ mounts, the lab file, or the runtime directory are removed. EVE verification
 records zero survivors, runtime directories, and mounts plus an absent lab file;
 EVE has no per-lab database rows to query.
 
+When a process from the original sweep is missing from its ownership recheck,
+teardown separately confirms that its PID/starttime has exited or that the PID
+has been reused. A still-live original process, an unreadable identity, or a
+failed scan refuses teardown; neither a replacement nor a process that has
+lost ownership is signaled. The final sweep still checks previously owned
+identities for survivors.
+
 The orchestrator first denies every matching discovery row by its own row `id`.
 The denied row is retained permanently: deleting it would discard the registration
 wall. After recorded managed appliances and their delete queue are drained, the
