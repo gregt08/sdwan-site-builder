@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -1454,6 +1455,117 @@ def test_active_job_conflict_and_reload_do_not_execute_twice(tmp_path, monkeypat
     assert log.count("eve.remove") == 1
     assert log.count("orch.delete-appliance") == 1
     assert (tmp_path / "sites/TST1.json").exists()
+
+
+@pytest.mark.parametrize("status", [None, "done", "failed"])
+def test_passive_site_job_read_does_not_reject_same_site_start(
+        tmp_path, monkeypatch, status):
+    from app import storage
+
+    service, log, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    if status is not None:
+        old = service.start("TST1", "TST1", actor="tester", background=False)
+        old["status"] = status
+        service._save(old)
+    latest = service._latest_job
+    guard = storage.guard
+    reading = False
+    attempts = []
+    started = []
+
+    def tracked_guard(*args, **kwargs):
+        attempts.append(kwargs)
+        return guard(*args, **kwargs)
+
+    def interleaved_latest(code):
+        nonlocal reading
+        job = latest(code)
+        if not reading:
+            reading = True
+            # Pause the passive read after its snapshot, then admit a real start.
+            started.append(service.start(code, code, actor="tester", background=False))
+        return job
+
+    monkeypatch.setattr(storage, "guard", tracked_guard)
+    monkeypatch.setattr(service, "_latest_job", interleaved_latest)
+    before = list(log)
+    result = service.site_job("TST1")
+    assert len(started) == 1
+    assert started[0]["status"] == "running"
+    assert service.view(started[0]["job_id"])["status"] == "running"
+    assert attempts == [{"lifecycle": True}, {"teardown": True}]
+    assert log == before
+    if status is None:
+        assert result is None
+    else:
+        assert result["status"] == status
+        assert result["active"] is False
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("rechecked_status", [None, "done", "failed", "running"])
+def test_site_job_rechecks_running_state_before_reconciliation(
+        tmp_path, monkeypatch, busy, rechecked_status):
+    from app import storage
+
+    service, log, *_ = make(tmp_path, evidence=ownership())
+    service.preview("TST1")
+    job = service.start("TST1", "TST1", actor="tester", background=False)
+    path = Path(job["job_dir"]) / "teardown.json"
+    audit = Path(job["audit_path"]).read_bytes()
+    latest = service._latest_job
+    guard = storage.guard
+    held, reads, attempts = [], [], []
+    expected = []
+
+    @contextmanager
+    def tracked_guard(*args, lifecycle=False, teardown=False):
+        name = "lifecycle" if lifecycle else "teardown"
+        attempts.append(name)
+        with guard(*args, lifecycle=lifecycle, teardown=teardown):
+            held.append(name)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    def changed_latest(code):
+        current = latest(code)
+        reads.append(list(held))
+        if len(reads) == 1:
+            # Another request finishes/removes the job before guard acquisition.
+            if rechecked_status is None:
+                path.unlink()
+            else:
+                changed = {**current, "status": rechecked_status}
+                service._save(changed)
+            expected.append(path.read_bytes() if path.exists() else None)
+        return current
+
+    before = list(log)
+    with guard(tmp_path, "TST1", lifecycle=True) if busy else nullcontext():
+        monkeypatch.setattr(storage, "guard", tracked_guard)
+        monkeypatch.setattr(service, "_latest_job", changed_latest)
+        result = service.site_job("TST1")
+    assert reads == [[], [] if busy else ["lifecycle", "teardown"]]
+    assert attempts == (["lifecycle"] if busy else ["lifecycle", "teardown"])
+    assert log == before
+    if rechecked_status == "running" and not busy:
+        assert result["status"] == "failed"
+        assert result["current_stage"] == "interrupted"
+        assert result["active"] is False
+        assert result["events"][-1]["event"] == "interrupted"
+        assert result["planes"] == job["planes"]
+        assert service.view(job["job_id"])["status"] == "failed"
+    else:
+        assert (path.read_bytes() if path.exists() else None) == expected[0]
+        assert Path(job["audit_path"]).read_bytes() == audit
+        if rechecked_status is None:
+            assert result is None
+        else:
+            assert result["status"] == rechecked_status
+            assert result["active"] is (rechecked_status == "running")
 
 
 def test_reserved_worker_keeps_lifecycle_lease_before_execution(tmp_path, monkeypatch):

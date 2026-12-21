@@ -182,7 +182,11 @@ starting another worker. Build status remains a separate action.
 
 `GET /api/sites/{code}/decommission` discovers the site's retained job without
 provider access; `active` requires both a running record and a held lifecycle
-lease. Job reads and site discovery mark an abandoned running record `failed`
+lease. No-job and non-running site status reads take no lifecycle or write locks.
+Only a running record triggers reconciliation: acquire lifecycle then teardown
+guards and re-read the latest job before marking it interrupted. On lifecycle
+contention, re-read without mutation and report a still-running job as active.
+Job reads and site discovery mark an abandoned running record `failed`
 when the lease is free, without clearing its reservation or restarting work.
 Re-preview and typed confirmation are still required to resume it.
 Jobs started by older versions retain their original deletion behavior on resume;

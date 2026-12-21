@@ -2114,6 +2114,9 @@ class DecommissionService:
 
     def site_job(self, code: str) -> dict[str, Any] | None:
         """Discover a decommission, never infer one from a busy build alone."""
+        job = self._latest_job(code)
+        if not job or job.get("status") != "running":
+            return {**job, "active": False} if job else None
         try:
             with storage.guard(self.data_root, code, lifecycle=True), \
                     storage.guard(self.data_root, code, teardown=True):
