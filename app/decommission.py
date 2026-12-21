@@ -113,6 +113,7 @@ class EveAdapter(Protocol):
                           name_stem: str = "",
                           node_names: tuple[str, ...] = (),
                           previously_owned: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]: ...
+    def process_identity(self, pid: int, starttime: str) -> str: ...
     def stop_node_process(self, pid: int,
                           evidence: dict[str, Any] | None = None) -> Any: ...
     def mounts(self, lab_uuid: str) -> list[str]: ...
@@ -525,6 +526,48 @@ class SshEveAdapter:
         return _eve_process_survivors(proc_rows, lab_stem, root, checker_pid,
                                       (name_stem,) if name_stem else (), node_names,
                                       previously_owned)
+
+    @staticmethod
+    def _process_identity_script() -> str:
+        return """import os, sys
+pid, expected = sys.argv[1:]
+path = f"/proc/{pid}"
+try:
+    with open(path + "/stat") as stream:
+        stat = stream.read()
+except FileNotFoundError:
+    # A missing stat file is not enough if the process directory still exists.
+    os.stat("/proc/self/stat")
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        # A hidden /proc entry is not proof of exit; pinning also detects it.
+        try:
+            pidfd = os.pidfd_open(int(pid))
+        except ProcessLookupError:
+            print("exited")
+            sys.exit(0)
+        os.close(pidfd)
+    sys.exit("process identity is unreadable")
+end = stat.rfind(")")
+if not stat.startswith(pid + " (") or end < 0:
+    sys.exit("invalid process stat")
+fields = stat[end + 2:].split()
+if len(fields) <= 19 or not fields[19].isdigit():
+    sys.exit("invalid process start time")
+print("same" if fields[19] == expected else "exited")
+"""
+
+    def process_identity(self, pid: int, starttime: str) -> str:
+        if (not isinstance(pid, int) or pid <= 1 or
+                not isinstance(starttime, str) or not starttime.isdigit()):
+            raise ValueError("valid EVE process identity is required")
+        command = "python3 -c " + shlex.quote(self._process_identity_script()) + " " + " ".join(
+            shlex.quote(str(value)) for value in (pid, starttime))
+        result = self._exec(command).strip()
+        if result not in ("same", "exited"):
+            raise RuntimeError("invalid EVE process identity readback")
+        return result
 
     @staticmethod
     def _stop_node_process_script() -> str:
@@ -2268,7 +2311,15 @@ class DecommissionService:
                 if not any(r.get("pid") == row["pid"] and
                            r.get("starttime") == row.get("starttime")
                            for r in fresh):
-                    unconfirmed.append({**row, "reason": "ownership no longer confirmed"})
+                    try:
+                        identity = self._call(job, plane, "recheck-process-identity",
+                                              self.adapters.eve.process_identity,
+                                              row["pid"], row.get("starttime"))
+                    except Exception as exc:
+                        unconfirmed.append({**row, "reason": scrub(str(exc))})
+                        continue
+                    if identity != "exited":
+                        unconfirmed.append({**row, "reason": "ownership no longer confirmed"})
                     continue
                 self._call(job, plane, "stop-node-process",
                            self.adapters.eve.stop_node_process, int(row["pid"]), row)
