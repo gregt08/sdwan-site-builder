@@ -5,9 +5,9 @@ Mocked seams ONLY: the console machinery is ecv_register's own (the
 stage imports ``_console_login`` / ``READ_PROMPTS`` / the ps-port
 regexes and calls ``ecv_register.ssh_exec`` + ``ecv_register.open_console``),
 so the seams are patched ONCE on ``ecv_register`` — one login ladder,
-one set of fakes, no duplicated ladder.  The only Orchestrator call is
-the appliance-tree credential read; its fake returns no credential by
-default so the cold-box factory path remains the baseline.
+one set of fakes, no duplicated ladder.  Orchestrator reads include the
+appliance tree and pre-assignment discovery rows; the fake defaults to
+empty rows so the cold-box factory path remains the baseline.
 
 The ``show interfaces`` fixture text is the LIVE captured format (a
 fresh ec02, ``Interface <name> state`` headers with indented fields) —
@@ -186,12 +186,14 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Neutralize every pace/poll sleep and record its duration."""
     sleeps: list[float] = []
     monkeypatch.setattr(mac_assign.time, "sleep",
-                        lambda seconds: sleeps.append(seconds))
+                        lambda seconds: sleeps.append(seconds)
+                        if seconds != mac_assign.PRE_WRITE_DISCOVERY_INTERVAL_S
+                        else None)
     return sleeps
 
 
 class FakeTransport:
-    """One appliance-tree read; credential values never enter call logs."""
+    """Enrollment and registration reads; credentials never enter call logs."""
 
     def __init__(self, tree: list[dict[str, Any]] | None = None, *,
                  discovered: list[dict[str, Any]] | None = None,
@@ -747,6 +749,12 @@ def fast_sessions(node: str) -> list[list[Any]]:
     ]]
 
 
+def pending_sessions(node: str) -> list[list[Any]]:
+    script = set_sessions(node, before="assigned", after="assigned")[0]
+    del script[6]  # no configure command when there are no interface writes
+    return [script]
+
+
 def rejected_login_sessions(count: int = 4) -> list[list[Any]]:
     """A visible credential verdict: password accepted as input, then
     ECOS prints ``Login incorrect`` and returns to ``login:``."""
@@ -821,6 +829,119 @@ def test_cold_boot_prompt_after_poll_timeout_uses_one_session(
     assert session.read_timeouts[0] == 10.0
     assert opens == [("host", 51701)]
     assert session.closed
+
+
+@pytest.mark.parametrize("scenario", [
+    "already-assigned", "write", "callback-error", "invalid-pool", "read-error",
+])
+def test_console_flow_mutation_callback_boundary(
+        monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    node = "Spring-Taylor-ec01"
+    if scenario == "already-assigned":
+        script = fast_sessions(node)[0]
+    else:
+        script = set_sessions(node, before="unassigned", after="assigned")[0]
+    if scenario == "invalid-pool":
+        macs = macs_for(targets="unassigned")
+        macs["eth0"] = "Unassigned"
+        script[5] = show_interfaces(node, macs)
+    elif scenario == "read-error":
+        script[5] = TimeoutError("show failed")
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    seen: list[list[str]] = []
+    callback_error = RuntimeError("journal failed")
+
+    def before_mutation(_intended: dict[str, str]) -> None:
+        seen.append(list(console.sessions[0].sent))
+        if scenario == "callback-error":
+            raise callback_error
+
+    if scenario in {"callback-error", "invalid-pool", "read-error"}:
+        with pytest.raises(Exception) as exc:
+            mac_assign._console_flow(
+                make_ctx(), "ec01", "host", 51701, cold=True,
+                before_mac_mutation=before_mutation)
+        if scenario == "callback-error":
+            assert exc.value is callback_error
+    else:
+        detail = mac_assign._console_flow(
+            make_ctx(), "ec01", "host", 51701, cold=True,
+            before_mac_mutation=before_mutation)
+        assert bool(detail["writes"]) == (scenario == "write")
+
+    sent = console.sessions[0].sent
+    writes = [line for line in sent if line.startswith("interface ")]
+    if scenario in {"write", "callback-error"}:
+        assert len(seen) == 1
+        assert seen[0][-1] == "configure terminal"
+        assert not any(line.startswith("interface ") for line in seen[0])
+        assert bool(writes) == (scenario == "write")
+        if writes:
+            assert sent[len(seen[0])] == writes[0]
+    else:
+        assert seen == [] and writes == []
+
+
+@pytest.mark.parametrize("scenario", [
+    "assigned", "acknowledged", "send-error", "read-error", "rejected",
+    "show-error",
+])
+def test_console_flow_confirmation_boundary(
+        monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    node = "Spring-Taylor-ec01"
+    script = (fast_sessions(node)[0] if scenario == "assigned" else
+              set_sessions(node, before="unassigned", after="assigned")[0])
+    if scenario == "show-error":
+        script[5] = TimeoutError("show failed")
+    elif scenario == "read-error":
+        script[7] = TimeoutError("reply lost")
+    elif scenario == "rejected":
+        script[7] = f"Unrecognized command\n{node}(config)#"
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    original_send = FakeSession.send_line
+
+    def send(session: FakeSession, text: str) -> None:
+        if scenario == "send-error" and text.startswith("interface "):
+            raise OSError("send failed")
+        original_send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", send)
+    events: list[str] = []
+    read_show = mac_assign._read_show
+
+    def trace_show(*args: Any, **kwargs: Any) -> str:
+        result = read_show(*args, **kwargs)
+        events.append("show")
+        return result
+
+    monkeypatch.setattr(mac_assign, "_read_show", trace_show)
+    traced_send = FakeSession.send_line
+
+    def trace_send(session: FakeSession, text: str) -> None:
+        traced_send(session, text)
+        if text in ("write memory", "reboot noconfirm"):
+            events.append(text)
+
+    monkeypatch.setattr(FakeSession, "send_line", trace_send)
+    kwargs = dict(cold=True,
+                  before_mac_mutation=lambda _intended: events.append("before"),
+                  on_mac_change_confirmed=lambda: events.append("confirmed"))
+    if scenario in {"assigned", "acknowledged"}:
+        mac_assign._console_flow(make_ctx(), "ec01", "host", 51701, **kwargs)
+    else:
+        with pytest.raises(ValueError):
+            mac_assign._console_flow(make_ctx(), "ec01", "host", 51701, **kwargs)
+    assert events == {
+        "assigned": ["show"],
+        "acknowledged": ["show", "before", "write memory", "reboot noconfirm",
+                         "show", "confirmed"],
+        "send-error": ["show", "before"],
+        "read-error": ["show", "before"],
+        "rejected": ["show", "before"],
+        "show-error": [],
+    }[scenario]
 
 
 def test_boot_wait_expiry_names_appliance_port_elapsed_and_last_bytes(
@@ -1282,10 +1403,14 @@ def test_execute_full_set_save_reboot_verify(
     })
     ssh, console = install_seams(monkeypatch, console=console)
     io = make_io(tmp_path)
-    result = mac_assign.run(make_ctx(), io)
+    ctx = make_ctx()
+    result = mac_assign.run(ctx, io)
 
     assert result.ok, result.summary
     assert console.consumed()
+    assert not ctx.mac_assigned_identities and not ctx.mac_assigned_tags
+    assert ctx.mac_assignment_unverified_tags == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
 
     assert not ssh.calls
     assert len(ssh.listener_calls) == 4
@@ -1330,18 +1455,20 @@ def test_execute_full_set_save_reboot_verify(
     assert all(session.closed for session in console.sessions)
     assert [port for _host, port in console.opens] == [51701, 51702]
 
-    # ---- ledger: enrollment read, listener check and telnet per box
+    # ---- ledger: enrollment + discovery reads, listener checks and telnet
     calls = io.calls
     assert [call["method"] for call in calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC",
-         "TELNET", "SSH-EXEC", "SSH-EXEC"]
+        ["GET", "GET", "TELNET", "SSH-EXEC", "GET", "GET", "SSH-EXEC",
+         "TELNET", "SSH-EXEC", "GET", "GET", "SSH-EXEC"]
     assert all(call["ok"] is True for call in calls)
     assert all(call["stage"] == "mac_assign" for call in calls)
-    assert calls[0]["provider"] == "orch"
-    assert all(call["provider"] == "eve" for call in calls[1:])
-    assert calls[1]["path"] == "<EVE_HOST>:51701"   # host scrubbed
-    assert calls[1]["status"] == "macs-set"
-    assert calls[4]["path"] == "<EVE_HOST>:51702"
+    assert all(call["provider"] == "orch" for call in calls[:2])
+    assert calls[1]["path"] == "/appliance/discovered"
+    assert [call["path"] for call in calls if call["provider"] == "orch"] == [
+        "/appliance", *(["/appliance/discovered"] * 5)]
+    assert calls[2]["path"] == "<EVE_HOST>:51701"   # host scrubbed
+    assert calls[2]["status"] == "macs-set"
+    assert calls[7]["path"] == "<EVE_HOST>:51702"
 
     # ---- artifact ---------------------------------------------------
     detail = mac_detail(tmp_path)
@@ -1366,6 +1493,846 @@ def test_execute_full_set_save_reboot_verify(
         "console mac_assign: ec01: 4 set + reboot + verified; "
         "ec02: 4 set + reboot + verified"
     )
+
+
+def test_verified_cold_assignment_captures_pre_assignment_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    rows = [
+        {"id": 91, "portalObjectId": 123,
+         "applianceInfo": {"site": "spr1-ec01", "serial": " OLD-91 "}},
+        {"id": "91", "portalObjectId": "123",
+         "applianceInfo": {"site": "SPR1-EC01", "serial": "OLD-91"}},
+        {"applianceInfo": {"site": "SPR1-EC01", "serial": "missing-id"}},
+        {"id": 93, "applianceInfo": {"site": "SPR1-EC01", "serial": " "}},
+        {"id": 94, "applianceInfo": {"site": "OTHER-EC02", "serial": "other"}},
+    ]
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": "OLD-91", "portalObjectId": "123"}])
+    io = make_io(tmp_path, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert ctx.mac_assigned_tags == {"SPR1-EC01"}
+    assert ctx.mac_assignment_unverified_tags == {"SPR1-EC02": "confirmed"}
+    assert ctx.mac_assigned_identities == {
+        "SPR1-EC01": [
+            {"id": "91", "serial": "OLD-91", "portalObjectId": "123"},
+        ],
+    }
+    assert [entry["pre_assignment_identities"]
+            for entry in mac_detail(tmp_path)["interface_macs"]] == [
+                ctx.mac_assigned_identities.get(tag, [])
+                for tag in ("SPR1-EC01", "SPR1-EC02")]
+    assert [call["path"] for call in io.calls if call["provider"] == "orch"] == [
+        "/appliance", "/appliance/discovered",
+        "/appliance/discovered", "/appliance/discovered"]
+
+
+def test_saved_first_build_with_no_discovered_rows_completes_cold_assignment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, discovered=[])
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(
+        session.sent.index("write memory") < session.sent.index("reboot noconfirm")
+        and session.sent.count("show interfaces") == 2
+        for session in console.sessions)
+    assert all(entry["rebooted"] and entry["verified"]
+               for entry in mac_detail(tmp_path)["interface_macs"])
+    assert not any(call["method"] == "POST" for call in io.calls)
+    assert not any(call["path"] == "/appliance/discovered/deny"
+                   for call in io.calls)
+    sidecar = json.loads(path.read_text())
+    assert (
+        "mac_assignment_recovery" not in sidecar
+        and "mac_assignment_pending" not in sidecar
+        and sidecar.get("mac_assignment_unverified") == {
+            "SPR1-EC01": "confirmed",
+            "SPR1-EC02": "confirmed",
+        }
+    )
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_first_build_row_after_registration_starts_stops_unverified_and_unpinned(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    mac_io = make_io(tmp_path, discovered=[])
+
+    result = mac_assign.run(ctx, mac_io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    original_sidecar = path.read_text()
+    assert json.loads(original_sidecar)["mac_assignment_unverified"] == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    rows = [registration._owned_row(101, "SPR1-EC01", 1797552665),
+            registration._owned_row(102, "SPR1-EC02", 1797552665)]
+    original_rows = json.loads(json.dumps(rows))
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([]), registration.ok([]),  # prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok([] if approved else rows),
+        registration.ok(rows if approved else []))  # poll
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert not result.ok
+    for phrase in ("late pre-assignment row", "left untouched",
+                   "ownership could not be verified",
+                   "verify ownership before removing or recovering"):
+        assert phrase in result.summary.lower()
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert rows == original_rows
+    sidecar = json.loads(path.read_text())
+    assert "instance_devices" not in sidecar
+    assert sidecar["mac_assignment_unverified"] == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
+    assert not ctx.mac_assigned_identities
+    assert not any(ecv_register._captured_identities(ctx, tag)
+                   for tag in ctx.expected_tags.values())
+    assert path.read_text() == original_sidecar
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_foreign_appliance_under_same_tag_after_registration_starts_never_accepted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[]))
+    assert result.ok, result.summary
+    assert console.consumed()
+
+    original = path.read_text()
+    # A tag and timestamp do not establish appliance identity.
+    foreign = registration._owned_row(201, "SPR1-EC01", 1797552665)
+    foreign["applianceInfo"]["serial"] = "9999888877776666"
+    original_row = json.loads(json.dumps(foreign))
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([]), registration.ok([]),  # prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok([] if approved else [foreign]),
+        registration.ok([foreign] if approved else []))  # poll
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+
+    result = ecv_register.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert not result.ok
+    for phrase in ("late pre-assignment row", "left untouched",
+                   "ownership could not be verified",
+                   "verify ownership before removing or recovering"):
+        assert phrase in result.summary.lower()
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert foreign == original_row
+    assert path.read_text() == original
+    assert "instance_devices" not in json.loads(path.read_text())
+    assert not ctx.mac_assigned_identities
+    assert not any(ecv_register._captured_identities(ctx, tag)
+                   for tag in ctx.expected_tags.values())
+
+
+@pytest.mark.parametrize("tag", ["SPR1-EC01", "SPR1-EC02"])
+def test_ambiguous_discovery_refuses_before_any_console_or_journal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str) -> None:
+    import test_ecv_register_execute as registration
+
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    rows = [registration._owned_row(91, tag, 1797552663),
+            registration._owned_row(92, tag, 1797552663)]
+    ssh, console = install_seams(monkeypatch)
+    io = make_io(tmp_path, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
+    assert "Manual recovery:" in result.summary and "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
+    assert tag in result.summary and tag[-4:].lower() in result.summary.lower()
+    assert path.read_text() == original
+    assert "mac_assignment_recovery" not in json.loads(path.read_text())
+    assert not console.opens and not console.sessions and not ssh.calls
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+@pytest.mark.parametrize("lowercase_manifest", [False, True])
+def test_corroborated_mac_assignment_then_registration_retires_exact_old_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        lowercase_manifest: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    expected_tags = {
+        "ec01": "spr1-ec01" if lowercase_manifest else "SPR1-EC01",
+        "ec02": "SPR1-EC02",
+    }
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        **({"appliance_tags": expected_tags} if lowercase_manifest else {}))
+    sidecar_path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    assert "instance_devices" not in json.loads(sidecar_path.read_text())
+    assert not (tmp_path / "builds").exists()
+    stale_rows = [
+        registration._owned_row(91, "SPR1-EC01", 1797552663),
+        registration._owned_row(92, "SPR1-EC02", 1797552663),
+    ]
+    stale_rows[0]["applianceInfo"]["site"] = (
+        "SPR1-EC01" if lowercase_manifest else "spr1-ec01")
+    for row in stale_rows:
+        row["portalObjectId"] = f"old-portal-{row['id']}"
+    registration._write_prior_success_build(tmp_path, [
+        {"appliance": f"ec0{i}", "serial": row["applianceInfo"]["serial"],
+         "portalObjectId": row["portalObjectId"]}
+        for i, row in enumerate(stale_rows, 1)])
+    console = make_console({
+        node: set_sessions(node, before="unassigned", after="assigned")
+        for node in NODE_PORTS
+    })
+    install_seams(monkeypatch, console=console)
+
+    mac_result = mac_assign.run(ctx, make_io(tmp_path, discovered=stale_rows))
+
+    assert mac_result.ok, mac_result.summary
+    assert console.consumed()
+    assert ctx.mac_assigned_identities == {
+        expected_tags[f"ec0{i}"]: [
+            {"id": str(row["id"]), "serial": row["applianceInfo"]["serial"],
+             "portalObjectId": row["portalObjectId"]}]
+        for i, row in enumerate(stale_rows, 1)
+    }
+    recovery = json.loads(sidecar_path.read_text())["mac_assignment_recovery"]
+    assert set(recovery) == set(expected_tags.values())
+    assert all(identity["mac_change_confirmed"] is True
+               for identities in recovery.values() for identity in identities)
+    fresh_rows = [
+        registration._owned_row(101, "SPR1-EC01", 1797552665),
+        registration._owned_row(102, "SPR1-EC02", 1797552665),
+    ]
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok(stale_rows),
+        registration.ok(None), registration.ok(None),  # deny both old rows
+        registration.ok([]), registration.ok([]),  # registration prechecks
+        registration.ok([]), registration.ok([]),  # tree and denied rows
+        registration.ok(fresh_rows), registration.ok([]),  # fresh poll
+    )
+    ssh, register_console = registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+
+    class ConfirmedJournalTransport:
+        def __call__(self, request: Any, timeout: float) -> Any:
+            if (request.get_method() == "POST"
+                    and "/appliance/discovered/deny" in request.full_url):
+                current = json.loads(sidecar_path.read_text())
+                for tag, identity in zip(
+                        expected_tags.values(), stale_rows):
+                    denied_id = str(identity["id"])
+                    if request.full_url.endswith(f"id={denied_id}"):
+                        assert all(
+                            entry["mac_change_confirmed"] is True
+                            for entry in current["mac_assignment_recovery"][tag])
+            return fake(request, timeout)
+
+    result = ecv_register.run(
+        ctx, registration.make_io(tmp_path, ConfirmedJournalTransport()))
+
+    assert result.ok, result.summary
+    assert fake.outcomes == []
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91", "92"]
+    detail = registration.execute_detail(tmp_path)
+    assert detail["stale_rows_retired"] == {
+        expected_tags[f"ec0{i}"]: {
+            "id": row["id"], "serial": row["applianceInfo"]["serial"]}
+        for i, row in enumerate(stale_rows, 1)
+    }
+    assert ssh.calls and len(register_console.sessions) == 2
+    assert all(entry["registered"] and not entry["already_registered"]
+               for entry in detail["appliances"])
+    assert all(any(line.startswith("system registration ")
+                   for line in session.sent)
+               for session in register_console.sessions)
+    sidecar = json.loads(sidecar_path.read_text())
+    assert sidecar["instance_devices"] == {
+        "ec01": {"serial": fresh_rows[0]["applianceInfo"]["serial"]},
+        "ec02": {"serial": fresh_rows[1]["applianceInfo"]["serial"]},
+    }
+    assert "mac_assignment_recovery" not in sidecar
+
+
+def test_fresh_context_adopts_replacement_seen_with_old_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    clock = [1797552664.5]
+    monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    replacement = registration._owned_row(101, "SPR1-EC01", 1797552664.75)
+    second = registration._owned_row(102, "SPR1-EC02", 1797552664)
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"]}])
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"instance_devices": {
+            "ec02": {"serial": second["applianceInfo"]["serial"]}}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old]))
+
+    assert result.ok, result.summary
+    assert json.loads(path.read_text())["mac_assignment_recovery_confirmed_at"] == {
+        "SPR1-EC01": 1797552664.5}
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    clock[0] = 1797552665.8
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old, replacement]), registration.ok(None),
+        registration.ok([replacement, second]), registration.ok([]))
+    ssh, register_console = registration.install_seams(monkeypatch)
+
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+    assert not ssh.calls and not register_console.opens
+    assert all(entry["already_registered"] for entry in
+               registration.execute_detail(tmp_path)["appliances"])
+    sidecar = json.loads(path.read_text())
+    assert sidecar["instance_devices"]["ec01"]["serial"] == \
+        replacement["applianceInfo"]["serial"]
+    assert "mac_assignment_recovery" not in sidecar
+    assert "mac_assignment_recovery_confirmed_at" not in sidecar
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_prewrite_refresh_and_fresh_registration_recovery(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: bool) -> None:
+    import test_ecv_register_execute as registration
+    from app.storage import Snapshot
+
+    patch_sleep(monkeypatch)
+    clock = [1797552664.5]
+    monkeypatch.setattr(ecv_register.time, "time", lambda: clock[0])
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    replacement = registration._owned_row(101, "SPR1-EC01", 1797552664.75)
+    second = registration._owned_row(102, "SPR1-EC02", 1797552664)
+    if capture:
+        registration._write_prior_success_build(tmp_path, [{
+            "appliance": "ec01", "serial": old["applianceInfo"]["serial"]}])
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"unrelated": {"keep": True}, "instance_devices": {
+            "ec02": {"serial": second["applianceInfo"]["serial"]}}})
+    ctx.writeback_snapshot = Snapshot.read(ctx.manifest_path, ctx.code)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    send = FakeSession.send_line
+
+    def check_prewrite(session: FakeSession, text: str) -> None:
+        if text.startswith("interface ") and not any(
+                line.startswith("interface ") for line in session.sent):
+            record = json.loads(path.read_text())
+            if capture:
+                assert record["mac_assignment_recovery"]["SPR1-EC01"] == [{
+                    "id": "91", "serial": old["applianceInfo"]["serial"]}]
+            else:
+                assert "mac_assignment_recovery" not in record
+                assert record["mac_assignment_unverified"] == {
+                    "SPR1-EC01": "pending"}
+        send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", check_prewrite)
+    fake = registration.FakeTransport().add(
+        registration.ok([]), registration.ok([]), registration.ok([]),
+        registration.ok([old] if capture else []))
+    result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
+    assert result.ok, result.summary
+    assert not fake.outcomes and console.consumed()
+    record = json.loads(path.read_text())
+    assert record["unrelated"] == {"keep": True}
+    assert json.loads(ctx.writeback_snapshot.instance) == record
+    if capture:
+        assert record["mac_assignment_recovery"]["SPR1-EC01"] == [{
+            "id": "91", "serial": old["applianceInfo"]["serial"],
+            "mac_change_confirmed": True}]
+    else:
+        assert record["mac_assignment_unverified"] == {"SPR1-EC01": "confirmed"}
+        assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fresh.writeback_snapshot = Snapshot.read(fresh.manifest_path, fresh.code)
+    clock[0] = 1797552665.8
+    if capture:
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([old, replacement]), registration.ok(None),
+            registration.ok([replacement, second]), registration.ok([]))
+    else:
+        # A future timestamp must not turn a late old row into evidence.
+        old["discoveredTime"] = 4102444800
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([old]), registration.ok([]))
+    original_rows = json.loads(json.dumps([old]))
+    original_sidecar = path.read_text()
+    ssh, register_console = registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+    posts = [call for call in fake.seen if call["method"] == "POST"]
+    assert not fake.outcomes
+    assert not ssh.calls and not register_console.opens
+    if capture:
+        assert result.ok, result.summary
+        assert len(posts) == 1 and "/appliance/discovered/deny" in posts[0]["url"]
+        assert posts[0]["url"].endswith("id=91")
+        record = json.loads(path.read_text())
+        assert record["instance_devices"]["ec01"]["serial"] == \
+            replacement["applianceInfo"]["serial"]
+        assert "mac_assignment_recovery" not in record
+        assert record["unrelated"] == {"keep": True}
+    else:
+        assert not result.ok
+        message = result.summary.lower()
+        assert all(fragment in message for fragment in (
+            "late pre-assignment row", "after mac mutation",
+            "ownership could not be verified", "left untouched",
+            "operator recovery", "before rerunning"))
+        assert not posts and [old] == original_rows
+        assert path.read_text() == original_sidecar
+        assert json.loads(fresh.writeback_snapshot.instance) == record
+
+
+@pytest.mark.parametrize("lookup", ["initial", "retry"])
+@pytest.mark.parametrize("evidence", [
+    "missing", "serial-mismatch", "nepk-mismatch", "portal-missing",
+    "conflicting-builds", "unreadable-artifact", "missing-artifact",
+    "conflicting-pins", "invalid-pin", "pin-and-conflicting-build",
+])
+def test_uncorroborated_row_is_never_authorized_for_cleanup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        lookup: str, evidence: str) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old.update({"nePk": "19.NE", "portalObjectId": "portal-91"})
+    serial = old["applianceInfo"]["serial"]
+    pin: Any = {"serial": serial, "nePk": "19.NE",
+                "portalObjectId": "portal-91"}
+    extra: dict[str, Any] = {"unrelated": {"keep": True}}
+    if evidence == "serial-mismatch":
+        pin = {"serial": "another-serial"}
+    elif evidence == "nepk-mismatch":
+        pin = {"serial": serial, "nePk": "wrong"}
+    elif evidence == "portal-missing":
+        old.pop("portalObjectId")
+    elif evidence == "invalid-pin":
+        pin = "invalid"
+    if evidence in ("serial-mismatch", "nepk-mismatch", "portal-missing",
+                    "invalid-pin", "pin-and-conflicting-build"):
+        extra["instance_devices"] = {"ec01": pin}
+    elif evidence == "conflicting-pins":
+        extra["instance_devices"] = {"ec01": pin}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra=extra)
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    if evidence == "conflicting-pins":
+        record = json.loads(path.read_text())
+        record["deployed_devices"] = [
+            ["19.NE", "different-serial", ctx.hostnames["ec01"]]]
+        path.write_text(json.dumps(record))
+    entry = {"appliance": "ec01", "serial": serial, "nePk": "19.NE",
+             "portalObjectId": "portal-91"}
+    if evidence in ("conflicting-builds", "unreadable-artifact",
+                    "missing-artifact", "pin-and-conflicting-build"):
+        artifact = registration._write_prior_success_build(tmp_path, [entry])
+        if evidence == "unreadable-artifact":
+            artifact.write_text("invalid")
+        elif evidence == "missing-artifact":
+            artifact.unlink()
+        else:
+            registration._write_prior_success_build(
+                tmp_path, [{**entry, "serial": "different-serial"}],
+                build_name="other.json")
+    original_sidecar = path.read_text()
+    original_row = json.loads(json.dumps(old))
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    initial = [old] if lookup == "initial" else []
+    fake = registration.FakeTransport().add(
+        registration.ok([]), registration.ok(initial),
+        registration.ok([old]), registration.ok([old]))
+    result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert not result.ok and "mac_assign ownership refusal" in result.summary
+    assert "Manual recovery:" in result.summary and "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    record = json.loads(path.read_text())
+    assert "mac_assignment_recovery" not in record
+    assert "mac_assignment_unverified" not in record
+    assert "mac_assignment_pending" not in record
+    assert record["unrelated"] == {"keep": True}
+    assert record.get("instance_devices") == extra.get("instance_devices")
+    assert path.read_text() == original_sidecar
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+    assert all(not any(line.startswith("interface ") or line in
+                       ("write memory", "reboot noconfirm")
+                       for line in session.sent) for session in console.sessions)
+    if lookup == "initial":
+        assert console.sessions
+        assert all("configure terminal" not in session.sent
+                   for session in console.sessions)
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old]), registration.ok([]))
+    ssh, register_console = registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert not result.ok
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    if evidence == "missing":
+        assert "ownership" in result.summary.lower()
+        assert not ssh.calls and not register_console.opens
+    assert old == original_row and path.read_text() == original_sidecar
+
+
+@pytest.mark.parametrize("source", ["instance_devices", "deployed_devices"])
+def test_preassignment_corroboration_accepts_durable_serial_pin(
+        tmp_path: Path, source: str) -> None:
+    import test_ecv_register_execute as registration
+
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    row["nePk"] = "19.NE"
+    serial = row["applianceInfo"]["serial"]
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    record = json.loads(path.read_text())
+    if source == "instance_devices":
+        record[source] = {"ec01": {"serial": serial, "nePk": "19.NE"}}
+    else:
+        record[source] = [["19.NE", serial, ctx.hostnames["ec01"]]]
+    path.write_text(json.dumps(record))
+    boundary = ecv_register._saved_recovery_boundary(ctx)
+    assert ecv_register._corroborates_pre_assignment_row(ctx, "ec01", row, boundary)
+    row.pop("nePk")
+    assert not ecv_register._corroborates_pre_assignment_row(ctx, "ec01", row, boundary)
+
+
+def test_initial_ownership_is_rechecked_before_mac_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"instance_devices": {
+            "ec01": {"serial": row["applianceInfo"]["serial"]}}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02"),
+    })
+    install_seams(monkeypatch, console=console)
+    send = FakeSession.send_line
+
+    def replace_pin(session: FakeSession, text: str) -> None:
+        if text == "configure terminal":
+            record = json.loads(path.read_text())
+            record["instance_devices"]["ec01"]["serial"] = "different"
+            path.write_text(json.dumps(record))
+        send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", replace_pin)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[row]))
+
+    assert not result.ok and "mac_assign ownership refusal" in result.summary
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    record = json.loads(path.read_text())
+    assert record["instance_devices"]["ec01"]["serial"] == "different"
+    assert "mac_assignment_recovery" not in record
+    assert "mac_assignment_unverified" not in record
+    assert "mac_assignment_pending" not in record
+    assert not any(line.startswith("interface ") or line in
+                   ("write memory", "reboot noconfirm")
+                   for session in console.sessions for line in session.sent)
+    original_sidecar = path.read_text()
+    original_row = json.loads(json.dumps(row))
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([row]), registration.ok([]))
+    registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+    assert not result.ok and "ownership" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert row == original_row and path.read_text() == original_sidecar
+
+
+def test_prewrite_refresh_ambiguity_refuses_before_mac_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"unrelated": {"keep": True}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    rows = [registration._owned_row(i, "SPR1-EC01", 1797552663)
+            for i in (91, 92)]
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned")})
+    install_seams(monkeypatch, console=console)
+    fake = registration.FakeTransport().add(
+        registration.ok([]), registration.ok([]), registration.ok(rows))
+
+    result = mac_assign.run(ctx, registration.make_io(tmp_path, fake))
+
+    assert not result.ok and "ambiguous same-tag discovered rows" in result.summary
+    assert "left untouched" in result.summary
+    assert "if it is, deny or remove" in result.summary
+    assert "ownership is uncertain" in result.summary
+    assert not any(line.startswith("interface ") for line in console.sessions[0].sent)
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+@pytest.mark.parametrize("visible_at_poll", [False, True])
+def test_unverified_prewrite_marker_survives_interrupted_mutation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_ack: bool,
+        visible_at_poll: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    node = "Spring-Taylor-ec01"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    if lost_ack:
+        script[7] = TimeoutError("MAC reply lost")
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    send = FakeSession.send_line
+
+    def interrupt(session: FakeSession, text: str) -> None:
+        if not lost_ack and text.startswith("interface "):
+            raise OSError("console dropped before send")
+        send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", interrupt)
+    result = mac_assign.run(ctx, make_io(tmp_path))
+    assert not result.ok
+    assert json.loads(path.read_text())["mac_assignment_unverified"] == {
+        "SPR1-EC01": "pending"}
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    original = path.read_text()
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    old = registration._owned_row(91, "SPR1-EC01", 4102444800)
+    if visible_at_poll:
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([]), registration.ok([]),
+            registration.ok([]), registration.ok([]),
+            registration.ok([old]), registration.ok([]))
+        registration.install_seams(
+            monkeypatch, console=registration.FakeConsole(
+                registration.happy_console_scripts()))
+    else:
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([old]), registration.ok([]))
+        registration.install_seams(monkeypatch)
+
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert not result.ok and "unconfirmed mac mutation attempt" in result.summary.lower()
+    assert "left untouched" in result.summary.lower()
+    assert not any(call["method"] == "POST" for call in fake.seen)
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("rerun_mac", [False, True])
+def test_partial_assignment_journal_survives_fresh_context(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        rerun_mac: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    other = {"OTHER-EC01": [{"id": "other", "serial": "other-serial"}]}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"unrelated": {"keep": True},
+                       "mac_assignment_recovery": other})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old["portalObjectId"] = "old-portal"
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"],
+        "portalObjectId": "old-portal"}])
+    expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    confirmed = {**expected, "mac_change_confirmed": True}
+    console = make_console({
+        "Spring-Taylor-ec01": set_sessions(
+            "Spring-Taylor-ec01", before="unassigned", after="assigned"),
+    })
+    install_seams(monkeypatch, console=console)
+    assign = mac_assign._assign_on_console
+
+    def fail_second(ctx: BuildContext, appliance: str, *args: Any,
+                    **kwargs: Any) -> dict[str, Any]:
+        if appliance == "ec02":
+            assert json.loads(path.read_text())["mac_assignment_recovery"][
+                "SPR1-EC01"] == [confirmed]
+            raise ValueError("simulated second appliance failure")
+        return assign(ctx, appliance, *args, **kwargs)
+
+    monkeypatch.setattr(mac_assign, "_assign_on_console", fail_second)
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old]))
+    assert not result.ok and "simulated second" in result.summary
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        **other, "SPR1-EC01": [confirmed]}
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    assert not fresh.mac_assigned_tags and not fresh.mac_assigned_identities
+    if rerun_mac:
+        console = FakeConsole({
+            51701: [["Spring-Taylor-EC01 # "]],
+            51702: [["Spring-Taylor-EC02 # "]],
+        })
+        install_seams(monkeypatch, console=console)
+        tree = [{"hostName": "Spring-Taylor-EC01"},
+                {"hostName": "Spring-Taylor-EC02"}]
+        result = mac_assign.run(fresh, make_io(tmp_path, tree=tree, discovered=[old]))
+        assert result.ok, result.summary
+        assert fresh.mac_assigned_identities["SPR1-EC01"] == [expected]
+
+    fresh_rows = [
+        registration._owned_row(101, "SPR1-EC01", 1797552665),
+        registration._owned_row(102, "SPR1-EC02", 1797552665),
+    ]
+    live = registration._owned_row(101, "SPR1-EC01", 4102444800)
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok([old, live]), registration.ok(None),
+        registration.ok([]), registration.ok([]),
+        registration.ok([]), registration.ok([]),
+        registration.ok(fresh_rows), registration.ok([]))
+    registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(
+            registration.happy_console_scripts()))
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+    sidecar = json.loads(path.read_text())
+    assert sidecar["mac_assignment_recovery"] == other
+    assert sidecar["unrelated"] == {"keep": True}
+    assert sidecar["instance_devices"]["ec01"]["serial"] == \
+        fresh_rows[0]["applianceInfo"]["serial"]
 
 
 # ------------------------------------------------------- partial state
@@ -1452,9 +2419,9 @@ def test_execute_fast_path_is_zero_writes_and_zero_sleeps(
         assert session.closed
     # the ledger still proves the work: one telnet per box
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "TELNET", "SSH-EXEC"]
+        ["GET", "GET", "TELNET", "SSH-EXEC", "TELNET", "SSH-EXEC"]
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
+        ["200", "200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
     detail = mac_detail(tmp_path)
     for entry in detail["interface_macs"]:
@@ -1522,7 +2489,9 @@ def test_enrolled_factory_prompt_runs_console_assignment(
     ctx = make_ctx()
     result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
     assert result.ok, result.summary
-    assert ctx.mac_assigned_tags == {"SPR1-EC01", "SPR1-EC02"}
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert ctx.mac_assignment_unverified_tags == {
+        "SPR1-EC01": "confirmed", "SPR1-EC02": "confirmed"}
     assert console.consumed()
     assert [port for _, port in console.opens] == [51701] * 5 + [51702] * 5
     assert sleeps == ([0.0] * 7 + [mac_assign.REBOOT_WAIT_INTERVAL_S]) * 2
@@ -1591,7 +2560,7 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
          "hostname": "silverpeak-a1acd3"}
         for i in (1, 2)]
     result = mac_assign.run(
-        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+        make_ctx(), make_io(tmp_path, tree=tree, approved=discovered))
     assert result.ok, result.summary
     assert any("show interfaces" in session.sent
                for session in console.sessions)
@@ -1599,6 +2568,8 @@ def test_enrolled_unobservable_factory_row_runs_console_assignment(
 
 def test_enrolled_unobservable_planned_row_uses_fast_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
     set_eve_env(monkeypatch)
     console = make_console({node: [[TimeoutError()]]
                             for node in NODE_PORTS})
@@ -1609,11 +2580,52 @@ def test_enrolled_unobservable_planned_row_uses_fast_path(
         {"applianceInfo": {"site": f"SPR1-EC0{i}"},
          "hostname": f"Spring-Taylor-EC0{i}"}
         for i in (1, 2)]
+    original_rows = json.loads(json.dumps(discovered))
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    io = make_io(tmp_path, tree=tree, discovered=discovered)
     result = mac_assign.run(
-        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+        ctx, io)
     assert result.ok, result.summary
     assert all(session.sent == [""] for session in console.sessions)
     assert "registration row hostname" in result.summary
+    assert discovered == original_rows and path.read_text() == original_sidecar
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+def test_enrolled_unobservable_factory_row_assigned_macs_use_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original_sidecar = path.read_text()
+    tree = [{"hostName": "Spring-Taylor-EC01"},
+            {"hostName": "Spring-Taylor-EC02"}]
+    rows = [{"applianceInfo": {"site": f"SPR1-EC0{i}"},
+             "hostname": "silverpeak-a1acd3"} for i in (1, 2)]
+    original_rows = json.loads(json.dumps(rows))
+    console = make_console({
+        node: [["silverpeak-a1acd3 login:"]] + fast_sessions(node)
+        for node in NODE_PORTS})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, tree=tree, discovered=rows)
+
+    result = mac_assign.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert console.consumed()
+    assert all(not any(line.startswith("interface ") or line in
+                       ("configure terminal", "write memory", "reboot noconfirm")
+                       for line in session.sent) for session in console.sessions)
+    assert rows == original_rows and path.read_text() == original_sidecar
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    assert not any(call["method"] == "POST" for call in io.calls)
 
 
 def test_enrolled_planned_login_banner_overrides_factory_registration_row(
@@ -1846,7 +2858,7 @@ def test_stale_prompt_console_is_drained_before_show_interfaces(
         assert len(session.read_timeouts) == 3
         assert 170.0 <= session.read_timeouts[2] <= 180.0
     assert [call["status"] for call in io.calls] == \
-        ["200", "fast-path", "exit 0", "fast-path", "exit 0"]
+        ["200", "200", "fast-path", "exit 0", "fast-path", "exit 0"]
 
 
 def test_show_read_skips_a_stale_prompt_chunk(
@@ -2030,10 +3042,10 @@ def test_pool_short_refuses_before_configure(
     assert sleeps == []
     # the failed telnet is recorded and redacted
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
-    assert "set phase" in (io.calls[1]["error"] or "")
+        ["GET", "GET", "TELNET", "SSH-EXEC"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
+    assert "set phase" in (io.calls[2]["error"] or "")
 
 
 def test_reboot_timeout_names_the_box_and_phase(
@@ -2062,9 +3074,480 @@ def test_reboot_timeout_names_the_box_and_phase(
     assert console.sessions[0].closed
     assert sleeps == [0.0] * 7     # configure + 4 writes + save + reboot
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC"]
-    assert io.calls[1]["ok"] is False
-    assert io.calls[1]["status"] == "console-failed"
+        ["GET", "GET", "TELNET", "SSH-EXEC", "GET", "GET"]
+    assert io.calls[2]["ok"] is False
+    assert io.calls[2]["status"] == "console-failed"
+
+
+@pytest.mark.parametrize("enrolled", [False, True])
+def test_reboot_timeout_persists_saved_pre_assignment_evidence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        enrolled: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(mac_assign, "REBOOT_WAIT_BUDGET_S", 0.01)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    old["portalObjectId"] = "old-portal"
+    registration._write_prior_success_build(tmp_path, [{
+        "appliance": "ec01", "serial": old["applianceInfo"]["serial"],
+        "portalObjectId": "old-portal"}])
+    expected = {"id": "91", "serial": old["applianceInfo"]["serial"],
+                "portalObjectId": "old-portal"}
+    other = registration._owned_row(93, "OTHER-EC01", 1797552663)
+    node = "Spring-Taylor-ec01"
+    sessions = set_sessions(
+        node, before="unassigned", after="assigned", cold=not enrolled)
+    if enrolled:
+        sessions = [["silverpeak-a1acd3 # "], sessions[0],
+                    [TimeoutError("silent post-reboot session")]]
+    else:
+        reboot_index = sessions[0].index(reboot_banner(node))
+        sessions = [sessions[0][:reboot_index + 1]
+                    + [TimeoutError("silent post-reboot session")]]
+    console = FakeConsole({51701: sessions})
+    install_seams(monkeypatch, console=console)
+    send_line = FakeSession.send_line
+
+    def assert_durable_before_mutation(session: FakeSession, text: str) -> None:
+        if text.startswith("interface ") or text == "reboot noconfirm":
+            record = json.loads(path.read_text())
+            assert record["mac_assignment_recovery"] == {"SPR1-EC01": [expected]}
+            assert record["mac_assignment_pending"] == {"SPR1-EC01": [expected]}
+            assert record["mac_assignment_intended"] == {
+                "SPR1-EC01": dict(zip(TARGETS, POOL))}
+        send_line(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", assert_durable_before_mutation)
+    tree = [{"hostName": "Spring-Taylor-EC01"}] if enrolled else []
+
+    result = mac_assign.run(
+        ctx, make_io(tmp_path, tree=tree, discovered=[old, other]))
+
+    assert not result.ok
+    assert "mac_assign reboot phase failed for ec01" in result.summary
+    assigned = console.sessions[1 if enrolled else 0]
+    assert [line for line in assigned.sent if line.startswith("interface ")] == [
+        f"interface {name} mac address {POOL[i]}"
+        for i, name in enumerate(TARGETS)]
+    assert "write memory" in assigned.sent
+    assert "reboot noconfirm" in assigned.sent
+    assert all(session.closed for session in console.sessions)
+    assert json.loads(path.read_text())["mac_assignment_recovery"] == {
+        "SPR1-EC01": [expected]}
+    assert not ctx.mac_assigned_identities
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("failure", ["save-rejected", "save-exception",
+                                     "reboot-timeout", "verify-mismatch"])
+def test_interrupted_durability_blocks_fresh_registration(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capture: bool, failure: str) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    identity = {"id": "91", "serial": old["applianceInfo"]["serial"]}
+    if capture:
+        registration._write_prior_success_build(tmp_path, [{
+            "appliance": "ec01", "serial": identity["serial"]}])
+    node = "Spring-Taylor-ec01"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    reboot = script.index(reboot_banner(node))
+    if failure == "save-rejected":
+        script[reboot - 1] = f"Error: save failed\n{node}(config)#"
+    elif failure == "save-exception":
+        script[reboot - 1] = TimeoutError("save reply lost")
+    elif failure == "reboot-timeout":
+        script[reboot + 1] = TimeoutError("reboot timeout")
+    else:
+        after = macs_for(targets="assigned")
+        after["lan0"] = "52:01:00:01:16:ff"
+        script[-1] = show_interfaces(node, after)
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old] if capture else []))
+
+    assert not result.ok
+    assert f"{'save' if failure.startswith('save') else failure.split('-')[0]} phase" \
+        in result.summary.lower()
+    assert any(line.startswith("interface ") for line in console.sessions[0].sent)
+    record = json.loads(path.read_text())
+    assert record["mac_assignment_pending"] == {
+        "SPR1-EC01": [identity] if capture else []}
+    if capture:
+        assert record["mac_assignment_recovery"] == {"SPR1-EC01": [identity]}
+    else:
+        assert record["mac_assignment_unverified"] == {"SPR1-EC01": "pending"}
+    assert not ctx.mac_assigned_tags and not ctx.mac_assigned_identities
+    before = path.read_text()
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    rows = [old]
+    original_rows = json.loads(json.dumps(rows))
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()),
+        registration.ok(rows), registration.ok([]))
+    registration.install_seams(monkeypatch)
+    result = ecv_register.run(fresh, registration.make_io(tmp_path, fake))
+    assert not result.ok and "unconfirmed mac mutation" in result.summary.lower()
+    assert "left untouched" in result.summary.lower()
+    assert not fake.seen and rows == original_rows and path.read_text() == before
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_interrupted_save_rerun_requires_verified_durable_save(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: bool) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    monkeypatch.setattr(ecv_register.time, "time", lambda: 1797552664.5)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    old = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    identity = {"id": "91", "serial": old["applianceInfo"]["serial"]}
+    if capture:
+        registration._write_prior_success_build(tmp_path, [{
+            "appliance": "ec01", "serial": identity["serial"]}])
+    node = "Spring-Taylor-ec01"
+    script = set_sessions(node, before="unassigned", after="assigned")[0]
+    script[script.index(reboot_banner(node)) - 1] = TimeoutError("save failed")
+    install_seams(monkeypatch, console=FakeConsole({51701: [script]}))
+    result = mac_assign.run(ctx, make_io(tmp_path, discovered=[old] if capture else []))
+    assert not result.ok and "save phase" in result.summary
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    script = pending_sessions(node)[0]
+    script[6] = TimeoutError("save failed again")
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(fresh, make_io(tmp_path, discovered=[old] if capture else []))
+    assert not result.ok and "save phase" in result.summary
+    assert "write memory" in console.sessions[0].sent
+    assert not any(line.startswith("interface ") for line in console.sessions[0].sent)
+    assert "reboot noconfirm" not in console.sessions[0].sent
+    assert json.loads(path.read_text())["mac_assignment_pending"] == {
+        "SPR1-EC01": [identity] if capture else []}
+    check = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    fake = registration.FakeTransport()
+    registration.install_seams(monkeypatch)
+    result = ecv_register.run(check, registration.make_io(tmp_path, fake))
+    assert not result.ok and "unconfirmed mac mutation" in result.summary.lower()
+    assert not fake.seen
+    assert not any(call["method"] == "POST"
+                   and "/appliance/discovered/deny" in call["url"]
+                   for call in fake.seen)
+
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    console = make_console({
+        node: pending_sessions(node),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02")})
+    install_seams(monkeypatch, console=console)
+    result = mac_assign.run(fresh, make_io(tmp_path, discovered=[old] if capture else []))
+    assert result.ok, result.summary
+    sent = console.sessions[0].sent
+    assert not any(line.startswith("interface ") for line in sent)
+    assert sent.index("write memory") < sent.index("reboot noconfirm")
+    assert sent.count("show interfaces") == 2
+    record = json.loads(path.read_text())
+    assert "mac_assignment_pending" not in record
+    assert "mac_assignment_intended" not in record
+    assert "mac_assignment_durable" not in record
+    if not capture:
+        assert record["mac_assignment_unverified"] == {"SPR1-EC01": "confirmed"}
+        check = BuildContext.from_manifest(
+            ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+        fake = registration.FakeTransport().add(
+            registration.ok(registration.portal_config()),
+            registration.ok([old]), registration.ok([]))
+        registration.install_seams(monkeypatch)
+        result = ecv_register.run(check, registration.make_io(tmp_path, fake))
+        assert not result.ok and "late pre-assignment row" in result.summary.lower()
+        assert not any(call["method"] == "POST" for call in fake.seen)
+        return
+    assert record["mac_assignment_recovery"] == {
+        "SPR1-EC01": [{**identity, "mac_change_confirmed": True}]}
+    check = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    replacements = [registration._owned_row(101, "SPR1-EC01", 1797552665),
+                    registration._owned_row(102, "SPR1-EC02", 1797552665)]
+    fake = registration.FakeTransport().add(
+        registration.ok(registration.portal_config()), registration.ok([old]),
+        registration.ok(None), registration.ok([]), registration.ok([]),
+        registration.ok([]), registration.ok([]),
+        registration.ok(replacements), registration.ok([]))
+    registration.install_seams(
+        monkeypatch, console=registration.FakeConsole(registration.happy_console_scripts()))
+    result = ecv_register.run(check, registration.make_io(tmp_path, fake))
+    assert result.ok, result.summary
+    assert [call["url"].rsplit("id=", 1)[1] for call in fake.seen
+            if call["method"] == "POST"
+            and "/appliance/discovered/deny" in call["url"]] == ["91"]
+
+
+def test_legacy_unconfirmed_journal_is_not_confirmed_by_fast_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    identity = {"id": "91", "serial": "old"}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_recovery": {"SPR1-EC01": [identity]}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    sleeps = patch_sleep(monkeypatch)
+    console = make_console({
+        node: fast_sessions(node) for node in NODE_PORTS})
+    install_seams(monkeypatch, console=console)
+
+    result = mac_assign.run(ctx, make_io(tmp_path))
+
+    assert result.ok, result.summary
+    assert sleeps == [] and path.read_text() == original
+    assert not ctx.mac_assigned_tags
+    assert all("write memory" not in session.sent and "reboot noconfirm" not in session.sent
+               for session in console.sessions)
+
+
+def test_pending_readback_must_match_running_targets(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    script = pending_sessions(node)[0]
+    changed = macs_for(targets="assigned")
+    changed["lan0"] = "52:01:00:01:16:ff"
+    script[-1] = show_interfaces(node, changed)
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    confirmations: list[str] = []
+    with pytest.raises(ValueError, match="verify phase failed"):
+        mac_assign._console_flow(
+            make_ctx(), "ec01", "host", 51701, cold=True, pending_mutation=True,
+            on_mac_change_confirmed=lambda: confirmations.append("confirmed"))
+    assert not confirmations
+
+
+def test_pending_durable_readback_fast_path_confirms_without_mutation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "Spring-Taylor-ec01"
+    sleeps = patch_sleep(monkeypatch)
+    console = FakeConsole({51701: fast_sessions(node)})
+    install_seams(monkeypatch, console=console)
+    ctx = make_ctx()
+    ctx.mac_assignment_intended["SPR1-EC01"] = dict(zip(TARGETS, POOL))
+    ctx.mac_assignment_durable["SPR1-EC01"] = {
+        name: mac.upper() for name, mac in zip(TARGETS, POOL)}
+    confirmations: list[str] = []
+
+    detail = mac_assign._console_flow(
+        ctx, "ec01", "host", 51701, cold=True, pending_mutation=True,
+        on_mac_change_confirmed=lambda: confirmations.append("confirmed"))
+
+    assert confirmations == ["confirmed"] and detail["verified"]
+    assert "durable readback verified" in detail["skip_reason"]
+    assert sleeps == []
+    assert not any(line.startswith("interface ") or line in
+                   ("write memory", "reboot noconfirm")
+                   for line in console.sessions[0].sent)
+
+
+@pytest.mark.parametrize("mismatch", ["intended", "durable", "missing-target",
+                                      "planned-missing-target"])
+def test_pending_marker_mismatch_refuses_before_mutation(
+        monkeypatch: pytest.MonkeyPatch, mismatch: str) -> None:
+    node = "Spring-Taylor-ec01"
+    script = (set_sessions(node, before="partial", after="assigned")[0]
+              if mismatch == "planned-missing-target" else fast_sessions(node)[0])
+    console = FakeConsole({51701: [script]})
+    install_seams(monkeypatch, console=console)
+    ctx = make_ctx()
+    intended = dict(zip(TARGETS, POOL))
+    durable = dict(intended)
+    if mismatch in ("intended", "planned-missing-target"):
+        intended["lan0"] = "52:01:00:01:16:ff"
+    elif mismatch == "durable":
+        durable["lan0"] = "52:01:00:01:16:ff"
+    else:
+        intended.pop("lan0")
+    ctx.mac_assignment_intended["SPR1-EC01"] = intended
+    ctx.mac_assignment_durable["SPR1-EC01"] = durable
+    confirmations: list[str] = []
+    with pytest.raises(ValueError, match="mac_assign verify phase failed"):
+        mac_assign._console_flow(
+            ctx, "ec01", "host", 51701, cold=True, pending_mutation=True,
+            on_mac_change_confirmed=lambda: confirmations.append("confirmed"))
+    assert not confirmations
+    assert not any(line.startswith("interface ") or line in
+                   ("write memory", "reboot noconfirm")
+                   for line in console.sessions[0].sent)
+
+
+def test_partial_pending_recovery_persists_intended_before_remaining_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_pending": {"SPR1-EC01": []}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    node = "Spring-Taylor-ec01"
+    console = make_console({
+        node: set_sessions(node, before="partial", after="assigned"),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02")})
+    install_seams(monkeypatch, console=console)
+    send = FakeSession.send_line
+
+    def check_intended(session: FakeSession, text: str) -> None:
+        if text.startswith("interface "):
+            record = json.loads(path.read_text())
+            assert record["mac_assignment_pending"] == {"SPR1-EC01": []}
+            assert record["mac_assignment_intended"] == {
+                "SPR1-EC01": dict(zip(TARGETS, POOL))}
+        send(session, text)
+
+    monkeypatch.setattr(FakeSession, "send_line", check_intended)
+    result = mac_assign.run(ctx, make_io(tmp_path))
+    assert result.ok, result.summary
+    assert len([line for line in console.sessions[0].sent
+                if line.startswith("interface ")]) == 3
+    record = json.loads(path.read_text())
+    assert all(field not in record for field in (
+        "mac_assignment_pending", "mac_assignment_intended", "mac_assignment_durable"))
+
+
+@pytest.mark.parametrize("targets", ["assigned", "partial"])
+def test_pending_recovery_refuses_uncorroborated_row_before_mutation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets: str) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_pending": {"SPR1-EC01": []}})
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    original = path.read_text()
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    original_row = json.loads(json.dumps(row))
+    node = "Spring-Taylor-ec01"
+    console = make_console({
+        node: (fast_sessions(node) if targets == "assigned" else
+               set_sessions(node, before="partial", after="assigned"))})
+    install_seams(monkeypatch, console=console)
+    io = make_io(tmp_path, discovered=[row])
+
+    result = mac_assign.run(ctx, io)
+
+    assert not result.ok and "mac_assign ownership refusal" in result.summary
+    assert not any(line.startswith("interface ") or line in
+                   ("configure terminal", "write memory", "reboot noconfirm")
+                   for session in console.sessions for line in session.sent)
+    assert path.read_text() == original and row == original_row
+    assert not any(call["method"] == "POST" for call in io.calls)
+
+
+@pytest.mark.parametrize("failure", ["durable", "confirmation"])
+def test_sidecar_failure_after_readback_recovers_only_with_durable_marker(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    import test_ecv_register_execute as registration
+
+    sleeps = patch_sleep(monkeypatch)
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard")
+    path = tmp_path / "sites" / ".instances" / "SPR1.json"
+    node = "Spring-Taylor-ec01"
+    console = FakeConsole({51701: set_sessions(node, before="unassigned", after="assigned")})
+    install_seams(monkeypatch, console=console)
+    write = ecv_register._write_instance_record
+    attempted: list[str] = []
+
+    def fail_write(ctx: BuildContext, path: Path, record: dict[str, Any]) -> None:
+        if failure == "durable" and "mac_assignment_durable" in record:
+            attempted.append("durable")
+            raise ValueError("simulated durable write failure")
+        if failure == "confirmation" and "mac_assignment_pending" not in record:
+            attempted.append("confirmation")
+            raise ValueError("simulated confirmation write failure")
+        write(ctx, path, record)
+
+    monkeypatch.setattr(ecv_register, "_write_instance_record", fail_write)
+    result = mac_assign.run(ctx, make_io(tmp_path))
+    assert not result.ok and "mac_assign verify phase failed" in result.summary
+    assert attempted == [failure]
+    record = json.loads(path.read_text())
+    mapping = dict(zip(TARGETS, POOL))
+    assert record["mac_assignment_pending"] == {"SPR1-EC01": []}
+    assert record["mac_assignment_intended"] == {"SPR1-EC01": mapping}
+    assert record.get("mac_assignment_durable") == (
+        {"SPR1-EC01": mapping} if failure == "confirmation" else None)
+    assert record["mac_assignment_unverified"] == {"SPR1-EC01": "pending"}
+
+    monkeypatch.setattr(ecv_register, "_write_instance_record", write)
+    fresh = BuildContext.from_manifest(
+        ctx.manifest, source_lab=SOURCE_LAB, manifest_path=ctx.manifest_path)
+    console = make_console({
+        node: (fast_sessions(node) if failure == "confirmation" else pending_sessions(node)),
+        "Spring-Taylor-ec02": fast_sessions("Spring-Taylor-ec02")})
+    install_seams(monkeypatch, console=console)
+    sleeps.clear()
+    row = registration._owned_row(91, "SPR1-EC01", 1797552663)
+    original_row = json.loads(json.dumps(row))
+    result = mac_assign.run(
+        fresh, make_io(tmp_path, discovered=[row] if failure == "confirmation" else []))
+    assert result.ok, result.summary
+    assert row == original_row
+    sent = console.sessions[0].sent
+    assert not any(line.startswith("interface ") for line in sent)
+    if failure == "confirmation":
+        assert "write memory" not in sent and "reboot noconfirm" not in sent
+        assert sleeps == []
+        assert "durable readback verified" in mac_detail(tmp_path)["interface_macs"][0]["skip_reason"]
+    else:
+        assert sent.index("write memory") < sent.index("reboot noconfirm")
+        assert sent.count("show interfaces") == 2
+    record = json.loads(path.read_text())
+    assert all(field not in record for field in (
+        "mac_assignment_pending", "mac_assignment_intended", "mac_assignment_durable"))
+
+
+def test_enrolled_identity_fast_path_does_not_skip_pending_save(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_ecv_register_execute as registration
+
+    patch_sleep(monkeypatch)
+    identity = {"id": "91", "serial": "old"}
+    ctx = registration.make_saved_instance_ctx(
+        tmp_path, "2026-12-18T00:00:00Z", deployment_lane="wizard",
+        sidecar_extra={"mac_assignment_pending": {"SPR1-EC01": [identity]},
+                       "mac_assignment_recovery": {"SPR1-EC01": [identity]}})
+    node = "Spring-Taylor-ec01"
+    scripts = set_sessions(node, before="assigned", after="assigned", cold=False)
+    del scripts[0][6]
+    console = FakeConsole({
+        51701: [[f"{node} # "], *scripts],
+        51702: [["Spring-Taylor-EC02 # "]]})
+    install_seams(monkeypatch, console=console)
+    tree = [{"hostName": "Spring-Taylor-EC01"}, {"hostName": "Spring-Taylor-EC02"}]
+
+    result = mac_assign.run(ctx, make_io(tmp_path, tree=tree))
+
+    assert result.ok, result.summary
+    assert "write memory" in console.sessions[1].sent
+    assert "reboot noconfirm" in console.sessions[1].sent
+    assert console.sessions[3].sent.count("show interfaces") == 1
+    assert "mac_assignment_pending" not in json.loads(
+        (tmp_path / "sites" / ".instances" / "SPR1.json").read_text())
 
 
 def test_verify_failure_names_the_box_and_phase(
@@ -2097,9 +3580,9 @@ def test_verify_failure_names_the_box_and_phase(
     assert "lan0: Unassigned" in result.summary
     assert sleeps == [0.0] * 7
     assert [call["method"] for call in io.calls] == \
-        ["GET", "TELNET", "SSH-EXEC", "SSH-EXEC"]
-    assert io.calls[1]["status"] == "console-failed"
-    assert "verify phase" in (io.calls[1]["error"] or "")
+        ["GET", "GET", "TELNET", "SSH-EXEC", "GET", "GET", "SSH-EXEC"]
+    assert io.calls[2]["status"] == "console-failed"
+    assert "verify phase" in (io.calls[2]["error"] or "")
 
 
 def test_verify_missing_target_block_fails_as_absent(
@@ -3070,7 +4553,7 @@ def test_edge_ha_discovery_failure_only_falls_back_when_all_enrolled(
         for i in range(1, count + 1)]
 
     result = mac_assign.run(
-        make_ctx(), make_io(tmp_path, tree=tree, discovered=discovered))
+        make_ctx(), make_io(tmp_path, tree=tree, approved=discovered))
 
     assert result.ok is all_enrolled
     if all_enrolled:
@@ -3126,7 +4609,7 @@ def test_mixed_non_edge_ha_only_processes_cold_appliance(
     assert [port for _, port in console.opens] == [51702]
     assert console.consumed()
     assert [entry["appliance"] for entry in mac_detail(tmp_path)["interface_macs"]] == ["ec02"]
-    assert [call["method"] for call in io.calls] == ["GET", "TELNET", "SSH-EXEC"]
+    assert [call["method"] for call in io.calls] == ["GET", "GET", "TELNET", "SSH-EXEC"]
 
 
 class SlowLoginSession(FakeSession):
