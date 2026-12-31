@@ -31,6 +31,16 @@ def _path(root: Path, code: str) -> Path:
 
 def _read(root: Path, code: str) -> list[dict[str, Any]]:
     path = _path(root, code)
+    try:
+        path.with_suffix(".pending").lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise storage.SiteConflict(f"R9a hold write state unreadable for site {code}: {exc}") from exc
+    else:
+        raise storage.SiteConflict(
+            f"R9a hold write incomplete for site {code}; manual review required"
+        )
     marker = path.with_suffix(".required")
     try:
         marker_text = marker.read_text(encoding="utf-8")
@@ -88,11 +98,25 @@ def safe_row_id(value: Any) -> str | None:
     return value if _safe_row_id(value) else None
 
 
-def _write(root: Path, code: str, holds: list[dict[str, Any]]) -> None:
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write(root: Path, code: str, holds: list[dict[str, Any]], *,
+           rerecord: bool = False) -> None:
     path = _path(root, code)
+    pending = path.with_suffix(".pending") if rerecord else None
     tmp: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        if pending is not None:
+            with pending.open("xb") as handle:
+                os.fsync(handle.fileno())
+            _sync_directory(path.parent)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=f".{code}-", delete=False) as handle:
             tmp = handle.name
@@ -102,11 +126,10 @@ def _write(root: Path, code: str, holds: list[dict[str, Any]]) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp, path)
         tmp = None
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(path.parent)
+        if pending is not None:
+            pending.unlink()
+            _sync_directory(path.parent)
     except OSError as exc:
         raise storage.SiteConflict(f"R9a hold persistence failed: {exc}") from exc
     finally:
@@ -164,13 +187,14 @@ def record(snapshot: storage.Snapshot | None, identity: str | None,
         raise storage.SiteConflict("R9a hold persistence failed: site scope unavailable")
     with storage.guard(snapshot.root, snapshot.code):
         holds = _read(snapshot.root, snapshot.code)
+        rerecord = bool(holds)
         _ensure_marker(snapshot.root, snapshot.code)
         for appliances, tag, row_id in candidates:
             for appliance in appliances:
                 holds.append({"instance_id": identity, "appliance": appliance,
                               "tag": tag, "row_id": safe_row_id(row_id),
                               "status": "pending"})
-        _write(snapshot.root, snapshot.code, holds)
+        _write(snapshot.root, snapshot.code, holds, rerecord=rerecord)
 
 
 def clear(root: Path, code: str, identity: str | None, appliance: str) -> None:

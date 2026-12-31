@@ -121,6 +121,14 @@ fails, the build explicitly reports that the hold could not be saved: stop retri
 the storage problem before reconciliation. Legacy or unknown instance identities are treated
 conservatively as potentially matching a later instance of the same code.
 
+**Interrupted hold update:** If a second hold cannot be saved, the site may have a
+`.r9a-holds/<CODE>.pending` marker. The previous clearance is not proof of safety.
+Stop writers for that site and preserve its marker, hold JSON and required file.
+Repair storage and independently reconcile all affected discovery rows. Only after
+confirming that the saved evidence reflects that reconciliation may an operator
+remove that site’s pending-write marker. Normal pending holds still require the
+explicit clearance below. Do not remove another site's markers.
+
 **Local operator clearance, only after reconciliation:** inspect the hold file for the exact
 `instance_id`, `appliance`, `tag`, `row_id`, and `pending` status. Independently reconcile the
 discovery row and the appliance using authoritative evidence; the recorded tag, time and row ID
