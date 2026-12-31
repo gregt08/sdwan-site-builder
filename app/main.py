@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import builds, geocode, geocode
-from . import decommission, storage
+from . import decommission, r9a_holds, storage
 from . import instances as site_instances
 from .options import SERVICE, SOURCES, OptionsService, find_conflicts, free_subnets
 from .schemas import (
@@ -831,6 +831,17 @@ def _execute_resource_revalidation(code: str,
         ) from None
 
 
+def _execute_appliances(manifest: dict[str, Any]) -> list[str]:
+    """Select hold and tag roles without requiring a complete LAN context."""
+    deployment = str(manifest.get("deployment_type") or "")
+    if deployment not in DEPLOYMENT_TYPES:
+        # v1 manifests predate deployment_type: fall back to the boolean
+        # (same fallback summarize and pipeline.manifest.normalize use).
+        deployment = "edge_ha" if manifest.get("edge_ha") else "standalone"
+    appliances = ["ec01", "ec02"] if deployment != "standalone" else ["ec01"]
+    return appliances
+
+
 def _execute_tags_check(manifest: dict[str, Any]) -> None:
     """Pre-flight the chunk-3 tag contract (issue #33 app follow-up).
 
@@ -846,12 +857,7 @@ def _execute_tags_check(manifest: dict[str, Any]) -> None:
     Reads ONLY the saved manifest — no pipeline import, no live calls.
     Dry-run is never gated: the key is execute-only.
     """
-    deployment = str(manifest.get("deployment_type") or "")
-    if deployment not in DEPLOYMENT_TYPES:
-        # v1 manifests predate deployment_type: fall back to the boolean
-        # (same fallback summarize and pipeline.manifest.normalize use).
-        deployment = "edge_ha" if manifest.get("edge_ha") else "standalone"
-    appliances = ["ec01", "ec02"] if deployment != "standalone" else ["ec01"]
+    appliances = _execute_appliances(manifest)
     raw = dict(manifest.get("appliance_tags") or {})
     # [Amended 2026-12-07 per Greg: no manual tag entry — tags default to
     # the site-code convention CODE-ECn (the scripted EC-V registration
@@ -985,6 +991,8 @@ def api_start_build(payload: BuildRequest) -> Any:
                             "select lane 'preconfig_ztp' and execute again."
                         ),
                     )
+            r9a_holds.check(data_dir(), code, r9a_holds.instance_id(expected, manifest),
+                            _execute_appliances(manifest))
             admitted_mist_site_id, expected_orchestrator_claims = _execute_code_admission(manifest_code)
             if resource_admission_required:
                 _rebuild_resource_admission(code, manifest)

@@ -1249,10 +1249,8 @@ def _execute(ctx: BuildContext, io: StageIO) -> dict[str, Any]:
                 targets=cold_targets[appliance],
                 listener_check=listener_check)
             if detail.get("rebooted") and detail.get("verified"):
-                # The box is now booting with its FINAL MACs and will register
-                # under a new serial: remember it so ecv_register retires the
-                # pre-assignment discovery row instead of approving a serial
-                # the box no longer has (Greg 2026-12-12).
+                # Remember the fresh assignment so ecv_register can refuse
+                # matching earlier discovery candidates for manual review.
                 ctx.mac_assigned_tags.add(ctx.expected_tags[appliance])
             details.append(detail)
     return {

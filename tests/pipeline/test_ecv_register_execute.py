@@ -44,6 +44,8 @@ from __future__ import annotations
 import io as io_module
 import json
 import os
+import subprocess
+import sys
 import urllib.error
 from email import message as email_message
 from pathlib import Path
@@ -860,6 +862,286 @@ def happy_console_scripts() -> dict[int, list[str]]:
         NODE_PORTS["Spring-Taylor-ecv02"]:
             fresh_console_script("ec02", "SPR1-EC02"),
     }
+
+
+@pytest.mark.parametrize(
+    ("id_fields", "discovered_time", "expected"),
+    [
+        ({"id": 91}, 1, "discovery row ID 91"),
+        ({}, None, "discovery row ID unavailable"),
+        ({"id": None}, "invalid", "discovery row ID unavailable"),
+        ({"id": 91}, "nan", "discovery row ID 91"),
+        ({"id": 91}, "inf", "discovery row ID 91"),
+        ({"id": "unsafe\npayload"}, 1, "discovery row ID unavailable"),
+        ({"id": {"unsafe": "raw-id-payload"}}, 1,
+         "discovery row ID unavailable"),
+    ],
+)
+def test_r9a_refuses_matching_candidate_without_writes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        id_fields: dict[str, Any], discovered_time: Any,
+        expected: str) -> None:
+    set_eve_env(monkeypatch)
+    ssh, console = install_seams(monkeypatch)
+    row = {
+        **id_fields,
+        "applianceInfo": {"site": "SPR1-EC01"},
+        "discoveredTime": discovered_time,
+        "unrelated": "raw-row-payload",
+    }
+    fake = FakeTransport().add(ok(portal_config()), ok([row]))
+    ctx = make_ctx()
+    from app import storage
+    path = tmp_path / "sites" / "SPR1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    ctx.writeback_snapshot = storage.Snapshot.read(path, "SPR1")
+    ctx.site_instance_id = "instance-1"
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert not result.ok
+    assert "tag SPR1-EC01" in result.summary
+    assert expected in result.summary
+    assert "left untouched by the builder" in result.summary
+    assert "manual review" in result.summary
+    assert [(call["method"], call["url"]) for call in fake.seen] == [
+        ("GET", ORCH_BASE + "/spPortal/config"),
+        ("GET", ORCH_BASE + "/appliance/discovered"),
+    ]
+    assert not ssh.calls and not console.opens
+    assert result.artifacts == ["ecv-register-plan.json"]
+    report = json.dumps(result.as_dict()) + json.dumps(io.calls)
+    assert "raw-row-payload" not in report
+    assert "raw-id-payload" not in report
+
+
+def test_r9a_durable_hold_build_admission_and_clearance(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, r9a_holds
+    from pipeline import http as http_module
+    from pipeline.stages import StageResult
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in {**PROVIDER_ENV, **EVE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    ssh, console = install_seams(monkeypatch)
+    sites = tmp_path / "sites"
+    sites.mkdir()
+    path = sites / "SPR1.json"
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    identity = instances.create_instance(tmp_path, "SPR1")["instance_id"]
+    fake = FakeTransport().add(ok(portal_config()), ok([
+        {"id": 91, "applianceInfo": {"site": "SPR1-EC01"}, "discoveredTime": 1},
+        {"id": 92, "applianceInfo": {"site": "SPR1-EC02"}, "discoveredTime": 1},
+    ]))
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    def assign(ctx: BuildContext, io: StageIO) -> StageResult:
+        ctx.mac_assigned_tags.add("SPR1-EC01")
+        ctx.mac_assigned_tags.add("SPR1-EC02")
+        return StageResult("mac_assign", True, [], "assigned")
+
+    monkeypatch.setattr(mac_assign, "run", assign)
+    kwargs = dict(dry_run=False, seed_path="none", echo=False, source_lab=SOURCE_LAB)
+    exit_code, report = build_site.run_build(
+        path, tmp_path / "first", stages="mac_assign,ecv_register", **kwargs)
+    assert exit_code == 1
+    summary = report["stages"][-1]["summary"]
+    assert all(value in summary for value in ("ec01", "SPR1-EC01", "row ID 91", "manual review"))
+    hold_path = tmp_path / ".r9a-holds" / "SPR1.json"
+    hold = json.loads(hold_path.read_text())["holds"][0]
+    assert hold == {"instance_id": identity, "appliance": "ec01",
+                    "tag": "SPR1-EC01", "row_id": "91", "status": "pending"}
+    assert json.loads(hold_path.read_text())["holds"][1]["appliance"] == "ec02"
+    assert len(fake.seen) == 2 and not ssh.calls and not console.opens
+
+    fake.seen.clear()
+    for stages in ("preconfig_ztp", "orch_group", "ecv_register"):
+        with pytest.raises(ValueError, match="ec01.*SPR1-EC01.*row ID 91"):
+            build_site.run_build(path, tmp_path / stages, stages=stages, **kwargs)
+    with pytest.raises(ValueError, match="ec01.*SPR1-EC01.*row ID 91"):
+        build_site.run_build(path, tmp_path / "standalone", stages="orch_group",
+                             standalone_entry=True, **kwargs)
+    assert not fake.seen and not ssh.calls and not console.opens
+
+    # A new interpreter sees the same hold, and clearance is an explicit local command.
+    code = ("from app.r9a_holds import check; from pathlib import Path; "
+            f"check(Path({str(tmp_path)!r}), 'SPR1', {identity!r}, ['ec01'])")
+    blocked = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert blocked.returncode != 0 and "manual review required" in blocked.stderr
+
+    # An unrelated site still executes, and a dry run of the held site remains available.
+    other = sites / "OTH1.json"
+    manifest = spring_manifest()
+    manifest["site"]["code"] = "OTH1"
+    other.write_text(json.dumps(manifest), encoding="utf-8")
+    instances.create_instance(tmp_path, "OTH1")
+    exit_code, _ = build_site.run_build(other, tmp_path / "other",
+                                        stages="console_plan", **kwargs)
+    assert exit_code == 0
+    exit_code, _ = build_site.run_build(path, tmp_path / "dry", stages="console_plan",
+                                        dry_run=True, seed_path="none", echo=False)
+    assert exit_code == 0
+
+    subprocess.run([sys.executable, "-m", "app.r9a_holds", "--root", str(tmp_path),
+                    "--site", "SPR1", "--instance", identity, "--appliance", "ec01"],
+                   check=True, capture_output=True, text=True)
+    assert json.loads(hold_path.read_text())["holds"][0]["status"] == "cleared"
+    with pytest.raises(ValueError, match="ec02.*SPR1-EC02.*row ID 92"):
+        build_site.run_build(path, tmp_path / "still-held", stages="ecv_register", **kwargs)
+    subprocess.run([sys.executable, "-m", "app.r9a_holds", "--root", str(tmp_path),
+                    "--site", "SPR1", "--instance", identity, "--appliance", "ec02"],
+                   check=True, capture_output=True, text=True)
+    fake.outcomes = [ok(portal_config()), ok(DISCOVERED_ROWS), ok([]), *gate_outcomes()]
+    exit_code, report = build_site.run_build(path, tmp_path / "cleared",
+                                             stages="ecv_register", **kwargs)
+    assert exit_code == 0, report
+
+
+def test_r9a_rechecks_hold_after_execute_setup_before_dispatch(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import instances, r9a_holds, storage
+    from pipeline import http as http_module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for key, value in PROVIDER_ENV.items():
+        monkeypatch.setenv(key, value)
+    path = tmp_path / "sites" / "SPR1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    identity = instances.create_instance(tmp_path, "SPR1")["instance_id"]
+    snapshot = storage.Snapshot.read(path, "SPR1")
+    original = ExecuteHttp.from_env
+    fake = FakeTransport()
+    monkeypatch.setattr(http_module, "urllib_transport", fake)
+
+    def setup(ledger: CallLedger) -> ExecuteHttp:
+        r9a_holds.record(snapshot, identity, [(["ec01"], "SPR1-EC01", 91)])
+        return original(ledger)
+
+    monkeypatch.setattr(ExecuteHttp, "from_env", setup)
+    with pytest.raises(ValueError, match="ec01.*SPR1-EC01.*row ID 91"):
+        build_site.run_build(path, tmp_path / "out", dry_run=False,
+                             seed_path="none", echo=False, stages="orch_group")
+    assert not fake.seen
+
+
+@pytest.mark.parametrize("damage", [
+    "malformed", "missing-status", "missing-identity", "missing-file", "missing-marker"
+])
+def test_r9a_damaged_evidence_fails_closed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    from app import instances, r9a_holds, storage
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    path = tmp_path / "sites" / "SPR1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    identity = instances.create_instance(tmp_path, "SPR1")["instance_id"]
+    snapshot = storage.Snapshot.read(path, "SPR1")
+    r9a_holds.record(snapshot, identity, [(["ec01"], "SPR1-EC01", 91)])
+    hold_path = tmp_path / ".r9a-holds" / "SPR1.json"
+    payload = json.loads(hold_path.read_text())
+    if damage == "malformed":
+        hold_path.write_text("{", encoding="utf-8")
+    elif damage == "missing-file":
+        hold_path.unlink()
+    elif damage == "missing-marker":
+        hold_path.with_suffix(".required").unlink()
+    else:
+        del payload["holds"][0]["status" if damage == "missing-status" else "instance_id"]
+        hold_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed|missing"):
+        build_site.run_build(path, tmp_path / "out", dry_run=False,
+                             seed_path="none", echo=False, stages="ecv_register")
+    with pytest.raises(ValueError, match="malformed|missing"):
+        r9a_holds.clear(tmp_path, "SPR1", identity, "ec01")
+
+
+def test_r9a_persistence_failure_is_reported(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import r9a_holds, storage
+    set_eve_env(monkeypatch)
+    install_seams(monkeypatch)
+    path = tmp_path / "sites" / "SPR1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    ctx = make_ctx()
+    ctx.writeback_snapshot = storage.Snapshot.read(path, "SPR1")
+    ctx.site_instance_id = "instance-1"
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    fake = FakeTransport().add(ok(portal_config()), ok([
+        {"id": 91, "applianceInfo": {"site": "SPR1-EC01"}, "discoveredTime": 1}
+    ]))
+    def fail_replace(*args: Any) -> None:
+        raise OSError("disk failure")
+    monkeypatch.setattr(r9a_holds.os, "replace", fail_replace)
+    result = ecv_register.run(ctx, make_io(tmp_path, fake))
+    assert not result.ok and "R9a hold persistence failed" in result.summary
+    with pytest.raises(ValueError, match="evidence missing"):
+        r9a_holds.check(tmp_path, "SPR1", ctx.site_instance_id, ["ec01"])
+
+
+@pytest.mark.parametrize("identity", ["instance-1", "legacy-utc:old", None])
+def test_r9a_scope_and_clearance_are_conservative(
+        tmp_path: Path, identity: str | None) -> None:
+    from app import r9a_holds, storage
+    path = tmp_path / "sites" / "SPR1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    snapshot = storage.Snapshot.read(path, "SPR1")
+    r9a_holds.record(snapshot, identity, [(["ec02"], "SPR1-EC02", None)])
+    r9a_holds.check(tmp_path, "SPR1", identity, ["ec01"])
+    r9a_holds.check(tmp_path, "OTH1", identity, ["ec02"])
+    if identity == "instance-1":
+        r9a_holds.check(tmp_path, "SPR1", "instance-2", ["ec02"])
+    else:
+        with pytest.raises(ValueError, match="ec02"):
+            r9a_holds.check(tmp_path, "SPR1", "instance-2", ["ec02"])
+    with pytest.raises(ValueError, match="no pending"):
+        r9a_holds.clear(tmp_path, "SPR1", "wrong-instance", "ec02")
+    with pytest.raises(ValueError, match="no pending"):
+        r9a_holds.clear(tmp_path, "SPR1", identity, "ec01")
+    with pytest.raises(ValueError, match="ec02.*ID unavailable"):
+        r9a_holds.check(tmp_path, "SPR1", identity, ["ec02"])
+    if identity is None:
+        subprocess.run([sys.executable, "-m", "app.r9a_holds", "--root", str(tmp_path),
+                        "--site", "SPR1", "--unknown-instance", "--appliance", "ec02"],
+                       check=True, capture_output=True, text=True)
+    else:
+        r9a_holds.clear(tmp_path, "SPR1", identity, "ec02")
+    r9a_holds.check(tmp_path, "SPR1", identity, ["ec02"])
+
+
+def test_r9a_no_conflict_first_build_continues(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_eve_env(monkeypatch)
+    patch_sleep(monkeypatch)
+    ssh, console = install_seams(
+        monkeypatch, console=FakeConsole(happy_console_scripts()))
+    non_candidates = [
+        {"id": 1, "applianceInfo": {"site": "SPR1-EC02"},
+         "discoveredTime": 1},
+        {"id": 2, "applianceInfo": {"site": "SPR1-EC01"},
+         "discoveredTime": 99999999999},
+        {"id": 3, "applianceInfo": {"site": "OTHER"},
+         "discoveredTime": 1},
+    ]
+    outcomes = happy_outcomes()
+    fake = FakeTransport().add(outcomes[0], ok(non_candidates), *outcomes[1:])
+    ctx = make_ctx()
+    ctx.mac_assigned_tags.add("SPR1-EC01")
+    io = make_io(tmp_path, fake)
+
+    result = ecv_register.run(ctx, io)
+
+    assert result.ok, result.summary
+    assert not fake.outcomes
+    assert ssh.calls and len(console.opens) == 2
+    assert all(call["method"] != "POST" for call in fake.seen)
+    assert "stale_rows_retired" not in execute_detail(tmp_path)
 
 
 # ---------------------------------------------------------- happy path

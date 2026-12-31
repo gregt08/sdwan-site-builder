@@ -1434,6 +1434,8 @@ def _execute(ctx: BuildContext, io: StageIO,
     refusal / loud failure diagnostics).  The account key and name
     live in locals only — never a record, artifact, or summary.
     """
+    import math
+    from app import r9a_holds
     from ..http import CallLedger, scrub
     from . import eve_lab, orch_group
 
@@ -1468,21 +1470,16 @@ def _execute(ctx: BuildContext, io: StageIO,
     # ---- R1: Cloud Portal account config (in-process only) -----------
     key, account, group = _portal_config(io)
 
-    # ---- R9a: retire PRE-ASSIGNMENT discovery rows (Greg 2026-12-12) ----
-    # A factory box phones home on its FIRST boot — before mac_assign wrote
-    # the ECOS MACs — carrying the site tag and the OLD serial.  The MAC
-    # write + reboot re-registers it under a NEW serial, so the old row can
-    # never be approved: the orch answers 500 / "Unable to Connect to the
-    # appliance null: null: null" and every poll burns its budget on a
-    # serial that no longer exists.  Retire exactly those rows: tag in this
-    # stage's set AND discovered BEFORE this stage began.  A warm box's row
-    # (mac_assign fast-pathed it, so its tag is not in the set) is never
-    # touched, and rows from other sites never match the tag.
-    retired_rows: dict[str, Any] = {}
+    # ---- R9a: refuse matching pre-assignment discovery candidates ----
+    # A fresh MAC assignment can leave an earlier discovery row with the
+    # same tag.  Neither tag nor discovery time establishes its identity.
+    # Stop for manual review instead of changing or reusing the row.
     fresh_after = time.time()
     stale_tags = {tags[appliance] for appliance in ctx.appliances
                   if ctx.expected_tags[appliance] in ctx.mac_assigned_tags}
     if stale_tags:
+        candidates = []
+        labels = []
         for row in orch_group._discovered_rows(
                 io.call(STAGE, "orch", "GET", "/appliance/discovered")):
             tag = _row_site(row)
@@ -1493,14 +1490,34 @@ def _execute(ctx: BuildContext, io: StageIO,
                 discovered_at = float(discovered_at)
             except (TypeError, ValueError):
                 discovered_at = 0.0
-            if discovered_at >= fresh_after:
-                continue  # registered after the reboot: this is the live box
-            row_id = row.get("id")
-            if row_id is None:
+            if math.isfinite(discovered_at) and discovered_at >= fresh_after:
                 continue
-            io.call(STAGE, "orch", "POST", "/appliance/discovered/deny",
-                    params={"id": row_id})
-            retired_rows[tag] = {"id": row_id, "serial": _row_serial(row)}
+            row_id = r9a_holds.safe_row_id(row.get("id"))
+            appliances = [appliance for appliance in ctx.appliances
+                          if tags[appliance] == tag]
+            if row_id is not None:
+                row_label = f"discovery row ID {row_id}"
+            else:
+                row_label = "discovery row ID unavailable"
+            candidates.append((appliances, tag, row_id))
+            labels.append(f"{', '.join(appliances)}, tag {tag}, {row_label}")
+        if candidates:
+            details = "; ".join(labels)
+            try:
+                r9a_holds.record(ctx.writeback_snapshot, ctx.site_instance_id,
+                                 candidates)
+            except ValueError as exc:
+                raise ValueError(
+                    f"pre-assignment discovery candidate(s): {details}: {exc}; "
+                    "stop retries and repair "
+                    "storage before manual reconciliation"
+                ) from exc
+            raise ValueError(
+                f"pre-assignment discovery candidate(s): {details}: "
+                "the row was left untouched by the builder; "
+                "manual review is required; reconcile and explicitly clear the "
+                "local hold as described in docs/execute-plan.md"
+            )
 
     # ---- R9 pre-check: discovery rows that already carry the tag ----
     # One GET up front (it triggers a server-side refresh — documented):
@@ -1764,7 +1781,6 @@ def _execute(ctx: BuildContext, io: StageIO,
         },
         "appliances": [entries[appliance] for appliance in ctx.appliances],
         "denied_cleared": denied_cleared,
-        "stale_rows_retired": retired_rows,
         "discovery": {
             "precheck_rows": len(rows),
             "polls": attempts,
@@ -2491,13 +2507,6 @@ def _execute_summary(base: str, detail: dict[str, Any]) -> str:
                      "counted)")
     else:
         parts.append("every tag already in discovery (zero polls)")
-    retired = detail.get("stale_rows_retired") or {}
-    if retired:
-        parts.append(
-            "retired pre-assignment discovery row(s) (box had already "
-            "registered before its MAC write): " + ", ".join(
-                f"{tag} id {meta.get('id')} serial {meta.get('serial')}"
-                for tag, meta in sorted(retired.items())))
     cleared = detail.get("denied_cleared") or {}
     if cleared:
         parts.append("cleared denied row(s) blocking rediscovery: "
