@@ -517,8 +517,16 @@ def test_cli_execute_implies_stop_on_failure(
             {"provider": "orch", "method": "POST", "path": "/gms/group/new",
              "json": {"name": "Spring"}}),
     })
+    manifest_path = write_manifest(tmp_path, code="RVB1")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["lan"].update(cidr="192.168.40.0/24", vlan=40,
+                           gateway="192.168.40.1", ec01_ip="192.168.40.2",
+                           ec02_ip="192.168.40.3")
+    manifest["vrrp"]["instances"][0].update(vlan=40, vip="192.168.40.1",
+                                            group=40)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     exit_code = build_site.main([
-        "--manifest", str(write_manifest(tmp_path, code="RVB1")),
+        "--manifest", str(manifest_path),
         "--out", str(tmp_path / "out"),
         "--execute", "--seed", "none",
     ])

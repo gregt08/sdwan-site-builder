@@ -13,6 +13,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from . import instances
 
 from .schemas import (
     COUNTRIES,
@@ -33,8 +34,6 @@ from .schemas import (
 # ------------------------------------------------------------- seed (config)
 SEED_SUBNETS: list[dict[str, str]] = [
     {"cidr": "192.168.3.0/24", "label": "Pittsgrove"},
-    {"cidr": "192.168.248.0/24", "label": "Spring"},
-    {"cidr": "192.168.249.0/24", "label": "Sunnyvale"},
     {"cidr": "192.168.253.0/24", "label": "Yoder"},
     {"cidr": "192.168.92.0/24", "label": "lab WAN INET segment"},
     {"cidr": "192.168.254.0/24", "label": "lab mgmt"},
@@ -128,6 +127,7 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
         if not code:
             continue
         name = site.get("name")
+        retired = instances.is_decommissioned(data_dir, str(code))
         hosts = []
         if isinstance(name, str) and name.strip():
             hosts.append(f"{name.strip()}-EC01".lower())
@@ -135,8 +135,10 @@ def load_saved_index(data_dir: Path) -> list[dict[str, Any]]:
                 "deployment_type" not in manifest and manifest.get("edge_ha") is True
             ):
                 hosts.append(f"{name.strip()}-EC02".lower())
-        out.append({"code": code, "cidr": lan.get("cidr"), "vlan": lan.get("vlan"),
-                    "hosts": hosts, "generated_utc": manifest.get("generated_utc")})
+        out.append({"code": code, "cidr": None if retired else lan.get("cidr"),
+                    "vlan": None if retired else lan.get("vlan"),
+                    "hosts": [] if retired else hosts,
+                    "generated_utc": manifest.get("generated_utc")})
     return out
 
 

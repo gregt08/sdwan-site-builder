@@ -57,7 +57,7 @@ TEARDOWN_STEPS: tuple[dict[str, str], ...] = (
     {"id": "mist-inventory", "order": "11", "plane": "mist", "step": "delete Mist inventory", "why": "remove site-owned inventory"},
     {"id": "mist-site", "order": "12", "plane": "mist", "step": "delete the Mist site", "why": "remove the empty site"},
     {"id": "mist-templates", "order": "13", "plane": "mist", "step": "delete site-owned templates", "why": "remove templates after their site binding is gone"},
-    {"id": "builder-record", "order": "14", "plane": "site_builder", "step": "delete the builder record", "why": "local evidence is retained until every remote plane is complete"},
+    {"id": "builder-record", "order": "14", "plane": "site_builder", "step": "retire deployment ownership and retain the saved definition", "why": "local evidence is retained until every remote plane is complete"},
 )
 STATES = frozenset({"pending", "running", "done", "failed", "skipped"})
 PREVIEW_TTL_SECONDS = 600
@@ -113,6 +113,7 @@ class EveAdapter(Protocol):
                           name_stem: str = "",
                           node_names: tuple[str, ...] = (),
                           previously_owned: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]: ...
+    def process_identity(self, pid: int, starttime: str) -> str: ...
     def stop_node_process(self, pid: int,
                           evidence: dict[str, Any] | None = None) -> Any: ...
     def mounts(self, lab_uuid: str) -> list[str]: ...
@@ -527,6 +528,48 @@ class SshEveAdapter:
                                       previously_owned)
 
     @staticmethod
+    def _process_identity_script() -> str:
+        return """import os, sys
+pid, expected = sys.argv[1:]
+path = f"/proc/{pid}"
+try:
+    with open(path + "/stat") as stream:
+        stat = stream.read()
+except FileNotFoundError:
+    # A missing stat file is not enough if the process directory still exists.
+    os.stat("/proc/self/stat")
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        # A hidden /proc entry is not proof of exit; pinning also detects it.
+        try:
+            pidfd = os.pidfd_open(int(pid))
+        except ProcessLookupError:
+            print("exited")
+            sys.exit(0)
+        os.close(pidfd)
+    sys.exit("process identity is unreadable")
+end = stat.rfind(")")
+if not stat.startswith(pid + " (") or end < 0:
+    sys.exit("invalid process stat")
+fields = stat[end + 2:].split()
+if len(fields) <= 19 or not fields[19].isdigit():
+    sys.exit("invalid process start time")
+print("same" if fields[19] == expected else "exited")
+"""
+
+    def process_identity(self, pid: int, starttime: str) -> str:
+        if (not isinstance(pid, int) or pid <= 1 or
+                not isinstance(starttime, str) or not starttime.isdigit()):
+            raise ValueError("valid EVE process identity is required")
+        command = "python3 -c " + shlex.quote(self._process_identity_script()) + " " + " ".join(
+            shlex.quote(str(value)) for value in (pid, starttime))
+        result = self._exec(command).strip()
+        if result not in ("same", "exited"):
+            raise RuntimeError("invalid EVE process identity readback")
+        return result
+
+    @staticmethod
     def _stop_node_process_script() -> str:
         return """import os, select, signal, sys, time
 pid = int(sys.argv[1])
@@ -897,6 +940,9 @@ class DecommissionService:
                 return [], (f"build registry has conflicting records for "
                             f"{directory.name}")
             record = matches[0] if matches else None
+            if instance and instance.get("retired_by") and not (
+                    record and record.get("site_instance_id") == current_id):
+                continue
             record_id = None
             if record is not None and record.get("site_instance_id"):
                 record_id = str(record.get("site_instance_id"))
@@ -973,7 +1019,9 @@ class DecommissionService:
             # artifacts (ZTP registers before swg_enable/mist_site can fail)
             # and is always scoped to the current site instance.
             scoped_dirs = instance_dirs if not instance_error else []
-            artifact_dirs = instance_dirs if not instance_error else all_dirs
+            current_instance = site_instances.read_instance(self.data_root, code) or {}
+            artifact_dirs = (instance_dirs if not instance_error else
+                             [] if current_instance.get("retired_by") else all_dirs)
             # A plan alone is not evidence that these identities reached EVE.
             executed_dirs = [directory for directory in artifact_dirs
                              if (directory / "eve-lab-execute.json").is_file()]
@@ -1501,6 +1549,13 @@ class DecommissionService:
     def preview(self, code: str, *, actor: str = "unknown") -> dict[str, Any]:
         with storage.guard(self.data_root, code, teardown=True):
             path = self.data_root / "sites" / f"{code}.json"
+            job = self._latest_job(code)
+            if path.exists() and job and job.get("status") != "done" and job.get("retirement"):
+                snapshot = storage.Snapshot.read(path, code)
+                self._check_retirement(job, snapshot)
+                result = job["preview"]
+                result["resume_id"] = job["job_id"]
+                return self._cache_preview(code, actor, result, snapshot)
             if not path.exists() and (job := self._deleted_record_job(code)):
                 # After a restart only the original authorized targets remain.
                 result = job["preview"]
@@ -1893,25 +1948,42 @@ class DecommissionService:
         with (Path(job["audit_path"])).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(_jsonable(row), sort_keys=True) + "\n")
         job.setdefault("events", []).append(_jsonable(row))
-        self._save(job)
+        self._save(job, durable=event == "final_verification")
 
-    def _save(self, job: dict[str, Any]) -> None:
+    def _save(self, job: dict[str, Any], *, durable: bool = False) -> None:
+        job["updated_at"] = utcnow()
         path = Path(job["job_dir"]) / "teardown.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(job, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        content = json.dumps(job, indent=2, sort_keys=True) + "\n"
+        if durable or job.get("retirement"):
+            storage.durable_replace(path, content)
+        else:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(content, encoding="utf-8")
+            tmp.replace(path)
 
     def start(self, code: str, confirm_code: str, *, actor: str,
               background: bool = True) -> dict[str, Any]:
         try:
-            with storage.guard(self.data_root, code, lifecycle=True), \
-                    storage.guard(self.data_root, code, teardown=True):
-                job = self._reserve(code, confirm_code, actor)
+            with ExitStack() as lease:
+                lease.enter_context(storage.guard(self.data_root, code, lifecycle=True))
+                with storage.guard(self.data_root, code, teardown=True):
+                    job = self._reserve(code, confirm_code, actor)
+                if background:
+                    worker_lease = lease.pop_all()
+                    try:
+                        threading.Thread(target=self._run_reserved,
+                                         args=(job["job_id"], worker_lease),
+                                         daemon=True).start()
+                    except Exception:
+                        worker_lease.close()
+                        raise
+                return self.view(job["job_id"]) or job
         except storage.SiteConflict as exc:
             raise PermissionError(str(exc)) from None
-        if background:
-            threading.Thread(target=self.run, args=(job["job_id"],), daemon=True).start()
-        return self.view(job["job_id"]) or job
+
+    def _run_reserved(self, job_id: str, lease: ExitStack) -> None:
+        with lease:
+            self._run(job_id)
 
     def _reserve(self, code: str, confirm_code: str, actor: str) -> dict[str, Any]:
         if confirm_code != code:
@@ -1947,7 +2019,9 @@ class DecommissionService:
                 raise PermissionError(
                     "confirmed preview differs from the authorized job "
                     f"({difference}); review required")
-            if (digest and "instance_digest" in existing
+            if existing.get("retirement") and snapshot:
+                self._check_retirement(existing, snapshot)
+            elif (digest and "instance_digest" in existing
                     and existing["instance_digest"] != digest):
                 raise storage.SiteConflict(f"site {code} changed")
             if manifest_present:
@@ -1968,15 +2042,60 @@ class DecommissionService:
                                    "before_count": None, "after_count": None}
                               for p in PLANE_ORDER}, "events": []}
             job["instance_digest"] = digest
+            job["retain_definition"] = True
             job["teardown_steps"] = [{**step, "outcome": "pending"}
                                      for step in TEARDOWN_STEPS]
-            self._save(job)
+            self._save(job, durable=True)
         # The job-local audit begins with the exact preview that authorized
         # it.  Neither this record nor later call records is ever rewritten.
         self._append(job, "preview", actor=cached.get("actor", "unknown"),
                      preview=preview)
         self._append(job, "confirmation", actor=actor, confirm_code=confirm_code)
+        job["status"] = "running"
+        job["current_stage"] = "resuming" if job is existing else "reserved"
+        self._save(job, durable=True)
         return job
+
+    def _check_retirement(self, job: dict[str, Any], snapshot: storage.Snapshot) -> None:
+        retirement = job["retirement"]
+        manifest_hash = hashlib.sha256(snapshot.manifest).hexdigest()
+        instance_hash = hashlib.sha256(snapshot.instance).hexdigest() if snapshot.instance else None
+        if (manifest_hash not in (retirement["manifest_before"], retirement["manifest_after"])
+                or instance_hash not in (retirement["instance_before"], retirement["instance_after"])):
+            raise storage.SiteConflict(f"site {job['code']} changed")
+
+    def _retire_definition(self, job: dict[str, Any]) -> None:
+        code = job["code"]
+        path = self.data_root / "sites" / f"{code}.json"
+        snapshot = storage.Snapshot.read(path, code)
+        retirement = job.get("retirement")
+        if retirement is None:
+            digest = hashlib.sha256(snapshot.instance or snapshot.manifest).hexdigest()
+            if job.get("instance_digest") and job["instance_digest"] != digest:
+                raise storage.SiteConflict(f"site {code} changed")
+            manifest = json.loads(snapshot.manifest)
+            manifest.pop("appliance_macs", None)
+            manifest.pop("decommission_ownership", None)
+            content = (json.dumps(manifest, indent=2) + "\n").encode()
+            instance = {"instance_id": uuid.uuid4().hex, "created_utc": utcnow(),
+                        "retired_by": job["job_id"]}
+            instance_content = (json.dumps(instance, indent=2, sort_keys=True) + "\n").encode()
+            retirement = job["retirement"] = {
+                "manifest_before": hashlib.sha256(snapshot.manifest).hexdigest(),
+                "manifest_after": hashlib.sha256(content).hexdigest(),
+                "instance_before": hashlib.sha256(snapshot.instance).hexdigest() if snapshot.instance else None,
+                "instance_after": hashlib.sha256(instance_content).hexdigest(),
+                "instance": instance,
+            }
+            self._save(job, durable=True)
+        self._check_retirement(job, snapshot)
+        if hashlib.sha256(snapshot.manifest).hexdigest() != retirement["manifest_after"]:
+            manifest = json.loads(snapshot.manifest)
+            manifest.pop("appliance_macs", None)
+            manifest.pop("decommission_ownership", None)
+            storage.durable_replace(path, json.dumps(manifest, indent=2) + "\n")
+        site_instances._write_instance(
+            self.data_root, code, retirement["instance"], durable=True)
 
     def _latest_job(self, code: str) -> dict[str, Any] | None:
         jobs = [self._load(p) for p in self.root.glob(f"{code}-*/teardown.json")]
@@ -1993,8 +2112,30 @@ class DecommissionService:
         jobs = [self._load(p) for p in self.root.glob("*/teardown.json")]
         return sorted((j for j in jobs if j), key=lambda j: str(j.get("created_at")), reverse=True)
 
+    def site_job(self, code: str) -> dict[str, Any] | None:
+        """Discover a decommission, never infer one from a busy build alone."""
+        job = self._latest_job(code)
+        if not job or job.get("status") != "running":
+            return {**job, "active": False} if job else None
+        try:
+            with storage.guard(self.data_root, code, lifecycle=True), \
+                    storage.guard(self.data_root, code, teardown=True):
+                job = self._latest_job(code)
+                if job and job.get("status") == "running":
+                    job["status"] = "failed"
+                    job["current_stage"] = "interrupted"
+                    self._append(job, "interrupted",
+                                 error="Worker interrupted; re-preview and confirm to resume safely")
+                    self._save(job, durable=True)
+                return {**job, "active": False} if job else None
+        except storage.SiteConflict:
+            job = self._latest_job(code)
+            return {**job, "active": job.get("status") == "running"} if job else None
+
     def _call(self, job: dict[str, Any], plane: str, operation: str,
               fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        job["current_stage"] = f"{plane}: {operation}"
+        self._save(job)
         started = utcnow()
         try:
             response = fn(*args, **kwargs)
@@ -2094,11 +2235,17 @@ class DecommissionService:
                     self.data_root, current["code"], lifecycle=True))
             except storage.SiteConflict:
                 return
-            job = self.view(job_id)
-            if not job or job["status"] == "done":
-                return
-            for plane in PLANE_ORDER:
-                state = job["planes"][plane]
+            self._run(job_id)
+
+    def _run(self, job_id: str) -> None:
+        job = self.view(job_id)
+        if not job or job["status"] == "done":
+            return
+        job["status"], job["current_stage"] = "running", "resuming"
+        self._save(job, durable=True)
+        for plane in PLANE_ORDER:
+            state = job["planes"][plane]
+            try:
                 # Done is not trusted blindly: verify it again on resume.
                 if state["state"] == "done" and self._verify(job, plane):
                     self._append(job, "reverify", plane=plane, satisfied=True)
@@ -2106,51 +2253,48 @@ class DecommissionService:
                 state["state"], state["attempts"] = "running", state["attempts"] + 1
                 state["started_at"] = utcnow()
                 self._save(job)
-                try:
-                    self._execute_plane(job, plane)
-                    if not self._verify(job, plane):
-                        if plane == "eve":
-                            remaining = state["verification_readback"].get("processes")
-                            if isinstance(remaining, list) and remaining:
-                                raise RuntimeError(
-                                    "leftover EVE processes still alive after TERM/KILL: " +
-                                    ", ".join(str(r.get("name") or r.get("pid"))
-                                              for r in remaining))
-                        raise RuntimeError(f"{plane} post-condition was not observed")
-                    for step in job.get("teardown_steps", []):
-                        if step.get("plane") == plane and (
-                                step.get("outcome") == "pending"
-                                or str(step.get("outcome") or "").startswith("failed:")):
-                            # A plane (or one of its strands) whose target was
-                            # proven absent never ran its steps: report that
-                            # honestly instead of claiming work the code did not do.
-                            target = job["preview"]["planes"][plane]
-                            absent = (target.get("absence") == ABSENT_VERIFIED or
-                                      target.get(STEP_ABSENCE_FLAGS.get(
-                                          str(step["id"]), "")) == ABSENT_VERIFIED)
-                            self._step(job, str(step["id"]),
-                                       "skipped: absent (verified live)" if absent
-                                       else "done")
-                except Exception as exc:  # noqa: BLE001 - persist and stop
-                    state["state"], state["error"] = "failed", scrub(str(exc))
-                    pending_step = next((step for step in job.get("teardown_steps", [])
-                                         if step.get("plane") == plane
-                                         and step.get("outcome") == "pending"), None)
-                    if pending_step:
-                        self._step(job, str(pending_step["id"]),
-                                   f"failed: {state['error']}")
-                    state["finished_at"] = utcnow()
-                    job["status"], job["updated_at"] = "failed", utcnow()
-                    self._append(job, "plane_failed", plane=plane, error=state["error"])
-                    return
-                state["state"], state["finished_at"] = "done", utcnow()
-                state.pop("error", None)
-                self._append(job, "plane_done", plane=plane,
-                             before_count=state.get("before_count"),
-                             after_count=state.get("after_count"))
-            job["status"], job["updated_at"], job["final_verification"] = "done", utcnow(), True
-            self._append(job, "final_verification", ok=True,
-                         planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
+                self._execute_plane(job, plane)
+                if not self._verify(job, plane):
+                    if plane == "eve":
+                        remaining = state["verification_readback"].get("processes")
+                        if isinstance(remaining, list) and remaining:
+                            raise RuntimeError(
+                                "leftover EVE processes still alive after TERM/KILL: " +
+                                ", ".join(str(r.get("name") or r.get("pid"))
+                                          for r in remaining))
+                    raise RuntimeError(f"{plane} post-condition was not observed")
+                for step in job.get("teardown_steps", []):
+                    if step.get("plane") == plane and (
+                            step.get("outcome") == "pending"
+                            or str(step.get("outcome") or "").startswith("failed:")):
+                        # Proven-absent strands did not execute their steps.
+                        target = job["preview"]["planes"][plane]
+                        absent = (target.get("absence") == ABSENT_VERIFIED or
+                                  target.get(STEP_ABSENCE_FLAGS.get(
+                                      str(step["id"]), "")) == ABSENT_VERIFIED)
+                        self._step(job, str(step["id"]),
+                                   "skipped: absent (verified live)" if absent
+                                   else "done")
+            except Exception as exc:  # noqa: BLE001 - persist and stop
+                state["state"], state["error"] = "failed", scrub(str(exc))
+                pending_step = next((step for step in job.get("teardown_steps", [])
+                                     if step.get("plane") == plane
+                                     and step.get("outcome") == "pending"), None)
+                if pending_step:
+                    self._step(job, str(pending_step["id"]),
+                               f"failed: {state['error']}")
+                state["finished_at"] = utcnow()
+                job["status"], job["current_stage"] = "failed", f"{plane}: failed"
+                self._append(job, "plane_failed", plane=plane, error=state["error"])
+                return
+            state["state"], state["finished_at"] = "done", utcnow()
+            state.pop("error", None)
+            self._append(job, "plane_done", plane=plane,
+                         before_count=state.get("before_count"),
+                         after_count=state.get("after_count"))
+        job["status"], job["current_stage"], job["final_verification"] = "done", "done", True
+        self._append(job, "final_verification", ok=True,
+                     planes={p: job["planes"][p]["state"] for p in PLANE_ORDER})
 
     def _execute_plane(self, job: dict[str, Any], plane: str) -> None:
         preview, state = job["preview"], job["planes"][plane]
@@ -2208,7 +2352,15 @@ class DecommissionService:
                 if not any(r.get("pid") == row["pid"] and
                            r.get("starttime") == row.get("starttime")
                            for r in fresh):
-                    unconfirmed.append({**row, "reason": "ownership no longer confirmed"})
+                    try:
+                        identity = self._call(job, plane, "recheck-process-identity",
+                                              self.adapters.eve.process_identity,
+                                              row["pid"], row.get("starttime"))
+                    except Exception as exc:
+                        unconfirmed.append({**row, "reason": scrub(str(exc))})
+                        continue
+                    if identity != "exited":
+                        unconfirmed.append({**row, "reason": "ownership no longer confirmed"})
                     continue
                 self._call(job, plane, "stop-node-process",
                            self.adapters.eve.stop_node_process, int(row["pid"]), row)
@@ -2568,9 +2720,16 @@ class DecommissionService:
                                  self.adapters.app.exists, code)
             state["before_count"] = int(present)
             with storage.guard(self.data_root, code, teardown=True):
-                if present:
-                    self._call(job, plane, "delete-record", self.adapters.app.delete, code)
-                site_instances.remove_instance(self.data_root, code)
+                if job.get("retain_definition"):
+                    if not present:
+                        raise storage.SiteConflict(f"site {code} was deleted")
+                    self._retire_definition(job)
+                else:
+                    # In-flight jobs created by older versions already
+                    # authorized deletion and must remain resumable.
+                    if present:
+                        self._call(job, plane, "delete-record", self.adapters.app.delete, code)
+                    site_instances.remove_instance(self.data_root, code)
 
     def _verify(self, job: dict[str, Any], plane: str) -> bool:
         target, code = job["preview"]["planes"][plane], job["code"]
@@ -2702,9 +2861,20 @@ class DecommissionService:
                 "denied": denied_matches,
             }
         else:
-            present = self._call(job, plane, "verify-record-absent",
-                                 self.adapters.app.exists, code)
-            ok, count = not present, int(present)
+            if job.get("retain_definition"):
+                with storage.guard(self.data_root, code, teardown=True):
+                    snapshot = storage.Snapshot.read(
+                        self.data_root / "sites" / f"{code}.json", code)
+                    self._check_retirement(job, snapshot)
+                    retirement = job["retirement"]
+                    ok = (hashlib.sha256(snapshot.manifest).hexdigest() == retirement["manifest_after"]
+                          and snapshot.instance is not None
+                          and hashlib.sha256(snapshot.instance).hexdigest() == retirement["instance_after"])
+                    count = int(not ok)
+            else:
+                present = self._call(job, plane, "verify-record-absent",
+                                     self.adapters.app.exists, code)
+                ok, count = not present, int(present)
         job["planes"][plane]["after_count"] = count
         self._append(job, "verification", plane=plane, ok=ok, after_count=count)
         return ok

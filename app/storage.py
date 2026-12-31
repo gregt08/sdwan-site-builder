@@ -17,6 +17,22 @@ class SiteConflict(ValueError):
     pass
 
 
+def durable_replace(path: Path, content: str) -> None:
+    """Persist an atomic replacement before publishing a lifecycle transition."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 @contextmanager
 def guard(root: Path, code: str, *, lifecycle: bool = False,
           teardown: bool = False) -> Iterator[None]:

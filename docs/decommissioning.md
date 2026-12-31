@@ -13,13 +13,20 @@ mounts, the lab file, or the runtime directory are removed. EVE verification
 records zero survivors, runtime directories, and mounts plus an absent lab file;
 EVE has no per-lab database rows to query.
 
+When a process from the original sweep is missing from its ownership recheck,
+teardown separately confirms that its PID/starttime has exited or that the PID
+has been reused. A still-live original process, an unreadable identity, or a
+failed scan refuses teardown; neither a replacement nor a process that has
+lost ownership is signaled. The final sweep still checks previously owned
+identities for survivors.
+
 The orchestrator first denies every matching discovery row by its own row `id`.
 The denied row is retained permanently: deleting it would discard the registration
 wall. After recorded managed appliances and their delete queue are drained, the
 service observes a 90-second quiet window. Any late matching registration is
 denied and restarts that clock, bounded by a five-minute polling budget. Only then
 are preconfigurations and the group removed. Mist unassignment, inventory, site,
-and template removal follow, and the builder record is removed last.
+and template removal follow. The saved definition is retained.
 
 ## Preconditions and ownership proof
 
@@ -41,11 +48,13 @@ shape. The qualifying token is pinned at preview/authorization and must remain
 present and unchanged through execution; a blank/missing serial blocks deletion.
 Hardware-serial mismatches otherwise continue to refuse.
 
-Artifact-derived Mist ownership must belong to the same saved site instance.
-Only build directories at or after the manifest's `generated_utc` are eligible.
-`generated_utc` must be a valid ISO-8601 string with a timezone. If Mist
-artifacts exist and that timestamp is missing, malformed, or timezone-naive,
-the preview refuses because the site instance cannot be established.
+Artifact-derived ownership must belong to the same saved site instance.
+Registry records bind builds to the instance; legacy unbound directories use
+the instance creation timestamp or the manifest's `generated_utc` as their
+boundary. The timestamp must be valid ISO-8601 with a timezone. If Mist
+artifacts exist and that boundary cannot be established, preview refuses.
+After retirement only explicitly instance-bound build records are eligible,
+never legacy timestamp fallback.
 The Mist site, EC-V registration, and switch-template evidence come from one
 evidence directory, and a vEX artifact must carry that same Mist site id.
 Conflicting or unlinkable in-instance artifacts are ambiguous ownership and the
@@ -87,7 +96,7 @@ path only ever converts "nothing exists" into "nothing to remove".
 
 ## Strict procedure
 
-Planes run EVE, Orchestrator, Mist, then the builder record. Any failure stops
+Planes run EVE, Orchestrator, Mist, then the local transition. Any failure stops
 the job before the next plane.
 
 1. **EVE:** stop the recorded lab, unmount its runtime tree deepest-first, and
@@ -111,7 +120,9 @@ the job before the next plane.
    device is bound to the site or any target remains. Delete the site, then
    delete only templates whose id and name are in this site's build evidence
    and confirm their ids are absent from the network-template readback.
-4. **Builder:** remove the saved site record last and verify it is absent.
+4. **Builder:** retain the saved definition, remove deployment-specific MACs
+   and migrated ownership evidence, and rotate the site instance. The local
+   transition is recorded before writing and can be resumed after interruption.
 
 The job records EVE process names and pids before and after, runtime and lab
 checks, both Mist inventory readbacks, deleted template ids and template
@@ -146,4 +157,37 @@ not proof; these readbacks define clean:
 - Orchestrator: no recorded appliance portal id, no recorded preconfiguration
   id or name, or no recorded group id.
 - Mist: no recorded MAC, site id, or site-owned template id.
-- Builder: no saved site record.
+- Builder: the saved definition remains, with a new instance and no retired
+  deployment-specific MACs or embedded ownership evidence.
+
+After all verification succeeds, the saved-sites row shows **Decommissioned**.
+Its LAN and VLAN are released from local reservations, while the saved code
+continues to identify that definition. Build & execute uses the saved data,
+rechecks current code, LAN and VLAN availability, and starts with a fresh
+instance rather than adopting the retired deployment's evidence. A failed
+execute remains deployment evidence and requires the normal teardown checks.
+Historical builds and teardown jobs remain available for audit. Delete is a
+separate action and cannot use an old teardown to authorize a newer deployment.
+Failed or interrupted teardowns retain their reservations until safely resumed.
+After confirmation and instance/ownership checks, a resume durably marks the
+same job `running` before provider work, preserving checkpoints and audit history.
+The lifecycle lease is held continuously from reservation through the worker.
+Saved-site rows show the job id, stage, and last activity; **View decommission
+status** reconnects to the existing job. An open running panel records the site
+in the URL fragment so reload restores it through the job API, retrying after
+connection loss; closing the panel or reaching a terminal state clears it.
+A duplicate Decommission
+click, including a lifecycle conflict, reopens the active teardown instead of
+starting another worker. Build status remains a separate action.
+
+`GET /api/sites/{code}/decommission` discovers the site's retained job without
+provider access; `active` requires both a running record and a held lifecycle
+lease. No-job and non-running site status reads take no lifecycle or write locks.
+Only a running record triggers reconciliation: acquire lifecycle then teardown
+guards and re-read the latest job before marking it interrupted. On lifecycle
+contention, re-read without mutation and report a still-running job as active.
+Job reads and site discovery mark an abandoned running record `failed`
+when the lease is free, without clearing its reservation or restarting work.
+Re-preview and typed confirmation are still required to resume it.
+Jobs started by older versions retain their original deletion behavior on resume;
+a missing manifest is never recreated.

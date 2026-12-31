@@ -631,7 +631,7 @@ def test_dry_run_end_to_end_produces_all_artifacts(tmp_path: Path) -> None:
         "--source-lab", str(SOURCE_LAB),
         "--out", str(out),
         "--dry-run",
-        "--seed", "none",  # golden replay: SPR1/248 is in the live seed
+        "--seed", "none",  # golden replay
     ])
     assert exit_code == 0
 
@@ -702,7 +702,7 @@ def test_dry_run_stage_filter(tmp_path: Path) -> None:
         "--manifest", str(manifest_path),
         "--out", str(out),
         "--stages", "orch_deploy,verify",
-        "--seed", "none",  # golden replay: SPR1/248 is in the live seed
+        "--seed", "none",  # golden replay
     ])
     assert exit_code == 0
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
@@ -745,11 +745,11 @@ def test_duplicate_lan_ips_rejected(field_a: str, field_b: str,
 
 
 def test_seed_guard_blocks_occupied_subnet(
-        tmp_path: Path,) -> None:
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """CLI guard mirrors the app's save-time business rules (PR #13 review)."""
     manifest_path = tmp_path / "spr.json"
-    manifest_path.write_text(json.dumps(spring_manifest()),
-                             encoding="utf-8")  # SPR1 + 192.168.248.0/24
+    manifest = spring_manifest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     exit_code = build_site.main([
         "--manifest", str(manifest_path),
         "--out", str(tmp_path / "out"),
@@ -757,11 +757,31 @@ def test_seed_guard_blocks_occupied_subnet(
     ])
     assert exit_code == 0
 
-    with_default_seed = build_site.main([
+    seed_path = tmp_path / "seed.json"
+    seed_path.write_text(json.dumps({
+        "subnets": [{"cidr": manifest["lan"]["cidr"], "label": "Occupied"}],
+        "taken_codes": [],
+    }), encoding="utf-8")
+    with_occupied_seed = build_site.main([
         "--manifest", str(manifest_path),
         "--out", str(tmp_path / "out2"),
-    ])  # default seed = repo data/seed.json (SPR1 available, 248 occupied)
-    assert with_default_seed == 2
+        "--seed", str(seed_path),
+    ])
+    assert with_occupied_seed == 2
+    assert (
+        "lan.cidr: 192.168.248.0/24 overlaps 192.168.248.0/24 (Occupied)"
+        in capsys.readouterr().err
+    )
+
+
+def test_seed_guard_passes_spring_with_default_seed(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "spr.json"
+    manifest_path.write_text(json.dumps(spring_manifest()), encoding="utf-8")
+    exit_code = build_site.main([
+        "--manifest", str(manifest_path),
+        "--out", str(tmp_path / "out"),
+    ])
+    assert exit_code == 0
 
 
 def test_seed_guard_passes_free_code_and_subnet(tmp_path: Path) -> None:
