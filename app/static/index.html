@@ -16,7 +16,7 @@
   header.top h1{font-size:19px;margin:0;font-weight:650;letter-spacing:.2px}
   header.top .sub{color:#9fb0c8;font-size:12px}
   .counter{display:flex;gap:6px;align-items:center}
-  .counter label{color:#c6d2e4;font-size:13px}
+  .counter label{white-space:nowrap;color:#c6d2e4;font-size:13px}
   .counter input{width:64px;padding:6px 8px;border-radius:6px;border:1px solid #33415a;background:#1a2537;color:#fff;font-size:14px;text-align:center}
   button{font:inherit;cursor:pointer;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 12px}
   button:hover{border-color:#b7c1d1;background:#f7f9fc}
@@ -184,7 +184,7 @@
     <span class="badge pending">UniFi&hellip;</span>
   </div>
   <div class="counter">
-    <label for="siteCount">Sites</label>
+    <label for="siteCount">Site count</label>
     <button type="button" id="btnLess" title="Remove one site">&minus;</button>
     <input type="number" id="siteCount" min="1" max="10" value="1">
     <button type="button" id="btnMore" title="Add one site">+</button>
