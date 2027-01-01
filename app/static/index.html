@@ -136,6 +136,12 @@
   .run-summary{margin-top:10px;padding:8px 10px;border-radius:6px;background:var(--pill);font-weight:600}
   .run-pending{color:var(--muted)}
   /* build panel (issue #31) */
+  .build-id-row{margin-top:8px}
+  .build-id-controls{display:flex;flex-wrap:wrap;align-items:flex-end;gap:6px 8px}
+  .build-id-controls label{display:grid;gap:4px;min-width:0;max-width:100%}
+  .build-id-controls input{box-sizing:border-box;width:calc(32ch + 14px);max-width:100%;min-width:0;padding:4px 5px;border:1px solid var(--line);border-radius:4px;font:11px ui-monospace,monospace}
+  .build-id-row [data-copy-status]:not(:empty){margin-top:4px}
+  .build-poll-limit{overflow-wrap:anywhere}
   .build-stages{display:flex;flex-direction:column;gap:6px;margin-top:8px}
   .build-stage{border-bottom:1px dashed var(--line);padding:4px 0}
   .build-arts{margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--pill);font-size:12px}
@@ -1560,14 +1566,58 @@ function showPre(title, text){
 /* showBody(html): callers pass ONLY static template strings whose every
  * dynamic value went through esc() (see buildPanelHTML) — same rule as
  * the card renderer above, so no untrusted markup reaches innerHTML. */
-function showBody(title, html){
+function showBody(title, html, refreshBuild = false){
   document.getElementById("modalTitle").textContent = title;
+  const modal = document.getElementById("modal");
   const body = document.getElementById("modalBody");
-  body.innerHTML = html;
+  const row = body.firstElementChild;
+  if (refreshBuild && !body.hidden && !modal.classList.contains("hidden") && row?.matches(".build-id-row")){
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    const nextRow = next.content.firstElementChild;
+    const nextId = nextRow?.querySelector("[data-build-id-value]");
+    if (nextId && nextId.value === row.querySelector("[data-build-id-value]").value){
+      // Leave the live row in place so focus and selection are not disturbed.
+      nextRow.remove();
+      while (row.nextSibling) row.nextSibling.remove();
+      body.append(next.content);
+    } else {
+      body.replaceChildren(next.content);
+    }
+  } else {
+    body.innerHTML = html;
+  }
   body.hidden = false;
   document.getElementById("modalPre").hidden = true;
-  document.getElementById("modal").classList.remove("hidden");
+  modal.classList.remove("hidden");
 }
+
+let copyBuildAttempt = 0;
+document.getElementById("modal").addEventListener("click", async event => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest("[data-copy-build-id]");
+  if (!button) return;
+  const modal = event.currentTarget;
+  const body = document.getElementById("modalBody");
+  const row = button.closest(".build-id-row");
+  const isCurrent = () => row && row.parentElement === body && !body.hidden
+    && !modal.classList.contains("hidden");
+  if (!isCurrent()) return;
+  const value = row.querySelector("[data-build-id-value]").value;
+  const status = row.querySelector("[data-copy-status]");
+  const attempt = ++copyBuildAttempt;
+  status.textContent = "";
+  let message = "Clipboard unavailable. The build ID was not copied; select it and copy it manually.";
+  try {
+    if (typeof navigator.clipboard?.writeText === "function"){
+      await navigator.clipboard.writeText(value);
+      message = "Build ID copied.";
+    }
+  } catch (e) {
+    message = "Could not copy the build ID to the clipboard. Select it and copy it manually.";
+  }
+  if (attempt === copyBuildAttempt && isCurrent()) status.textContent = message;
+});
 
 /* ------------------------------------------------------- site builds (#31) */
 /* MODE-AWARE (issue #33 chunk 10): dry run (default) writes artifacts
@@ -1614,8 +1664,19 @@ function buildStageClass(status){
  * server-scrubbed error.  Every dynamic value interpolated into this
  * template goes through esc() first (see the innerHTML note at the top),
  * so a stage summary carrying markup can never inject into the modal. */
-function buildPanelHTML(build){
+function buildPanelHTML(build, pollLimit){
   const b = (build && typeof build === "object") ? build : {};
+  const idBlock = typeof b.build_id === "string" && b.build_id.length === 32
+    && /^[0-9a-f]{32}$/i.test(b.build_id)
+    ? `<div class="build-id-row"><div class="build-id-controls">`
+      + `<label>Build ID<input type="text" readonly data-build-id-value value="${esc(b.build_id)}"></label>`
+      + `<button type="button" data-copy-build-id aria-label="Copy build ID">Copy</button></div>`
+      + `<div data-copy-status aria-live="polite" aria-atomic="true"></div></div>`
+    : "";
+  if (pollLimit){
+    return idBlock + `<div class="run-pending build-poll-limit">Still running after ${esc(pollLimit.tries)} polls &mdash; `
+      + `build <code>${esc(pollLimit.buildId)}</code> may still finish; reload this panel later.</div>`;
+  }
   const stages = Array.isArray(b.stages) ? b.stages : [];
   const statusCls = b.status === "ok" ? "st-pass"
     : (b.status === "failed" ? "st-fail" : "run-pending");
@@ -1653,7 +1714,7 @@ function buildPanelHTML(build){
     : "";
   const errorBlock = b.error
     ? `<div class="run-summary st-fail">${esc(b.error)}</div>` : "";
-  return head + stagesBlock + artifactList + errorBlock;
+  return idBlock + head + stagesBlock + artifactList + errorBlock;
 }
 
 /** 1s poll of GET /api/build/{id} until the build leaves `running`. */
@@ -1675,9 +1736,14 @@ async function pollBuild(code, buildId, tries, execute, maxTries){
     }
   } catch (e) { build = null; }
   if (gen !== buildPollGen) return;
+  const panelBuild = build || { status: "running" };
+  const displayBuild = typeof panelBuild === "object" && !("build_id" in panelBuild)
+    && typeof buildId === "string" && buildId.length === 32 && /^[0-9a-f]{32}$/i.test(buildId)
+    ? { ...panelBuild, build_id: buildId }
+    : panelBuild;
   if (build && build.status && build.status !== "running"){
     stopBuildPolling();
-    showBody(buildTitle(code, execute), buildPanelHTML(build));
+    showBody(buildTitle(code, execute), buildPanelHTML(displayBuild), true);
     setGlobal((execute ? "Execute build " : "Dry-run build ")
       + buildId.slice(0, 8) + " finished: " + build.status,
       build.status === "ok" ? "ok" : "bad");
@@ -1686,12 +1752,11 @@ async function pollBuild(code, buildId, tries, execute, maxTries){
   if (tries >= (maxTries || BUILD_POLL_MAX)){
     stopBuildPolling();
     showBody(buildTitle(code, execute),
-      `<div class="run-pending">Still running after ${tries} polls &mdash; `
-      + `build <code>${esc(buildId)}</code> may still finish; reload this panel later.</div>`);
+      buildPanelHTML(displayBuild, { tries, buildId }), true);
     setGlobal("Build still running for " + code + " — no status yet.", "");
     return;
   }
-  showBody(buildTitle(code, execute), buildPanelHTML(build || { status: "running" }));
+  showBody(buildTitle(code, execute), buildPanelHTML(displayBuild), true);
   buildTimer = setTimeout(() => pollBuild(code, buildId, tries + 1, execute), BUILD_POLL_MS);
 }
 
